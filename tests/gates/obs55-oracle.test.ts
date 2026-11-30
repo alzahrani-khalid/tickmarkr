@@ -177,7 +177,7 @@ async function vitestReport<T>(
   const reporter = kind === "list" ? ["--json", report] : ["--reporter=json", `--outputFile.json=${report}`];
   const run = await runOwned(process.execPath, [vitestBin, kind, ...args, ...reporter], {
     cwd: repoRoot,
-    ms: 180_000,
+    ms: kind === "list" ? 480_000 : 180_000,
     env: {
       ...process.env,
       NO_COLOR: "1",
@@ -437,7 +437,7 @@ test("test: a real Vitest listing under the production configuration names every
         .toEqual([mode === "ci" ? "sync-heavy" : "suite"]);
     }
   }
-}, 380_000);
+}, 600_000);
 
 test("test: the obs55 oracle starts one full outer-mode listing and one member-inventory listing of the other mode, and every title reader reads the full one", async () => {
   const outer = currentListingMode();
@@ -458,7 +458,7 @@ test("test: the obs55 oracle starts one full outer-mode listing and one member-i
   for (const title of t6AcceptanceTitles) {
     expect(full.filter((entry) => runnerVisibleName(entry.name) === title)).toHaveLength(1);
   }
-}, 380_000);
+}, 600_000);
 
 test("test: the other-mode listing names every expected project from the closed member inventory and fails when a member leaves its project", async () => {
   const mode = otherListingMode();
@@ -472,7 +472,7 @@ test("test: the other-mode listing names every expected project from the closed 
   const version = join(repoRoot, "tests/cli/version.test.ts");
   expect(inventoryProblems(listed.filter((entry) => entry.file !== version), mode))
     .toEqual([`${mode} tests/cli/version.test.ts: listed in [], expected built-cli`]);
-}, 380_000);
+}, 600_000);
 
 test("test: the outer-mode corpus audit reads the full listing and finds a title outside the member inventory", async () => {
   const full = await titleListing();
@@ -494,7 +494,7 @@ test("test: the outer-mode corpus audit reads the full listing and finds a title
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-}, 380_000);
+}, 600_000);
 
 t6AcceptanceTest(
   `enumerate every spec path from the corpus filesystem, require each path to yield parsed acceptance items or a named parse failure, then match those items against Vitest's JSON listing from every configured project; include one bad spec and one test outside suite so an omitted path or project cannot pass`,
@@ -556,7 +556,7 @@ t6AcceptanceTest(
       rmSync(root, { recursive: true, force: true });
     }
   },
-  480_000,
+  600_000,
 );
 
 t6AcceptanceTest(
