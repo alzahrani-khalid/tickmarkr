@@ -115,6 +115,8 @@ test("test: a run with the census variable unset writes no sidecar and starts no
   const startup = new Set([
     "sysctl -n hw.physicalcpu_max",
     'cat /proc/cpuinfo | grep "physical id" | sort | uniq | wc -l',
+    // Tinypool's Linux physical-id probe spawns "sort |uniq" (no space; R210, CI 46419837347).
+    'cat /proc/cpuinfo | grep "physical id" | sort |uniq | wc -l',
     'cat /proc/cpuinfo | grep "core id" | sort | uniq | wc -l',
   ]);
   const note = ({ args: [argv0, flag, command] }) => {

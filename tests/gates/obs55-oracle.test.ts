@@ -60,7 +60,7 @@ const stubFail = (summary: string) => `bash -c 'printf "%s\\n" "${summary}" >&2;
 // suite files (~19s on 18 cores, >20s vitest cap on 2-core CI — OBS-59). One file keeps the
 // runner real, exercises `--` composition, and cannot recurse (the -t filter skips these
 // async tests in the nested run).
-const oneFileCmd = "npm test -- --configLoader runner tests/gates/obs55-oracle.test.ts";
+const oneFileCmd = "npm test --ignore-scripts -- --configLoader runner tests/gates/obs55-oracle.test.ts";
 
 describe("OBS-55 — test oracle match verification", () => {
   test("a test oracle whose name filter matches zero tests fails closed even when the runner exits 0", async () => {
@@ -183,6 +183,7 @@ async function vitestReport<T>(
       NO_COLOR: "1",
       FORCE_COLOR: "0",
       TICKMARKR_CI_LEAN_REPORTERS: lean,
+      VITEST_MAX_FORKS: kind === "list" ? "4" : process.env.VITEST_MAX_FORKS,
       TICKMARKR_CI_RECORD: undefined,
       TICKMARKR_CI_COVERAGE_BLOB: undefined,
       TICKMARKR_TEST_NONCE: nonce,
