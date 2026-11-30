@@ -11,9 +11,10 @@ import { COMMIT, makeTestTempDir, reapTestTempDirs, setupRepo, T } from "../help
 // adapter runs; the fault is an exit-zero response cut inside its JSON string, not a CLI or verdict failure.
 afterAll(() => reapTestTempDirs());
 
-function readFault(f: FakeHerdrApp, role: "worker" | "judge" | "review", persistent: boolean) {
+// SCOPE-2290 A7: eligible calls use the in-process fake. The witness passes `real`.
+function readFault(f: FakeHerdrApp, role: "worker" | "judge" | "review", persistent: boolean, real = false) {
   let elapsed = 0;
-  const app = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 20,
+  const app = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 20, hcExecutor: real ? undefined : f.executor(),
     time: { now: () => elapsed, sleep: async (ms) => { elapsed += ms; await new Promise((resolve) => setTimeout(resolve, 1)); } } });
   const run = app.run.bind(app);
   const faulted: string[] = [];
@@ -32,19 +33,25 @@ const fixture = () => setupRepo([T("T1", { files: ["work.txt"] })], {
   tasks: { T1: [{ shell: `echo work > work.txt && ${COMMIT} work`, result: { ok: true, summary: "done" } }] },
 }, "visibility: { llm: pane, keepPanes: run }\n");
 
+/** The recovered-review verdict; the persistent review cell below is its defect control. */
+function recovered(result: { done: string[] }, rows: ReturnType<Journal["read"]>, f: FakeHerdrApp, faulted: string[]): void {
+  expect(result.done).toEqual(["T1"]);
+  expect(faulted).toHaveLength(1);
+  expect(rows.some((row) => row.event === "gate-result" && row.data.gate === "review" && row.data.pass === true)).toBe(true);
+  expect(rows.filter((row) => row.event === "task-failed" || row.event === "review-no-verdict")).toEqual([]);
+  expect(f.hcCalls("read").filter((argv) => argv[1] === faulted[0] && argv.includes("1000")).length).toBeGreaterThanOrEqual(2);
+}
+
+// SCOPE-2290 A7: the file's one real-process witness — every hc call spawns the fake binary.
 test("row 360: one truncated hc history read followed by valid JSON completes the pane review normally with no task-failed row", async () => {
   const { repo, fake } = fixture();
   const f = new FakeHerdrApp(makeTestTempDir("hcapp-read-once-"), { execute: true });
-  const { app, faulted } = readFault(f, "review", false);
+  const { app, faulted } = readFault(f, "review", false, true);
   const runId = "run-hc-read-once";
   try {
     const result = await runDaemon(repo, { adapters: [fake], driver: app, runId, approvalWindowMs: 0 });
-    expect(result.done).toEqual(["T1"]);
-    expect(faulted).toHaveLength(1);
-    const rows = Journal.open(repo, runId).read();
-    expect(rows.some((row) => row.event === "gate-result" && row.data.gate === "review" && row.data.pass === true)).toBe(true);
-    expect(rows.filter((row) => row.event === "task-failed" || row.event === "review-no-verdict")).toEqual([]);
-    expect(f.hcCalls("read").filter((argv) => argv[1] === faulted[0] && argv.includes("1000")).length).toBeGreaterThanOrEqual(2);
+    recovered(result, Journal.open(repo, runId).read(), f, faulted);
+    expect(f.inProcessCalls).toBe(0);
   } finally { f.reap(); }
 }, 90_000);
 
@@ -70,6 +77,9 @@ test("row 360: persistently truncated worker, judge and review pane reads park i
         expect(rows.find((row) => row.event === "review-no-verdict")?.data, role).toMatchObject({ cause: "no-verdict", infra: true });
         expect(rows.some((row) => row.event === "gate-result" && row.data.gate === "acceptance" && row.data.pass === true), role).toBe(true);
         expect(rows.some((row) => row.event === "gate-result" && row.data.gate === "review" && row.data.pass === true), role).toBe(false);
+        // Defect control of the real-process witness: the same review read, planted persistently cut, reds its verdict.
+        expect(() => recovered(result, rows, f, faulted), role).toThrow();
+        expect(f.inProcessCalls, role).toBeGreaterThan(0);
       } else {
         const acceptance = rows.find((row) => row.event === "gate-result" && row.data.gate === "acceptance");
         expect(acceptance?.data, role).toMatchObject({ pass: false, infra: true });

@@ -10,9 +10,11 @@ import { type AuthHealth, type BillingChannel, channelKey, type WorkerAdapter } 
 import { deadPreferenceLine } from "../../src/cli/commands/doctor.js";
 import { plan, type PlanTaskRow } from "../../src/cli/commands/plan.js";
 import { loadConfig } from "../../src/config/config.js";
-import { saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
+import { pickReviewer } from "../../src/gates/review.js";
+import { graphDefinitionHash, loadGraph, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
-import { carriedAuthorVendors, deadPreferences, isIndependentJudge, resolveSeats } from "../../src/route/seat-resolver.js";
+import { carriedAuthorVendors, deadPreferences, effectiveReviewPool, isIndependentJudge, resolveSeats } from "../../src/route/seat-resolver.js";
+import { Journal } from "../../src/run/journal.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 type Tier = BillingChannel["tier"];
@@ -72,6 +74,21 @@ async function planned(repo: string) {
   return { out, rows, block: block.split("\n") };
 }
 
+test("an allowed seat outside the listed review pool appears in plan's effective preview with its reason or is ineligible in both paths", async () => {
+  const prefer = ["alpha:a-hi", "beta:b-hi"];
+  const extra = "gamma:c-hi";
+  const { repo, health } = planRepo({
+    review: { prefer }, routing: { allow: { models: [...prefer, extra] } },
+  }, { ...PINS, implement: { pin: { via: "alpha", model: "a-hi" } } });
+  const pool = rolePools(loadConfig(repo), ADAPTERS, health).review;
+  const picked = pickReviewer(FLEET.alpha![0]!, pool, [], prefer, "frontier", ["beta:b-hi"]);
+  expect(picked && channelKey(picked)).toBe(extra);
+  const { block } = await planned(repo);
+  expect(block.find((line) => line.startsWith("  review:"))).toBe(
+    "  review: alpha:a-hi, beta:b-hi, gamma:c-hi (eligible outside review.prefer)",
+  );
+});
+
 describe("plan seat pools (rows 362 and 367 R5)", () => {
   test("plan prints each role seat pool with its skips and every task judge from the seat resolver", async () => {
     // Row 362's shape on both preference lists: the first entry is denied by routing.deny.models, so it is
@@ -89,7 +106,7 @@ describe("plan seat pools (rows 362 and 367 R5)", () => {
       "  worker: alpha:a-mid, beta:b-hi, beta:b-mid, gamma:c-hi",
       // The configured judge, then the failover draw: other adapters first (tier, then cost), then its own.
       "  judge: beta:b-mid, gamma:c-hi, alpha:a-mid, beta:b-hi",
-      "  review: gamma:c-hi",
+      "  review: gamma:c-hi, beta:b-hi (eligible outside review.prefer), alpha:a-mid (eligible outside review.prefer), beta:b-mid (eligible outside review.prefer)",
       "    skipped alpha:a-hi (alpha:a-hi) — denied: routing.deny (alpha:a-hi)",
       dead("review"),
       "  consult: beta:b-hi, gamma:c-hi",
@@ -102,11 +119,11 @@ describe("plan seat pools (rows 362 and 367 R5)", () => {
     const pools = rolePools(cfg, ADAPTERS, health);
     const keys = (seats: readonly { adapter: string; model: string }[]) => seats.map(channelKey).join(", ");
     const view = { cfg, adapters: ADAPTERS, health };
-    const review = resolveSeats({ role: "review", pool: pools.review, prefer: cfg.review.prefer ?? [], ...view });
+    const review = effectiveReviewPool({ role: "review", pool: pools.review, prefer: cfg.review.prefer ?? [], ...view });
     const consult = resolveSeats({ role: "consult", pool: pools.consult, pin: { adapter: "gamma", model: "c-hi" }, ...view });
     expect(block[1]).toBe(`  worker: ${keys(resolveSeats({ role: "worker", pool: pools.worker }).ranked)}`);
     expect(block[2]).toBe(`  judge: ${keys(resolveSeats({ role: "judge", cfg, pool: pools.judge, authorPool: pools.review, health, authors: [] }).ranked)}`);
-    expect(block[3]).toBe(`  review: ${keys(review.ranked)}`);
+    expect(block[3]?.replaceAll(" (eligible outside review.prefer)", "")).toBe(`  review: ${keys(review.ranked)}`);
     expect(review.skips).toEqual([{ entry: "alpha:a-hi", channel: "alpha:a-hi", reason: "denied", detail: "routing.deny (alpha:a-hi)" }]);
     expect(block[6]).toBe(`  consult: ${keys(consult.ranked)}`);
     expect(consult.skips).toEqual(review.skips);
@@ -140,4 +157,65 @@ describe("plan seat pools (rows 362 and 367 R5)", () => {
     expect(t1.judge).toBe("beta:b-mid (not independent)");
     expect(fallback.block[2]).toMatch(/^ {2}judge: beta:b-mid/);
   });
+});
+
+test("plan names a frontier reviewer for a task whose shape the config floors at frontier when its writer is mid", async () => {
+  const { repo } = planRepo({
+    review: { prefer: ["beta:b-mid"] },
+    routing: { floors: { implement: "frontier" }, deny: { adapters: ["gamma"] } },
+  }, { ...PINS, chore: PINS.implement });
+  const { rows, out } = await planned(repo);
+  const implement = rows.find((row) => row.id === "T2");
+  expect(implement?.worker).toMatchObject({ adapter: "alpha", model: "a-mid", tier: "mid" });
+  expect(implement?.review).toBe("beta:b-hi — reviewPolicy full");
+  expect(out).toContain("T2: exactly one eligible cross-vendor review seat remains — identity b-hi via beta:b-hi");
+  expect(rows.find((row) => row.id === "T1")?.review).toMatch(/^beta:b-mid /);
+});
+
+test("plan warns when three worker vendors reached by repairs leave one lawful reviewer though every pair leaves two", async () => {
+  const { repo, health } = planRepo({ review: { floor: "frontier" } }, {
+    chore: { pool: { mode: "ordered", channels: ["alpha:a-hi", "beta:b-hi", "gamma:c-hi"] } },
+    implement: PINS.implement,
+  });
+  const delta = ch("delta", "vd", "d-hi", "frontier");
+  const adapters = [...ADAPTERS, { ...ADAPTERS[0]!, id: delta.adapter, vendor: delta.vendor, channels: () => [delta] }];
+  health.delta = { installed: true, authed: true, models: [delta.model],
+    modelAuth: { [delta.model]: { authed: true, probedAt: "2026-07-16" } } };
+  writeDoctor(repo, health);
+  const out = await plan([], repo, adapters);
+  const lintsFor = (id: string) => out.split("\n").map((s) => s.trim()).filter((s) => s.startsWith(`! ${id}: repairs by `));
+  expect(lintsFor("T1")).toEqual(["! T1: repairs by va, vb, vc leave 1 lawful reviewers (delta:d-hi)"]);
+  // The unpooled task can also draw delta as a repair worker. Each triple with the first
+  // author leaves the fourth vendor, and the accumulated four-author diff has no reviewer.
+  expect(lintsFor("T2").sort()).toEqual([
+    "! T2: repairs by va, vb, vc leave 1 lawful reviewers (delta:d-hi)",
+    "! T2: repairs by va, vb, vd leave 1 lawful reviewers (gamma:c-hi)",
+    "! T2: repairs by va, vc, vd leave 1 lawful reviewers (beta:b-hi)",
+    "! T2: repairs by va, vb, vc, vd leave 0 lawful reviewers (none)",
+  ].sort());
+});
+
+test("plan previews the lawful reviewer with the shortest recorded median review time from the run journals", async () => {
+  const { repo } = planRepo({ review: { prefer: ["alpha:a-hi", "gamma:c-hi"] } });
+  expect((await planned(repo)).rows.find((row) => row.id === "T1")?.review).toMatch(/^alpha:a-hi /);
+
+  const prior = Journal.create(repo, "run-previous");
+  const sample = (journal: Journal, reviewer: string, seatDurationMs: number) =>
+    journal.append("gate-result", "T0", { gate: "review", pass: true, reviewer, seatDurationMs });
+  sample(prior, "beta:b-hi", 0); // The author is ineligible even with the fastest time.
+  sample(prior, "alpha:a-hi", 75);
+  for (const ms of [10, 20, 1000]) sample(prior, "gamma:c-hi", ms);
+  prior.append("run-end");
+
+  const fresh = await planned(repo);
+  expect(fresh.rows.find((row) => row.id === "T1")?.review).toBe("gamma:c-hi (seat 2 of 2 — rotation applies at run time) — reviewPolicy full");
+  expect(fresh.out).toContain("    review: gamma:c-hi (seat 2 of 2 — rotation applies at run time) — reviewPolicy full");
+
+  // This open, matching run contributes its own sample. Alpha now has median 37.5 vs gamma's 20.
+  const current = Journal.create(repo, "run-current");
+  current.append("run-start", undefined, { graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+  sample(current, "alpha:a-hi", 0);
+  expect((await planned(repo)).rows.find((row) => row.id === "T1")?.review).toBe("gamma:c-hi (seat 2 of 2) — reviewPolicy full");
+  sample(current, "alpha:a-hi", 0);
+  expect((await planned(repo)).rows.find((row) => row.id === "T1")?.review).toBe("alpha:a-hi (seat 1 of 2) — reviewPolicy full");
 });

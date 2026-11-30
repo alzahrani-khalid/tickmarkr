@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 
 // Queue row 340; D-2180 — the ONE JSON client for the Herdr app's two CLIs: `hc` (herdr-core terminals) and
 // `herdr-app` (spaces/tabs/panes). Every call is argv (no shell, no login profile), bounded by a deadline and an
 // output cap; a timed-out call is killed and awaited before it answers. Only the closed consumed fields of each
 // response family are validated; unknown extra fields are allowed. Every failure names its family and keeps bounded
 // diagnostics (operation, exit, signal, timeout, stdout, stderr). A failed mutation is never replayed, and no parser
-// guesses text, ids or focused targets. Only unreadable read responses permit bounded re-reads (row 360; D-2184 add.19).
+// guesses text, ids or focused targets. Only unreadable observations permit bounded re-reads (rows 360 and 460).
 
 export const HC_FAMILIES = ["status", "run", "ls", "terminal", "read", "send", "keys", "wait", "rm"] as const;
 export const APP_FAMILIES = ["app-ls", "pane-split", "tab-rename"] as const;
@@ -16,6 +18,7 @@ export const HC_CALL_TIMEOUT_MS = 15_000;
 export const HC_PLACEMENT_TIMEOUT_MS = 30_000;
 export const HC_OUTPUT_CAP = 8 * 1024 * 1024;
 const DIAG_CAP = 2_048;
+const REREAD_PAUSES_MS = [250, 500] as const;
 /** A LOCAL terminal address (a remote `machine/t7` is out of scope). hc numbers terminals in digits plus consonants and
  * never starts with a letter, so t19 is followed by t1b and t1z by t20 (measured on hc 0.1.18; queue row 340, D-2180). */
 export const ADDRESS_RE = /^t[0-9][0-9a-z]*$/;
@@ -63,10 +66,10 @@ export class HcError extends Error {
   }
 }
 
-/** Row 360; D-2184 add.19: an unreadable transport response supplies no pane text or verdict. */
+/** An unreadable observation supplies no pane text, host state or verdict. */
 export class HcReadUnavailableError extends HcError {
-  constructor(reason: string, diagnostics: HcDiagnostics) {
-    super("read", reason, diagnostics);
+  constructor(reason: string, diagnostics: HcDiagnostics, family: HcFamily | AppFamily = "read") {
+    super(family, reason, diagnostics);
     this.name = "HcReadUnavailableError";
   }
 }
@@ -156,7 +159,106 @@ const PARSE: { [F in keyof Parsed]: (o: O) => Parsed[F] } = {
 };
 
 // ---- the client ----------------------------------------------------------------------------------------------
-interface Raw { stdout: string; stderr: string; exit: number | null; signal: string | null; timedOut: boolean; capped: boolean; spawnError?: string }
+/** One invocation's answer before any parsing: what execFile reports for a spawned hc or herdr-app. */
+export interface HcRaw { stdout: string; stderr: string; exit: number | null; signal: string | null; timedOut: boolean; capped: boolean; spawnError?: string }
+export interface HcBounds { env: NodeJS.ProcessEnv; timeoutMs: number; outputCap: number }
+/** TEST-ONLY (SCOPE-2290 A7): answers an invocation in-process instead of spawning `bin`, or returns undefined to have
+ * the client spawn `bin` itself (a call that must sleep, signal or be killed keeps a real process). */
+export type HcExecutor = (bin: string, args: string[], bounds: HcBounds) => Promise<HcRaw> | undefined;
+
+/** The production executor: argv only (no shell), killed past its deadline or output cap, answered on 'close'. */
+export const spawnHc = (bin: string, args: string[], { env, timeoutMs, outputCap }: HcBounds): Promise<HcRaw> => new Promise((done) => {
+  // execFile answers on 'close', so a killed child (timeout or output cap) has been reaped before we return.
+  execFile(bin, args, { env, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: outputCap, encoding: "utf8" },
+    (error, stdout, stderr) => {
+      const e = error as (Error & { code?: number | string; killed?: boolean; signal?: NodeJS.Signals | null }) | null;
+      const capped = e?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      done({
+        stdout: String(stdout ?? ""), stderr: String(stderr ?? ""),
+        exit: !e ? 0 : typeof e.code === "number" ? e.code : null,
+        signal: e?.signal ?? null, timedOut: !!e?.killed && !capped, capped,
+        spawnError: e && typeof e.code === "string" && !capped ? e.message : undefined,
+      });
+    });
+});
+
+/** execFile's maxBuffer counts UTF-8 bytes per stream but cuts the overflowing chunk by that count in characters; an
+ * in-process answer is one chunk, so it is cut exactly as a single-write child's is. */
+const overCap = (s: string, cap: number): boolean => Buffer.byteLength(s, "utf8") > cap;
+/** Why an executor could not be invoked: never empty (callOnce reads an empty reason as no failure), and a thrown value
+ * that refuses string coercion (Object.create(null)) still names its type instead of escaping as a TypeError. */
+const invokeReason = (e: unknown): string => {
+  let why: unknown;
+  // Every step can throw (a Proxy's instanceof, a message whose coercion throws, a throwing Symbol.toStringTag).
+  try { why = e instanceof Error ? e.message : e; why = typeof why === "string" ? why : String(why); }
+  catch { try { why = Object.prototype.toString.call(e); } catch { why = ""; } }
+  return (why as string) || "the executor failed without a reason";
+};
+/** Leave argument validation, timer overflow and oversized argv/env to Node and the OS. The conservative size
+ * budget counts each pointer and its NUL-terminated string, including env entries inherited by execFile. */
+const spawnOnly = (bin: string, args: string[], { env, timeoutMs, outputCap }: HcBounds): boolean => {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs >= 2 ** 31 || !(typeof outputCap === "number" && outputCap >= 0)) return true;
+  let remaining = 128 * 1024 - 16; // argv and envp terminators
+  const refused = (word: string): boolean => {
+    remaining -= Buffer.byteLength(word, "utf8") + 9;
+    return remaining < 0 || word.includes("\0");
+  };
+  try {
+    if (typeof bin !== "string" || !bin || refused(bin)) return true;
+    for (let i = 0; i < args.length; i++) {
+      if (!Object.hasOwn(args, i) || typeof args[i] !== "string" || refused(args[i])) return true;
+    }
+    for (const key in env) {
+      const value = env[key];
+      if (value !== undefined && refused(`${key}=${value}`)) return true;
+    }
+    return false;
+  } catch { return true; }
+};
+
+/** A substitute executor gets the same deadline and cap, and the client still enforces both on its answer as execFile
+ * does: a deadline only above 0 ms (execFile's timeout 0 is none); an in-process call cannot be killed, so one that
+ * answers past its deadline (even one that blocked the event loop so the timer could not fire first) is abandoned as
+ * timed out with the binary's SIGKILL diagnostic; an answer over the byte cap is capped. A timed-out answer the
+ * executor itself returns keeps its own diagnostics within the cap. An executor that throws or rejects could not be invoked —
+ * unless it did so past its deadline, which is a timeout whether the throw was synchronous or not; one that declines
+ * (undefined) is spawned with what remains of the deadline and no client-side race, so its child is reaped and its
+ * signal reported exactly as the binary's. Input execFile or exec would refuse never reaches the executor (spawnOnly). */
+async function bounded(run: HcExecutor, bin: string, args: string[], bounds: HcBounds): Promise<HcRaw> {
+  const failed = (e: unknown): HcRaw =>
+    ({ stdout: "", stderr: "", exit: null, signal: null, timedOut: false, capped: false, spawnError: invokeReason(e) });
+  const timedOut: HcRaw = { stdout: "", stderr: "", exit: null, signal: "SIGKILL", timedOut: true, capped: false };
+  const limited = bounds.timeoutMs > 0;
+  const started = performance.now();
+  const left = (): number => bounds.timeoutMs - (performance.now() - started);
+  if (spawnOnly(bin, args, bounds)) return spawnHc(bin, args, bounds);
+  let pending: Promise<HcRaw> | undefined;
+  try { pending = run(bin, args, bounds); } catch (e) { return limited && left() <= 0 ? timedOut : failed(e); }
+  if (!pending) {
+    if (!limited) return spawnHc(bin, args, bounds);
+    // Preserve a positive sub-millisecond remainder when handing the deadline to execFile's integer timeout.
+    const rest = left();
+    return rest > 0 ? spawnHc(bin, args, { ...bounds, timeoutMs: Math.ceil(rest) }) : timedOut;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const late = limited ? [new Promise<HcRaw>((done) => {
+    const arm = (): void => {
+      timer = setTimeout(() => {
+        if (left() > 0) arm();
+        else done(timedOut);
+      }, Math.ceil(Math.max(0, left())));
+    };
+    arm();
+  })] : [];
+  try {
+    const r = await Promise.race([Promise.resolve(pending).then((x) => (x && typeof x === "object" ? x : failed(new Error("the executor answered no result"))), failed), ...late]);
+    if (r === timedOut || (!r.timedOut && limited && left() <= 0)) return timedOut;
+    const { outputCap: cap } = bounds;
+    if (!overCap(r.stdout, cap) && !overCap(r.stderr, cap)) return r;
+    const cut = (s: string): string => (overCap(s, cap) ? s.slice(0, cap) : s);
+    return { stdout: cut(r.stdout), stderr: cut(r.stderr), exit: null, signal: null, timedOut: false, capped: true };
+  } finally { clearTimeout(timer); }
+}
 
 export interface HcClientOpts {
   hcBin: string;
@@ -169,6 +271,9 @@ export interface HcClientOpts {
   outputCap?: number;
   /** Clock shared with a caller's deadline; injectable for bounded read recovery. */
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** TEST-ONLY: answer calls in-process (tests/helpers/fake-herdr-app.ts); absent, `hcBin`/`appBin` are spawned. */
+  executor?: HcExecutor;
 }
 
 const clip = (s: string): string => (s.length > DIAG_CAP ? `${s.slice(0, DIAG_CAP)}…[${s.length - DIAG_CAP} more bytes]` : s);
@@ -181,29 +286,28 @@ export class HcClient {
     this.cap = o.outputCap ?? HC_OUTPUT_CAP;
   }
 
-  private exec(bin: string, args: string[], timeoutMs: number): Promise<Raw> {
-    return new Promise((done) => {
-      // execFile answers on 'close', so a killed child (timeout or output cap) has been reaped before we return.
-      execFile(bin, args, { env: this.o.env ?? process.env, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: this.cap, encoding: "utf8" },
-        (error, stdout, stderr) => {
-          const e = error as (Error & { code?: number | string; killed?: boolean; signal?: NodeJS.Signals | null }) | null;
-          const capped = e?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
-          done({
-            stdout: String(stdout ?? ""), stderr: String(stderr ?? ""),
-            exit: !e ? 0 : typeof e.code === "number" ? e.code : null,
-            signal: e?.signal ?? null, timedOut: !!e?.killed && !capped, capped,
-            spawnError: e && typeof e.code === "string" && !capped ? e.message : undefined,
-          });
-        });
-    });
+  private exec(bin: string, args: string[], timeoutMs: number): Promise<HcRaw> {
+    const bounds = { env: this.o.env ?? process.env, timeoutMs, outputCap: this.cap };
+    return this.o.executor ? bounded(this.o.executor, bin, args, bounds) : spawnHc(bin, args, bounds);
   }
 
-  private async call<F extends keyof Parsed>(bin: string, family: F, args: string[], timeoutMs: number): Promise<Parsed[F]> {
+  private call<F extends keyof Parsed>(bin: string, family: F, args: string[], timeoutMs: number): Promise<Parsed[F]> {
+    // Row 460 (D-2187 add.251, add.308, add.380): get shares its response family with kill, keep and label.
+    const retry = (family === "status" && args[0] === "server" && args[1] === "status")
+      || (family === "ls" && args[0] === "ls" && args[1] === "--all")
+      || (family === "terminal" && args[0] === "get")
+      || (family === "app-ls" && args[0] === "ls");
+    const op = `${bin.split("/").pop()} ${args.slice(0, 2).join(" ")}`;
+    const once = (ms: number) => this.callOnce(bin, family, args, ms, op, retry || family === "read");
+    return retry ? this.readWithRecovery(family, op, timeoutMs, once) : once(timeoutMs);
+  }
+
+  private async callOnce<F extends keyof Parsed>(bin: string, family: F, args: string[], timeoutMs: number, op: string, readOnly: boolean): Promise<Parsed[F]> {
     const r = await this.exec(bin, args, timeoutMs);
-    const diag: HcDiagnostics = { op: `${bin.split("/").pop()} ${args.slice(0, 2).join(" ")}`, exit: r.exit, signal: r.signal, timedOut: r.timedOut, stdout: clip(r.stdout), stderr: clip(r.stderr) };
+    const diag: HcDiagnostics = { op, exit: r.exit, signal: r.signal, timedOut: r.timedOut, stdout: clip(r.stdout), stderr: clip(r.stderr) };
     const fail = (reason: string, kind?: string): never => { throw new HcError(family, reason, diag, kind); };
     const unreadable = (reason: string): never => {
-      if (family === "read") throw new HcReadUnavailableError(reason, diag);
+      if (readOnly) throw new HcReadUnavailableError(reason, diag, family);
       return fail(reason);
     };
     if (r.spawnError) fail(`could not be invoked (${r.spawnError})`);
@@ -243,30 +347,43 @@ export class HcClient {
   status(ms?: number): Promise<HcStatus> { return this.hc("status", ["server", "status"], ms); }
   run(args: string[], ms?: number): Promise<HcRunReceipt> { return this.hc("run", ["run", ...args], ms); }
   list(ms?: number): Promise<HcList> { return this.hc("ls", ["ls", "--all"], ms); }
-  async get(address: string, ms?: number): Promise<HcTerminal> { return pinned("terminal", address, await this.hc("terminal", ["get", address], ms)); }
-  async kill(address: string, ms?: number): Promise<HcTerminal> { return pinned("terminal", address, await this.hc("terminal", ["kill", address], ms)); }
-  async keepOff(address: string, ms?: number): Promise<HcTerminal> { return pinned("terminal", address, await this.hc("terminal", ["keep", address, "--off"], ms)); }
-  async label(address: string, pairs: string[], ms?: number): Promise<HcTerminal> { return pinned("terminal", address, await this.hc("terminal", ["label", address, ...pairs], ms)); }
+  async get(address: string, ms?: number): Promise<HcTerminal> { return pinned("get", address, await this.hc("terminal", ["get", address], ms)); }
+  async kill(address: string, ms?: number): Promise<HcTerminal> { return pinned("kill", address, await this.hc("terminal", ["kill", address], ms)); }
+  async keepOff(address: string, ms?: number): Promise<HcTerminal> { return pinned("keep", address, await this.hc("terminal", ["keep", address, "--off"], ms)); }
+  async label(address: string, pairs: string[], ms?: number): Promise<HcTerminal> { return pinned("label", address, await this.hc("terminal", ["label", address, ...pairs], ms)); }
   async read(address: string, lines: number, ms?: number): Promise<HcRead> {
     if (!Number.isInteger(lines) || lines < 0) throw new Error(`hc read: lines must be a nonnegative integer, got ${lines}`);
-    // Row 360; D-2184 add.19: at most two re-reads, sharing the ORIGINAL call budget. Refusals, timeouts, signals,
-    // output caps and every mutation retain their existing behavior; malformed bytes never become an empty pane.
+    return this.readWithRecovery("read", "hc read", ms ?? this.timeoutMs, (left) => this.hc("read", ["read", address, "--lines", String(lines)], left));
+  }
+
+  private async readWithRecovery<T>(family: HcFamily | AppFamily, op: string, budget: number, issue: (ms: number) => Promise<T>): Promise<T> {
+    // Rows 360 and 460: at most two re-reads sharing the original deadline. Pane reads keep their immediate retries.
     const now = this.o.now ?? Date.now;
-    const deadline = now() + (ms ?? this.timeoutMs);
+    const deadline = now() + budget;
+    const socket = family === "status" ? (this.o.env ?? process.env).HC_SOCKET : undefined;
     let last: HcReadUnavailableError | undefined;
     for (let attempt = 0; ; attempt++) {
+      // Status against an absent explicit socket can start a core. Preserve that first receipt,
+      // and stop if an observation's next attempt could start a replacement core.
+      const couldStartCore = socket && !existsSync(socket);
+      if (last && couldStartCore) throw last;
       const left = deadline - now();
       if (left <= 0) {
         throw last ?? new HcReadUnavailableError("read deadline reached before a call could be issued",
-          { op: "hc read", exit: null, signal: null, timedOut: false, stdout: "", stderr: "" });
+          { op, exit: null, signal: null, timedOut: false, stdout: "", stderr: "" }, family);
       }
-      try { return await this.hc("read", ["read", address, "--lines", String(lines)], left); }
+      try { return await issue(left); }
       catch (error) {
-        if (last && error instanceof HcError && error.diagnostics.timedOut) {
+        if (family === "read" && last && error instanceof HcError && error.diagnostics.timedOut) {
           throw new HcReadUnavailableError(`read recovery budget exhausted (${error.reason})`, error.diagnostics);
         }
-        if (!(error instanceof HcReadUnavailableError) || attempt === 2) throw error;
+        const pause = REREAD_PAUSES_MS[attempt];
+        if (!(error instanceof HcReadUnavailableError) || pause === undefined || couldStartCore) throw error;
         last = error;
+        if (family !== "read") {
+          if (deadline - now() <= pause) throw error;
+          await (this.o.sleep ?? sleep)(pause);
+        }
       }
     }
   }
@@ -289,8 +406,8 @@ export class HcClient {
 }
 
 /** A get/kill/keep/label for a pinned address must answer for that same address. */
-function pinned(family: "terminal", address: string, t: HcTerminal): HcTerminal {
-  if (t.address !== address) throw new HcError(family, `answered for ${t.address}, not the pinned ${address}`, { op: "hc get", exit: 0, signal: null, timedOut: false, stdout: "", stderr: "" });
+function pinned(command: string, address: string, t: HcTerminal): HcTerminal {
+  if (t.address !== address) throw new HcError("terminal", `answered for ${t.address}, not the pinned ${address}`, { op: `hc ${command}`, exit: 0, signal: null, timedOut: false, stdout: "", stderr: "" });
   return t;
 }
 

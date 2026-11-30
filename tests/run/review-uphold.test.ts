@@ -86,6 +86,7 @@ describe("approve --uphold round trip — a park costs one attempt, never a run 
         consult: { action: "retry", notes: "must never fire" }, // review-fix retries bypass the ladder
         tasks: { T1: [{ shell: `echo v >> f.txt && ${COMMIT} v`, result: { ok: true, summary: "v" } }] },
       },
+      "visibility: { llm: pane }\n",
     );
     const runId = "run-uphold-trip";
     const first = await runDaemon(repo, { adapters: [fake], runId });
@@ -148,7 +149,7 @@ async function postApprovalUpholdScenario(): Promise<PostApprovalUpholdResult> {
         }],
       },
     },
-    `gates: { build: "true", test: "true", lint: "true" }\n`,
+    `gates: { build: "true", test: "true", lint: "true" }\nvisibility: { llm: pane }\n`,
   );
   const baseRef = await gitHead(repo);
   const branch = `tickmarkr/${runId}`;
@@ -277,18 +278,45 @@ async function identicalFailureParkReason(): Promise<string> {
   return String(Journal.open(repo, "run-identical-reason").read().find((e) => e.event === "task-human" && e.taskId === "T1")?.data.reason);
 }
 
-async function reviewCapParkReason(): Promise<string> {
+async function reviewCapPark() {
   const { repo, fake } = setupRepo(
     [T("T1", { complexity: 8, acceptance: [{ oracle: "command", command: "true" }] })],
     {
-      review: { approve: false, issues: ["still wrong"] },
+      review: { findings: [
+        { severity: "material", note: "still wrong" },
+        { severity: "material", note: "missing boundary case" },
+        { severity: "material", defer: true, note: "deferred cleanup", rationale: "tracked separately" },
+      ] },
       tasks: { T1: [{ shell: `echo v >> f.txt && ${COMMIT} v`, result: { ok: true, summary: "v" } }] },
     },
+    "visibility: { llm: pane }\n",
   );
-  const summary = await runDaemon(repo, { adapters: [fake], runId: "run-review-cap-reason" });
+  const runId = "run-review-cap-reason";
+  const notices: string[] = [];
+  const driver = new SubprocessDriver();
+  driver.notify = async (message) => { notices.push(message); };
+  const summary = await runDaemon(repo, { adapters: [fake], runId, driver });
   expect(summary.human).toEqual(["T1"]);
-  return String(Journal.open(repo, "run-review-cap-reason").read().find((e) => e.event === "task-human" && e.taskId === "T1")?.data.reason);
+  const journal = Journal.open(repo, runId);
+  const park = journal.read().find((e) => e.event === "task-human" && e.taskId === "T1")!;
+  return { reason: String(park.data.reason), guidance: String(park.data.reviewCapGuidance),
+    notice: notices.find((message) => message.includes("T1 needs a human"))!, binding: journal.newestBinding("T1")! };
 }
+
+test("test: the review round cap park keeps its reason and verbs and appends the open findings and the split instruction", async () => {
+  const { reason, guidance, notice, binding } = await reviewCapPark();
+  const verbs = ["waive", "uphold", "recheck"];
+  const commands = verbs.map((verb) => `tickmarkr approve run-review-cap-reason T1 --${verb}`);
+  expect(reason).toBe(`review round cap (2) reached this engagement — release with ${commands.map((command) => `\`${command}\``).join(" or ")}`);
+  const [heading, ...findings] = guidance.split("\n");
+  expect(heading).toBe("Open review findings");
+  expect(findings).toEqual(expect.arrayContaining(["- [material] still wrong", "- [material] missing boundary case"]));
+  expect(findings.at(-1)).toBe("Treat this task as a spec defect to split.");
+  expect(guidance).not.toContain("deferred cleanup");
+  const [headline, ...releaseLines] = notice.split("\n");
+  expect(headline).toContain(guidance.replaceAll("\n", " "));
+  expect(releaseLines).toEqual(verbs.map((verb, i) => `${verb}: ${commands[i]} --gate review --park ${binding.line}@${binding.ts}`));
+}, 120_000);
 
 async function releaseFromPrintedCommand(command: string, gate: "review" | "test" | "evidence") {
   const [, , runId, taskId, ...flags] = command.split(" ");
@@ -305,7 +333,7 @@ test("test: every daemon-authored gate-fail park reason — the post-approval, r
     .find((e) => e.event === "task-human" && e.taskId === "T1")!;
   const reasons = [
     { reason: String(postApproval.data.reason), gate: "review" as const, uphold: true },
-    { reason: await reviewCapParkReason(), gate: "review" as const, uphold: true },
+    { reason: (await reviewCapPark()).reason, gate: "review" as const, uphold: true },
     { reason: await identicalFailureParkReason(), gate: "evidence" as const, uphold: false },
   ];
 

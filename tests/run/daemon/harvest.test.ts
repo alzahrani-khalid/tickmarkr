@@ -22,6 +22,7 @@ import { NO_TRAILER_SUMMARY } from "../../../src/adapters/prompt.js";
 import { setAttemptHardTimeoutMsForTests, resetAttemptHardTimeoutMsForTests, HARVESTED_RESULT_SUMMARY, harvestCpuFlatWindowMs, NUDGEABLE_ADAPTERS, resetDeadChannelFastKillMsForTests, resetHarvestCpuFlatMsForTests, resetHarvestSilentMsForTests, resetNudgeTimingForTests, runDaemon, setDeadChannelFastKillMsForTests, setHarvestCpuFlatMsForTests, setHarvestSilentMsForTests, setNudgeTimingForTests, workerTreeCpuMs } from "../../../src/run/daemon.js";
 import { gitHead } from "../../../src/run/git.js";
 import { Journal, type JournalEvent } from "../../../src/run/journal.js";
+import { processLivenessHost } from "../../../src/run/process-liveness.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
 
 // Startup includes imports, repo setup and daemon settlement. Only an event-loop leak AFTER
@@ -187,7 +188,7 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
   // loopback sockets run wherever permitted; only EPERM/EACCES uses the managed sandbox fallback.
   // CPU is pinned independently so connection cases cannot pass by accidentally burning CPU.
   const connectionCase = async (mode: "held" | "none" | "close" | "child-gone" | "error" | "hang", options: {
-    interactive?: boolean; burning?: boolean; commits?: boolean; releaseMs?: number;
+    interactive?: boolean; burning?: boolean; commits?: boolean; releaseMs?: number; delayLsofStamp?: boolean;
   } = {}) => {
     const dir = makeTestTempDir("tickmarkr-connections-");
     const state = join(dir, "state.json"), control = join(dir, "control"), calls = join(dir, "calls.jsonl");
@@ -252,6 +253,7 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
         child.on('exit', code => process.exit(code ?? 2));
         return;
       }
+      ${options.delayLsofStamp ? "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);" : ""}
       const prompts = ${JSON.stringify(prompts)};
       const groupFile = fs.readdirSync(prompts).find(name => name.endsWith('.pgid'));
       const group = groupFile && fs.readFileSync(require('node:path').join(prompts, groupFile), 'utf8').trim();
@@ -313,12 +315,19 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
         return inner.waitOutput(slot, pattern, Math.min(timeout, 100), opts);
       },
     });
+    const invocations: { at: number; timeoutMs: number }[] = [];
+    const readConnection = processLivenessHost.connection.bind(processLivenessHost);
+    const connection = vi.spyOn(processLivenessHost, "connection").mockImplementation((group, timeoutMs) => {
+      invocations.push({ at: Date.now(), timeoutMs });
+      return readConnection(group, timeoutMs);
+    });
     let heartbeat = 0;
     const timer = setInterval(() => {
       heartbeat++;
-      if (existsSync(control) && readFileSync(control, "utf8") === "exit-at-deadline") {
-        const first = JSON.parse(readFileSync(calls, "utf8").trim().split("\n")[0]!);
-        if (Date.now() - first.at >= (options.releaseMs ?? 14_500)) writeFileSync(control, "exit");
+      const first = invocations[0];
+      if (first && Date.now() - first.at >= (options.releaseMs ?? 14_500)
+          && existsSync(control) && readFileSync(control, "utf8") === "exit-at-deadline") {
+        writeFileSync(control, "exit");
       }
       if (options.burning && existsSync(state) && heartbeat >= 35) writeFileSync(control, "exit");
     }, 100);
@@ -326,11 +335,12 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
     try {
       await withSeams(mode === "hang" ? 3_000 : 150, 100, async () => runDaemon(repo, { adapters: [fake], runId, driver }).then(() => {}));
       return {
-        events: evsOf(repo, runId), heartbeat,
+        events: evsOf(repo, runId), heartbeat, invocations,
         calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as {args: string[]; group: string; pid: number; at: number}) : [],
       };
     } finally {
       clearInterval(timer);
+      connection.mockRestore();
       if (workerSlot) await inner.close(workerSlot);
       cpuStart.mockRestore(); cpuStop.mockRestore(); cpuRead.mockRestore(); sandboxReap?.mockRestore();
       if (priorPath === undefined) delete process.env.PATH; else process.env.PATH = priorPath;
@@ -369,7 +379,7 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
   }, 60_000);
 
   test("test: with an lsof stand-in that never returns, each reading is one asynchronous query reading no environment, selecting the owned process group or its complete pid set intersected by -a with established TCP, timed out as unreadable by a deadline counted from invocation, and the wait still ends at the worker's exit, so a broad, synchronous or unbounded reading fails", async () => {
-    const { events, calls, heartbeat } = await connectionCase("hang");
+    const { events, calls, heartbeat, invocations } = await connectionCase("hang");
     const unreadable = events.find(event => event.event === "worker-harvest-unmeasurable");
     expect(unreadable?.data.reason).toMatch(/connection reading/);
     // The daemon writes this verdict before it can take another reading. A late worker exit
@@ -378,14 +388,28 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
     expect(beforeUnreadable).toHaveLength(1);
     expect(calls[0]!.args).toEqual(["-nP", "-a", "-g", calls[0]!.group, "-iTCP", "-sTCP:ESTABLISHED", "-Fp"]);
     expect(heartbeat).toBeGreaterThan(140);
-    const elapsed = Date.parse(unreadable!.ts) - calls[0]!.at;
+    const elapsed = Date.parse(unreadable!.ts) - invocations[0]!.at;
     expect(elapsed).toBeGreaterThanOrEqual(14_000);
-    expect(elapsed).toBeLessThan(18_000);
+    // loose guard (test-margins rule): under the worker's own 30 s exit, so the reading's deadline, not that exit, ended it
+    expect(elapsed).toBeLessThan(25_000);
     for (const call of calls) expect(() => process.kill(call.pid, 0), JSON.stringify(call)).toThrow();
     expect(events.filter(event => event.event === "worker-harvest")).toHaveLength(0);
     expect(events.find(event => event.event === "worker-result")?.data.finished).toBe(true);
     const source = readFileSync(new URL("../../../src/run/daemon.ts", import.meta.url), "utf8");
     expect(source).not.toMatch(/(?:ps\s+eww|\/proc\/[^\n]*\/environ)/);
+  }, 60_000);
+
+  test("with an lsof stand-in that starts a second late and never returns, the reading is still timed out as unreadable no sooner than fourteen seconds after its invocation", async () => {
+    const { events, calls, invocations } = await connectionCase("hang", { delayLsofStamp: true });
+    const unreadable = events.find(event => event.event === "worker-harvest-unmeasurable");
+    expect(unreadable?.data.reason).toMatch(/connection reading/);
+    const first = invocations[0]!;
+    expect(first.timeoutMs).toBe(15_000);
+    expect(calls[0]!.at - first.at).toBeGreaterThanOrEqual(1_000);
+    const elapsed = Date.parse(unreadable!.ts) - first.at;
+    expect(elapsed).toBeGreaterThanOrEqual(14_000);
+    // loose guard (test-margins rule): under the worker's own 30 s exit, so the reading's deadline, not that exit, ended it
+    expect(elapsed).toBeLessThan(25_000);
   }, 60_000);
 
   test("test: with the worker released half a second after the first reading's deadline a second reading starts after the unreadable row, yet exactly one reading started before it and every recorded reading's process is dead, so a count of every recorded reading fails", async () => {
@@ -1027,8 +1051,9 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
     // never concluded by the triad; it keeps the no-redispatch half of OBS-264 through the tail.
     // Both seams are pinned SHORT on purpose: that removes "the window was too long" as an
     // explanation, so a probe that trusted its own zero would conclude this worker within seconds.
-    setAttemptHardTimeoutMsForTests(9_000);
-    try { await withSeams(300, 200, async () => {
+    const hardMs = 3_000;
+    setAttemptHardTimeoutMsForTests(hardMs);
+    try { await withSeams(200, 100, async () => {
       const { repo, scriptPath } = setupRepo([T("T1", { timeoutMinutes: 0.15 })], {
         consult: { action: "human", notes: "stalled" },
         tasks: { T1: [{ shell: "unused — the seed launch is the dispatch" }] },
@@ -1038,7 +1063,7 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
       // quiet with commits landed, and the suite runs test files in parallel forks — every
       // core-second here is charged to whatever else is running (tests/cockpit/live.test.ts sweeps
       // the frame-contract domain single-threaded and sits ~3% under its own timeout).
-      const seedLaunch = `echo ${ready} && echo seeded > s.txt && ${COMMIT} s && ${burnFor(12_000, 10)}`;
+      const seedLaunch = `echo ${ready} && echo seeded > s.txt && ${COMMIT} s && ${burnFor(hardMs + 3_000, 10)}`;
       const fake = new FakeAdapter(scriptPath) as FakeAdapter & { interactiveSeed?: unknown };
       fake.interactiveCommand = () => null; // kimi's shape: no argv-seeding surface at all
       fake.interactiveSeed = {
@@ -1076,6 +1101,7 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
       // and the other half of OBS-264 still holds on this path: the attempt's end (its hard ceiling — the CPU leg
       // is held unmeasurable, so the window cannot conclude) gates the commits
       // the seeded worker landed instead of buying a fresh worker to re-produce them
+      expect(evs.filter((e) => e.event === "worker-hard-timeout" && e.taskId === "T1")).toHaveLength(1);
       expect(evs.filter((e) => e.event === "worker-result-harvested" && e.taskId === "T1")).toHaveLength(1);
       expect(evs.filter((e) => e.event === "task-dispatch" && e.taskId === "T1")).toHaveLength(1);
       expect(s.done).toEqual(["T1"]); // and the attempt's end, its pinned hard ceiling, still gates the work it landed
@@ -2044,10 +2070,14 @@ describe("resume harvest: an interrupted finished attempt is gated, never redisp
 type PrintByteOptions = {
   channel: "stdout" | "stderr"; stream: "below" | "rows" | "buffer";
   committed: boolean; ending: "trailer" | "silent" | "deadline";
-  windowMs?: number; durationMs?: number; hardMs?: number | null; metered?: boolean;
+  windowMs?: number; durationMs?: number; hardMs?: number | null; harvestSilentMs?: number; metered?: boolean;
+  delayDeadlineWait?: boolean;
 };
+const PRINT_HARVEST_WITNESS_MS = 400;
+
 async function printByteCase(options: PrintByteOptions) {
-  const { channel, stream, committed, ending, windowMs = 1200, durationMs = 2800, hardMs = 12_000 } = options;
+  const { channel, stream, committed, ending, windowMs = 1200, durationMs = 2800, hardMs = 12_000,
+    harvestSilentMs = PRINT_HARVEST_WITNESS_MS } = options;
   const dir = makeTestTempDir("tickmarkr-print-bytes-");
   const fifo = join(dir, "stream"), stateFile = join(dir, "state.json");
   execFileSync("mkfifo", [fifo]);
@@ -2103,10 +2133,40 @@ async function printByteCase(options: PrintByteOptions) {
   `], { cwd: dir, stdio: "ignore" });
   const writerDone = new Promise<void>((resolve) => writer.once("exit", () => resolve()));
   let attemptStart = 0, stoppedAt = 0;
+  let liveAttemptStart: number | undefined;
+  const realNow = Date.now;
+  const clock = options.delayDeadlineWait ? vi.spyOn(Date, "now") : undefined;
+  if (clock) {
+    const invoke = fake.invoke.bind(fake);
+    fake.invoke = (...args) => {
+      const invocation = invoke(...args);
+      // Dispatch setup is synchronous between invoke and the daemon's attemptStart read.
+      clock.mockImplementationOnce(() => {
+        liveAttemptStart = realNow();
+        return liveAttemptStart;
+      });
+      return invocation;
+    };
+  }
   const collect = fake.collectUsage.bind(fake);
   fake.collectUsage = (cwd, since) => { attemptStart ||= since; return collect(cwd, since); };
   if (options.metered) fake.contextUsage = () => ({ tokens: 500 });
+  const waits: { startedAt: number; returnedAt: number }[] = [];
+  let delayedWait: (typeof waits)[number] | undefined;
   class RecordingPrintDriver extends SubprocessDriver {
+    override async waitOutput(...args: Parameters<SubprocessDriver["waitOutput"]>) {
+      if (!args[0].name.includes("-worker-")) return super.waitOutput(...args);
+      const wait = { startedAt: Date.now(), returnedAt: 0 };
+      waits.push(wait);
+      const matched = await super.waitOutput(...args);
+      if (options.delayDeadlineWait && !delayedWait && liveAttemptStart !== undefined && hardMs !== null
+          && wait.startedAt - liveAttemptStart >= hardMs - 400) {
+        await new Promise(resolve => setTimeout(resolve, 2_000));
+        delayedWait = wait;
+      }
+      wait.returnedAt = Date.now();
+      return matched;
+    }
     override async close(slot: Slot) {
       if (slot.name.includes("-worker-") && !stoppedAt) stoppedAt = Date.now();
       await super.close(slot);
@@ -2114,13 +2174,14 @@ async function printByteCase(options: PrintByteOptions) {
   }
   process.env.BASH_ENV = bashEnv;
   process.env.PATH = `${dir}:${priorPath ?? ""}`;
-  setHarvestSilentMsForTests(400);
+  setHarvestSilentMsForTests(harvestSilentMs);
   setHarvestCpuFlatMsForTests(100);
   if (hardMs === null) resetAttemptHardTimeoutMsForTests(); else setAttemptHardTimeoutMsForTests(hardMs);
   if (options.metered) setRowRearmTokenFlatMsForTests(350);
   try {
     const runId = "run-print-received-bytes";
     const summary = await runDaemon(repo, { adapters: [fake], runId, driver: new RecordingPrintDriver() });
+    if (clock) expect(liveAttemptStart).toBe(attemptStart);
     const events = Journal.open(repo, runId).read();
     if (!existsSync(stateFile)) throw new Error(JSON.stringify({ summary, events }));
     const state = JSON.parse(readFileSync(stateFile, "utf8")) as {
@@ -2128,8 +2189,9 @@ async function printByteCase(options: PrintByteOptions) {
     };
     expect(state.writes).toBeGreaterThan(3);
     if (stream === "buffer") expect(state.bytes).toBeGreaterThan(2 * 1024 * 1024);
-    return { summary, events, state, attemptStart, stoppedAt };
+    return { summary, events, state, attemptStart, stoppedAt, waits, delayedWait };
   } finally {
+    clock?.mockRestore();
     writer.kill("SIGKILL");
     await writerDone;
     sandboxReap?.mockRestore();
@@ -2161,13 +2223,32 @@ test("test: a committed print-mode worker whose CPU reads flat and that keeps st
       expect(result.events.filter(e => e.event === "worker-hard-timeout")).toHaveLength(1);
       expect(result.state.finalAt).toBe(0);
       expect(result.stoppedAt - result.attemptStart).toBeGreaterThanOrEqual(hardMs);
-      expect(result.stoppedAt - result.attemptStart).toBeLessThanOrEqual(hardMs + 1500);
+      for (const wait of result.waits) expect(wait.startedAt).toBeLessThan(result.attemptStart + hardMs);
+      // Bound the time from the deadline through the last wake and daemon cleanup up to worker close.
+      expect(result.stoppedAt - result.attemptStart).toBeLessThanOrEqual(hardMs + 10_000);
       expect(result.events.find(e => e.event === "worker-result")?.data.cause).toBe("hard-timeout");
       expect(result.events.find(e => e.event === "worker-reaped-before-harvest")?.data.cause).toBe("hard-timeout");
       expect(result.events.filter(e => e.event === "worker-result-harvested")).toHaveLength(1);
     }
   }
 }, 120_000);
+
+test("a committed print-mode worker streaming at its seamed deadline whose last wait before it is delayed two seconds stops at that wake with no later wait", async () => {
+  const hardMs = 5_000;
+  const result = await printByteCase({
+    channel: "stdout", stream: "rows", committed: true, ending: "deadline", windowMs: 350, hardMs, delayDeadlineWait: true,
+  });
+  const deadline = result.attemptStart + hardMs;
+  expect(result.delayedWait).toBeDefined();
+  const delayedWait = result.delayedWait!;
+  expect(delayedWait.startedAt).toBeGreaterThanOrEqual(deadline - 400);
+  expect(delayedWait.startedAt).toBeLessThan(deadline);
+  expect(delayedWait.returnedAt).toBeGreaterThanOrEqual(deadline);
+  expect(result.waits.at(-1)).toBe(delayedWait);
+  expect(result.state.lastAt).toBeGreaterThanOrEqual(deadline);
+  expect(result.events.filter(e => e.event === "worker-hard-timeout")).toHaveLength(1);
+  expect(result.events.find(e => e.event === "worker-result")?.data.cause).toBe("hard-timeout");
+}, 60_000);
 
 test("test: a committed print-mode worker with flat CPU that streams below the 500-line read is never harvested, while one that streams past it and then falls silent is harvested exactly once and only after its last streamed line, so a fix that disables the harvest or still concludes mid-stream fails", async () => {
   for (const channel of ["stdout", "stderr"] as const) {
@@ -2176,15 +2257,48 @@ test("test: a committed print-mode worker with flat CPU that streams below the 5
     expect(active.events.filter(e => e.event === "worker-harvest" || e.event === "worker-result-harvested")).toEqual([]);
     expect(active.events.find(e => e.event === "worker-result")?.data.finished).toBe(true);
     for (const stream of ["below", "rows", "buffer"] as const) {
-      const quiet = await printByteCase({ channel, stream, committed: true, ending: "silent", windowMs: 2400 });
+      // v2.29.0 T4 (SCOPE-2290 A5): the stdout/below silent cell runs once, in the file's real-clock witness below,
+      // which carries every assertion of this loop for it.
+      if (channel === "stdout" && stream === "below") continue;
+      const harvestSilentMs = 200;
+      const quiet = await printByteCase({
+        channel, stream, committed: true, ending: "silent", windowMs: 2400, durationMs: 800, harvestSilentMs,
+      });
       const harvests = quiet.events.filter(e => e.event === "worker-harvest");
       expect(quiet.state.finalAt).toBeGreaterThan(quiet.state.firstAt);
       expect(harvests).toHaveLength(1);
-      expect(Date.parse(harvests[0]!.ts) - quiet.state.finalAt).toBeGreaterThanOrEqual(400);
-      expect(harvests[0]!.data.silentMs).toBeGreaterThanOrEqual(400);
+      expect(Date.parse(harvests[0]!.ts) - quiet.state.finalAt).toBeGreaterThanOrEqual(harvestSilentMs);
+      expect(harvests[0]!.data.silentMs).toBeGreaterThanOrEqual(harvestSilentMs);
       expect(harvests[0]!.data.cpuMs).toBe(0);
       expect(quiet.events.filter(e => e.event === "worker-result-harvested")).toHaveLength(1);
       expect(quiet.summary.done).toEqual(["T1"]);
     }
   }
 }, 120_000);
+
+// v2.29.0 T4 (SCOPE-2290 A5): the file's one real-clock witness. Every wait in this file runs on the real clock
+// for a duration the daemon's set*MsForTests seams inject; this case pins that the production loop, not the
+// fixture, decides the harvest: the verdict lands no sooner than the silence window after the last streamed byte.
+function expectHarvestAfterSilence(verdict: { harvestAt: number; lastOutputAt: number; silentMs: number }, windowMs: number): void {
+  expect(verdict.harvestAt - verdict.lastOutputAt).toBeGreaterThanOrEqual(windowMs);
+  expect(verdict.silentMs).toBeGreaterThanOrEqual(windowMs);
+}
+
+test("the harvest real-clock witness waits its real silence window and reds when its verdict is planted one window early", async () => {
+  expect(vi.isFakeTimers()).toBe(false);
+  const silenceMs = PRINT_HARVEST_WITNESS_MS;
+  // The matrix's stdout/below silent cell, run only here: every assertion that loop makes for it, then the witness.
+  const quiet = await printByteCase({ channel: "stdout", stream: "below", committed: true, ending: "silent", windowMs: 2400 });
+  const harvests = quiet.events.filter(e => e.event === "worker-harvest");
+  expect(quiet.state.finalAt).toBeGreaterThan(quiet.state.firstAt);
+  expect(harvests).toHaveLength(1);
+  expect(harvests[0]!.data.cpuMs).toBe(0);
+  expect(quiet.events.filter(e => e.event === "worker-result-harvested")).toHaveLength(1);
+  expect(quiet.summary.done).toEqual(["T1"]);
+  const verdict = { harvestAt: Date.parse(harvests[0]!.ts), lastOutputAt: quiet.state.finalAt, silentMs: harvests[0]!.data.silentMs as number };
+  expectHarvestAfterSilence(verdict, silenceMs);
+  // Planted control: the earliest harvest the window allows, planted one window early (at the last byte, nothing silent),
+  // reds; it is dated from the window, not from the observed verdict, so a late real harvest cannot mask it.
+  const planted = { ...verdict, harvestAt: verdict.lastOutputAt + silenceMs - silenceMs, silentMs: silenceMs - silenceMs };
+  expect(() => expectHarvestAfterSilence(planted, silenceMs)).toThrow();
+}, 60_000);

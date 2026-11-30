@@ -4,7 +4,7 @@
 // default export is the root `sequence.sequencer` of vitest.config.ts. Test workers import that
 // config, so nothing here may load `vitest/node` at import time: sort() reaches BaseSequencer lazily.
 // Library law (SHARED CONVENTIONS): no CLI here; readers throw the named errors below.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import type { TestSequencer, TestSpecification, Vitest } from "vitest/node";
 import { isRecord, readJson } from "./json.js";
@@ -39,8 +39,7 @@ export const rootRelative = (root: string, moduleId: string): string => relative
 export function lptShards<T extends ShardItem>(items: readonly T[], durationsMs: Durations, count: number): T[][] {
   if (!isPositiveSafeInteger(count)) throw new RangeError(`shard count must be a positive safe integer, got ${count}`);
   const known = (file: string) => Object.hasOwn(durationsMs, file);
-  const weights = items.filter((item) => known(item.file)).map((item) => durationsMs[item.file]!).sort((a, b) => a - b);
-  const unknownWeight = weights.length > 0 ? weights[(weights.length - 1) >> 1]! : 1;
+  const unknownWeight = unlistedWeight(items, durationsMs);
   const weighed = items.map((item) => ({ item, weight: known(item.file) ? durationsMs[item.file]! : unknownWeight }));
   const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
   weighed.sort((a, b) => b.weight - a.weight || cmp(a.item.file, b.item.file) || cmp(a.item.project, b.item.project));
@@ -54,6 +53,12 @@ export function lptShards<T extends ShardItem>(items: readonly T[], durationsMs:
     if (!Number.isSafeInteger(loads[least])) throw new RangeError(`shard ${least + 1} load exceeds a safe integer`);
   }
   return shards;
+}
+
+/** The lower median of the table weights of the given items' files (entries outside them do not count); 1 when none is listed. */
+export function unlistedWeight(items: readonly { readonly file: string }[], durationsMs: Durations): number {
+  const weights = items.filter((item) => Object.hasOwn(durationsMs, item.file)).map((item) => durationsMs[item.file]!).sort((a, b) => a - b);
+  return weights.length > 0 ? weights[(weights.length - 1) >> 1]! : 1;
 }
 
 /** Validate a parsed FORMAT F1 document; `file` names the source in every error. Consumers accept any key order. */
@@ -101,7 +106,25 @@ export function renderDurations(durationsMs: Durations): string {
   return text.replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
 }
 
-/** Root `sequence.sequencer`: shards by lptShards over Vitest's own `config.shard`, orders as Vitest's BaseSequencer does. */
+/**
+ * SCOPE-2290 A8 order, as queue row 574 (D-2187 add.622/623) amends it: longest first, a file unlisted in
+ * `durationsMs` weighing unlistedWeight of these items, so it starts among the listed files instead of after them.
+ * Stable: weight ties keep the input order, so the input is BaseSequencer's order wherever the weights agree.
+ */
+export function longestFirst<T extends { readonly file: string }>(items: readonly T[], durationsMs: Durations): T[] {
+  const unknown = unlistedWeight(items, durationsMs);
+  const weight = (item: T) => (Object.hasOwn(durationsMs, item.file) ? durationsMs[item.file]! : unknown);
+  return [...items].sort((a, b) => weight(b) - weight(a));
+}
+
+/**
+ * Root `sequence.sequencer`: shards by lptShards over Vitest's own `config.shard`, then orders each run's files by
+ * longestFirst over BaseSequencer's order. The committed table is seeded (SCOPE-2290 A8) from the cap-6 test-gate
+ * manifest report of run run-20261125-124952-0000000000008410, nonce 261b0d001e0cc3d029073d92f011a58f (task T7 at
+ * 3c73fea11, 701 files, exit 0): each file's completed.at minus its started time, in milliseconds — measured, never
+ * derived from timeouts or ceilings. An unsharded run with no table keeps BaseSequencer's order; a sharded run with a
+ * missing or malformed table, or any run with a malformed one, throws DurationsError.
+ */
 export default class LptSequencer implements TestSequencer {
   constructor(private readonly ctx: Vitest) {}
 
@@ -117,6 +140,10 @@ export default class LptSequencer implements TestSequencer {
     // `import()` here would go through the CONFIG loader's runner under `--configLoader runner`, and that
     // runner is closed once the config has loaded ("Vite module runner has been closed").
     const { BaseSequencer } = await this.ctx.import<typeof import("vitest/node")>("vitest/node");
-    return new BaseSequencer(this.ctx).sort(files);
+    const ordered = await new BaseSequencer(this.ctx).sort(files);
+    const { root, shard } = this.ctx.config;
+    if (!shard && !existsSync(join(root, DURATIONS_FILE))) return ordered;
+    const durations = readDurations(root);
+    return longestFirst(ordered.map((spec) => ({ file: rootRelative(root, spec.moduleId), spec })), durations).map((item) => item.spec);
   }
 }

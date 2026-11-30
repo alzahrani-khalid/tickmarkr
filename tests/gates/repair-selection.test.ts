@@ -100,10 +100,11 @@ describe("repair selection preserves complete candidate verification", () => {
   test("a selected repair that remains red buys no full-suite execution", async () => {
     const { run } = await fixture("selected-red");
     const { round, verdict, executions } = await run();
-    expect(executions).toEqual([repairSelection]);
+    // Row 561: the known failing file reruns alone first; its red ends the round before the covering leg.
+    expect(executions).toEqual(["tests/repair.test.ts"]);
     expect(verdict.pass).toBe(false);
     expect(verdict.meta?.fullSuite).not.toBe(true);
-    expect(verdict.meta?.selectionDecision).toMatchObject({ scope: "selected", reason: "diagnostic-admitted" });
+    expect(verdict.meta?.selectionDecision).toMatchObject({ scope: "selected", reason: "known-failing-rerun" });
     expect(round.results.every((result) => result.pass)).toBe(false);
   });
 
@@ -124,7 +125,7 @@ describe("repair selection preserves complete candidate verification", () => {
   test("a green selected repair still requires a complete candidate suite", async () => {
     const { run } = await fixture("green");
     const { round, verdict, executions } = await run();
-    expect(executions).toEqual([repairSelection, ""]);
+    expect(executions).toEqual(["tests/repair.test.ts", repairSelection, ""]);
     expect(verdict.meta?.fullSuite).toBe(true);
     expect(verdict.meta?.selectedTests).toEqual(repairSelection.split(" "));
     expect(round.results.every((result) => result.pass)).toBe(true);
@@ -139,7 +140,7 @@ describe("repair selection preserves complete candidate verification", () => {
     expect(ordinaryRound.verdict.meta?.selectionDecision).toMatchObject({ scope: "full", reason: "no-required-repair-tests" });
     const repair = await fixture("selected-red");
     const repairedRound = await repair.run();
-    expect(repairedRound.executions).toEqual([repairSelection]);
+    expect(repairedRound.executions).toEqual(["tests/repair.test.ts"]);
     expect(repairedRound.verdict.meta?.selectionDecision).toMatchObject({ requiredFiles: ["tests/repair.test.ts"] });
   });
 
@@ -155,7 +156,7 @@ describe("repair selection preserves complete candidate verification", () => {
   test("an omitted regression discovered by the full candidate suite prevents a green round", async () => {
     const { run } = await fixture("full-red");
     const { round, verdict, executions } = await run();
-    expect(executions).toEqual([repairSelection, ""]);
+    expect(executions).toEqual(["tests/repair.test.ts", repairSelection, ""]);
     expect(verdict.meta?.fullSuite).toBe(true);
     expect(verdict.pass).toBe(false);
     expect(verdict.details).toContain("tests/hidden.test.ts");
@@ -197,34 +198,34 @@ else {
 }
 `;
 
-test("runGates admits the attributed diagnostic at ratio 0.15 and estimate 60000 ms versus one full invocation above either bound or on unknown timing and uses a qualified full-green hit before any diagnostic, so a selected-only hit authorizing merge fails", async () => {
+test("runGates admits the attributed diagnostic at ratio 0.15 and estimate 60000 ms and limits the screen to known failures above either covering bound or without timing and uses a qualified full-green hit before any diagnostic, so a selected-only hit authorizing merge fails", async () => {
   // Harness-measured baseline timing at both admission boundaries: the diagnostic runs, then the full job.
   for (const [durations, costRatio, estimatedMs] of [
-    [{ "tests/changed.test.ts": 10, "tests/repair.test.ts": 5, "tests/hidden.test.ts": 85 }, 0.15, 15],
-    [{ "tests/changed.test.ts": 30_000, "tests/repair.test.ts": 30_000, "tests/hidden.test.ts": 340_000 }, 0.15, 60_000],
+    [{ "tests/changed.test.ts": 15, "tests/repair.test.ts": 5, "tests/hidden.test.ts": 80 }, 0.15, 15],
+    [{ "tests/changed.test.ts": 60_000, "tests/repair.test.ts": 30_000, "tests/hidden.test.ts": 310_000 }, 0.15, 60_000],
   ] as const) {
     const admitted = await fixture("green");
     const round = await admitted.run({ baseline: timed(admitted.baseline, durations) });
-    expect(round.executions).toEqual([repairSelection, ""]);
+    expect(round.executions).toEqual(["tests/repair.test.ts", repairSelection, ""]);
     expect(round.verdict.meta).toMatchObject({ fullSuite: true,
       selectionDecision: { scope: "selected", reason: "diagnostic-admitted", costRatio, estimatedMs } });
     expect(round.round.results.every((result) => result.pass)).toBe(true);
   }
 
   for (const [durations, reason] of [
-    [{ "tests/changed.test.ts": 10, "tests/repair.test.ts": 6, "tests/hidden.test.ts": 84 }, "diagnostic-cost-ratio"], // 0.16
-    [{ "tests/changed.test.ts": 30_001, "tests/repair.test.ts": 30_000, "tests/hidden.test.ts": 400_000 }, "diagnostic-cost-estimate"], // 60001 ms
-    [{ "tests/changed.test.ts": 40, "tests/hidden.test.ts": 60 }, "diagnostic-unknown-cost"], // a selected file without a measurement
+    [{ "tests/changed.test.ts": 16, "tests/repair.test.ts": 6, "tests/hidden.test.ts": 78 }, "diagnostic-cost-ratio"], // 0.16
+    [{ "tests/changed.test.ts": 60_001, "tests/repair.test.ts": 30_000, "tests/hidden.test.ts": 400_000 }, "diagnostic-cost-estimate"], // 60001 ms
+    [{ "tests/repair.test.ts": 40, "tests/hidden.test.ts": 60 }, "diagnostic-cost-ratio"], // covering file priced at p90
     [undefined, "diagnostic-unknown-cost"], // no per-file timing at all
   ] as const) {
     const skipped = await fixture("green");
     const baseline = durations ? timed(skipped.baseline, durations)
       : { ...skipped.baseline, commands: { ...skipped.baseline.commands, test: { ...skipped.baseline.commands.test!, fileDurations: undefined } } };
     const round = await skipped.run({ baseline });
-    expect({ durations, executions: round.executions }).toEqual({ durations, executions: [""] });
+    expect({ durations, executions: round.executions }).toEqual({ durations, executions: ["tests/repair.test.ts", ""] });
     expect(round.verdict.pass).toBe(true);
-    expect(round.verdict.meta?.selectedTests).toBeUndefined();
-    expect(round.verdict.meta?.selectionDecision).toMatchObject({ scope: "full", reason });
+    expect(round.verdict.meta?.selectedTests).toEqual(["tests/repair.test.ts"]);
+    expect(round.verdict.meta?.selectionDecision).toMatchObject({ scope: "selected", covering: { reason } });
   }
 
   // A full green already measured on this exact identity answers before any diagnostic is bought.
@@ -243,7 +244,7 @@ test("runGates admits the attributed diagnostic at ratio 0.15 and estimate 60000
   expect(getVerdictStore(resolveStateDir(selectedOnly.repo)).set(identity, { gate: "test", pass: true, details: "selected green" })).toBe(true);
   const refused = await selectedOnly.run();
   // (that planted green carries no exit receipt, so it is unavailable proof: the diagnostic measures fresh too)
-  expect(refused.executions).toEqual([repairSelection, ""]);
+  expect(refused.executions).toEqual(["tests/repair.test.ts", repairSelection, ""]);
   expect(refused.verdict.pass).toBe(false);
   expect(refused.verdict.meta?.fullSuite).toBe(true);
   expect(refused.round.results.every((result) => result.pass)).toBe(false);
@@ -277,7 +278,7 @@ test("runGates admits the attributed diagnostic at ratio 0.15 and estimate 60000
     const verdict = await round(true);
     expect({ generated, pass: verdict.pass, reused: verdict.meta?.reused, manifest: verdict.meta?.manifest, reason: (verdict.meta?.selectionDecision as { reason?: string })?.reason })
       .toEqual(generated
-        ? { generated, pass: true, reused: undefined, manifest: ["tests/a.test.ts", "tests/generated.test.ts"], reason: "diagnostic-cost-ratio" }
+        ? { generated, pass: true, reused: undefined, manifest: ["tests/a.test.ts", "tests/generated.test.ts"], reason: "known-failing-rerun" }
         : { generated, pass: true, reused: true, manifest: ["tests/a.test.ts"], reason: "full-green-cache" });
   }
 }, 120_000);
@@ -338,13 +339,13 @@ async function semanticOrder(over: Partial<GateContext>) {
 
 const SEMANTICS = ["acceptance:start", "review:start", "semantic:end", "semantic:end"];
 
-test("runGates runs semantics before one full job for fresh review-repair unattributed and unknown-cost candidates while only an admitted attributed test-red diagnostic precedes them", async () => {
+test("runGates runs semantics before one full job for fresh review-repair and unattributed candidates while a repair with unknown covering cost runs its known failing file", async () => {
   const FULL = ["test:start", "test:end"];
   // selectTests false (an explicit full recheck): semantics, then the one full job — no diagnostic.
   expect(await semanticOrder({ selectTests: false })).toEqual({ stream: [...SEMANTICS, ...FULL], executions: [""], green: true });
-  // An attributed test-red repair with unknown timing: the diagnostic is skipped, never promoted to a full suite before semantics.
+  // Unknown covering timing still allows the attributed failing file before semantics.
   expect(await semanticOrder({ requiredRepairTests: ["tests/repair.test.ts"], selectionReason: "known-failing-files" })).toEqual({
-    stream: [...SEMANTICS, ...FULL], executions: [""], green: true });
+    stream: [...FULL, ...SEMANTICS, ...FULL], executions: ["tests/repair.test.ts", ""], green: true });
   // Review-only repair and a first attempt (nothing carried): semantics first, then one full job without a selected screen.
   expect(await semanticOrder({})).toEqual({ stream: [...SEMANTICS, ...FULL], executions: [""], green: true });
   expect(await semanticOrder({ requiredRepairTests: [] })).toEqual({ stream: [...SEMANTICS, ...FULL], executions: [""], green: true });
@@ -363,23 +364,23 @@ test("diagnostic admission sums a file's repeated per-project measurements again
     .toMatchObject({ admitted: false, reason: "diagnostic-cost-ratio", estimatedMs: 91, costRatio: 0.91 });
 });
 
-test("diagnostic admission reads a selected file that was RED in the baseline as unknown cost, never as the cheap screen its early-ending red time would buy, while the same timings with that file green are still estimated", () => {
+test("diagnostic admission prices a baseline-red file at p90 and a measured green file at its own duration", () => {
   const timed = (fileDurations: { file: string; durationMs: number; failed?: true }[]) =>
     ({ commands: { test: { exitCode: 1, fingerprints: [], fileDurations, fileOutcomes: true } } }) as unknown as Baseline;
   const red = [{ file: "tests/a.test.ts", durationMs: 90, failed: true as const }, { file: "tests/b.test.ts", durationMs: 1_000_000 }];
-  expect(diagnosticAdmission(timed(red), ["tests/a.test.ts"]).reason).toBe("diagnostic-unknown-cost");
+  expect(diagnosticAdmission(timed(red), ["tests/a.test.ts"])).toMatchObject({ estimatedMs: 1_000_000, reason: "diagnostic-cost-ratio" });
   // another file's red flag does not make the selected green file unknown
   expect(diagnosticAdmission(timed([{ file: "tests/a.test.ts", durationMs: 90 }, { file: "tests/b.test.ts", durationMs: 1_000_000, failed: true }]), ["tests/a.test.ts"]).reason)
     .not.toBe("diagnostic-unknown-cost");
 });
 
-test("diagnostic admission reads a selected 0 ms negative NaN or non-numeric timing and any non-finite or negative measurement as unknown cost before aggregating", () => {
+test("diagnostic admission reads a selected negative NaN or non-numeric timing and any non-finite or negative measurement as unknown cost before aggregating", () => {
   const timed = (fileDurations: { file: string; durationMs: unknown }[]) =>
     ({ commands: { test: { exitCode: 0, fingerprints: [], fileDurations } } }) as unknown as Baseline;
   const reason = (fileDurations: { file: string; durationMs: unknown }[]) => diagnosticAdmission(timed(fileDurations), ["tests/a.test.ts"]).reason;
   // a JSON-round-tripped object with no primitive value would throw if any arithmetic reached it first
   const opaque: unknown = JSON.parse('{"valueOf":null,"toString":null}');
-  for (const durationMs of [0, -5, NaN, Infinity, "5", null, opaque]) {
+  for (const durationMs of [-5, NaN, Infinity, "5", null, opaque]) {
     // the selected file itself, beside a positive total (selected=0 ms + another=100 ms once admitted at 0 ms)
     expect({ durationMs, reason: reason([{ file: "tests/a.test.ts", durationMs }, { file: "tests/b.test.ts", durationMs: 100 }]) })
       .toEqual({ durationMs, reason: "diagnostic-unknown-cost" });
@@ -387,11 +388,14 @@ test("diagnostic admission reads a selected 0 ms negative NaN or non-numeric tim
     expect({ durationMs, reason: reason([{ file: "tests/a.test.ts", durationMs: 10 }, { file: "tests/a.test.ts", durationMs }, { file: "tests/b.test.ts", durationMs: 1000 }]) })
       .toEqual({ durationMs, reason: "diagnostic-unknown-cost" });
   }
-  for (const durationMs of [0, -5, NaN, Infinity, "5", null, opaque]) {
+  for (const durationMs of [-5, NaN, Infinity, "5", null, opaque]) {
     // an unselected measurement that is 0 ms, negative or not a finite number poisons the total
     expect({ durationMs, reason: reason([{ file: "tests/a.test.ts", durationMs: 10 }, { file: "tests/b.test.ts", durationMs }, { file: "tests/c.test.ts", durationMs: 1000 }]) })
       .toEqual({ durationMs, reason: "diagnostic-unknown-cost" });
   }
+  // Zero is an untimed module; the nearest-rank sample and denominator contain positive values only.
+  expect(diagnosticAdmission(timed([{ file: "tests/a.test.ts", durationMs: 0 }, { file: "b", durationMs: 100 }]), ["tests/a.test.ts"]))
+    .toMatchObject({ estimatedMs: 100, percentileMs: 100, costRatio: 1 });
   // finite measurements whose sum overflows: an Infinity total never admits a diagnostic at costRatio 0
   expect(reason([{ file: "tests/a.test.ts", durationMs: 10 }, { file: "tests/b.test.ts", durationMs: 1e308 }, { file: "tests/c.test.ts", durationMs: 1e308 }]))
     .toBe("diagnostic-unknown-cost");
@@ -549,7 +553,7 @@ test("a full green whose post-run manifest listing rewrites an ignored lockfile 
     (r) => { if (r.meta?.fullSuite !== true) writeFileSync(join(repo, "package-lock.json"), '{"v":2}\n'); });
   expect(third.reused).toEqual([]);
   expect(third.ends).toEqual([expect.objectContaining({ pass: true, meta: expect.objectContaining({ selectedTests: ["tests/a.test.ts"] }) }),
-    expect.objectContaining({ pass: true, meta: expect.objectContaining({ fullSuite: true, selectionDecision: expect.objectContaining({ reason: "diagnostic-admitted" }) }) })]);
+    expect.objectContaining({ pass: true, meta: expect.objectContaining({ fullSuite: true, selectionDecision: expect.objectContaining({ reason: "known-failing-rerun" }) }) })]);
   expect(third.ends[1]!.meta?.reused).toBeUndefined();
   expect(third.results.every((r) => r.pass)).toBe(true);
   expect(readFileSync(join(repo, "package-lock.json"), "utf8")).toBe('{"v":3}\n');

@@ -6,6 +6,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { parseQwenResult } from "../../src/adapters/qwen.js";
 import { trailerPattern } from "../../src/adapters/prompt.js";
+import { setStartupBannersForTests } from "../../src/adapters/startup-banners.js";
 import { shq, type Assignment, type Invocation, type WorkerResult } from "../../src/adapters/types.js";
 import type { Task } from "../../src/graph/schema.js";
 import { MAX_BUF, SubprocessDriver } from "../../src/drivers/subprocess.js";
@@ -261,6 +262,7 @@ test("test: a model-not-found banner that first appears after the startup window
     }] } },
     "taskTimeoutMinutes: 0.05\nvisibility:\n  worker: print\n",
   );
+  setStartupBannersForTests(late.fake, [/^model-not-found appears in a late diagnostic$/]);
   const lateInner = new SubprocessDriver();
   const lateDriver = wrappedDriver(lateInner, {
     waitOutput: (slot, pattern, timeoutMs, opts) => lateInner.waitOutput(slot, pattern, Math.min(timeoutMs, 50), opts),
@@ -280,6 +282,7 @@ test("test: a model-not-found banner that first appears after the startup window
     ] } },
     "taskTimeoutMinutes: 0.05\nvisibility:\n  worker: print\n",
   );
+  setStartupBannersForTests(early.fake, [/^requested model deployment was not found \(404\)$/]);
   const earlyInner = new SubprocessDriver();
   // Queue row 466: the bound is on what happens once the banner is on the screen. Counting every poll from launch
   // made the worker's own start-up time (a slow runner, the key seal's proof before the command) part of a 50 ms bound.
@@ -321,7 +324,9 @@ test("test: a pane whose first tool output echoes model-not-found twenty seconds
   const realNow = Date.now.bind(Date);
   let elapsed = 0;
   const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + elapsed);
-  const declaration = { inputBox: { fingerprint: "> ready", match: (text: string) => text.includes("> ready") }, harnessBannerRows: ["harness model-not-found example"] };
+  const declaration = { id: "fake", inputBox: { fingerprint: "> ready", match: (text: string) => text.includes("> ready") }, harnessBannerRows: ["harness model-not-found example"] };
+  const forms = [/^model-not-found$/, /(?<=^Error: )model-not-found$/, /^harness model-not-found example$/];
+  setStartupBannersForTests(declaration, forms);
   try {
     for (const early of [false, true]) {
       elapsed = 0;
@@ -330,6 +335,7 @@ test("test: a pane whose first tool output echoes model-not-found twenty seconds
         { shell: `echo recovered > recovered.txt && ${COMMIT} recovered`, result: { ok: true, summary: "recovered" } },
       ] : [{ shell: `echo normal > normal.txt && ${COMMIT} normal`, result: { ok: true, summary: "normal" } }] } }, "visibility:\n  worker: print\n");
       Object.assign(fixture.fake, declaration);
+      setStartupBannersForTests(fixture.fake, forms);
       const inner = new SubprocessDriver();
       let first = true, reads = 0, polls = 0;
       const banner = "λ welcome\nError: model-not-found\n> ready\n";

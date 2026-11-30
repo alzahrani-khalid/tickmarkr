@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   cpSync,
@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { configDefaults } from "vitest/config";
 import config, {
@@ -58,9 +58,10 @@ describe("Vitest project membership", () => {
   });
 
   test("test: the serialized project keeps the dist coupled suites it already carried", () => {
+    // v2.29.0 T2 (SCOPE-2290 A3): the project keeps its members; it pools now (no ROOT dist writer, cli.test.ts closure)
     expect(builtCliProject).toBeDefined();
     expect(builtCliProject!.test.include).toEqual(DIST_COUPLED_TESTS);
-    expect(builtCliProject!.test.poolOptions?.forks?.singleFork).toBe(true);
+    expect(builtCliProject!.test.poolOptions?.forks?.singleFork).toBeUndefined();
   });
 
   test("test: the parallel project excludes every suite the serialized project includes", () => {
@@ -103,28 +104,15 @@ describe("Vitest project membership", () => {
     }
   });
 
-  test("test: the serialized projects keep the memberships and single-fork settings they carry today, so this changes only the parallel project's fan-out; an edit moving a suite between projects: it fails", () => {
-    // OBS-634 add: the CI guard keeps today's five-project layout; locally the sync-heavy members
-    // move into the parallel project and nothing else moves.
+  // v2.29.0 T2 (R64 Q1, D-2187 add.578): the title that pinned the old serialized memberships is retired, its text recorded
+  // in the v2.29.0 suite spec's NOTES; built-cli and keys-ledger pool. This title re-pins the layout that stays.
+  test("test: in both layouts only signal-reaper and the lean guard's sync-heavy project keep single-fork while keys-ledger and built-cli pool with the memberships they carry, so a layout that drops single-fork from signal-reaper or moves a suite between projects fails", () => {
     const layouts = { ci: createVitestConfig(undefined, true), local: createVitestConfig(undefined, false) };
-    expect(projectsOf(layouts.ci).map((project) => project.test.name)).toEqual([
-      "suite",
-      "sync-heavy",
-      "keys-ledger",
-      "built-cli",
-      "signal-reaper",
-    ]);
-    expect(projectsOf(layouts.local).map((project) => project.test.name)).toEqual([
-      "suite",
-      "keys-ledger",
-      "built-cli",
-      "signal-reaper",
-    ]);
-    for (const [mode, layout] of Object.entries(layouts)) {
+    const check = (layout: unknown, mode: string) => {
+      expect(projectsOf(layout).map((project) => project.test.name), mode).toEqual([
+        "suite", ...(mode === "ci" ? ["sync-heavy"] : []), "keys-ledger", "built-cli", "signal-reaper",
+      ]);
       const suite = projectNamed(layout, "suite");
-      const keysLedger = projectNamed(layout, "keys-ledger");
-      const builtCli = projectNamed(layout, "built-cli");
-      const signalReaper = projectNamed(layout, "signal-reaper");
       expect(suite?.test.include, mode).toEqual(["tests/**/*.test.ts"]);
       expect(suite?.test.exclude, mode).toEqual([
         ...configDefaults.exclude,
@@ -133,31 +121,44 @@ describe("Vitest project membership", () => {
         ...(mode === "ci" ? SYNC_HEAVY_TESTS : []),
         ...KEYS_LEDGER_TESTS,
       ]);
-      expect(suite?.test.poolOptions?.forks?.singleFork, mode).toBeUndefined();
-
-      expect(keysLedger?.test.include, mode).toEqual([
-        "tests/cockpit/keys.test.ts",
-        "tests/e2e/forced-stall.e2e.test.ts",
-      ]);
+      const keysLedger = projectNamed(layout, "keys-ledger");
+      expect(keysLedger?.test.include, mode).toEqual(["tests/cockpit/keys.test.ts", "tests/e2e/forced-stall.e2e.test.ts"]);
       expect(keysLedger?.test.exclude, mode).toEqual([...configDefaults.exclude, ...DIST_COUPLED_TESTS]);
-      expect(keysLedger?.test.poolOptions?.forks?.singleFork, mode).toBe(true);
-      expect(builtCli?.test.include, mode).toEqual(DIST_COUPLED_TESTS);
-      expect(builtCli?.test.poolOptions?.forks?.singleFork, mode).toBe(true);
+      expect(projectNamed(layout, "built-cli")?.test.include, mode).toEqual(DIST_COUPLED_TESTS);
+      const signalReaper = projectNamed(layout, "signal-reaper");
       expect(signalReaper?.test.include, mode).toEqual(SIGNAL_REAPER_TESTS);
       expect(signalReaper?.test.exclude, mode).toEqual([...configDefaults.exclude, ...DIST_COUPLED_TESTS]);
-      expect(signalReaper?.test.poolOptions?.forks?.singleFork, mode).toBe(true);
+      expect(signalReaper?.test.testTimeout, mode).toBe(300_000);
+      const single = Object.fromEntries(projectsOf(layout).map((project) => [project.test.name, project.test.poolOptions?.forks?.singleFork === true]));
+      expect(single, mode).toEqual({
+        suite: false, ...(mode === "ci" ? { "sync-heavy": true } : {}), "keys-ledger": false, "built-cli": false, "signal-reaper": true,
+      });
+      for (const project of projectsOf(layout)) expect((project.test as { pool?: string }).pool, `${mode} ${project.test.name}`).toBeUndefined();
+    };
+    for (const [mode, layout] of Object.entries(layouts)) {
+      check(layout, mode);
+      // the control: the same layout with single-fork dropped from signal-reaper, or one suite moved between projects
+      const dropped = { test: { projects: projectsOf(layout).map((project) => project.test.name === "signal-reaper"
+        ? { ...project, test: { ...project.test, poolOptions: { forks: {} } } } : project) } };
+      expect(() => check(dropped, mode), `${mode}: single-fork dropped from signal-reaper`).toThrow();
+      const moved = { test: { projects: projectsOf(layout).map((project) => project.test.name === "keys-ledger"
+        ? { ...project, test: { ...project.test, include: ["tests/cockpit/keys.test.ts"] } } : project) } };
+      expect(() => check(moved, mode), `${mode}: a suite moved out of keys-ledger`).toThrow();
     }
     const syncHeavy = projectNamed(layouts.ci, "sync-heavy");
     expect(syncHeavy?.test.include).toEqual(SYNC_HEAVY_TESTS);
     expect(syncHeavy?.test.exclude).toEqual([...configDefaults.exclude, ...DIST_COUPLED_TESTS]);
-    expect(syncHeavy?.test.poolOptions?.forks?.singleFork).toBe(true);
     expect(syncHeavy?.test.testTimeout).toBe(SYNC_HEAVY_TIMEOUT_MS);
   });
 });
 
-// Execute the real keys file with a cheap leaf selected; project membership is file-level.
-// The reporter observes resolved runtime projects, not a reimplementation of their globs.
-test("test: a real Vitest invocation using the production Vitest configuration records the keys file exactly once in a single-fork project while an ordinary fixture remains parallel, so duplicate scheduling or parallel ledger execution fails", async () => {
+// v2.29.0 T2 (R64 Q1): the title that pinned the keys file to a single-fork project is retired, its text recorded in the
+// v2.29.0 suite spec's NOTES; its invariant (the keys file is recorded exactly once per run) is re-pinned here, now that
+// the file pools. The real keys file runs with a cheap leaf selected; project membership is file-level. The ordinary
+// fixture waits until the reporter has seen the keys module start, so it passes only when the two share the pool: a
+// keys-ledger run after the fan-out (the single-fork layout) leaves it waiting past its bound, which the control proves.
+const LEDGER_TITLE = "test: the ledger covers every module either surface declares";
+async function runKeysScheduling(singleForkKeys: boolean, rendezvousMs: number) {
   const repoRoot = join(import.meta.dirname, "../..");
   const scratch = mkdtempSync(join(tmpdir(), "tickmarkr-ledger-scheduling-"));
   const ordinary = "tests/config/ordinary-scheduling.test.ts";
@@ -170,25 +171,39 @@ test("test: a real Vitest invocation using the production Vitest configuration r
     for (const file of ["package.json", "tsconfig.json", "vitest.config.ts"]) {
       copyFileSync(join(repoRoot, file), join(scratch, file));
     }
-    symlinkSync(join(repoRoot, "node_modules"), join(scratch, "node_modules"), "dir");
-    for (const file of [ordinary, forcedStall]) {
-      mkdirSync(dirname(join(scratch, file)), { recursive: true });
-      writeFileSync(join(scratch, file), `import { test, expect } from "vitest";
-        test("OBS-1141 scheduling probe", () => expect(1 + 1).toBe(2));\n`);
+    if (singleForkKeys) {
+      const source = readFileSync(join(scratch, "vitest.config.ts"), "utf8");
+      const planted = source.replace(/(name: "keys-ledger",[\s\S]*?exclude: [^\n]*\n)/, "$1          poolOptions: { forks: { singleFork: true } },\n");
+      expect(planted, "the control plants single-fork on keys-ledger").not.toBe(source);
+      writeFileSync(join(scratch, "vitest.config.ts"), planted);
     }
+    symlinkSync(join(repoRoot, "node_modules"), join(scratch, "node_modules"), "dir");
+    writeFileSync(join(scratch, ordinary), `import { existsSync } from "node:fs";
+      import { test, expect } from "vitest";
+      test("OBS-1141 scheduling probe", async () => {
+        const deadline = Date.now() + ${rendezvousMs};
+        while (!existsSync(process.env.KEYS_STARTED) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+        expect(existsSync(process.env.KEYS_STARTED), "the keys module started while this file ran").toBe(true);
+      }, ${rendezvousMs + 10_000});\n`);
+    writeFileSync(join(scratch, forcedStall), `import { test, expect } from "vitest";
+      test("OBS-1141 scheduling probe", () => expect(1 + 1).toBe(2));\n`);
     writeFileSync(join(scratch, "scheduling-reporter.mjs"), `
       import { writeFileSync } from "node:fs";
       import { relative } from "node:path";
+      const rel = (module) => relative(process.cwd(), module.moduleId).replaceAll("\\\\", "/");
       export default class SchedulingReporter {
         records = [];
+        onTestModuleStart(module) {
+          if (rel(module) === "tests/cockpit/keys.test.ts") writeFileSync(process.env.KEYS_STARTED, "");
+        }
         onTestModuleEnd(module) {
           this.records.push({
-            file: relative(process.cwd(), module.moduleId).replaceAll("\\\\", "/"),
+            file: rel(module),
             project: module.project.name,
             pool: module.project.config.pool,
             singleFork: module.project.config.poolOptions?.forks?.singleFork === true,
-            parallel: module.project.config.fileParallelism === true && module.project.config.poolOptions?.forks?.singleFork !== true,
             passed: [...module.children.allTests()].filter(test => test.result().state === "passed").length,
+            failed: [...module.children.allTests()].filter(test => test.result().state === "failed").length,
           });
         }
         onTestRunEnd() {
@@ -196,41 +211,42 @@ test("test: a real Vitest invocation using the production Vitest configuration r
         }
       }
     `);
-    const result = await new Promise<{ status: number | null; output: string }>((resolve, reject) => {
-      const child = spawn(process.execPath, [
-        join(repoRoot, "node_modules/vitest/vitest.mjs"), "run",
-        "--configLoader", "runner", "--config", "vitest.config.ts",
-        "tests/cockpit/keys.test.ts", ordinary, forcedStall,
-        "--testNamePattern", "OBS-1141 scheduling probe|test: the ledger covers every module either surface declares",
-        "--reporter", "./scheduling-reporter.mjs",
-      ], {
-        cwd: scratch,
-        // Keep the ordinary project genuinely parallel-capable in the child, even in serial CI.
-        env: { ...process.env, VITEST_MAX_FORKS: "2", NO_COLOR: "1", FORCE_COLOR: "0" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let output = "";
-      child.stdout.on("data", (chunk) => { output += chunk; });
-      child.stderr.on("data", (chunk) => { output += chunk; });
-      const timer = setTimeout(() => child.kill("SIGKILL"), 45_000);
-      child.once("error", (error) => { clearTimeout(timer); reject(error); });
-      child.once("close", (status) => { clearTimeout(timer); resolve({ status, output }); });
+    const run = await vitestChild(scratch, [
+      "run", "--configLoader", "runner", "--config", "vitest.config.ts",
+      "tests/cockpit/keys.test.ts", ordinary, forcedStall,
+      "--testNamePattern", `OBS-1141 scheduling probe|${LEDGER_TITLE}`,
+      "--reporter", "./scheduling-reporter.mjs",
+    ], {
+      // a bounded cap of two, so the pool is genuinely parallel-capable in the child, even in serial CI
+      ...process.env, VITEST_MAX_FORKS: "2", NO_COLOR: "1", FORCE_COLOR: "0", KEYS_STARTED: join(scratch, "keys-started"),
     });
-    expect(result.status, result.output).toBe(0);
-    const records = JSON.parse(readFileSync(join(scratch, "scheduling.json"), "utf8"));
-    expect(records).toHaveLength(3);
-    for (const file of ["tests/cockpit/keys.test.ts", forcedStall]) {
-      expect(records.filter((record: { file: string }) => record.file === file)).toEqual([
-        { file, project: "keys-ledger", pool: "forks", singleFork: true, parallel: false, passed: 1 },
-      ]);
-    }
-    expect(records.filter((record: { file: string }) => record.file === ordinary)).toEqual([
-      { file: ordinary, project: "suite", pool: "forks", singleFork: false, parallel: true, passed: 1 },
-    ]);
+    return { run, records: JSON.parse(readFileSync(join(scratch, "scheduling.json"), "utf8")) as Record<string, unknown>[], ordinary, forcedStall };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-}, 60_000);
+}
+
+test("a bounded real run of the production configuration records the keys file exactly once while it pools beside ordinary files", async () => {
+  const { run, records, ordinary, forcedStall } = await runKeysScheduling(false, 60_000);
+  expect(run.exitCode, `${run.out}\n${run.err}`).toBe(0);
+  expect(records).toHaveLength(3);
+  for (const file of ["tests/cockpit/keys.test.ts", forcedStall]) {
+    expect(records.filter((record) => record.file === file), file).toEqual([
+      { file, project: "keys-ledger", pool: "forks", singleFork: false, passed: 1, failed: 0 },
+    ]);
+  }
+  expect(records.filter((record) => record.file === ordinary)).toEqual([
+    { file: ordinary, project: "suite", pool: "forks", singleFork: false, passed: 1, failed: 0 },
+  ]);
+
+  // the control: keys-ledger planted back to single-fork runs after the fan-out, so the ordinary file waits in vain
+  const control = await runKeysScheduling(true, 3_000);
+  expect(control.run.exitCode, `${control.run.out}\n${control.run.err}`).not.toBe(0);
+  expect(control.records.filter((record) => record.file === "tests/cockpit/keys.test.ts")).toEqual([
+    { file: "tests/cockpit/keys.test.ts", project: "keys-ledger", pool: "forks", singleFork: true, passed: 1, failed: 0 },
+  ]);
+  expect(control.records.filter((record) => record.file === control.ordinary)).toMatchObject([{ passed: 0, failed: 1 }]);
+}, 300_000);
 
 // OBS-634 add (v2.6.3 T1): one scratch copy of the production configuration and the real
 // tests/setup.ts, run once per mode. Fixture files stand at the real member paths so the
@@ -243,25 +259,57 @@ type PoolingRecord = {
   singleFork: boolean;
   states: string[];
   timeouts: number[];
+  spawned: (number | null)[];
+  foreign: string[];
   start: number;
   end: number;
 };
 type PoolingRun = { maxForks: number; records: PoolingRecord[] };
+type PlantedRun = PoolingRun & { exitCode: number | null };
 
 const POOLING_ORDINARY = Array.from({ length: 7 }, (_, index) => `tests/pooling/ordinary-${index + 1}.test.ts`);
-const POOLING_ISOLATED: Readonly<Record<string, readonly string[]>> = {
+// v2.29.0 T2 (SCOPE-2290 A3): keys-ledger and built-cli pool; their fixtures stand at the real member paths beside the
+// ordinary ones. Only the signal reaper is isolated, so its fixture observes the process table instead of holding.
+const POOLING_PROJECT_MEMBERS: Readonly<Record<string, readonly string[]>> = {
   "keys-ledger": KEYS_LEDGER_TESTS,
   "built-cli": DIST_COUPLED_TESTS,
   "signal-reaper": SIGNAL_REAPER_TESTS,
 };
-const POOLING_FILES = [...POOLING_ORDINARY, ...SYNC_HEAVY_TESTS, ...Object.values(POOLING_ISOLATED).flat()];
+const POOLING_FILES = [...POOLING_ORDINARY, ...SYNC_HEAVY_TESTS, ...Object.values(POOLING_PROJECT_MEMBERS).flat()];
 const POOLED_HOLD_MS = 1_500;
-const ISOLATED_HOLD_MS = 300;
+const MEMBER_HOLD_MS = 300;
+const PLANTED_FILE = POOLING_ORDINARY[0]!;
 
-const poolingProbe = (holdMs: number) => `import { test } from "vitest";
+// Every fixture but the reaper's owns a marked child process (`<FOREIGN_MARK>-child` on its command line) for its hold
+// and reaps it before it ends; under PLANT_FOREIGN=1 the first ordinary fixture leaves its child running (self-ending
+// after 20 s, and reaped with the run's process tree by runOwned) — the planted foreign child.
+const poolingProbe = (holdMs: number, plants = false) => `import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { test } from "vitest";
 test("pooling probe", async ({ task }) => {
   task.meta.timeout = task.timeout;
+  const plant = ${plants} && process.env.PLANT_FOREIGN === "1";
+  const child = spawn(process.execPath, ["-e", \`setTimeout(() => {}, \${plant ? 20_000 : 60_000})\`, process.env.FOREIGN_MARK + "-child"], { stdio: "ignore" });
+  task.meta.spawned = child.pid;
   await new Promise((resolve) => setTimeout(resolve, ${holdMs}));
+  if (plant) { child.unref(); return; }
+  child.kill("SIGKILL");
+  if (child.exitCode === null && child.signalCode === null) await once(child, "exit");
+});
+`;
+// The reaper's fixture: it samples the process table across its hold and reds on any marked child it sees.
+const reaperProbe = `import { execFileSync } from "node:child_process";
+import { expect, test } from "vitest";
+test("pooling probe", async ({ task }) => {
+  task.meta.timeout = task.timeout;
+  const foreign = [];
+  for (let sample = 0; sample < 6; sample++) {
+    const table = execFileSync("ps", ["-A", "-ww", "-o", "pid=,command="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+    foreign.push(...table.split("\\n").filter((line) => line.includes(process.env.FOREIGN_MARK + "-child")).map((line) => line.trim()));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  task.meta.foreign = foreign;
+  expect(foreign).toEqual([]);
 });
 `;
 
@@ -280,6 +328,8 @@ const poolingReporter = `
         singleFork: module.project.config.poolOptions?.forks?.singleFork === true,
         states: tests.map((test) => test.result().state),
         timeouts: tests.map((test) => test.meta().timeout),
+        spawned: tests.map((test) => test.meta().spawned ?? null),
+        foreign: tests.flatMap((test) => test.meta().foreign ?? []),
         start: Math.min(...times.map((time) => time.startTime)),
         end: Math.max(...times.map((time) => time.startTime + time.duration)),
       });
@@ -311,7 +361,7 @@ async function vitestChild(cwd: string, args: string[], env: NodeJS.ProcessEnv) 
   return run;
 }
 
-let poolingRuns: Promise<Record<PoolingMode, PoolingRun>> | undefined;
+let poolingRuns: Promise<Record<PoolingMode, PoolingRun> & { planted: Record<PoolingMode, PlantedRun> }> | undefined;
 const runPoolingFixtures = () => (poolingRuns ??= (async () => {
   const repoRoot = join(import.meta.dirname, "../..");
   const scratch = mkdtempSync(join(tmpdir(), "tickmarkr-pooling-"));
@@ -323,22 +373,30 @@ const runPoolingFixtures = () => (poolingRuns ??= (async () => {
       copyFileSync(join(repoRoot, file), join(scratch, file));
     }
     symlinkSync(join(repoRoot, "node_modules"), join(scratch, "node_modules"), "dir");
-    const isolated = new Set(Object.values(POOLING_ISOLATED).flat());
+    const members = new Set(Object.values(POOLING_PROJECT_MEMBERS).flat());
     for (const file of POOLING_FILES) {
       mkdirSync(dirname(join(scratch, file)), { recursive: true });
-      writeFileSync(join(scratch, file), poolingProbe(isolated.has(file) ? ISOLATED_HOLD_MS : POOLED_HOLD_MS));
+      writeFileSync(join(scratch, file), SIGNAL_REAPER_TESTS.includes(file) ? reaperProbe
+        : poolingProbe(members.has(file) ? MEMBER_HOLD_MS : POOLED_HOLD_MS, file === PLANTED_FILE));
     }
     writeFileSync(join(scratch, "pooling-reporter.mjs"), poolingReporter);
     const runs: Partial<Record<PoolingMode, PoolingRun>> = {};
+    const planted: Partial<Record<PoolingMode, PlantedRun>> = {};
     for (const mode of ["local", "ci"] as const) {
-      const record = join(scratch, `pooling-${mode}.json`);
-      const run = await vitestChild(scratch, [
-        "run", "--configLoader", "runner", "--config", "vitest.config.ts", "--reporter", "./pooling-reporter.mjs",
-      ], modeEnv(mode, { POOLING_RECORD: record }));
-      expect(run.exitCode, `${mode}\n${run.out}\n${run.err}`).toBe(0);
-      runs[mode] = JSON.parse(readFileSync(record, "utf8")) as PoolingRun;
+      for (const plant of [false, true]) {
+        const record = join(scratch, `pooling-${mode}${plant ? "-planted" : ""}.json`);
+        const run = await vitestChild(scratch, [
+          "run", "--configLoader", "runner", "--config", "vitest.config.ts", "--reporter", "./pooling-reporter.mjs",
+        ], modeEnv(mode, { POOLING_RECORD: record, FOREIGN_MARK: `${basename(scratch)}-${mode}`, ...(plant ? { PLANT_FOREIGN: "1" } : {}) }));
+        const result = JSON.parse(readFileSync(record, "utf8")) as PoolingRun;
+        if (plant) planted[mode] = { ...result, exitCode: run.exitCode };
+        else {
+          expect(run.exitCode, `${mode}\n${run.out}\n${run.err}`).toBe(0);
+          runs[mode] = result;
+        }
+      }
     }
-    return runs as Record<PoolingMode, PoolingRun>;
+    return { ...(runs as Record<PoolingMode, PoolingRun>), planted: planted as Record<PoolingMode, PlantedRun> };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -425,18 +483,36 @@ describe("OBS-634 add: sync-heavy pools locally, isolated under the CI guard", (
     expect(inventories[0]).toEqual(inventories[1]);
   }, 300_000);
 
-  test("test: the production Vitest runner preserves isolation of keys-ledger built-cli signal-reaper in both environments, so a pooled excluded suite fails despite faster completion", async () => {
+  // v2.29.0 T2 (R64 Q1): the title that pinned the isolation of all three serial projects is retired, its text recorded
+  // in the v2.29.0 suite spec's NOTES; keys-ledger and built-cli pool by design. Its signal-reaper invariant — the
+  // reaper's fixtures never share the machine with another file's child processes — is re-pinned here.
+  test("in both local and lean modes a signal reaper fixture observes no foreign child process during a real run, and a planted foreign child reds it", async () => {
     const runs = await runPoolingFixtures();
     for (const mode of ["local", "ci"] as const) {
       const run = runs[mode];
-      for (const [project, files] of Object.entries(POOLING_ISOLATED)) {
-        for (const file of files) {
-          const record = recordFor(run, file);
-          expect(record, `${mode} ${file}`).toMatchObject({ project, singleFork: true, states: ["passed"] });
-          for (const other of run.records.filter((candidate) => candidate.file !== file)) {
-            expect(overlaps(record, other), `${mode}: ${file} overlapped ${other.file}`).toBe(false);
-          }
+      const reaper = recordFor(run, SIGNAL_REAPER_TESTS[0]!);
+      expect(reaper, mode).toMatchObject({ project: "signal-reaper", singleFork: true, states: ["passed"], foreign: [] });
+      for (const other of run.records.filter((candidate) => candidate.file !== reaper.file)) {
+        expect(overlaps(reaper, other), `${mode}: the reaper overlapped ${other.file}`).toBe(false);
+        // non-vacuous: every other file did own a marked child during the same run
+        expect(other.spawned, `${mode} ${other.file}`).toEqual([expect.any(Number)]);
+      }
+      // keys-ledger and built-cli members pool: their own projects, no single fork, once each
+      for (const project of ["keys-ledger", "built-cli"]) {
+        for (const file of POOLING_PROJECT_MEMBERS[project]!) {
+          expect(recordFor(run, file), `${mode} ${file}`).toMatchObject({ project, singleFork: false, states: ["passed"] });
         }
+      }
+
+      // the planted foreign child outlives its file, and the reaper's fixture sees it and reds
+      const planted = runs.planted[mode];
+      expect(planted.exitCode, mode).not.toBe(0);
+      const seen = recordFor(planted, SIGNAL_REAPER_TESTS[0]!);
+      expect(seen, mode).toMatchObject({ project: "signal-reaper", states: ["failed"] });
+      expect(seen.foreign.length, mode).toBeGreaterThan(0);
+      for (const line of seen.foreign) expect(line, mode).toContain(`-${mode}-child`);
+      for (const record of planted.records.filter((candidate) => candidate.file !== seen.file)) {
+        expect(record.states, `${mode} planted ${record.file}`).toEqual(["passed"]);
       }
     }
   }, 300_000);

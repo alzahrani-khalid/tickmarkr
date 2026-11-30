@@ -475,8 +475,10 @@ describe("C — each failed review round has its lawful exit (production daemon,
       expect(reviewers[0], name).toBe("seat-b:seat-b");
       const launchRow = { reviewer: "seat-a:seat-a", cause: "seat-launch-failed", ...(name === "timeout" ? { launchCause: "checkout-proof-timeout" } : {}) };
       expect(of(rows, "review-no-verdict").map((row) => row.data), name).toMatchObject([launchRow, launchRow]);
-      // the next round: the seat that failed to launch is eligible again, whatever the launch cause
-      expect(reviewers[1], name).toBe("seat-a:seat-a");
+      // the next round returns to the lawful closure seat that raised the blocking findings (row 562);
+      // the launch failures never struck seat-a, whatever the launch cause
+      expect(reviewers[1], name).toBe("seat-b:seat-b");
+      expect(of(rows, "review-pool-demotion").filter((row) => JSON.stringify(row.data).includes("seat-a")), name).toEqual([]);
       for (const row of gateRows(rows, "review").filter((r) => r.data.noVerdict === true)) expect(row.data.pass, name).toBeUndefined();
     }
     // ---- after resume: no launch failure in the journal seeds a strike ----

@@ -306,7 +306,9 @@ describe("tickmarkr report --md (REC-01 execution record)", () => {
         "run-md-tip-resumed",
         verifiedRun("run-md-tip-resumed", { tipVerify: "passed", resumedCached: true }),
       ));
-      expect(resumed).toBe(passed);
+      // Row 595: the resume after that run-end did not re-run it, and the line says so.
+      expect(resumed.startsWith(`${passed} — engagement 1 at `)).toBe(true);
+      expect(resumed.endsWith(", not re-run since")).toBe(true);
       expect(resumed).not.toContain("cached");
     });
   });
@@ -702,5 +704,302 @@ describe("CG1 end-to-end first pass and leg2 attribution", () => {
     expect(after).toContain("- **first-attempt rate (engagement-local telemetry):** not measurable — attempts restart at every resume");
     expect(after).toContain("- **end-to-end first pass:** 1/4 — this journal's dispatch, park, approval and merge lineage");
     expect(await report(["run-leg2"], repo)).toContain("engagement summary — audit trail: engagement-local telemetry, attempts restart at every resume");
+  });
+});
+
+// Queue row 595: the integration branch, a resumed run's counts and a stale tip verdict.
+describe("report --md reads a resumed run from its journal (row 595)", () => {
+  const at = (s: number) => new Date(Date.parse("2026-11-01T00:00:00.000Z") + s * 1_000).toISOString();
+  const rows = (spec: [string, string | undefined, Record<string, unknown>][]): JournalEvent[] =>
+    spec.map(([event, taskId, data], i) => ({ ts: at(i), event, ...(taskId ? { taskId } : {}), data }));
+  const field = (md: string, name: string): string =>
+    md.split("\n").find((line) => line.startsWith(`- **${name}:**`)) ?? "";
+  const expectCounts = (md: string, done: number, failed: number, human: number) => {
+    expect(field(md, "done")).toBe(`- **done:** ${done}`);
+    expect(field(md, "failed")).toBe(`- **failed:** ${failed}`);
+    expect(field(md, "human")).toBe(`- **human:** ${human}`);
+    expect(md.split("\n")[0]).toMatch(new RegExp(`\\b${done}/\\d+ done\\b`));
+    expect(md.split("\n")[2]).toContain(` · ${human} parked · ${failed} failed`);
+  };
+  const section = (md: string, id: string): string[] =>
+    md.split("\n## ").find((s) => s.startsWith(`${id}\n`))!.split("\n");
+  const merged = (start: Record<string, unknown>): JournalEvent[] => rows([
+    ["run-start", undefined, { baseRef: "base", ...start }],
+    ["task-dispatch", "T1", { attempt: 0 }],
+    ["merge", "T1", { branch: "tickmarkr/run-x--T1", commit: "c0ffee12" }],
+    ["task-done", "T1", {}],
+  ]);
+
+  test("each task's consolidation branch line names the recorded integration branch even with no run end and its own branch has its own line", () => {
+    const md = renderMarkdownRecord("run-x", merged({ branch: "tickmarkr/run-x" }));
+    const t1 = section(md, "T1");
+    expect(t1).toContain("- **consolidation branch:** tickmarkr/run-x");
+    expect(t1).toContain("- **task branch:** tickmarkr/run-x--T1");
+    expect(t1.filter((line) => line.includes("tickmarkr/run-x--T1"))).toEqual(["- **task branch:** tickmarkr/run-x--T1"]);
+  });
+
+  test("a merged task's consolidation commit line is the same before and after the branch line change", () => {
+    // A journal whose run-start records no branch renders today's lines; the recorded branch changes only the branch lines.
+    const before = section(renderMarkdownRecord("run-x", merged({})), "T1");
+    const after = section(renderMarkdownRecord("run-x", merged({ branch: "tickmarkr/run-x" })), "T1");
+    const commit = (lines: string[]) => lines.find((line) => line.startsWith("- **consolidation commit:**"));
+    expect(before).toContain("- **consolidation branch:** tickmarkr/run-x--T1");
+    expect(commit(after)).toBe("- **consolidation commit:** c0ffee12");
+    expect(commit(after)).toBe(commit(before));
+  });
+
+  const resumed = (): JournalEvent[] => rows([
+    ["run-start", undefined, { baseRef: "base", branch: "tickmarkr/run-r" }],
+    ["task-dispatch", "T1", {}], ["merge", "T1", { branch: "b1", commit: "c1" }], ["task-done", "T1", {}],
+    ["task-dispatch", "T2", {}], ["task-failed", "T2", {}],
+    ["task-dispatch", "T3", {}], ["task-done", "T3", {}],
+    ["run-end", undefined, { done: ["T1", "T3"], failed: ["T2"], human: [], blocked: [], pending: [] }],
+    ["run-resume", undefined, { pid: 2 }],
+    ["task-approved", "T2", {}], ["task-dispatch", "T2", {}], ["task-human", "T2", {}],
+    ["task-dispatch", "T4", {}], ["merge", "T4", { branch: "b4", commit: "c4" }],
+    ["task-removed", "T3", { cause: "dropped" }],
+  ]);
+
+  test("a report on a run resumed after its newest run end takes done failed and human from the journal with a parked task counted human", () => {
+    const md = renderMarkdownRecord("run-r", resumed());
+    // The stale run-end reads done 2, failed 1, human 0; the fold reads T1 and T4 done, T2 parked, T3 removed.
+    expectCounts(md, 2, 0, 1);
+  });
+
+  test("Cite the three counts taken from one lifecycle fold when a resume follows the newest run-end to changed hunks, against a fix that relabels the stale counts.", () => {
+    const events = rows([
+      ["run-start", undefined, { branch: "b" }],
+      ["run-end", undefined, { done: ["A"], failed: ["B", "C"], human: ["D"] }],
+      ["run-resume", undefined, {}],
+      ["task-blocked", "A", {}], ["task-human", "B", {}], ["task-human", "C", {}],
+    ]);
+    expectCounts(renderMarkdownRecord("run-r", events.slice(0, 2)), 1, 2, 1);
+    expectCounts(renderMarkdownRecord("run-r", events), 0, 0, 3);
+  });
+
+  test("a report whose newest run end follows every resume keeps that run end's counts", () => {
+    const earlier = resumed();
+    const park = earlier.findIndex(e => e.event === "task-human" && e.taskId === "T2");
+    const events = [...earlier,
+      { ts: at(99), event: "run-end", data: { done: ["T1", "T3", "T4"], failed: [], human: ["T2"] } },
+      { ts: at(100), event: "task-approved", taskId: "T2", data: { by: "operator", via: "cli", park: { line: park + 1, ts: earlier[park].ts } } }];
+    const md = renderMarkdownRecord("run-r", events);
+    // The run-end's lists, as today: T3 removed, so two done and T2 still human.
+    expectCounts(md, 2, 0, 1);
+    // The very same bound approval clears the park once the run resumes.
+    expectCounts(renderMarkdownRecord("run-r", [...events, { ts: at(101), event: "run-resume", data: {} }]), 2, 0, 0);
+  });
+
+  test("the resumed fold is seeded by the newest run end alone and a blocked row moves a task out of its bucket", () => {
+    const older = rows([
+      ["run-start", undefined, { baseRef: "base", branch: "tickmarkr/run-s" }],
+      ["run-end", undefined, { done: ["T1"], failed: ["T2"], human: ["T3"] }],
+      ["run-resume", undefined, {}],
+      ["run-end", undefined, { fatal: true, done: [], failed: [], human: [] }],
+      ["run-resume", undefined, {}],
+    ]);
+    expectCounts(renderMarkdownRecord("run-s", older), 0, 0, 0);
+    const blocked = rows([
+      ["run-start", undefined, { baseRef: "base", branch: "tickmarkr/run-s" }],
+      ["run-end", undefined, { done: [], failed: ["T2"], human: ["T3"] }],
+      ["run-resume", undefined, {}],
+      ["task-blocked", "T2", {}], ["task-blocked", "T3", {}],
+    ]);
+    expectCounts(renderMarkdownRecord("run-s", blocked), 0, 0, 0);
+  });
+
+  test("a resume seeds both readings at the empty fatal summary after done, failed and parked rows", () => {
+    const md = renderMarkdownRecord("run-r", rows([
+      ["run-start", undefined, { branch: "b" }],
+      ["task-done", "T1", {}], ["task-failed", "T2", {}], ["task-human", "T3", {}],
+      ["run-end", undefined, { fatal: true, done: [], failed: [], human: [] }],
+      ["run-resume", undefined, {}],
+    ]));
+    expectCounts(md, 0, 0, 0);
+  });
+
+  test("a merge followed by a park with no run-end counts only as human on both readings", () => {
+    expectCounts(renderMarkdownRecord("run-r", rows([
+      ["run-start", undefined, { branch: "b" }], ["merge", "T1", {}], ["task-human", "T1", {}],
+    ])), 0, 0, 1);
+  });
+
+  test("each effective lifecycle transition replaces any seeded bucket on both readings", () => {
+    for (const seed of ["done", "failed", "human"] as const) {
+      for (const event of ["merge", "task-done", "task-human", "task-failed", "task-blocked", "task-dispatch", "resume-restore", "task-removed"]) {
+        const md = renderMarkdownRecord("run-r", rows([
+          ["run-start", undefined, { branch: "b" }], ["run-end", undefined, { [seed]: ["T1"] }],
+          ["run-resume", undefined, {}], [event, "T1", {}],
+        ]));
+        expectCounts(md, Number(event === "merge" || event === "task-done"), Number(event === "task-failed"), Number(event === "task-human"));
+      }
+    }
+  });
+
+  test("a launched task with no merge names its task branch on the integration branch", () => {
+    const md = renderMarkdownRecord("run-x", rows([
+      ["run-start", undefined, { baseRef: "base", branch: "tickmarkr/run-x" }],
+      ["task-dispatch", "T1", { attempt: 0 }],
+      ["worker-launch", "T1", {}],
+      ["task-dispatch", "T2", { attempt: 0 }],
+    ]));
+    expect(section(md, "T1")).toEqual(expect.arrayContaining(["- **consolidation branch:** tickmarkr/run-x", "- **task branch:** tickmarkr/run-x--T1"]));
+    expect(field(section(md, "T2").join("\n"), "task branch")).toBe("");
+  });
+
+  test("setup and recreation establish a task branch before launch while a bare dispatch does not", () => {
+    const md = renderMarkdownRecord("run-x", rows([
+      ["run-start", undefined, { branch: "refs/heads/integration" }],
+      ["task-dispatch", "setup", {}], ["worktree-setup", "setup", { code: 1 }], ["task-human", "setup", {}],
+      ["task-dispatch", "recreated", {}], ["worktree-recreation", "recreated", {}],
+      ["task-dispatch", "dispatched", {}],
+      ["worker-launch", "merged", {}], ["merge", "merged", { branch: "recorded-task-branch" }],
+    ]));
+    for (const task of ["setup", "recreated"]) {
+      expect(section(md, task)).toContain(`- **task branch:** refs/heads/integration--${task}`);
+    }
+    expect(field(section(md, "dispatched").join("\n"), "task branch")).toBe("");
+    expect(section(md, "merged")).toContain("- **task branch:** recorded-task-branch");
+  });
+
+  test("a report on a run resumed after its last completed verification names that cycle's engagement and time and says it was not re-run since", () => {
+    const closed = rows([
+      ["run-start", undefined, { baseRef: "base", branch: "tickmarkr/run-v" }],
+      ["run-resume", undefined, { pid: 2 }],
+      ["tip-verify-start", undefined, { tip: "cafe1234", gates: ["test"] }],
+      ["tip-verify-failed", undefined, { gate: "test", exitCode: 1, tip: "cafe1234" }],
+      ["run-end", undefined, { tipVerify: "failed", done: [], failed: [], human: [] }],
+    ]);
+    const ended = closed[4].ts;
+    // A newer cycle left open beside the last completed one: a later start that passed, closed by nothing.
+    const open = [...closed, ...rows([
+      ["run-resume", undefined, { pid: 3 }],
+      ["tip-verify-start", undefined, { tip: "beef5678", gates: ["test"] }],
+      ["tip-verify", undefined, { gate: "test", pass: true, exitCode: 0, tip: "beef5678" }],
+    ]).map((e, i) => ({ ...e, ts: at(50 + i) }))];
+    const md = renderMarkdownRecord("run-v", open);
+    const note = `engagement 2 at ${ended}, not re-run since`;
+    expect(md.split("\n")[0]).toContain(`tip verify failed (tip cafe1234, ${note})`);
+    expect(field(md, "verification")).toBe(`- **verification:** FAILED — the run did not verify its own tip — tip cafe1234 — ${note}`);
+    expect(md).not.toContain("beef5678");
+    // No later resume: the same close, still current.
+    const current = renderMarkdownRecord("run-v", closed);
+    expect(field(current, "verification")).toBe(`- **verification:** FAILED — the run did not verify its own tip — tip cafe1234 — engagement 2 at ${ended}`);
+    expect(current).not.toContain("not re-run since");
+  });
+  // The verification authority across the closed input class: each case names the journal and the reading.
+  describe("the last completed verification cycle survives later incomplete cycles", () => {
+    const pass = (tip: string): [string, string | undefined, Record<string, unknown>][] => [
+      ["tip-verify-start", undefined, { tip, gates: ["test"] }],
+      ["tip-verify", undefined, { gate: "test", pass: true, exitCode: 0, tip }],
+    ];
+    const head: [string, string | undefined, Record<string, unknown>][] = [["run-start", undefined, { baseRef: "base", branch: "tickmarkr/run-c" }]];
+    const passedEnd: [string, string | undefined, Record<string, unknown>] = ["run-end", undefined, { tipVerify: "passed", done: [], failed: [], human: [] }];
+    const verification = (spec: [string, string | undefined, Record<string, unknown>][]) => field(renderMarkdownRecord("run-c", rows(spec)), "verification");
+    const passedLine = "- **verification:** passed — tip proof: fresh — every tip command ran and passed on cafe1234; test: verified fresh";
+    const cases: Array<[string, [string, string | undefined, Record<string, unknown>][], string]> = [
+      ["a pass, a resume and a close that never verified", [...head, ...pass("cafe1234"), passedEnd, ["run-resume", undefined, {}], ["run-end", undefined, { done: [], failed: [], human: [] }]], `${passedLine} — engagement 1 at ${at(3)}, not re-run since`],
+      ["a pass, a resume and a crash before verification", [...head, ...pass("cafe1234"), passedEnd, ["run-resume", undefined, {}]], `${passedLine} — engagement 1 at ${at(3)}, not re-run since`],
+      ["a pass, a resume, one of two verdicts and a fatal close", [...head, ...pass("cafe1234"), passedEnd, ["run-resume", undefined, {}],
+        ["tip-verify-start", undefined, { tip: "beef5678", gates: ["test", "build"] }], ["tip-verify", undefined, { gate: "test", pass: true, tip: "beef5678" }],
+        ["run-end", undefined, { fatal: true, tipVerify: "failed", done: [], failed: [], human: [] }]], `${passedLine} — engagement 1 at ${at(3)}, not re-run since`],
+      ["a failure, a resumed cancellation and another resume", [...head, ["tip-verify-start", undefined, { tip: "cafe1234", gates: ["test"] }],
+        ["tip-verify-failed", undefined, { gate: "test", exitCode: 1, tip: "cafe1234" }], ["run-end", undefined, { tipVerify: "failed", done: [], failed: [], human: [] }],
+        ["run-resume", undefined, {}], ["tip-verify-start", undefined, { tip: "beef5678", gates: ["test"] }], ["tip-verify-cancelled", undefined, { reason: "approval" }],
+        ["run-end", undefined, { done: [], failed: [], human: [] }], ["run-resume", undefined, {}]],
+        `- **verification:** FAILED — the run did not verify its own tip — tip cafe1234 — engagement 1 at ${at(3)}, not re-run since`],
+      ["a close that never verified and a resume", [...head, ["run-end", undefined, { done: [], failed: [], human: [] }], ["run-resume", undefined, {}]],
+        "- **verification:** absent — no tip verification recorded: neither passed nor failed"],
+      ["two starts in one engagement, a failure then a completed pass", [...head, ["tip-verify-start", undefined, { tip: "dead0000", gates: ["test"] }],
+        ["tip-verify-failed", undefined, { gate: "test", exitCode: 1, tip: "dead0000" }], ...pass("cafe1234"), passedEnd], `${passedLine} — engagement 1 at ${at(5)}`],
+    ];
+    test.each(cases)("%s", (_name, spec, line) => {
+      expect(verification(spec)).toBe(line);
+    });
+
+    type Row = Parameters<typeof rows>[0][number];
+    const resume: Row = ["run-resume", undefined, {}];
+    const failed = (tip: string): Row => ["tip-verify-failed", undefined, { gate: "test", tip, exitCode: 1 }];
+    const forgivenPass = (tip: string, fingerprint: string): Row => ["tip-verify", undefined, {
+      gate: "test", tip, pass: true, forgiven: true, fingerprints: [fingerprint],
+    }];
+    const fatal: Row = ["run-end", undefined, { fatal: true, tipProof: { kind: "incomplete", tip: "bbbb" } }];
+    const readings = (md: string) => [md.split("\n")[0], field(md, "verification")];
+
+    test.each(["passed", "failed", "absent"] as const)(
+      "a fatal incomplete proof after every gate passed retains the previous %s reading on both lines",
+      (state) => {
+        const previous: Row[] = state === "absent" ? [] : [
+          ["tip-verify-start", undefined, { tip: "aaaa", gates: ["test"] }],
+          state === "passed" ? forgivenPass("aaaa", "earlier-red") : failed("aaaa"),
+          ["run-end", undefined, { tipVerify: state }],
+        ];
+        const md = renderMarkdownRecord("run-c", rows([...head, ...previous, resume,
+          ["tip-verify-start", undefined, { tip: "bbbb", gates: ["test"] }], forgivenPass("bbbb", "later-red"), fatal,
+        ]));
+        for (const line of readings(md)) {
+          expect(line).toMatch(new RegExp(`(?:tip verify |verification:\\*\\* )${state}\\b`, "i"));
+          if (previous.length) {
+            expect(line).toContain("aaaa");
+            expect(line).toContain(`engagement 1 at ${at(3)}, not re-run since`);
+          } else {
+            expect(line).not.toContain("engagement");
+          }
+        }
+        expect(md).not.toContain("bbbb");
+        expect(md).not.toContain("later-red");
+        if (state === "passed") expect(md).toContain("tip test: earlier-red");
+      },
+    );
+
+    test("cancellation after a failed gate cannot replace the previous completed pass", () => {
+      for (const kind of ["incomplete", "failed"]) {
+        const md = renderMarkdownRecord("run-c", rows([...head, ...pass("aaaa"), passedEnd, resume,
+          ["tip-verify-start", undefined, { tip: "bbbb", gates: ["test"] }], failed("bbbb"),
+          ["tip-verify-cancelled", undefined, { reason: "approval" }],
+          ["run-end", undefined, { fatal: true, tipProof: { kind, tip: "bbbb" } }],
+        ]));
+        for (const line of readings(md)) {
+          expect(line).toContain("passed");
+          expect(line).toContain("aaaa");
+          expect(line).toContain(`engagement 1 at ${at(3)}, not re-run since`);
+        }
+      }
+    });
+
+    test("an engagement can close only its own explicit or legacy verdicts", () => {
+      for (const explicit of [false, true]) {
+        for (const abandoned of [forgivenPass("aaaa", "abandoned-red"), failed("aaaa")]) {
+          const prefix: Row[] = [...head];
+          if (explicit) prefix.push(["tip-verify-start", undefined, { tip: "aaaa", gates: ["test"] }]);
+          prefix.push(abandoned, resume);
+          const emptyClose = renderMarkdownRecord("run-c", rows([...prefix, ["run-end", undefined, {}]]));
+          for (const line of readings(emptyClose)) expect(line).toContain("absent");
+          const legacy = renderMarkdownRecord("run-c", rows([...prefix, forgivenPass("bbbb", "legacy-red"), passedEnd]));
+          for (const line of readings(legacy)) {
+            expect(line).toContain("passed");
+            expect(line).toContain("bbbb");
+            expect(line).toContain(`engagement 2 at ${at(prefix.length + 1)}`);
+            expect(line).not.toContain("not re-run since");
+          }
+          expect(legacy).toContain("tip test: legacy-red");
+          expect(legacy).not.toContain("aaaa");
+          expect(legacy).not.toContain("abandoned-red");
+        }
+      }
+    });
+
+    test("a cancelled cycle or an open one prints no tip forgiveness and no failed verdict", () => {
+      const forgiven = (tip: string): [string, string | undefined, Record<string, unknown>] =>
+        ["tip-verify", undefined, { gate: "test", pass: true, forgiven: true, fingerprints: ["f1"], tip }];
+      const cancelled = renderMarkdownRecord("run-c", rows([...head, ...pass("cafe1234"), passedEnd, ["run-resume", undefined, {}],
+        ["tip-verify-start", undefined, { tip: "beef5678", gates: ["test"] }], forgiven("beef5678"), ["tip-verify-cancelled", undefined, { reason: "approval" }],
+        ["run-end", undefined, { tipVerify: "failed", done: [], failed: [], human: [] }]]));
+      expect(field(cancelled, "verification")).toBe(`${passedLine} — engagement 1 at ${at(3)}, not re-run since`);
+      expect(cancelled).not.toContain("forgiven vs baseline");
+      const open = renderMarkdownRecord("run-c", rows([...head, ["tip-verify-start", undefined, { tip: "beef5678", gates: ["test"] }], forgiven("beef5678")]));
+      expect(open).not.toContain("forgiven vs baseline");
+      expect(field(open, "verification")).toBe("- **verification:** absent — no tip verification recorded: neither passed nor failed");
+    });
   });
 });

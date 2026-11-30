@@ -4,17 +4,16 @@ import { z } from "zod";
 import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { decisionCommands } from "../../run/decision-verbs.js";
-import { effectiveEvents, fatalRunEndCause, Journal, physicalLine, type JournalEvent } from "../../run/journal.js";
-import { readOperatorState } from "../../run/operator-state.js";
+import { effectiveEvents, fatalRunEndCause, Journal, type JournalEvent } from "../../run/journal.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, readRunRecord, recordProjection } from "./status.js";
+import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, readRunRecord, recordProjection, statusRunInputs } from "./status.js";
 
 const instant = z.iso.datetime({ offset: true });
 const gate = z.enum(["unknown", "not-run", "disabled", "queued", "running", "passed", "failed"]);
 const bucket = z.array(z.string()).nullable();
 
-/** Closed wire contract. Every field is present, including explicit unknowns. */
+/** Closed wire contract. Required fields carry explicit unknowns. */
 export const StatusSnapshotSchema = z.strictObject({
   version: z.literal(1),
   runId: z.string().min(1),
@@ -51,6 +50,10 @@ export const StatusSnapshotSchema = z.strictObject({
     commands: z.array(z.strictObject({ verb: z.enum(["approve", "waive", "uphold", "recheck"]), command: z.string() })),
     noDecision: z.string().nullable(),
   })),
+  // Row 581 records removal history in an optional list beside the task-state rows.
+  removed: z.array(z.strictObject({ id: z.string(), cause: z.string().nullable(), prior: z.string().nullable() })).optional(),
+  // Row 570: the newest degraded baseline capture the daemon journaled; absent for a clean capture.
+  degradedCapture: DegradedCaptureSchema.extend({ line: z.string() }).optional(),
 });
 
 export type StatusSnapshot = z.infer<typeof StatusSnapshotSchema>;
@@ -80,30 +83,27 @@ const approvalWindow = (events: readonly JournalEvent[]): StatusSnapshot["approv
 
 /** Pure reader: one journal read supplies lifecycle, current debt, task facts and decisions. */
 export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
-  const graph = loadGraph(cwd);
+  const loaded = loadGraph(cwd);
   // Unlike the live text board, the unnamed machine snapshot selects the newest journalled run.
   const selected = runId ?? Journal.latestRunId(cwd, { withJournal: true });
   if (!selected) throw new Error("no runs yet — status --json requires a run");
-  const record = readRunRecord(cwd, graph, selected)!;
+  const original = readRunRecord(cwd, loaded, selected)!;
+  const source = join(cwd, stateDirName(cwd), "runs", original.runId, "journal.jsonl");
+  const { graph, record, operator, removed } = statusRunInputs(loaded, original, source);
   const events = effectiveEvents(record.events);
   const daemon = daemonLiveness(events).state;
-  const sequence = record.raw.split("\n").length - (record.raw.endsWith("\n") ? 1 : 0);
+  const sequence = original.raw.split("\n").length - (original.raw.endsWith("\n") ? 1 : 0);
   const observedAt = Date.now();
-  const source = join(cwd, stateDirName(cwd), "runs", record.runId, "journal.jsonl");
-  const basis = createHash("sha256").update(record.raw).digest("hex");
-  const readable = record.events.length === record.raw.split("\n").filter(line => line.trim()).length;
+  const basis = createHash("sha256").update(original.raw).digest("hex");
+  const readable = original.events.length === original.raw.split("\n").filter(line => line.trim()).length;
   const fold = currentOwed(events, cwd);
-  // The same effective rows AND basis feed both authorities. A run-end's owedChecks copy is history.
-  const operator = readOperatorState({
-    events: events.map((event, index) => {
-      const line = physicalLine(events, index);
-      return { event, source, line, id: `${source}#L${line}` };
-    }),
-    graph, source, sequence, observedAt, readable, daemonDead: daemon === "dead",
+  // Both folds derive from the same journal read. A run-end's owedChecks copy is history.
+  const state = operator.snapshot({
+    graph, definitionGraph: loaded, sequence, observedAt, readable, daemonDead: daemon === "dead",
     owed: { basis, fold }, basis,
   });
   const projection = recordProjection(record, graph, () => daemon !== "dead");
-  const tasksById = new Map(operator.tasks.map(task => [task.id, task]));
+  const tasksById = new Map(state.tasks.map(task => [task.id, task]));
   const parks: StatusSnapshot["parks"] = [];
   const tasks = graph.tasks.map(task => {
     const own = events.filter(row => row.taskId === task.id);
@@ -139,16 +139,19 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
       now: { phase: summary.phase, since: summary.lastEvidenceAt, blocker: summary.blocker?.kind ?? null, nextAction: summary.blocker?.nextAction ?? null },
     };
   });
+  const degraded = newestDegradedCapture(events);
   return StatusSnapshotSchema.parse({
-    version: 1, runId: record.runId, sequence: record.raw.length ? sequence : 0,
-    observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: operator.lifecycle,
+    version: 1, runId: record.runId, sequence: original.raw.length ? sequence : 0,
+    observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: state.lifecycle,
     verdict: {
-      green: operator.green, fatal: fatalRunEndCause(events) !== undefined, currentTip: operator.currentTip,
-      buckets: Object.fromEntries(Object.entries(operator.buckets).map(([name, ids]) => [name, ids ?? null])),
+      green: state.green, fatal: fatalRunEndCause(events) !== undefined, currentTip: state.currentTip,
+      buckets: Object.fromEntries(Object.entries(state.buckets).map(([name, ids]) => [name, ids ?? null])),
       outstanding: !readable ? { known: false, reason: "complete journal holds an invalid line" }
-        : operator.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
-          : { known: true, debt: operator.debt, checks: operator.outstanding },
+        : state.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
+          : { known: true, debt: state.debt, checks: state.outstanding },
     },
     approvalWindow: approvalWindow(events), tasks, parks,
+    ...(removed.length ? { removed } : {}),
+    ...(degraded ? { degradedCapture: { ...degraded, line: degradedCaptureLine(degraded).trim() } } : {}),
   });
 }

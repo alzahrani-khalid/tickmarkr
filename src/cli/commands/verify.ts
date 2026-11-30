@@ -20,10 +20,11 @@ import {
   foldOwedChecks, integrationMapped, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
   supersedeContainment, type OwedCheck, type OwedFold, type OwedSupersede,
 } from "../../run/journal.js";
-import { describeLeaseWait, withRepositoryLease } from "../../run/lease.js";
+import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
 import { isPidLive } from "../../run/lock.js";
 import { LAUNCHSERVICES_PORT_STOP, probeLaunchServicesPorts, recordLaunchServices } from "../../run/launchservices-check.js";
 import { withRulings } from "../../run/rulings.js";
+import { leaseOrphanFailure } from "../../run/verification-job.js";
 import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeiling, verdictlessCommands } from "../verify-speed.js";
 
 /**
@@ -769,6 +770,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       return after ? rows.map((r) => ({ ...r, pass: false, details: `${refused(after)}\n${r.details}`, meta: { ...r.meta, subjectChanged: after } })) : rows;
     }, {
       signal: executionSignal(),
+      orphanBoundMs: REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: REPOSITORY_LEASE_WAIT_REPEAT_MS,
       onWait: (holder, blockers) => {
         console.error(`verify: waiting for the repository's runner lease ${describeLeaseWait(holder, blockers)}`);
         const wait = { holderPid: holder.pid, holderCwd: holder.cwd, ...(blockers ? { blockers } : {}) };
@@ -776,6 +778,9 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
         if (sup) deferred.push(["suite-wait", wait]);
         else recordJournal?.append("suite-wait", values.task ?? "VERIFY", wait);
       },
+    }).catch((error: unknown): GateResult[] => {
+      if (!(error instanceof LeaseOrphanTimeout)) throw error;
+      return [{ gate: "test", ...leaseOrphanFailure(error) }];
     });
     results = [...results, ...suite].sort((a, b) => GATE_NAMES.indexOf(a.gate as GateName) - GATE_NAMES.indexOf(b.gate as GateName));
   }

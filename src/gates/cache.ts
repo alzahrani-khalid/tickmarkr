@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Baseline } from "./baseline.js";
 import type { GateResult } from "./types.js";
-import { checkoutIncarnation, describeCapacity, inventoryDependencyLinks, type RunCapacity, resolvedCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
+import { checkoutIncarnation, describeCapacity, inventoryDependencyLinks, type RunCapacity, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
 import { shq } from "../adapters/types.js";
 import { trustedCommonDir } from "../run/git-trust.js";
 import { titleEnvironment } from "../run/title-environment.js";
@@ -262,13 +262,19 @@ export function formatReusedDetails(originalDetails: string, id: VerificationIde
   return `${prefix}: ${unadorned}`;
 }
 
+/** Row 557: a fresh verdict uses structured infra evidence. The stamp belongs to the result,
+ * including a scripted pass with no gate metadata of its own. */
+export interface StructuredInfraStamp {
+  infraStructured?: true;
+}
+
 declare module "./types.js" {
-  interface GateResult {
+  interface GateResult extends StructuredInfraStamp {
     originRunRoot?: string;
   }
 }
 
-export interface CachedVerdict {
+export interface CachedVerdict extends StructuredInfraStamp {
   evidenceReceipt?: GateResult["evidenceReceipt"];
   evidenceReceipts?: GateResult["evidenceReceipts"];
   originRunRoot?: string;
@@ -278,6 +284,7 @@ export interface CachedVerdict {
   exitCode?: number;
   meta?: Record<string, unknown>;
   capacity?: RunCapacity;
+  capacityStamp?: GateResult["capacityStamp"];
 }
 
 // A reused GREEN names the reuse in its details. A reused RED keeps the fresh verdict's details
@@ -290,8 +297,10 @@ export function formatReusedRow(cached: CachedVerdict, id: VerificationIdentity)
   return {
     gate: id.gate ?? cached.gate,
     pass: cached.pass,
+    ...(cached.infraStructured === true ? { infraStructured: true } : {}),
     details: cached.pass ? reusedDetails : cached.details,
     capacity: cached.capacity,
+    ...(Object.hasOwn(cached, "capacityStamp") ? { capacityStamp: cached.capacityStamp } : {}),
     ...(cached.evidenceReceipt ? { evidenceReceipt: cached.evidenceReceipt } : {}),
     ...(cached.evidenceReceipts ? { evidenceReceipts: cached.evidenceReceipts } : {}),
     ...(cached.originRunRoot ? { originRunRoot: cached.originRunRoot } : {}),
@@ -329,7 +338,11 @@ export function reusedIdentity(id: VerificationIdentity): Record<string, unknown
   };
 }
 
-export function isInfraResult(result: GateResult | { pass?: boolean; meta?: Record<string, unknown>; details?: string; cause?: string; exitCode?: number }): boolean {
+export function stampStructuredInfra<T extends { pass: boolean }>(result: T): T & { infraStructured: true } {
+  return { ...result, infraStructured: true };
+}
+
+export function isInfraResult(result: GateResult | (StructuredInfraStamp & { pass?: boolean; meta?: Record<string, unknown>; details?: string; cause?: string; exitCode?: number })): boolean {
   if (result.meta?.infra === true) return true;
   // Row 337 (D-2181 D1): an interrupted red is inconclusive infrastructure even when its raw
   // classification still reads regression — a pre-upgrade disk verdict included.
@@ -337,6 +350,12 @@ export function isInfraResult(result: GateResult | { pass?: boolean; meta?: Reco
   if (result.meta?.classification === "infra") return true;
   if (result.meta?.kind === "ceiling-kill" || result.meta?.kind === "hang") return true;
   if ("cause" in result && result.cause === "infra") return true;
+  if (result.infraStructured === true) {
+    const { cause, noVerdict } = result.meta ?? {};
+    return noVerdict === true || cause === "no-verdict" || cause === "empty-output"
+      || cause === "transport" || cause === "seat-launch-failed";
+  }
+  // Historical rows can predate the gate-owned fields. Only those rows need the prose fallback.
   if (typeof result.details === "string") {
     const d = result.details.toLowerCase();
     if (d.startsWith("infra;") || d.startsWith("infra: ") || d.includes("infrastructure blocked execution")) {
@@ -442,7 +461,11 @@ export class VerdictStore {
       try {
         const raw = JSON.parse(readFileSync(p, "utf8")) as StoredVerdictRecord;
         // Row 337 (D-2181 D1): an interrupted verdict on disk is never an answer, whatever wrote it.
-        if (raw && raw.verdict) return isInterruptedResult(raw.verdict) ? undefined : raw.verdict;
+        const verdict = raw?.verdict;
+        if (!verdict || isInterruptedResult(verdict)) return undefined;
+        // The lookup key describes the intended environment. The verdict describes what ran.
+        if (id.gate === "test" && !sameGateCapacity(verdict, id.envParts?.capacity)) return undefined;
+        return verdict;
       } catch {
         return undefined;
       }
@@ -465,9 +488,11 @@ export class VerdictStore {
       verdict: {
         gate: verdict.gate ?? id.gate ?? "gate",
         pass: verdict.pass,
+        ...(verdict.infraStructured === true ? { infraStructured: true } : {}),
         details: verdict.details,
         ...("exitCode" in verdict ? { exitCode: verdict.exitCode } : {}),
         ...(verdict.capacity ? { capacity: verdict.capacity } : {}),
+        ...(Object.hasOwn(verdict, "capacityStamp") ? { capacityStamp: verdict.capacityStamp } : {}),
         ...(verdict.meta ? { meta: verdict.meta } : {}),
         ...(verdict.evidenceReceipt ? { evidenceReceipt: verdict.evidenceReceipt } : {}),
         ...(verdict.evidenceReceipts ? { evidenceReceipts: verdict.evidenceReceipts } : {}),

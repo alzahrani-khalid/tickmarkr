@@ -12,6 +12,7 @@ import { createWorktree, worktreePath } from "../../src/run/git.js";
 import { captureOwedCheck, foldOwedChecks, GATE_SATISFIED_RELEASE, Journal, owedSubject, type JournalEvent } from "../../src/run/journal.js";
 import { wallBudget } from "../../src/run/wall-budget.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
+import { RECORDED_EXEC_LATENCY_MS } from "../setup.js";
 
 const git = (repo: string, ...args: string[]): string => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: "pipe" }).trim();
 const branchOf = (id: string) => `tickmarkr/${id}`;
@@ -110,6 +111,12 @@ test("test: a parked task whose checkout its run end removed is released by the 
   const first = await runDaemon(repo, { runId: id, adapters: [fake], driver });
   expect(first.human).toEqual(["T1"]);
   expect(existsSync(taskDir(repo, id))).toBe(false);
+  // SCOPE-2290 A4 re-pin: this file opts out of reading the machine's latency. The park is the driver's own
+  // HostDegradedError; the host the daemon observed is the suite's recorded reference (tests/setup.ts), never a probe.
+  const observed = Journal.open(repo, id).read();
+  expect(observed.find((e) => e.event === "host-reference")?.data).toMatchObject({ medianMs: RECORDED_EXEC_LATENCY_MS,
+    samplesMs: [RECORDED_EXEC_LATENCY_MS, RECORDED_EXEC_LATENCY_MS, RECORDED_EXEC_LATENCY_MS] });
+  expect(observed.some((e) => e.event === "host-degraded")).toBe(false);
   await approve([id, "T1", "--by", "operator", "--reason", "continue"], repo);
   const body = JSON.parse(readFileSync(scriptPath, "utf8"));
   body.tasks.T1 = [{ shell: `test -f parked.txt && echo resumed > resumed.txt && ${COMMIT} resumed`, result: { ok: true, summary: "resumed" } }];

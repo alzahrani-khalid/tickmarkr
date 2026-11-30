@@ -797,7 +797,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
         return undefined;
       });
       const a = new Seat(scriptPath, "seat-a", { T0: "nonceless", T2: "nonceless", T1: shape === "malformed" ? "malformed" : "approve" });
-      const s = await runDaemon(repo, { adapters: [new Author(scriptPath), a, new Seat(scriptPath, "seat-b")], runId, driver });
+      const s = await runDaemon(repo, { adapters: [new Author(scriptPath), a, new Seat(scriptPath, "seat-b")], runId, driver, reviewMedians: false });
       const rows = rowsOf(repo, runId);
       expect(existsSync(first), shape).toBe(true);
       expect(rows.filter((row) => row.event === "review-pool-demotion").map((row) => row.data.reviewer), shape).toEqual([A]);

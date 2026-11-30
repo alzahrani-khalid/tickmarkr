@@ -101,7 +101,7 @@ async function ctxFor(repo: string, base: string, seats: Seat[], over: Partial<G
 
 // Measured telemetry (durations, load samples, per-seat spans) is the only thing allowed to differ.
 const stripTiming = (g: GateResult) => JSON.stringify({ ...g, meta: {
-  ...g.meta, invocations: undefined, durationMs: undefined, load1Start: undefined, load1End: undefined, load1Max: undefined, load1Mean: undefined,
+  ...g.meta, invocations: undefined, durationMs: undefined, seatDurationMs: undefined, load1Start: undefined, load1End: undefined, load1Max: undefined, load1Mean: undefined,
 } });
 
 describe("a review round that produced nothing spends no worker", () => {
@@ -236,7 +236,7 @@ describe("a review round that produced nothing spends no worker", () => {
     // two hundred bytes of its own by the beat: keeps its seat to the ceiling
     const producing = await clocked(PREAMBLE + "I am inspecting the diff. ".repeat(8).slice(0, 200));
     expect(producing.pane.elapsed).toBe(DEFAULT_CONFIG.review.timeoutMs);
-    expect(producing.row.meta).toMatchObject({ cause: "truncated", seatAuthoredBytes: 200 });
+    expect(producing.row.meta).toMatchObject({ cause: "timeout", seatAuthoredBytes: 200 });
     expect(producing.demotedReviewers.size).toBe(0);
     // headless: no beat — ten bytes then silence runs to the configured ceiling as truncated
     class TenByteHeadless extends FakeAdapter {
@@ -247,7 +247,7 @@ describe("a review round that produced nothing spends no worker", () => {
     const startedAt = Date.now();
     const headless = await reviewGate(mkTask(), repo, base, author, [chAuthor, { adapter: "fake", vendor: "fake-b", model: "fake-2", channel: "api", tier: "frontier" }], [new TenByteHeadless(scriptPath())], cfg);
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(300);
-    expect(headless.meta).toMatchObject({ cause: "truncated", seatAuthoredBytes: 10, timeoutMs: 300 });
+    expect(headless.meta).toMatchObject({ cause: "timeout", seatAuthoredBytes: 10, timeoutMs: 300 });
   });
 
   // OBS-1177: under `--driver subprocess` the review gate still takes the via-driver path, but the

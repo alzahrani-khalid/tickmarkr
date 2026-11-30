@@ -1123,7 +1123,7 @@ describe("reviewGate", () => {
     cfg.review.prefer = ["fake:fake-3"];
     const r = await reviewGate(mkTask(), repo, base, author, pool, [fake], cfg);
     expect(r.pass).toBe(true);
-    expect(r.meta).toEqual({ policy: "full", reviewer: "fake:fake-3", reviewerTier: "frontier", vendor: "fake-c", provider: "fake-c", reviewerFloor: "frontier", reviewerFloorCause: "author-tier" });
+    expect(r.meta).toEqual({ policy: "full", seatDurationMs: expect.any(Number), reviewer: "fake:fake-3", reviewerTier: "frontier", vendor: "fake-c", provider: "fake-c", reviewerFloor: "frontier", reviewerFloorCause: "author-tier" });
   });
 
   test("no cross-vendor channel fails regardless of review.required", async () => {
@@ -1219,7 +1219,7 @@ describe("reviewGate material/minor classification (v1.70 T5)", () => {
     // Blocking verdicts retain the reviewer channel and now carry their structured findings.
     expect(r.meta).toEqual({
       policy: "full", reviewer: "fake:fake-2", reviewerTier: "frontier", vendor: "fake-b", provider: "fake-b",
-      reviewerFloor: "frontier", reviewerFloorCause: "author-tier",
+      reviewerFloor: "frontier", reviewerFloorCause: "author-tier", seatDurationMs: expect.any(Number),
       findings: structuredFindings("review", "- [material] off-by-one drops the last row\n- [minor] minor spacing"),
     });
   });

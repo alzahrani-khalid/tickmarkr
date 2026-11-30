@@ -9,6 +9,7 @@ import {
   beginGateEvidence,
   type GateEvidenceOptions,
   ceilingKillResult,
+  signalExitResult,
   classifyFreshRunnerOutput,
   classifyRunnerOutput,
   fileCountDeficit,
@@ -27,6 +28,8 @@ import {
   getWorktreeTree,
   resolveStateDir,
   isInfraResult,
+  stampStructuredInfra,
+  type StructuredInfraStamp,
   type VerificationIdentity,
 } from "../gates/cache.js";
 import { dependencyLinkRefusal, describeCapacity, resolveIntegrationBranch, resolvedCapacity, sameCapacity, sh, shGit } from "./git.js";
@@ -38,7 +41,8 @@ function writeTipLog(path: string, text: string): void {
   try { writeFileSync(path, text); } catch { /* the command verdict remains authoritative */ }
 }
 
-export interface TipVerifyResult {
+export interface TipVerifyResult extends StructuredInfraStamp {
+  meta?: Record<string, unknown>;
   evidenceReceipt?: GateEvidenceReceipt;
   evidenceReceipts?: GateEvidenceReceipt[];
   evidenceAbsence?: "provenance-refused" | "not-started" | "historical-cache";
@@ -258,6 +262,7 @@ export async function verifyIntegrationTip(
   { deferVerdicts = false }: { deferVerdicts?: boolean } = {},
 ): Promise<TipVerifyResult[]> {
   const results: TipVerifyResult[] = [];
+  const record = (row: TipVerifyResult) => results.push(stampStructuredInfra(row));
   let runStartCommands: Record<string, string> | undefined;
   let journalFound = false;
   let hasRunEvidenceOrMalformed = false;
@@ -310,7 +315,7 @@ export async function verifyIntegrationTip(
     for (const [gate, cmd] of gatesToRun.length ? gatesToRun : [["build", ""]]) {
       const artifact = join(runDir, `tip-verify-${gate}.log`);
       writeTipLog(artifact, dependencyRefusal + "\n");
-      results.push({ gate, cmd, pass: false, exitCode: 1, fingerprints: [],
+      record({ gate, cmd, pass: false, exitCode: 1, fingerprints: [],
         cause: "infra", details: dependencyRefusal, evidenceAbsence: "not-started", artifact });
     }
     return results;
@@ -321,7 +326,7 @@ export async function verifyIntegrationTip(
       const artifact = join(runDir, `tip-verify-${gate}.log`);
       const details = `tip verify could not establish command provenance: run-start evidence missing or malformed in journal`;
       writeTipLog(artifact, details + "\n");
-      results.push({
+      record({
         gate,
         cmd,
         pass: false,
@@ -352,7 +357,7 @@ export async function verifyIntegrationTip(
         const artifact = join(runDir, `tip-verify-${gate}.log`);
         const details = `tip verify command "${cmd}" for gate "${gate}" was not named in run-start row`;
         writeTipLog(artifact, details + "\n");
-        results.push({
+        record({
           gate,
           cmd,
           pass: false,
@@ -397,7 +402,7 @@ export async function verifyIntegrationTip(
     // S19m4: a forgiven test green written before the tip read kill text never proves the suite completed.
     const killTextUnread = gate === "test" && hit?.meta?.forgiven === true && hit.meta.killTextRead !== true;
     if (hit && id && hit.pass && !isInfraResult(hit) && !killTextUnread) {
-      results.push({
+      record({
         gate,
         cmd,
         pass: hit.pass,
@@ -435,10 +440,12 @@ export async function verifyIntegrationTip(
       });
       const artifact = join(runDir, `tip-verify-${gate}.log`);
       if (!outcome.pass) writeTipLog(artifact, outcome.details);
-      results.push({
+      record({
         gate,
         cmd,
         pass: outcome.pass,
+        // A measured interruption retains its raw regression classification beside its infra disposition.
+        ...(outcome.meta.infra === true ? { meta: { infra: true, disposition: outcome.meta.disposition } } : {}),
         evidenceReceipt: outcome.evidenceReceipt,
         evidenceReceipts: outcome.evidenceReceipts,
         ...(!outcome.evidenceReceipt ? { evidenceAbsence: "not-started" as const } : {}),
@@ -489,7 +496,7 @@ export async function verifyIntegrationTip(
     }
     const evidenceReceipt = evidenceReceipts.at(-1)!;
     if (evidenceReceipt.termination.kind === "not-started") {
-      results.push({ gate, cmd, pass: false, exitCode: r.code, fingerprints: [],
+      record({ gate, cmd, pass: false, exitCode: r.code, fingerprints: [],
         details: `infra; command failed to launch: ${r.stderr}`, cause: "infra",
         evidenceReceipt, evidenceReceipts, evidenceAbsence: "not-started" });
       continue;
@@ -502,7 +509,7 @@ export async function verifyIntegrationTip(
     const killed = ceilingKillResult(gate, r, ceilingMs);
     if (killed) {
       writeTipLog(artifact, raw);
-      results.push({
+      record({
         gate,
         cmd,
         pass: false,
@@ -521,7 +528,14 @@ export async function verifyIntegrationTip(
     const refusal = baselineEntryRefusal(gate, verdict);
     const deficit = fileCountDeficit(entry, stripped);
     const cause = deficit ? "infra" : classifyFreshRunnerOutput(entry, stripped, r.code);
-    const greenTeardown = classifyRunnerOutput(stripped, r.code) === "green-teardown";
+    const greenTeardown = !r.signalExit && classifyRunnerOutput(stripped, r.code) === "green-teardown";
+    const signalled = !greenTeardown && signalExitResult(gate, r, verdict, cause);
+    if (signalled) {
+      writeTipLog(artifact, raw);
+      record({ ...signalled, cmd, evidenceReceipt, evidenceReceipts, exitCode: r.code, fingerprints: fingerprint(stripped),
+        details: signalled.details + (refusal ? `; ${refusal}` : ""), cause: "infra", artifact });
+      continue;
+    }
     // `?? 1` is the battery's own default (baseline.ts compareToBaseline): an exitCode-less legacy
     // entry reads as red-at-baseline there, so it must read the same here or old baselines silently
     // lose forgiveness. OBS-534 (T2): a capture killed at its ceiling now records a CAUSE and no
@@ -573,7 +587,7 @@ export async function verifyIntegrationTip(
       ...(rowCause ? { cause: rowCause } : {}),
       ...(pass ? {} : { artifact }),
     };
-    results.push(tipResult);
+    record(tipResult);
   }
   // Recheck through the Git runner before publishing: cancellation disables further
   // spawns in the daemon child, and a command that changed the tree invalidates reuse.
@@ -587,6 +601,7 @@ export async function verifyIntegrationTip(
     const id = pending.get(result.gate);
     if (id && id.tree === completedTree && !isInfraResult(result)) {
       const verdict = { ...result, meta: {
+        ...result.meta,
         fingerprints: result.fingerprints, forgiven: result.forgiven, baselineProvenance: result.baselineProvenance,
         ...(result.forgiven && result.gate === "test" ? { killTextRead: true } : {}),
         reportPath: result.reportPath, spawnedCommand: result.spawnedCommand,

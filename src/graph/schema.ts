@@ -72,6 +72,10 @@ export const TaskSchema = z.object({
   complexity: z.number().int().min(1).max(10),
   deps: z.array(z.string()).default([]),
   files: z.array(z.string()).default([]),
+  testBudget: z.object({
+    reason: z.string().regex(/\S/, "testBudget requires a non-blank reason"),
+    files: z.array(z.string().regex(/\S/)).min(1),
+  }).optional(),
   context: z.array(z.string()).default([]),
   acceptance: z.array(AcceptanceItemSchema).min(1, "acceptance[] is required and must be non-empty"),
   // v1.19: purely advisory plan-time blast radius — NO gate reads this (the run-time scope gate stays

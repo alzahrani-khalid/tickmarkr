@@ -44,9 +44,10 @@ function fake(init: Partial<FakeState> & { anchorLabels?: Record<string, string>
   });
   return f;
 }
+/** Eligible calls use the in-process fake. The witness passes `{ hcExecutor: undefined }`. */
 function driver(f: FakeHerdrApp, rows: Row[], over: HerdrAppDriverOpts = {}): HerdrAppDriver {
   const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH, HC_TERMINAL_ID: ANCHOR, HC_TERMINAL_SOCKET: f.read().socket },
-    pollMs: 30, readinessMs: 600, confirmMs: 500, placementMs: 5_000, runId: RUN, ...over });
+    pollMs: 30, readinessMs: 600, confirmMs: 500, placementMs: 5_000, runId: RUN, hcExecutor: f.executor(), ...over });
   d.journalWith((event, taskId, data) => { rows.push({ event, ...(taskId ? { taskId } : {}), data: data ?? {} }); });
   return d;
 }
@@ -64,6 +65,27 @@ const appCalls = (f: FakeHerdrApp): string[][] => f.calls().filter((c) => c.tool
 const renames = (f: FakeHerdrApp): string[][] => appCalls(f).filter((a) => a[1] === "tab.rename");
 
 describe("HerdrAppDriver — task tabs from the anchor space (contract P)", () => {
+  // SCOPE-2290 A7: this witness spawns the fake binaries for every call.
+  it("the herdr-app-placement real-process witness places a first task slot in a new renamed tab of the anchor space through the fake binaries and reds on a planted wrong tab", async () => {
+    const repo = makeRepo({ "a.txt": "a" });
+    const f = fake();
+    const rows: Row[] = [];
+    const d = driver(f, rows, { hcExecutor: undefined });
+    const w1 = await create(f, d, repo, own("worker", "T1"), "workers");
+    const placed = (g: FakeHerdrApp, address: string): void => {
+      expect(tabOf(g, address)).toBe("tb1");
+      expect(g.read().app!.spaces[0]!.tabs.find((t) => t.id === "tb1")).toMatchObject({ name: "T1", terminals: [address] });
+      expect(tabOf(g, ANCHOR)).toBe("tbORCH");
+    };
+    placed(f, w1.address);
+    expect(labelArgs(runArgv(f, w1.address))).toEqual([`${SPACE_LABEL}=spA`]);
+    expect(renames(f)).toEqual([["do", "tab.rename", "--id", "tb1", "--name", "T1"]]);
+    expect(f.inProcessCalls).toBe(0); // every call above was a spawned fake binary
+    // Defect control: the task terminal planted into the anchor's ORCH tab reds the witness's check.
+    f.update((s) => { const [orch, tb1] = s.app!.spaces[0]!.tabs; orch!.terminals.push(w1.address); tb1!.terminals = []; });
+    expect(() => placed(f, w1.address)).toThrow();
+  }, 60_000);
+
   it("per-task slot placement satisfies the closed task-tab table while shared worker grouping cannot combine separate tasks", async () => {
     const repo = makeRepo({ "a.txt": "a" });
     const f = fake();
@@ -91,6 +113,8 @@ describe("HerdrAppDriver — task tabs from the anchor space (contract P)", () =
       same.push(s.address);
     }
     expect(renames(f)).toHaveLength(1);
+    expect(f.hcCalls("run")).toHaveLength(5);
+    expect(f.inProcessCalls).toBe(0); // task-tab creation uses commands outside the R94a set
 
     // Adjacent: the daemon's SHARED `workers` group never combines tasks — a different task starts its own tab.
     const w2 = await create(f, d, repo, own("worker", "T2"), "workers");
@@ -122,7 +146,11 @@ describe("HerdrAppDriver — task tabs from the anchor space (contract P)", () =
 
     // A recorded tab that no longer maps to a verified owned member is forgotten: T1's members are all closed (the
     // tab empties), so the next T1 slot starts a new generation instead of re-joining tb1.
+    const servedBeforeClose = f.inProcessCalls;
+    const listsBeforeClose = f.hcCalls("ls").length;
     await d.close(w1.slot);
+    expect(f.hcCalls("ls")).toHaveLength(listsBeforeClose + 2);
+    expect(f.inProcessCalls).toBe(servedBeforeClose + 2); // the close's exhaustive listings are eligible
     f.update((st) => {
       for (const address of same) delete st.terminals[address];
       for (const sp of st.app!.spaces) for (const t of sp.tabs) t.terminals = t.terminals.filter((x) => !same.includes(x));

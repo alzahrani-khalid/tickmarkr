@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { GLYPHS, LIVE } from "../../brand.js";
 import { DEFAULT_CONFIG, loadConfig, type TickmarkrConfig } from "../../config/config.js";
 import { HerdrDriver } from "../../drivers/herdr.js";
@@ -13,7 +14,7 @@ import {
 import { blockedTasks, graphDefinitionHash, loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES, type GateName, type RunGraph, type Task, type TaskStatus } from "../../graph/schema.js";
 import { projectActivity } from "../../run/activity.js";
-import { authorsNote, doneAuthors } from "../../run/operator-state.js";
+import { authorsNote, doneAuthors, foldOperatorState, type RemovedTask } from "../../run/operator-state.js";
 import { projectOperatorSummary, type OperatorTaskSummary } from "../../run/operator-summary.js";
 import { trackJournalRows } from "../../run/protocol.js";
 import { newestPark, permittedDecisionVerbs } from "./approve.js";
@@ -38,6 +39,7 @@ import {
   type TaskPhase,
   restoresUpheldFeedback,
   visibleControls,
+  withPhysicalLine,
 } from "../../run/journal.js";
 import { poolExcludedPark } from "../../run/pool-exclusion.js";
 import { isPidLive, runLockRunId, runStatusLine } from "../../run/lock.js";
@@ -52,6 +54,7 @@ import {
 } from "../../tui/cockpit/derive.js";
 import { cellWidth, fitCells, wrapCells } from "../../tui/cockpit/width.js";
 import { version } from "./version.js";
+import { testCostLines } from "../../gates/test-cost.js";
 
 // The board is a LIVE surface, so it draws through brand.ts's operator role map and never the vivid
 // one-shot tokens. Semantic aliases can share a colour, but every board cell, gate mark, effort bar,
@@ -1147,6 +1150,78 @@ export const recordProjection = (record: RunRecord | undefined, graph: RunGraph,
   return { rows, activity, summaries: new Map(projectOperatorSummary(tasks, decisions).map(task => [task.taskId, task])) };
 };
 
+export const DegradedCaptureSchema = z.strictObject({
+  at: z.iso.datetime({ offset: true }),
+  command: z.string(),
+  durationMs: z.number().nonnegative(),
+  referenceMs: z.number().positive().nullable(),
+  rerunFiles: z.number().int().nonnegative(),
+  droppedFiles: z.number().int().nonnegative(),
+  firstPassStrandedFiles: z.number().int().nonnegative().nullable(),
+});
+
+const isDegradedCaptureRow = (row: JournalEvent) => row.event === "baseline-warning" && row.data?.kind === "degraded-capture";
+
+const readDegradedCapture = ({ ts, data }: JournalEvent) => DegradedCaptureSchema.safeParse({
+  at: ts,
+  command: Array.isArray(data.commands) ? data.commands[0] : undefined,
+  durationMs: data.durationMs,
+  referenceMs: data.referenceMs,
+  rerunFiles: data.rerunFiles,
+  droppedFiles: data.droppedFiles,
+  firstPassStrandedFiles: data.firstPassStrandedFiles,
+});
+
+/** Row 581: compare the loaded definition first, then give every status renderer the same remaining work.
+ * The operator fold keeps the original lifecycle and run-end evidence for the JSON verdict. */
+export const statusRunInputs = (graph: RunGraph, record: RunRecord, source = "journal.jsonl") => {
+  const malformedWarnings = new Set<number>();
+  const operator = foldOperatorState(effectiveEvents(record.events).flatMap((event, index, events) => {
+    const line = physicalLine(events, index);
+    // A bad timestamp can also reach the run clock or task evidence before rendering the warning.
+    if (isDegradedCaptureRow(event) && !readDegradedCapture(event).success) {
+      malformedWarnings.add(line);
+      return [];
+    }
+    return [{ event, source, line, id: `${source}#L${line}` }];
+  }));
+  const removed = operator.removedTasks;
+  if (removed.length === 0 && malformedWarnings.size === 0) return { graph, record, removed, operator };
+
+  const removedIds = new Set(removed.map(task => task.id));
+  const tasks = graph.tasks.filter(task => !removedIds.has(task.id))
+    .map(task => ({ ...task, deps: task.deps.filter(id => !removedIds.has(id)) }));
+  const events: JournalEvent[] = [];
+  let rehashAt: number | undefined;
+  // The shared cockpit task reader takes JSONL. Blank the excluded rows so retained park tokens,
+  // refusals and other evidence references still name their physical journal lines.
+  const lines = record.raw.split("\n");
+  for (const [index, event] of record.events.entries()) {
+    const line = physicalLine(record.events, index);
+    if (malformedWarnings.has(line) || (event.taskId && removedIds.has(event.taskId))) {
+      lines[line - 1] = "";
+      continue;
+    }
+    const buckets = event.event === "run-end" ? ["done", "failed", "human", "blocked", "pending"]
+      : event.event === "approval-window-start" ? ["parked"] : [];
+    let data = event.data;
+    for (const key of buckets) {
+      const ids = data[key];
+      if (!Array.isArray(ids)) continue;
+      const retained = ids.filter(id => !removedIds.has(id));
+      if (retained.length !== ids.length) data = { ...data, [key]: retained };
+    }
+    const row = data === event.data ? event : withPhysicalLine({ ...event, data }, line);
+    if (row !== event) lines[line - 1] = JSON.stringify(row);
+    if (index === record.rehashAt) rehashAt = events.length;
+    events.push(row);
+  }
+  return { graph: { ...graph, tasks }, record: { ...record, raw: lines.join("\n"), events, rehashAt }, removed, operator };
+};
+
+const removedLines = (removed: readonly RemovedTask[]): string[] =>
+  removed.map(({ id, cause, prior }) => `removed — ${id} — ${cause ?? "cause unrecorded"}${prior ? ` — prior ${prior}` : ""}`);
+
 const summaryText = (summary: OperatorTaskSummary): string => sanitizeTaskText([
   `phase ${summary.phase ?? "unrecorded"}`,
   `last evidence ${summary.lastEvidenceAt ?? "unrecorded"}`,
@@ -1214,10 +1289,13 @@ const renderFrame = (
   journalRowsOnly = false,
   namedRunId?: string,
 ): RenderedFrame => {
-  const g = loadGraph(cwd);
-  const record = readRunRecord(cwd, g, namedRunId);
+  const loaded = loadGraph(cwd);
+  const original = readRunRecord(cwd, loaded, namedRunId);
+  const inputs = original && statusRunInputs(loaded, original);
+  const record = inputs?.record;
   const runId = record?.runId;
   const events = record?.events ?? [];
+  const g = inputs?.graph ?? loaded;
   const judgeNotes = statusNotes(events);
   const runLine = runId && record ? runStatusLine(cwd, runId, events) : null;
   // The header and every live-phase consumer share this exact process reading. Proved death retires
@@ -1308,6 +1386,8 @@ const renderFrame = (
       notes: supersededBy ? [`superseded by ${supersededBy}`] : [],
     }).map(sanitizeTaskText)
     : [];
+  // Row 581: each removed task named once, with its cause, beside the lead — never as a task-state row.
+  const removedRows = removedLines(inputs?.removed ?? []).map(sanitizeTaskText);
   // Row 339 (D-2181 D5): a check the CURRENT fold closed by supersede reads closed, from its fixing head and verify record.
   const closedLines = (owed?.superseded ?? []).map((closed) => {
     const check = owed!.acceptedRisk.find((o) => o.id === closed.id);
@@ -1427,6 +1507,7 @@ const renderFrame = (
       content: [
         ...leadRows(lead, width),
         ...(width >= MACHINE_COLUMNS ? closedLines : closedLines.flatMap(wrapRow)),
+        ...(width >= MACHINE_COLUMNS ? removedRows : removedRows.flatMap(wrapRow)),
         ...(width >= MACHINE_COLUMNS ? body : body.flatMap(wrapRow)),
       ].join("\n"),
       ...(hotPhase ? { hotPhase } : {}),
@@ -1653,6 +1734,7 @@ const renderFrame = (
       [
         ...leadRows(lead, boardColumns),
         ...closedLines.flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "  " })),
+        ...removedRows.flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "  " })),
         ...(next === undefined ? [] : [sanitizeTaskText(next)]),
         ...headerRows,
         ...nowLine,
@@ -1679,6 +1761,21 @@ const renderFrame = (
   };
 };
 
+/** Row 570: replay the newest valid degraded warning using the figures the daemon journaled. */
+export const newestDegradedCapture = (events: readonly JournalEvent[]) => {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row = events[i]!;
+    if (!isDegradedCaptureRow(row)) continue;
+    const warning = readDegradedCapture(row);
+    if (warning.success) return warning.data;
+  }
+  return undefined;
+};
+
+export const degradedCaptureLine = (w: NonNullable<ReturnType<typeof newestDegradedCapture>>): string =>
+  `  baseline degraded: ${sanitizeTaskText(w.command)} took ${formatSpan(w.durationMs)} · reference ${w.referenceMs === null ? "unknown" : formatSpan(w.referenceMs)}`
+  + ` · rerun ${w.rerunFiles} · dropped ${w.droppedFiles} · stranded ${w.firstPassStrandedFiles ?? "unknown"}`;
+
 // OBS-1201: the one-shot print closes with where the run's wall went (src/run/wall-budget.ts). A
 // window of zero length measured nothing, so it prints nothing; watch frames are untouched. Rows wrap
 // to the board width, so narrowing costs rows, never columns.
@@ -1703,9 +1800,10 @@ const wallBudgetLines = (events: readonly JournalEvent[]): string[] => {
  * embeds this, so no recorded value may carry a control byte or a row break into its host.
  */
 const oneLine = (cwd: string, namedRunId?: string): string => {
-  const graph = loadGraph(cwd);
-  const record = readRunRecord(cwd, graph, namedRunId);
-  if (!record) return sanitizeTaskText(`tickmarkr · no runs yet · 0/${graph.tasks.length} done`);
+  const loaded = loadGraph(cwd);
+  const original = readRunRecord(cwd, loaded, namedRunId);
+  if (!original) return sanitizeTaskText(`tickmarkr · no runs yet · 0/${loaded.tasks.length} done`);
+  const { graph, record, removed } = statusRunInputs(loaded, original);
   const { rows } = recordProjection(record, graph);
   const claims = record.comparable
     ? [
@@ -1719,7 +1817,8 @@ const oneLine = (cwd: string, namedRunId?: string): string => {
   // A fatal run-end leads right after the run id: no completion fraction or verify state reads first.
   const crash = fatalRunEndCause(events);
   return sanitizeTaskText([
-    record.runId, ...(crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd)), ...statusNotes(events),
+    record.runId, ...(crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd)),
+    ...removedLines(removed), ...statusNotes(events),
   ].join(" · "));
 };
 
@@ -1738,8 +1837,9 @@ export async function status(argv: string[], cwd = process.cwd(), opts: StatusOp
   // create the second header the approved replacement removes.
   if (!argv.includes("--watch")) {
     const frame = renderFrame(cwd, binaryVersion, opts.now?.() ?? Date.now(), 0, undefined, false, namedRunId);
-    const wall = wallBudgetLines(frame.events);
-    return wall.length ? [frame.content, "", ...wall].join("\n") : frame.content;
+    const degraded = newestDegradedCapture(frame.events);
+    const extra = [...(degraded ? [degradedCaptureLine(degraded)] : []), ...wallBudgetLines(frame.events), ...testCostLines(frame.events)];
+    return extra.length ? [frame.content, "", ...extra].join("\n") : frame.content;
   }
 
   const eventStream = argv.some((arg) => arg === "--events" || arg === "--jsonl" || arg === "--decision-events");

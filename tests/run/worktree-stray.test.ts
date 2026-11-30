@@ -23,7 +23,12 @@ const gitShim = (opts: { failAdds?: number; adminEvidence?: string; lockAfterAdd
   pause?: { match: string; ms: number; after?: boolean; marker?: string } }): (() => number) => {
   const dir = makeTestTempDir("stray-git-");
   const count = join(dir, "adds");
-  writeFileSync(join(dir, "git"), `#!${process.execPath}
+  // v2.29.0 T4 (SCOPE-2290 A5): a sh front execs the real git for every call the shim cannot act on, so only adds and
+  // the named fail/pause matches pay a node start (the joined argv is matched exactly as the node shim matches it)
+  const q = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
+  const hooks = ["worktree add", opts.fail?.match, opts.pause?.match].filter((m): m is string => !!m).map((m) => `*${q(m)}*`);
+  writeFileSync(join(dir, "git"), `#!/bin/sh\ncase "$*" in ${hooks.join("|")}) exec ${q(process.execPath)} ${q(join(dir, "git.js"))} "$@";; esac\nexec ${q(realGit)} "$@"\n`);
+  writeFileSync(join(dir, "git.js"), `
 const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
@@ -419,16 +424,63 @@ test("a stray that cannot be moved or whose single retry fails parks the task as
         throw Object.assign(new Error("injected transport timeout"), { code: "ETIMEDOUT" });
       };
     }
-    if (shape === "reap") setAttemptHardTimeoutMsForTests(1_200);
+    // SCOPE-2290 A5: this reap case is the file's real-clock liveness witness. The hard-timeout setter
+    // sets its duration. The production loop journals the verdict, and the planted control below checks its timing.
+    const hardMs = 1_200;
+    let slotStartedAt: number | undefined, attemptStart: number | undefined;
+    const realNow = Date.now;
+    const clock = shape === "reap" ? vi.spyOn(Date, "now") : undefined;
+    if (clock) {
+      setAttemptHardTimeoutMsForTests(hardMs);
+      const open = driver.slot.bind(driver);
+      driver.slot = async (cwd, name) => {
+        if (name.includes("-worker-")) {
+          slotStartedAt = Date.now();
+          // Exercise a slot whose setup alone could satisfy a clock anchored before the attempt.
+          await new Promise((resolve) => setTimeout(resolve, hardMs + 100));
+        }
+        return open(cwd, name);
+      };
+      const invoke = run.fake.invoke.bind(run.fake);
+      run.fake.invoke = (...args) => {
+        const invocation = invoke(...args);
+        // Dispatch setup is synchronous from invoke to attemptStart. The preserve failure
+        // returns before collectUsage can report that cursor, so record the real read here.
+        clock.mockImplementationOnce(() => {
+          attemptStart = realNow();
+          return attemptStart;
+        });
+        return invocation;
+      };
+    }
     let parked10: Awaited<ReturnType<typeof runDaemon>>;
     try { parked10 = await runDaemon(run.repo, { runId: id10, adapters: [run.fake], driver, approvalWindowMs: 0 }); }
-    finally { resetAttemptHardTimeoutMsForTests(); vi.unstubAllEnvs(); }
+    finally { clock?.mockRestore(); resetAttemptHardTimeoutMsForTests(); vi.unstubAllEnvs(); }
     expect(parked10.human).toEqual(["T1"]);
     const rows10 = Journal.open(run.repo, id10).read();
     expect(rows10.filter((e) => e.event === "task-failed")).toEqual([]);
     expect(rows10.find((e) => e.event === "task-human" && e.taskId === "T1")!.data)
       .toMatchObject({ kind: "infra", disposition: "git-probe-unknown", path: wt, probe: "git worktree list --porcelain -z", exit: 128 });
     expect(readFileSync(join(wt, "unfinished.txt"), "utf8")).toBe("dirty\n");
+    if (shape === "reap") {
+      // The journal stamps the hard-timeout decision before the reap. Time spent opening the slot
+      // precedes the attempt and must be excluded from the elapsed window.
+      const hardTimeouts = rows10.filter((e) => e.event === "worker-hard-timeout" && e.taskId === "T1");
+      expect(hardTimeouts).toHaveLength(1);
+      expect(attemptStart).toBeTypeOf("number");
+      expect(slotStartedAt).toBeTypeOf("number");
+      const deadline = attemptStart! + hardMs;
+      const check = (decidedAt: number): void => {
+        expect(decidedAt).toBeGreaterThanOrEqual(deadline);
+      };
+      check(Date.parse(hardTimeouts[0]!.ts));
+      // A verdict planted a full window early would pass if measured from slot setup.
+      const oneWindowEarly = deadline - hardMs;
+      expect(oneWindowEarly - slotStartedAt!).toBeGreaterThanOrEqual(hardMs);
+      for (const planted of [oneWindowEarly, oneWindowEarly + Math.floor(hardMs / 2), deadline - 1]) {
+        expect(() => check(planted)).toThrow();
+      }
+    }
   }
 
   // a dirty registered worktree beneath an inaccessible parent: its existence is unknown, so no add, no safety ref, an

@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
@@ -13,6 +14,7 @@ import { resetAttemptHardTimeoutMsForTests, resetCapacityBackoffMsForTests, runD
 import { identicalGateFailures, Journal, normalizeGateFailure, type JournalEvent } from "../../src/run/journal.js";
 import { processLivenessHost } from "../../src/run/process-liveness.js";
 import { resetHarvestCpuFlatMsForTests, setHarvestCpuFlatMsForTests, workerReapHost, WorkerTreeCpuAccountant, type ReapProcess } from "../../src/run/stall.js";
+import { alive, exited, runOwned, type OwnedRun } from "../helpers/owned-process.js";
 import { makeTestTempDir, reapTestTempDirs, setupRepo, T } from "../helpers/tmprepo.js";
 
 // Row 364; D-2184 add.31/add.44/add.45; D-2185 add.3. The closed case table runs production daemon/consult
@@ -137,7 +139,7 @@ test("row 364: fingerprint history keeps pre-upgrade daemon kill rows chargeable
     history.push(...rows.slice(0, rows.indexOf(red) + 1).map((row) => row === worker ? oldWorker : row));
     expect(identicalGateFailures(history, "T1", "build", normalizeGateFailure(String(red.data.details)))).toBe(history.filter((row) => row.event === "worker-result").length);
   }
-});
+}, 80_000); // 7,613 ms with isolated coverage at load 11.0 (row 508).
 
 test("row 364 cell 1: worker print holds silent output on an ESTABLISHED connection once per attempt and completes on the later trailer", async () => {
   const held = await workerCase("connection", { exitAt: 2500 });
@@ -145,13 +147,13 @@ test("row 364 cell 1: worker print holds silent output on an ESTABLISHED connect
   expect(held.worker.data.cause).toBeUndefined();
   expect(held.rows.filter((row) => row.event === "worker-stall-held").map((row) => row.data.leg)).toEqual(["connection"]);
   await silentControl();
-});
+}, 40_000); // 3,418 ms with isolated coverage at load 11.0 (row 508).
 test("row 364 cell 2: worker print holds silent output on accruing CPU with no connection", async () => {
   const held = await workerCase("cpu", { exitAt: 2500 });
   expect(held.result.done).toEqual(["T1"]);
   expect(held.rows.filter((row) => row.event === "worker-stall-held").map((row) => row.data.leg)).toEqual(["cpu"]);
   await silentControl();
-});
+}, 40_000); // 3,388 ms with isolated coverage at load 11.0 (row 508).
 test("row 364 cell 3: worker print with no connection and flat CPU is killed at the silence window as stall-timeout", async () => {
   const control = await silentControl();
   expect(control.stoppedAt).toBe(1000);
@@ -161,7 +163,7 @@ test("row 364 cell 4: worker print holds unreadable probes until the ceiling ins
   expect(held.result.done).toEqual(["T1"]);
   expect(held.rows.filter((row) => row.event === "worker-stall-held").map((row) => row.data.leg)).toEqual(["unmeasurable"]);
   await silentControl();
-});
+}, 40_000); // 3,423 ms with isolated coverage at load 11.0 (row 508).
 test("row 364 cell 5: worker print kills every liveness reading at the absolute hard deadline as hard-timeout", async () => {
   for (const reading of ["connection", "cpu", "unmeasurable", "silent"] as const) {
     const hardMs = reading === "silent" ? 1000 : 4000;
@@ -169,7 +171,7 @@ test("row 364 cell 5: worker print kills every liveness reading at the absolute 
     expect(cut.worker.data.cause, reading).toBe("hard-timeout");
     expect(cut.stoppedAt, reading).toBe(hardMs);
   }
-});
+}, 70_000); // 6,693 ms with isolated coverage at load 11.0 (row 508).
 
 // Row 364; D-2185 add.20: a completion trailer ends the LIVE turn, even when the CLI keeps
 // its connection/CPU alive beyond the deadline. Probe the real daemon, parser, gates and reaper.
@@ -199,7 +201,7 @@ test("row 364 r8: a printed trailer releases connection, CPU and unmeasurable ho
       expect(done.rows.indexOf(reap)).toBeLessThan(done.rows.indexOf(gates[0]!));
     }
   }
-});
+}, 110_000); // 10,335 ms with isolated coverage at load 11.0 (row 508).
 
 test("row 364 r8 control: a connection held without a trailer is killed and reaped exactly at the hard ceiling", async () => {
   const cut = await workerCase("connection", { exitAt: 8000, hardMs: 4000, reap: true });
@@ -225,7 +227,7 @@ test("row 364 r8c exit cell: print and interactive workers exiting zero during t
     expect(gates.every(row => row.data.pass === true)).toBe(true);
     expect(done.result.done).toEqual(["T1"]);
   }
-});
+}, 40_000); // 3,264 ms with isolated coverage at load 11.0 (row 508).
 
 test("row 364 r8c quota control: an unfinished print or interactive worker exiting nonzero with a quota phrase still fails over", async () => {
   for (const interactive of [false, true]) {
@@ -238,7 +240,7 @@ test("row 364 r8c quota control: an unfinished print or interactive worker exiti
     expect(done.rows.indexOf(failovers[0]!)).toBeLessThan(done.rows.findIndex(row => row.event === "gate-result"));
     expect(done.result.done).toEqual(["T1"]);
   }
-});
+}, 50_000); // 4,001 ms with isolated coverage at load 11.0 (row 508).
 
 test("row 364 r8c quota guard: a trailer-finished print or interactive worker lingering past the exit grace reaches gates without quota failover", async () => {
   for (const interactive of [false, true]) {
@@ -253,7 +255,7 @@ test("row 364 r8c quota guard: a trailer-finished print or interactive worker li
     expect(gates.every(row => row.data.pass === true)).toBe(true);
     expect(done.result.done).toEqual(["T1"]);
   }
-});
+}, 40_000); // 3,284 ms with isolated coverage at load 11.0 (row 508).
 
 test("row 364 r8c capacity guard: a trailer-finished print worker lingering past the exit grace reaches gates without capacity rerouting even when its trailer is truncated", async () => {
   // A complete parsed verdict already defeats the capacity classifier. Its truncated prefix still
@@ -271,7 +273,7 @@ test("row 364 r8c capacity guard: a trailer-finished print worker lingering past
     expect(gates.every(row => row.data.pass === true)).toBe(true);
     expect(done.result.done).toEqual(["T1"]);
   }
-});
+}, 40_000); // 3,307 ms with isolated coverage at load 11.0 (row 508).
 
 // Row 364; SPEND-01; D-2185 add.21/add.22. Run an actual local print process. Its post-trailer
 // store writer is released only by the bounded exit drain, so an immediate reap deterministically
@@ -351,6 +353,43 @@ test("row 364 r8b cell c: a normal print worker retains its finished result and 
   expect(done.rows.filter(row => row.event === "worker-hard-timeout")).toEqual([]);
 }, 60_000);
 
+// Row 495: a reused parent PID can keep the parent check passing, but cannot extend the turn limit.
+function standInLoop(started: string, release: string, ended: string, parent: number, turnLimit: number, onRelease = ":") {
+  return `
+    turn=1
+    while :; do
+      if [ "$turn" -eq 1 ]; then : > ${shq(started)}; fi
+      if [ -f ${shq(release)} ]; then
+        reason=release
+      elif ! kill -0 ${parent} 2>/dev/null; then
+        reason=parent
+      elif [ "$turn" -ge ${turnLimit} ]; then
+        reason=turns
+      else
+        sleep 0.01
+        turn=$((turn + 1))
+        continue
+      fi
+      printf '%s\\n' "$reason" > ${shq(ended)}
+      if [ "$reason" = release ]; then ${onRelease}; fi
+      exit 0
+    done`;
+}
+
+type CaseFailure = { failed: true; error: unknown };
+type CaseOutcome<T> = { failed: false; value: T } | CaseFailure;
+
+function teardownConsultCase<T>(outcome: CaseOutcome<T>, release: string, restore: () => void): T {
+  try { writeFileSync(release, "go"); } catch (error) {
+    if (!outcome.failed) outcome = { failed: true, error };
+  }
+  try { restore(); } catch (error) {
+    if (!outcome.failed) outcome = { failed: true, error };
+  }
+  if (outcome.failed) throw outcome.error;
+  return outcome.value;
+}
+
 const dossier: Dossier = { taskId: "T1", trigger: "stall", journalTail: "", transcript: "quiet worker", diff: "", gates: [] };
 async function consultCase(visibility: "pane" | "headless", reading: Reading, answers: boolean) {
   const dir = makeTestTempDir("row364-consult-");
@@ -362,9 +401,11 @@ async function consultCase(visibility: "pane" | "headless", reading: Reading, an
   let firstStoppedAt: number | undefined;
   const built: string[] = [];
   const outputs = new Map<string, string>();
-  const releases = join(dir, "release");
+  const release = join(dir, "release");
   const started = join(dir, "started");
+  const ended = join(dir, "ended");
   const completed = join(dir, "completed");
+  let hookFailure: CaseFailure | undefined;
   class Seat extends FakeAdapter {
     constructor(id: string) { super(script); this.id = id; this.vendor = id; }
     override headlessCommand(file: string): string {
@@ -375,12 +416,12 @@ async function consultCase(visibility: "pane" | "headless", reading: Reading, an
       outputs.set(this.id, `${response}\nTICKMARKR_EXIT_${nonce}:0`);
       if (this.id === "first") firstStartedAt = elapsed;
       else firstStoppedAt ??= elapsed;
+      const answer = `printf '%s' ${shq(response)}`;
       return `: ROW364_SEAT=${this.id}; ` + (visibility === "headless" && this.id === "first"
-        ? `printf 'working'; touch ${shq(started)}; while [ ! -f ${shq(releases)} ]; do sleep 0.01; done; printf '%s' ${shq(response)}; touch ${shq(completed)}`
-        : `printf '%s' ${shq(response)}`);
+        ? `printf 'working'; ${standInLoop(started, release, ended, process.pid, 6000, `${answer}; touch ${shq(completed)}`)}`
+        : answer);
     }
   }
-  const restore = probes(() => current === "first" ? reading : "silent", () => elapsed);
   const cfg = structuredClone(DEFAULT_CONFIG);
   cfg.visibility.llm = visibility;
   cfg.consult = { adapter: "fallback", model: "fallback-model", stallMinutes: 1 / 60, prefer: ["first:first-model"] };
@@ -408,6 +449,10 @@ async function consultCase(visibility: "pane" | "headless", reading: Reading, an
     notify: async () => {}, close: async () => {}, worktree: async () => dir,
   };
   const time = { now: () => elapsed, sleep: async (ms: number, signal?: AbortSignal) => {
+    // consult turns a throw here into seat-error fallback. Keep the failure for teardown.
+    try { await advance(ms, signal); } catch (error) { hookFailure ??= { failed: true, error }; throw error; }
+  } };
+  const advance = async (ms: number, signal?: AbortSignal) => {
     if (signal?.aborted) return;
     if (current !== "first") { await new Promise((resolve) => setTimeout(resolve, 20)); return; }
     // Let the real local fake shell start before advancing its injected clock. No model process is launched.
@@ -415,17 +460,24 @@ async function consultCase(visibility: "pane" | "headless", reading: Reading, an
     expect(existsSync(started)).toBe(true);
     elapsed += answers ? Math.min(ms, Math.max(0, firstStartedAt + 2500 - elapsed)) : ms;
     if (answers && elapsed - firstStartedAt >= 2500) {
-      writeFileSync(releases, "go");
+      writeFileSync(release, "go");
       for (let n = 0; n < 200 && !existsSync(completed); n++) await new Promise((resolve) => setTimeout(resolve, 5));
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-  } };
+  };
+  const restore = probes(() => current === "first" ? reading : "silent", () => elapsed);
+  let outcome!: CaseOutcome<Awaited<ReturnType<typeof consult>>>;
+  let verdict: Awaited<ReturnType<typeof consult>>;
   try {
-    const verdict = await consult(dossier, cfg, [new Seat("first"), new Seat("fallback")], driver, dir, dir, {
+    outcome = { failed: false, value: await consult(dossier, cfg, [new Seat("first"), new Seat("fallback")], driver, dir, dir, {
       time, channels: [{ adapter: "first", model: "first-model", vendor: "first" }],
-    });
-    return { verdict, built, firstDuration: (firstStoppedAt ?? elapsed) - firstStartedAt };
-  } finally { restore(); }
+    }) };
+  } catch (error) {
+    outcome = { failed: true, error };
+  } finally {
+    verdict = teardownConsultCase(hookFailure ?? outcome, release, restore);
+  }
+  return { verdict, built, firstDuration: (firstStoppedAt ?? elapsed) - firstStartedAt };
 }
 
 test("row 364 cell 6: a live pane consult answers after the silence window before four windows without fallback", async () => {
@@ -455,6 +507,189 @@ test("row 364 cell 9: live pane and headless consults are cut at four silence wi
     expect(cut.firstDuration, visibility).toBe(4000);
   }
 });
+type StandInRun = { seat: OwnedRun; ended: string | false; armedAt: number | undefined; startedAt: number; returnedAt: number };
+async function standInRun(
+  parent: number, turnLimit: number, trigger?: (release: string, armedAt?: number) => void, onRelease = ":", armCeilingMs = 45_000,
+  o: { dir?: string; withhold?: "started" | "marker" | "ack"; onBarrierPoll?: (armedAt: number | undefined) => void } = {},
+): Promise<StandInRun> {
+  const dir = o.dir ?? makeTestTempDir("row495-seat-");
+  const started = join(dir, "started");
+  const ready = join(dir, "ready");
+  const hold = join(dir, "hold");
+  const release = join(dir, "release");
+  const ended = join(dir, "ended");
+  // A frozen clock must neither drive nor delay the loop. Count the calls to the real sleep.
+  // Row 567: the readiness marker follows the first 0.01 line, so it proves that line reached the pipe.
+  const printSleep = `printf '%s\\n' "$*"`;
+  const markReady = `[ -e ${shq(ready)} ] || : > ${shq(ready)}`;
+  // The acknowledgment control publishes ready first and withholds the stdout match that arms runOwned.
+  const reportSleep = o.withhold === "ack"
+    ? `${markReady}; while [ -e ${shq(hold)} ]; do command sleep 0.01; done; ${printSleep}`
+    : `${printSleep}; ${o.withhold === "marker" ? `[ -e ${shq(hold)} ] || ` : ""}${markReady}`;
+  const command = `
+    date() { printf 'clock read\\n' >&2; printf '100\\n'; }
+    sleep() { ${reportSleep}; command sleep "$@"; }
+    ${standInLoop(o.withhold === "started" ? hold : started, release, ended, parent, turnLimit, onRelease)}`;
+  // Row 495: startup (spawn to the first sleep) may take up to 30 s on a loaded host; the 10 s it-ended guard starts at the
+  // loop's first sleep. runOwned keeps its arm ceiling running after arming, so the ceiling is startup + guard + 5 s (45 s).
+  // The loop ends in about 1 s on a calm host (D-2187 add.505).
+  let armedAt: number | undefined;
+  const startedAt = Date.now();
+  const running = runOwned("bash", ["-c", command], {
+    cwd: dir, ms: 10_000, armOn: /^0\.01$/m, armCeilingMs, onArmed: () => { armedAt = Date.now(); },
+  });
+  let seat: OwnedRun;
+  try {
+    // Row 567: a trigger waits for started, the marker and runOwned's armed acknowledgment, so the guard is running first.
+    await expect.poll(() => {
+      o.onBarrierPoll?.(armedAt);
+      return existsSync(started) && (!trigger || (existsSync(ready) && armedAt !== undefined));
+    }, { interval: 5, timeout: 30_000 }).toBe(true);
+    // A turn-limit case may already have ended by now; only a triggered case must still be running.
+    if (trigger) expect(existsSync(ended)).toBe(false);
+    trigger?.(release, armedAt);
+  } finally {
+    seat = await running;
+  }
+  return { seat, ended: existsSync(ended) && readFileSync(ended, "utf8"), armedAt, startedAt, returnedAt: Date.now() };
+}
+
+async function expectStandInExit(
+  parent: number, turnLimit: number, word: "parent" | "turns" | "release", trigger?: (release: string) => void,
+) {
+  const { seat, ended, armedAt } = await standInRun(parent, turnLimit, trigger);
+  if (trigger) expect(armedAt).toBeDefined();
+  expect(seat).toMatchObject({ why: "settled", exitCode: 0, signal: null, survivors: [] });
+  expect(ended).toBe(`${word}\n`);
+  expect(seat.err).toBe("");
+  expect(seat.unresolved).toBeUndefined();
+  return seat;
+}
+
+test("the consult stand-in seat's loop ends by itself with the word parent once the process it names as its parent is gone", async () => {
+  // Outlives any launch delay of the seat; the trigger, or the finally below, ends it.
+  const parent = spawn("sleep", ["60"], { stdio: "ignore" });
+  await once(parent, "spawn");
+  const gone = once(parent, "exit");
+  try {
+    await expectStandInExit(parent.pid!, 6000, "parent", () => {
+      expect(parent.kill()).toBe(true);
+    });
+  } finally {
+    if (!exited(parent)) parent.kill();
+    await gone;
+  }
+}, 70_000); // Row 495: the 45 s run ceiling, the helper teardown (up to 10 s) and the 2 s drain fit inside the test limit.
+
+test("the consult stand-in seat's loop ends by itself with the word turns at its turn limit when no release appears", async () => {
+  const turnLimit = 25;
+  const seat = await expectStandInExit(process.pid, turnLimit, "turns");
+  expect(seat.out).toBe("0.01\n".repeat(turnLimit - 1));
+}, 70_000); // Row 495: the 45 s run ceiling, the helper teardown (up to 10 s) and the 2 s drain fit inside the test limit.
+
+test("the consult stand-in seat's loop ends by itself with the word release when the fixture teardown writes the release", async () => {
+  await expectStandInExit(process.pid, 6000, "release", (release) => {
+    teardownConsultCase({ failed: false, value: undefined }, release, () => {});
+  });
+}, 70_000); // Row 495: the 45 s run ceiling, the helper teardown (up to 10 s) and the 2 s drain fit inside the test limit.
+
+test("the parent and release stand-in cases trigger only after the readiness marker and the armed exit guard acknowledgment", async () => {
+  // Record what the shared trigger can see in an ordinary run.
+  const seen: Array<{ ready: boolean; armed: boolean; ended: boolean }> = [];
+  const { seat, armedAt } = await standInRun(process.pid, 6000, (release, armedNow) => {
+    const dir = join(release, "..");
+    seen.push({ ready: existsSync(join(dir, "ready")), armed: armedNow !== undefined, ended: existsSync(join(dir, "ended")) });
+    writeFileSync(release, "go");
+  });
+  expect(armedAt).toBeDefined();
+  expect(seen).toEqual([{ ready: true, armed: true, ended: false }]);
+  expect(seat.out.startsWith("0.01\n")).toBe(true);
+  expect(seat).toMatchObject({ why: "settled", exitCode: 0, survivors: [] });
+}, 70_000); // Row 495: the 45 s run ceiling, the helper teardown (up to 10 s) and the 2 s drain fit inside the test limit.
+
+test("row 567: the trigger barrier stays shut while either the marker or the acknowledgment is withheld, and opens when it lands", async () => {
+  for (const withhold of ["ack", "marker", "started"] as const) {
+    const dir = makeTestTempDir("row567-barrier-");
+    const started = join(dir, "started");
+    const ready = join(dir, "ready");
+    const hold = join(dir, "hold");
+    const release = join(dir, "release");
+    const snapshot = (armedAt: number | undefined) => ({ started: existsSync(started), ready: existsSync(ready), armedAt });
+    let polled: ReturnType<typeof snapshot> | undefined;
+    const triggered: ReturnType<typeof snapshot>[] = [];
+    if (withhold !== "started") writeFileSync(hold, "");
+    const running = standInRun(process.pid, 6000, (release, armedAt) => {
+      triggered.push(snapshot(armedAt));
+      writeFileSync(release, "go");
+    }, ":", 45_000, { dir, withhold, onBarrierPoll: (armedAt) => { polled = snapshot(armedAt); } });
+    const reaped = running.catch(() => {});
+    try {
+      // Let the real predicate evaluate while exactly one input is absent.
+      await expect.poll(() => polled, { interval: 5, timeout: 30_000, message: `holding ${withhold}` }).toEqual({
+        started: withhold !== "started",
+        ready: withhold !== "marker",
+        armedAt: withhold === "ack" ? undefined : expect.any(Number),
+      });
+      expect(triggered, `while holding ${withhold}`).toEqual([]);
+      if (withhold === "started") renameSync(hold, started); else rmSync(hold);
+      const { seat, ended } = await running;
+      expect(triggered, `after releasing ${withhold}`).toEqual([{ started: true, ready: true, armedAt: expect.any(Number) }]);
+      expect(ended).toBe("release\n");
+      expect(seat).toMatchObject({ why: "settled", exitCode: 0, survivors: [] });
+    } finally {
+      try {
+        writeFileSync(release, "go");
+        if (withhold === "started" && existsSync(hold)) renameSync(hold, started);
+        rmSync(hold, { force: true });
+      } finally {
+        await reaped;
+      }
+    }
+  }
+}, 90_000);
+
+test("a stand-in that stalls fifteen seconds after release reds with an expired result from the armed exit guard and a reaped group", async () => {
+  // A 60 s ceiling lies at least 30 s past any acknowledgment (startup is polled for 30 s), so an expiry before it is the guard's.
+  const run = await standInRun(process.pid, 6000, (release) => writeFileSync(release, "go"), "command sleep 15", 60_000);
+  expect(run.armedAt).toBeDefined();
+  expect(run.ended).toBe("release\n");
+  expect(run.seat.why).toBe("expired");
+  expect(run.returnedAt - run.armedAt!).toBeGreaterThanOrEqual(10_000);
+  expect(run.returnedAt - run.startedAt).toBeLessThan(60_000);
+  expect(run.seat.signal).toBe("SIGKILL");
+  expect(run.seat.survivors).toEqual([]);
+  expect(run.seat.unresolved).toBeUndefined();
+  expect(run.seat.tree.some((p) => p.pid !== run.seat.pid && p.pgid === run.seat.pid)).toBe(true);
+  expect(alive(-run.seat.pid!)).toBe(false);
+}, 90_000); // 30 s startup poll, the 10 s guard, up to 10 s teardown and the 2 s drain.
+
+test("the consult fixture teardown always restores and reports the case's own failure ahead of a release write failure ahead of a restore failure", () => {
+  const caseFailure = new Error("case failed");
+  const restoreFailure = new Error("restore failed");
+  const result = { verdict: "first" };
+  for (const caseFails of [false, true]) {
+    for (const releaseFails of [false, true]) {
+      for (const restoreFails of [false, true]) {
+        const dir = makeTestTempDir("row495-teardown-");
+        const release = join(dir, releaseFails ? "missing/release" : "release");
+        const releaseAtRestore: Array<string | undefined> = [];
+        const restore = () => {
+          releaseAtRestore.push(existsSync(release) ? readFileSync(release, "utf8") : undefined);
+          if (restoreFails) throw restoreFailure;
+        };
+        const outcome: CaseOutcome<typeof result> = caseFails ? { failed: true, error: caseFailure } : { failed: false, value: result };
+        const teardown = () => teardownConsultCase(outcome, release, restore);
+        const cell = `case fails: ${caseFails}, release fails: ${releaseFails}, restore fails: ${restoreFails}`;
+        if (caseFails) expect(teardown, cell).toThrow(caseFailure);
+        else if (releaseFails) expect(teardown, cell).toThrow(expect.objectContaining({ code: "ENOENT" }));
+        else if (restoreFails) expect(teardown, cell).toThrow(restoreFailure);
+        else expect(teardown(), cell).toBe(result);
+        expect(releaseAtRestore, cell).toEqual([releaseFails ? undefined : "go"]);
+      }
+    }
+  }
+});
+
 test("row 364 cell 10: dirty-tree build refusals after daemon stall and hard kills escalate without worker attribution", async () => {
   for (const [reading, hardMs, cause] of [["silent", undefined, "stall-timeout"], ["connection", 4000, "hard-timeout"]] as const) {
     const cut = await workerCase(reading, { dirty: true, hardMs });
@@ -463,11 +698,11 @@ test("row 364 cell 10: dirty-tree build refusals after daemon stall and hard kil
     expect(cut.rows.find((row) => row.event === "escalation")?.data.workerAttributed).toBe(false);
     expect(cut.rows.some((row) => row.event === "worktree-preserved" && typeof row.data.ref === "string")).toBe(true);
   }
-});
+}, 80_000); // 7,011 ms with isolated coverage at load 11.0 (row 508).
 test("row 364 cell 11: a self-exited worker leaving a dirty tree retains worker-attributed escalation", async () => {
   const exited = await workerCase("silent", { dirty: true, exitAt: 200 });
   expect(exited.worker.data.finished).toBe(true);
   expect(exited.worker.data.cause).toBeUndefined();
   expect(exited.rows.find((row) => row.event === "gate-result" && row.data.gate === "build")?.data.dirtyWorktree).toBe(true);
   expect(exited.rows.find((row) => row.event === "escalation")?.data.workerAttributed).toBe(true);
-});
+}, 30_000); // 2,999 ms with isolated coverage at load 10.5 (row 508).

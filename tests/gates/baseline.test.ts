@@ -96,62 +96,63 @@ test("this repository's own lint script selects the output format the shipped re
   expect(source).toMatch(/PATH_FIRST_LINTER_ERROR_RE/);
 });
 
+// A Vitest protocol peer supplies exact module diagnostics through the reporter loaded by capture.
+async function captureModules(modules: { file: string; durationMs: number; failed?: true; project?: string }[]) {
+  const repo = makeRepo({ "vitest.mjs": `
+    import { resolve } from 'node:path';
+    const rows = ${JSON.stringify(modules)};
+    const specs = rows.map(r => ({ moduleId: resolve(r.file), project: { name: r.project ?? 'suite' },
+      state: () => r.failed ? 'failed' : 'passed', diagnostic: () => ({ duration: r.durationMs }),
+      children: { allTests: () => [] }, errors: () => [] }));
+    if (process.argv.includes('list')) console.log(JSON.stringify(specs.map(s => ({ file: s.moduleId }))));
+    else {
+      const reporterPath = process.argv.find(a => a.startsWith('--reporter=') && a.endsWith('.mjs')).slice(11);
+      const reporter = new (await import(reporterPath)).default();
+      reporter.onTestRunStart(specs);
+      for (const spec of specs) { reporter.onTestModuleStart(spec); reporter.onTestModuleEnd(spec); }
+      reporter.onTestRunEnd(specs, [], 'passed');
+      process.exitCode = Number(rows.some(r => r.failed));
+    }` });
+  return (await captureBaseline(repo, { test: "node vitest.mjs run" })).commands.test!;
+}
+
 test("test: a baseline capture over a runner that names per-file durations records the command's own wall clock the sum of those durations their ratio and the single longest file; a record carrying the wall clock alone fails", async () => {
-  shSpy.stub = (cmd) => cmd === "timed-runner"
-    ? {
-        code: 0,
-        stdout: [
-          " ✓ tests/quick.test.ts (2 tests) 120ms",
-          " ✓ |sync-heavy| tests/slow.test.ts (1 test) 1.5s",
-        ].join("\n"),
-        stderr: "",
-        durationMs: 1_000,
-      }
-    : undefined;
-  try {
-    const entry = (await captureBaseline("/tmp/tickmarkr-timing", { test: "timed-runner" })).commands.test;
-    expect(entry.durationMs).toBe(1_000);
-    expect(entry.fileDurationSumMs).toBe(1_620);
-    expect(entry.impliedParallelism).toBeCloseTo(1.62);
-    expect(entry.longestFile).toEqual({ file: "tests/slow.test.ts", durationMs: 1_500 });
-  } finally {
-    shSpy.stub = undefined;
-  }
+  const entry = await captureModules([
+    { file: "tests/quick.test.ts", durationMs: 120 },
+    { file: "tests/slow.test.ts", project: "sync-heavy", durationMs: 1500 },
+  ]);
+  expect(entry.durationMs).toBeGreaterThan(0);
+  expect(entry.fileDurationSumMs).toBe(1620);
+  expect(entry.impliedParallelism).toBeCloseTo(1620 / entry.durationMs!);
+  expect(entry.longestFile).toEqual({ file: "tests/slow.test.ts", project: "sync-heavy", durationMs: 1500 });
 });
 
 test("test: a baseline-red file early-ending timing never supplies its green hang budget or diagnostic cost — captured through the production seam, in either duplicate order, while a green file keeps its known budget and a red capture without outcome classification (an older binary, a cached or hand-supplied baseline) reads every file as untimed", async () => {
-  const run = (lines: string[], code = 1) => { shSpy.stub = (cmd) => cmd === "red-runner" ? { code, stdout: lines.join("\n"), stderr: "", durationMs: 50_000 } : undefined; };
-  const capture = async () => { try { return (await captureBaseline("/tmp/tickmarkr-timing", { test: "red-runner" })).commands.test; } finally { shSpy.stub = undefined; } };
-  const RED = " ❯ |suite| tests/docs.test.ts (13 tests | 1 failed) 47053ms", ECHO = " ✓ |echo| tests/docs.test.ts (1 test) 6ms";
-  const BACKGROUND = [" ✓ |suite| tests/harvest.test.ts (9 tests) 217543ms", " × tests/crashed.test.ts (1 test) 2s",
-    ...Array.from({ length: 12 }, (_, i) => ` ✓ |suite| tests/bg${i}.test.ts (4 tests) 100000ms`)];
-  for (const order of [[RED, ECHO], [ECHO, RED]]) {
-    run([...order, ...BACKGROUND]);
-    const entry = await capture();
-    // survives the JSON round trip a cached or persisted baseline takes
+  const red = { file: "tests/docs.test.ts", durationMs: 47_053, project: "suite", failed: true as const };
+  const otherProject = { file: red.file, durationMs: 6, project: "other" };
+  const longest = { file: "tests/harvest.test.ts", durationMs: 217_543, project: "suite" };
+  const background = Array.from({ length: 12 }, (_, i) => ({ file: `tests/bg${i}.test.ts`, durationMs: 100_000 }));
+  for (const order of [[red, otherProject], [otherProject, red]]) {
+    const entry = await captureModules([...order, longest, ...background]);
     const persisted = JSON.parse(JSON.stringify({ commands: { test: entry } })) as Baseline;
-    const test = persisted.commands.test!;
-    expect(test.fileOutcomes).toBe(true);
-    expect(test.fileDurations).toContainEqual({ file: "tests/docs.test.ts", durationMs: 47_053, failed: true });
-    expect(test.fileDurations).toContainEqual({ file: "tests/crashed.test.ts", durationMs: 2_000, failed: true });
-    expect(test.fileDurations).toContainEqual({ file: "tests/harvest.test.ts", durationMs: 217_543 });
-    expect(test.longestFile).toEqual({ file: "tests/harvest.test.ts", durationMs: 217_543 }); // measurements unchanged
-    const durations = classifiedFileDurations(test);
-    expect(fileHangBudgetMs("tests/docs.test.ts", durations, 1_000_000, test.longestFile)).toBe(1_000_000); // the battery ceiling, not 217_543
-    expect(fileHangBudgetMs("tests/harvest.test.ts", durations, 1_000_000, test.longestFile)).toBe(652_629); // green control: 3 × its own
-    expect(diagnosticAdmission(persisted, ["tests/docs.test.ts"]).reason).toBe("diagnostic-unknown-cost");
+    expect(entry.fileOutcomes).toBe(true);
+    expect(entry.fileDurations).toEqual(expect.arrayContaining([red, otherProject, longest]));
+    expect(entry.longestFile).toEqual(longest);
+    expect(fileHangBudgetMs(red.file, classifiedFileDurations(entry), 1_000_000, longest)).toBe(1_000_000);
+    expect(fileHangBudgetMs(longest.file, classifiedFileDurations(entry), 1_000_000, longest)).toBe(652_629);
+    // The fixture reports both projects for the same file on the rerun. The first-pass timings
+    // survive for inspection, but an invalid recovery supplies no diagnostic estimate.
+    expect(entry).toMatchObject({ infra: true, recovery: { rerunFiles: 1, droppedFiles: 1, firstPassStrandedFiles: 0 } });
+    expect(diagnosticAdmission(persisted, [red.file])).toEqual({ admitted: false, reason: "diagnostic-unknown-cost" });
   }
-  // the same file GREEN: its own measurement is a known budget and a costed (here cheap) diagnostic
-  run([" ✓ |suite| tests/docs.test.ts (13 tests) 47053ms", ...BACKGROUND.filter((l) => !l.includes("crashed"))], 0);
-  const green = await capture();
-  expect(green.fileDurations?.some((d) => d.failed)).toBe(false);
-  expect(fileHangBudgetMs("tests/docs.test.ts", classifiedFileDurations(green), 1_000_000, green.longestFile)).toBe(217_543);
-  expect(diagnosticAdmission({ commands: { test: green } } as Baseline, ["tests/docs.test.ts"])).toMatchObject({ admitted: true, estimatedMs: 47_053 });
-  // a RED legacy capture (no fileOutcomes): every file untimed and uncosted; a GREEN legacy capture is unchanged
-  const legacy = (exitCode: number) => ({ exitCode, fingerprints: [], fileDurations: [{ file: "tests/docs.test.ts", durationMs: 47_053 }, { file: "tests/harvest.test.ts", durationMs: 217_543 }] });
-  expect(fileHangBudgetMs("tests/docs.test.ts", classifiedFileDurations(legacy(1)), 1_000_000)).toBe(1_000_000);
-  expect(diagnosticAdmission({ commands: { test: legacy(1) } } as unknown as Baseline, ["tests/docs.test.ts"]).reason).toBe("diagnostic-unknown-cost");
-  expect(fileHangBudgetMs("tests/docs.test.ts", classifiedFileDurations(legacy(0)), 1_000_000)).toBe(217_543);
+  const green = await captureModules([{ ...red, failed: undefined }, longest, ...background]);
+  expect(green.fileDurations?.some(d => d.failed)).toBe(false);
+  expect(fileHangBudgetMs(red.file, classifiedFileDurations(green), 1_000_000, longest)).toBe(217_543);
+  expect(diagnosticAdmission({ commands: { test: green } }, [red.file])).toMatchObject({ admitted: true, estimatedMs: 47_053 });
+  const legacy = (exitCode: number) => ({ exitCode, fingerprints: [], fileDurations: [{ file: red.file, durationMs: 47_053 }, longest] });
+  expect(fileHangBudgetMs(red.file, classifiedFileDurations(legacy(1)), 1_000_000)).toBe(1_000_000);
+  expect(diagnosticAdmission({ commands: { test: legacy(1) } }, [red.file]).estimatedMs).toBe(longest.durationMs);
+  expect(fileHangBudgetMs(red.file, classifiedFileDurations(legacy(0)), 1_000_000)).toBe(217_543);
 });
 
 test("test: a baseline capture over a runner naming no per-file durations records the wall clock and marks the other three unavailable; a record normalizing an unmeasurable sum to zero reads as perfect parallelism and fails", async () => {

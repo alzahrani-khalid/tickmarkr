@@ -175,10 +175,12 @@ type DownEffect = { screen: string } | "foreign-owner" | "gone" | "owner-after-y
 // A 60 s seed budget: under a loaded full suite every hc call is a cold node spawn, and the 6 s budget let the first
 // trust read land after the deadline (no Down at all). A refused seat is then ENDED (finished, drained screen), so the
 // readiness wait after the refusal proves drain at once instead of sleeping out the budget; no key follows either way.
-async function appSeed(first: string, onDown: DownEffect, minutes = 1) {
+// SCOPE-2290 A7: eligible calls use the in-process fake. The witness passes `real`.
+async function appSeed(first: string, onDown: DownEffect, minutes = 1, real = false) {
   const f = new FakeHerdrApp(makeTestTempDir("hcapp-trust-"));
   const repo = makeRepo({ "a.txt": "a" });
-  const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000 });
+  const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000,
+    hcExecutor: real ? undefined : f.executor() });
   const screen = (text: string): FakeTerm["screen"] => ({ text, complete: true, how: "screen" });
   f.update((s) => { s.spawn = { state: "live", reported: true, status: { state: "blocked" }, screen: screen(first) }; });
   const name = formatOwnedName({ role: "worker", taskId: "T1", attempt: 0, runId: "run-app-trust" });
@@ -233,7 +235,8 @@ async function appDaemon(runId: string, failure: EnterFailure) {
   );
   const preflight: FakeRule | undefined = failure === "status" ? { match: ["server", "status"], exit: 1, stderr }
     : failure === "get" ? { match: ["get", "t1"], exit: 1, stderr } : undefined;
-  const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, runId, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000 });
+  const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, runId, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000,
+    hcExecutor: f.executor() });
   const notified: string[] = [];
   d.notify = async (msg) => { notified.push(msg); };
   // Every hc call is the real driver's. The test only ARMS the preflight failure once the post-Down read-back of t1 has
@@ -293,6 +296,19 @@ esac
 }
 
 describe("Claude trust answers verify the selected option (contract C; queue row 342; D-2180)", () => {
+  test("the herdr-app-trust real-process witness answers captured Claude trust through the fake hc binary and reds on a planted stacked modal", async () => {
+    const ok = await appSeed(BEFORE, { screen: AFTER }, 1, true);
+    expect(ok.answers).toEqual([{ outcome: "answered" }]);
+    expect(ok.keys).toEqual([["keys", "t1", "down", "--json"], ["keys", "t1", "enter", "--json"]]);
+    expect(ok.f.inProcessCalls).toBe(0); // every call was a spawned fake binary
+    // Defect control: Down planted onto a stacked MCP modal reds the same real-process seed — refused, no Enter.
+    const planted = await appSeed(BEFORE, { screen: STACKED }, 1, true);
+    expect(planted.answers.map((a) => a.outcome)).toEqual(["refused"]);
+    expect(planted.keys).toEqual([["keys", "t1", "down", "--json"]]);
+    expect(planted.error).toBeInstanceOf(Error);
+    expect(planted.f.inProcessCalls).toBe(0);
+  }, 120_000);
+
   test("the real app driver emits down then re-reads before enter for captured Claude trust while invalid selection never submits", async () => {
     // Base case: the captured dialog, the captured after-Down frame. Down is `hc keys t1 down`, then a rendered
     // re-read of the same owned terminal, and only then `hc keys t1 enter`.

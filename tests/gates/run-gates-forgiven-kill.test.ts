@@ -163,7 +163,7 @@ test("test: through runGates a historical forgiven test green with a normal exit
   const refused = await unmarked.testRow();
   expectForgiven(refused);
   expect(refused.meta?.reused).not.toBe(true);
-  expect(refused.meta?.selectionDecision).toMatchObject({ scope: "selected", reason: "diagnostic-admitted" });
+  expect(refused.meta?.selectionDecision).toMatchObject({ scope: "selected", reason: "known-failing-rerun" });
   expect(unmarked.calls()).toEqual(["selected", "full"]);
 
   // Admission, marked: the cached full green decides scope and the battery reuses it — nothing runs.
@@ -182,7 +182,7 @@ test("test: through runGates a historical forgiven test green with a normal exit
       if (e.phase === "end" && e.gate === "test" && e.result.meta?.fullSuite !== true) candidate.store.set(candidate.identity, seed);
     };
     const row = await candidate.testRow({ onGate });
-    expect(row.meta?.selectionDecision).toMatchObject({ scope: "selected", reason: "diagnostic-admitted" });
+    expect(row.meta?.selectionDecision).toMatchObject({ scope: "selected", reason: "known-failing-rerun" });
     expect(candidate.calls()).toEqual(["selected", ...full]);
     expect(row.pass).toBe(true);
     expect(row.meta?.fullSuite).toBe(true);

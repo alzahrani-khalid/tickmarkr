@@ -11,21 +11,22 @@ import { DEFAULT_CONFIG, effectiveReviewPolicy, overlayPreferShapes, ROUTING_MOD
 import { batteryPriority, chainDepth, dispatchWaves, graphDefinitionHash, loadGraph, stateDirName } from "../../graph/graph.js";
 import { filesGlob } from "../../graph/files-glob.js";
 import { renderAcceptanceItem, type RunGraph, type Task, type TaskStatus } from "../../graph/schema.js";
-import { pendingDaemonApprovalActions, replayedReviewerDemotions, resolveRunMode } from "../../run/daemon.js";
+import { pendingDaemonApprovalActions, replayedReviewNoVerdicts, replayedReviewerDemotions, resolveRunMode } from "../../run/daemon.js";
 import { disallowedBy, excludedChannels, exclusionLine, observedSeat, routingEntrySeatLines } from "../../route/preference.js";
 import { decayWeight, HALF_LIFE_RUNS, staffLedEvidence } from "../../route/profile.js";
-import { resolvedFloor, route, RoutingError } from "../../route/router.js";
+import { channelExclusion, inTaskPool, resolvedFloor, route, RoutingError } from "../../route/router.js";
 import { auditNamedTestOracles, listVitestTests, type VitestListResult } from "../../gates/acceptance.js";
-import { deadPreferences, isIndependentJudge, resolveSeats, type SeatSkip } from "../../route/seat-resolver.js";
+import { deadPreferences, effectiveReviewPool, isIndependentJudge, resolveSeats, reviewPreferenceFallback, type SeatSkip } from "../../route/seat-resolver.js";
 import { deadPreferenceLine } from "./doctor.js";
-import { carriedAuthorVendors, gateReviewerFloor, modelId, modelProvider, pickReviewer } from "../../gates/review.js";
-import { Journal, loadRoutingProfile, readProfileCursor, recordedGraphDefinitionHash, RUNS_WINDOW, type JournalEvent } from "../../run/journal.js";
+import { carriedAuthorVendors, gateReviewerFloor, modelId, modelProvider } from "../../gates/review.js";
+import { Journal, loadRoutingProfile, readProfileCursor, readReviewDurationHistory, recordedGraphDefinitionHash, RUNS_WINDOW, type JournalEvent } from "../../run/journal.js";
 import { harnessLine, resolveHarness } from "../harness.js";
 import { codexCommitHeadline, codexEscapeRoleLine } from "../../adapters/codex-commit-check.js";
 import { codex } from "../../adapters/codex.js";
 import { claudeGatewayHost } from "../../adapters/claude-code.js";
 import { channelKey, shq, type Assignment, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
 import { shGit } from "../../run/git.js";
+import { retiredSeats } from "../../run/seat-readmit.js";
 import { runLockRunId, runStatusLine } from "../../run/lock.js";
 import { driverEvidence, pickDriver } from "../../drivers/index.js";
 
@@ -57,6 +58,38 @@ const fleetCanCrossVendorReview = (channels: BillingChannel[]) => {
       ) return true;
   return false;
 };
+
+function repairReviewLints(
+  task: Task, author: BillingChannel, workers: BillingChannel[], review: BillingChannel[],
+  floor: BillingChannel["tier"], exclude: string[],
+): string[] {
+  const byVendor = new Map<string, string[]>();
+  for (const worker of workers) {
+    if (worker.vendor === author.vendor) continue;
+    const members = byVendor.get(worker.vendor) ?? [];
+    members.push(channelKey(worker));
+    byVendor.set(worker.vendor, members);
+  }
+  // A sequence can accumulate commits from every candidate of a participating vendor. Keep their
+  // channel keys: the resolver also excludes a shared provider or base model across vendor names.
+  const groups = [...byVendor];
+  const lines: string[] = [];
+  function visit(start: number, vendors: string[], authors: string[]) {
+    for (let i = start; i < groups.length; i++) {
+      const [vendor, keys] = groups[i];
+      const nextVendors = [...vendors, vendor];
+      const nextAuthors = [...authors, ...keys];
+      const { ranked } = resolveSeats({ role: "review", pool: review, prefer: [], author, authors: nextAuthors, floor, exclude });
+      const identities = new Set(ranked.map((s) => s.identity ?? modelId(s.model)));
+      if (identities.size <= 1) {
+        lines.push(`${task.id}: repairs by ${nextVendors.join(", ")} leave ${identities.size} lawful reviewers (${ranked.map(channelKey).join(", ") || "none"})`);
+      }
+      visit(i + 1, nextVendors, nextAuthors);
+    }
+  }
+  visit(0, [author.vendor], [channelKey(author)]);
+  return lines;
+}
 
 // One task's routing as plan decided it, handed to PlanOpts.onTask once per task in graph order.
 // judge/review are the printed seat lines without the cost suffix; blocked is the printed refusal reason.
@@ -229,6 +262,8 @@ export async function plan(
     }
   }
   const hasRun = matchingEvents !== undefined;
+  const reviewMedians = new Map([...readReviewDurationHistory(cwd, { runId: matchingRunId }).channels]
+    .map(([key, { medianMs }]) => [key, medianMs]));
   const reviewHistory: string[] = matchingEvents
     ? matchingEvents
         .filter((event) => event.event === "gate-result" && event.data.gate === "review" && typeof event.data.reviewer === "string")
@@ -240,16 +275,7 @@ export async function plan(
   // daemon.ts demotedChannels: the resumed run's worker exclusions (journal replayExcludedChannels).
   const runJournal = matchingRunId ? Journal.open(cwd, matchingRunId) : undefined;
   const demotedWorkers = runJournal?.replayExcludedChannels() ?? new Set<string>();
-  // run-gates.ts retired (OBS-1025 add.2): seats with two real no-verdicts this run are out of every pick,
-  // tallied as daemon.ts seeds reviewNoVerdicts — noVerdict rows only, and a launch failure (any
-  // launchCause, or none) never strikes (v2.6.8 T1).
-  const noVerdicts = new Map<string, number>();
-  for (const event of matchingEvents ?? []) {
-    if (event.event !== "review-no-verdict" || event.data.noVerdict !== true || typeof event.data.reviewer !== "string") continue;
-    if (event.data.cause === "seat-launch-failed") continue;
-    noVerdicts.set(event.data.reviewer, (noVerdicts.get(event.data.reviewer) ?? 0) + 1);
-  }
-  const retiredReviewers = [...noVerdicts].filter(([, n]) => n >= 2).map(([seat]) => seat);
+  const retiredReviewers = retiredSeats(replayedReviewNoVerdicts(matchingEvents ?? []));
   // OBS-947 repair: a resumed run re-dispatches only tasks whose replayed status is pending (or that the
   // journal never mentions). done, failed and human are all skipped alike, so rendering their preview
   // picks must not advance the shared reviewHistory — a phantom draw wraps the LRU and makes a later
@@ -278,6 +304,7 @@ export async function plan(
   const health = cached ?? (await probeAll(adapters));
   const pools = rolePools(cfg, adapters, health);
   const channels = pools.worker;
+  const workerExcluded = channelExclusion(channels, demotedWorkers);
   // VIS-04 trust ramp (VALIDATION 13-01-11): preview:true bypasses the routing.learned:off short-circuit so
   // the static-vs-learned comparison renders even when the daemon's learned routing is off. Cold ⇒ undefined ⇒
   // output byte-identical to today.
@@ -450,8 +477,6 @@ export async function plan(
     if (!task.gates.includes("review") || shapeGates?.review === false) return { line: "none — review gate disabled", cost: 0 };
     const policy = effectiveReviewPolicy(task.files, cfg.review);
     if (policy === "judge-only") return { line: "none — reviewPolicy judge-only: declared leaf paths", cost: 0 };
-    let rotationSeat = 1;
-    let rotationCount = 0;
     // Dispatched before: no count, no single-seat claim, no previewed reviewer (and so no rotation draw this
     // plan could name). Never a guess.
     if (resumeDecidesAuthor(matchingEvents ?? [], task.id)) {
@@ -464,21 +489,22 @@ export async function plan(
     // Production's inputs as the task's first review round sees them: excludeReviewers = daemon badReviewers,
     // empty at resume (a replayed demotion is soft). run-gates floors on THIS task's journaled reviewers at their
     // dispatched tiers (daemon taskReviewers) ∪ excludeReviewers, and picks with excludeReviewers ∪ retired.
-    // prefer only reorders (the seat count below passes none).
     const priorReviewers = (matchingEvents ?? []).filter((e) => e.taskId === task.id && typeof e.data.reviewer === "string"
       && ((e.event === "gate-result" && e.data.gate === "review") || e.event === "review-no-verdict"))
       .map((e) => ({ reviewer: e.data.reviewer as string, tier: e.data.reviewerTier }));
     const reviewFloor = gateReviewerFloor(task, cfg, author, pools.review, priorReviewers).floor;
     const exclusions = retiredReviewers;
-    const reviewer = pickReviewer(
-      author, pools.review, exclusions, cfg.review.prefer ?? [], reviewFloor,
-      reviewHistory, (seat, count) => { rotationSeat = seat; rotationCount = count; }, demotedReviewers, authorVendors, authors,
-    );
-    if (!reviewer) return { line: "none — no cross-vendor reviewer available", cost: 0 };
-    // v2.6.5 T9 (H): one flaked or demoted seat away from no reviewer. Enumerate the production filter
-    // (pickReviewer at the gate's floor) and count served identities, so two aliases of one model count once.
-    const seats: BillingChannel[] = [];
-    for (let s; (s = pickReviewer(author, pools.review, [...exclusions, ...seats.map(channelKey)], [], reviewFloor, [], undefined, demotedReviewers, authorVendors, authors));) seats.push(s);
+    const first = channels.find((c) => channelKey(c) === channelKey(author));
+    if (first) {
+      const candidates = channels.filter((c) => inTaskPool(task, cfg, channelKey(c)) && !workerExcluded(c));
+      lints.push(...repairReviewLints(task, first, candidates, pools.review, reviewFloor, exclusions));
+    }
+    const { pick: reviewer, seat, ranked: seats } = effectiveReviewPool({
+      role: "review", pool: pools.review, prefer: cfg.review.prefer ?? [], author, authors, floor: reviewFloor,
+      exclude: exclusions, history: reviewHistory, demoted: demotedReviewers, excludeVendors: authorVendors, medians: reviewMedians,
+    });
+    if (!reviewer || !seat) return { line: "none — no cross-vendor reviewer available", cost: 0 };
+    const { seat: rotationSeat, count: rotationCount } = seat;
     const identities = new Set(seats.map((c) => c.identity ?? modelId(c.model)));
     if (identities.size === 1) {
       lints.push(`${task.id}: exactly one eligible cross-vendor review seat remains — identity ${[...identities][0]} via ${seats.map(channelKey).join(", ")}; one flake or demotion leaves no reviewer`);
@@ -490,7 +516,7 @@ export async function plan(
     const ready = isPending(task.id) && task.deps.every((d) => taskStatuses.get(d) === "done");
     if (hasRun && ready) reviewHistory.push(channelKey(reviewer));
     const rotationNote = rotationCount > 1
-      ? (hasRun ? ` (seat ${rotationSeat} of ${rotationCount})` : ` (seat 1 of ${rotationCount} — rotation applies at run time)`)
+      ? (hasRun ? ` (seat ${rotationSeat} of ${rotationCount})` : ` (seat ${rotationSeat} of ${rotationCount} — rotation applies at run time)`)
       : "";
     return { line: `${channelKey(reviewer)}${rotationNote} — reviewPolicy full`, cost: seatCost(reviewer) };
   };
@@ -523,13 +549,19 @@ export async function plan(
     ...deadPreferences(cfg, view.adapters, health).filter((d) => d.role === role).map((d) => `    ${deadPreferenceLine(d)}`),
   ];
   const judgePool = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorPool: pools.review, health, authors: [] });
-  const reviewPool = resolveSeats({ role: "review", pool: pools.review, prefer: cfg.review.prefer ?? [], ...view });
+  const prefer = cfg.review.prefer ?? [];
+  const reviewPool = effectiveReviewPool({ role: "review", pool: pools.review, prefer, exclude: retiredReviewers,
+    floor: cfg.review.floor === "worker" ? undefined : cfg.review.floor, ...view });
+  const reviewMembers = reviewPool.ranked.map((c) => {
+    const fallback = reviewPreferenceFallback(c, prefer);
+    return fallback ? `${channelKey(c)} (${fallback})` : channelKey(c);
+  });
   const consultPool = resolveSeats({ role: "consult", pool: pools.consult, pin: { adapter: cfg.consult.adapter, model: cfg.consult.model }, ...view });
   lines.push(
     "seat pools:",
     `  worker: ${seatList(resolveSeats({ role: "worker", pool: pools.worker }).ranked)}`,
     `  judge: ${judgePool.disallowed ? `none — ${channelKey(cfg.judge)} is disallowed by routing.${judgePool.disallowed.by} (${judgePool.disallowed.entry})` : seatList(judgePool.ranked)}`,
-    `  review: ${seatList(reviewPool.ranked, cfg.review.prefer?.length ? "none" : "none preferred — each task's review line names its author's reviewer")}`,
+    `  review: ${prefer.length ? reviewMembers.join(", ") || "none" : "none preferred — each task's review line names its author's reviewer"}`,
     ...beneath("review", reviewPool.skips),
     `  consult: ${seatList(consultPool.ranked)}`,
     ...beneath("consult", consultPool.skips),

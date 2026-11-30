@@ -1,0 +1,9 @@
+{
+  "MEASURED_LEAF_CEILINGS": {
+    "tests/gates/review-retry.test.ts": 180000
+  },
+  "SYNC_HEAVY_LEAF_CEILINGS": {
+    "tests/cockpit/sweep.test.ts": 1200000,
+    "tests/docs-truth-testing.test.ts": 1200000
+  }
+}

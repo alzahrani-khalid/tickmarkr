@@ -1,40 +1,54 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { createHash, randomUUID } from "node:crypto";
 import type { CommandReceiptAttribution, ShellReceipt } from "../run/protocol.js";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { loadavg, tmpdir } from "node:os";
+import { MASK } from "../run/redact.js";
+import { lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { type Assignment, type AuthHealth, type BillingChannel, channelKey, configuredEffort, shq, type WorkerAdapter, type WorkerResult } from "../adapters/types.js";
 import { type TickmarkrConfig } from "../config/config.js";
 import { getAdapter } from "../adapters/registry.js";
 import { type Effort, GATE_NAMES, type GateName, type Task } from "../graph/schema.js";
 import { acceptanceGate, type JudgedCriterion } from "./acceptance.js";
-import { type Baseline, type RetryOptions, type GateEvidenceOptions, classifiedFileDurations, compareToBaseline, effectiveCeilingMs, waitForCalmWindow, calmWindowReady, SIGNAL_EXIT_RE, hostStarvedRerunNote } from "./baseline.js";
+import { type Baseline, type RetryOptions, type GateEvidenceOptions, vitestArgumentBase, classifiedFileDurations, compareToBaseline, effectiveCeilingMs, waitForCalmWindow, calmWindowReady, SIGNAL_EXIT_RE, hostStarvedRerunNote } from "./baseline.js";
 import { evidenceGate } from "./evidence.js";
 import { captureLlmOutput, type GateVia, SeatLaunchError } from "./llm.js";
 import { withLaunchGuard } from "../drivers/orca.js";
 import type { Slot } from "../drivers/types.js";
 import { isIndependentJudge, type JudgeStage, resolveSeats } from "../route/seat-resolver.js";
-import { carriedAuthorVendors, gateReviewerFloor, pickReviewer, type PriorReviewer, reviewGate } from "./review.js";
+import { carriedAuthorVendors, gateReviewerFloor, pickReviewer, type PriorReviewer, type ReviewClosure, reviewGate } from "./review.js";
 import { scopeGate } from "./scope.js";
 import { discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv } from "./test-manifest.js";
-import { RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "./timeout-shaped.js";
+import { meanLoadReached, RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "./timeout-shaped.js";
+import { buildTestCostRow, persistTestCost } from "./test-cost.js";
 import type { GateResult } from "./types.js";
 import { executionSignal } from "../run/execution-budget.js";
-import { failureDisposition, type VerificationRetryCause } from "../run/recovery.js";
-import { dependencyLinkRefusal, preserveWorktree, type PreserveProducer, producerFields, readCapacity, reflogWitness, shGit, resolvedCapacity, sameCapacity, verificationProtocol } from "../run/git.js";
+import { failureDisposition, LISTING_INVOCATION_SUFFIX, type VerificationRetryCause } from "../run/recovery.js";
+import type { VerificationJobReport } from "../run/verification-job.js";
+import { combinePhaseCapacities, dependencyLinkRefusal, type ManifestCapacityStamp, preserveWorktree, type PreserveProducer, producerFields, readCapacity, reflogWitness, shGit, resolvedCapacity, sameCapacity, verificationProtocol } from "../run/git.js";
 import { type StructuredFinding, type JudgeInvocationEvidence, withJudgeInvocationEvidence } from "../run/journal.js";
 import {
   computeVerificationIdentity,
   verificationIdentityKey,
   formatReusedRow,
   getVerdictStore,
+  getWorktreeTree,
   isInfraResult,
   resolveStateDir,
+  stampStructuredInfra,
   reusedIdentity,
   type VerdictOrigin,
   type VerificationIdentity,
   type VerificationScope,
 } from "./cache.js";
+
+declare module "./types.js" {
+  interface GateResult {
+    capacityStamp?: ManifestCapacityStamp;
+  }
+}
 
 // Row 367 R1 (D-2187): judge independence lives beside the judge ranking in the seat resolver.
 export { isIndependentJudge };
@@ -200,6 +214,10 @@ export interface GateContext {
   cfg: TickmarkrConfig;
   via?: GateVia; // v1.1: present → judge/review run as visible named agents through the driver
   carriedFindings?: readonly StructuredFinding[];
+  reviewClosure?: ReviewClosure;
+  reviewFallbackReason?: string;
+  /** Git commit measured by the daemon's round, shared by both diffs and the author fold. */
+  reviewHead?: string;
   /** Approval reason bound to this attempt; guidance, never criterion or closure authority. */
   operatorContext?: string;
   /** OBS-1151: this task's earlier parsed judgments, newest first (the journal's, so they survive resume). */
@@ -223,6 +241,10 @@ export interface GateContext {
   /** Row 337 (D-2181 D3): the subject's fresh test force is still pending — no cached test verdict answers
    * it, green or red, until a full execution is journaled; every other gate keeps its existing reuse. */
   pendingFreshForce?: true;
+  /** Same-run greens selected by the daemon for a test recovery. Check their tree at the semantic gates. */
+  reusedSemantics?: Partial<Record<"acceptance" | "review", GateResult>>;
+  /** The daemon's reuse key, including the findings a delivered review leaves open. */
+  semanticVerdictKey?: (result: GateResult) => string;
   /** Row 337 (D-2181 D3): who this round executes for. A verdict this round EXECUTES is stored with it as
    * its origin; a reused verdict keeps the origin its record already carries. */
   provenance?: VerdictOrigin;
@@ -233,8 +255,11 @@ export interface GateContext {
    * preserve commit and its row. Absent (standalone verify, gate-only restores) preserves as "unknown". */
   producer?: PreserveProducer;
   reviewHistory?: string[]; // run-scoped LRU reviewer rotation; mutated synchronously when a seat is reserved
+  reviewMedians?: ReadonlyMap<string, number>; // live median milliseconds by reviewer channel
   priorReviewers?: PriorReviewer[]; // RF-1: seats THIS task's earlier review rows name, with their journaled dispatch tier — the floor a later round holds
   artifactDir?: string; // OBS-196: run dir for raw reviewer-output persistence on unparseable verdicts
+  /** Original journal directory when recorded verification writes its artifacts elsewhere. */
+  runJournalDir?: string;
   // This round may select tests covering its diff; the caller applies recorded repair history
   // and distrust before enabling it. Never a licence to merge on a subset: the merge-candidate round
   // re-runs the FULL suite on the same gated commit before this function reports green.
@@ -245,6 +270,8 @@ export interface GateContext {
   // in the daemon). The gate classifies its red against it; absent ⇒ no classification.
   collateral?: ReadonlyArray<string>;
   onGate?: (e: GateEvent) => void | Promise<void>;
+  /** Include test tree provenance for the daemon's gate-result journal. */
+  journalTestTree?: true;
   stateDir?: string;
 }
 
@@ -286,10 +313,22 @@ const SELECTION_FILE_CAP = 3000;
 // planning files, fixtures and docs cannot push an attributable source/test change over it.
 const ANALYZABLE_RE = /\.[cm]?[jt]sx?$/;
 
+function candidateFileState(worktree: string, path: string): "regular" | "absent" | "unsupported" {
+  try {
+    const stat = lstatSync(join(worktree, path), { throwIfNoEntry: false });
+    return !stat ? "absent" : stat.isFile() ? "regular" : "unsupported";
+  } catch { return "unsupported"; }
+}
+
+function supportedTestPath(path: string): boolean {
+  return TEST_FILE_RE.test(path) && posix.normalize(path) === path && !path.startsWith("../")
+    && !path.startsWith("/") && !path.startsWith("-") && !/^[A-Za-z]:|[\\\x00-\x1f\x7f]/.test(path);
+}
+
 /**
  * T4: the tests covering this round's diff, or undefined when the diff cannot be attributed with
- * certainty — a rename or delete (the old path's coverage is gone), or a changed file no test
- * reaches. Coverage: a test file covers itself; a test covers every file reachable from it through
+ * certainty — an unexplained deletion, a rename, or a changed source file no test reaches.
+ * A test file covers itself; a test covers every file reachable from it through
  * relative imports, directly or transitively.
  *
  * ponytail: ceiling — relative specifiers only (no tsconfig paths, no bare aliases, no computed
@@ -298,7 +337,7 @@ const ANALYZABLE_RE = /\.[cm]?[jt]sx?$/;
  * full suite on the same commit, so a miss costs one round and can never merge. Teach it a resolver
  * (tsconfig paths, package exports) if selection ever misses often enough to be worth a round.
  */
-async function coveringTests(worktree: string, baseRef: string): Promise<{ files?: string[]; reason?: string }> {
+async function coveringTests(worktree: string, baseRef: string, tracked: string[], removedRequired: Set<string>): Promise<{ files?: string[]; reason?: string }> {
   const unsupported = { reason: "unsupported-attribution" };
   // -z: NUL-delimited and never C-quoted, so a non-ASCII path keeps its real extension (v2.6.7 T1 review)
   const diff = await shGit(`git diff -z --name-status ${shq(baseRef)} HEAD`, worktree);
@@ -308,17 +347,16 @@ async function coveringTests(worktree: string, baseRef: string): Promise<{ files
   for (let i = 0; i < fields.length; i++) {
     const status = fields[i]!;
     if (!status) continue;
-    // R (rename) and D (delete): whatever used to cover the old path is unattributable now — full suite.
-    if (status[0] === "R" || status[0] === "D") return unsupported;
+    // A rename loses the old path's coverage. A verified removal from the required leg can drop out.
+    if (status[0] === "R") return unsupported;
     if (status[0] === "C") i++; // a copy carries its source path first; attribute the destination
     const path = fields[++i];
     if (!path) return unsupported;
+    if (status === "D" && removedRequired.has(path)) continue;
+    if (!["A", "M", "C"].includes(status[0]!)) return unsupported;
     changed.push(path);
   }
-  if (!changed.length) return unsupported;
-  const listed = await shGit("git ls-files -z", worktree);
-  if (listed.code !== 0) return unsupported;
-  const tracked = listed.stdout.split("\0").filter(Boolean);
+  if (!changed.length) return removedRequired.size ? { reason: "no-covering-tests" } : unsupported;
   // ponytail: a huge repo pays the full suite rather than a long scan — counted over analyzable paths only
   if (tracked.filter((p) => ANALYZABLE_RE.test(p)).length > SELECTION_FILE_CAP) return { reason: "analyzable-path-cap" };
   const trackedSet = new Set(tracked);
@@ -365,6 +403,9 @@ async function coveringTests(worktree: string, baseRef: string): Promise<{ files
     if (!covering.length && ANALYZABLE_RE.test(file)) return unsupported;
     for (const t of covering) selected.add(t);
   }
+  for (const file of selected) {
+    if (!supportedTestPath(file) || !trackedSet.has(file) || candidateFileState(worktree, file) !== "regular") return unsupported;
+  }
   return selected.size ? { files: [...selected].sort() } : { reason: "no-covering-tests" };
 }
 
@@ -383,54 +424,160 @@ export function testCommandForFiles(testCmd: string, files: string[]): string {
 export const DIAGNOSTIC_MAX_RATIO = 0.15;
 export const DIAGNOSTIC_MAX_ESTIMATE_MS = 60_000;
 
+export const DIAGNOSTIC_PRICE_PERCENTILE = 0.90;
+
+interface FilePrice {
+  file: string;
+  basis: "measured" | "baseline-red" | "unmeasured";
+  durationMs: number;
+}
+
 export interface DiagnosticAdmission {
   admitted: boolean;
   reason: "diagnostic-admitted" | "diagnostic-unknown-cost" | "diagnostic-capacity-mismatch" | "diagnostic-cost-ratio" | "diagnostic-cost-estimate";
   costRatio?: number;
   estimatedMs?: number;
+  denominatorMs?: number;
+  percentileMs?: number;
+  prices?: FilePrice[];
+  denominatorBasis?: "elapsed-at-kill" | "sum-of-file-durations";
+  positiveSamples?: number;
 }
 
-/**
- * The diagnostic's admission evidence, from the per-file durations the harness measured at baseline
- * capture — never a worker's timing. Unknown (any selected file unmeasured, any measurement that is not a
- * finite number > 0 ms, an infra baseline, or no positive total) skips: an expensive or unknown screen must
- * never become a full suite before semantics.
- * So does timing recorded under a malformed or different capacity (git.ts sameCapacity): it divided the
- * machine by another number, so it is not comparable evidence about this one.
- * `estimatedMs` is the serial sum of those files: admission evidence, not a kill ceiling and not a
- * claim about the parallel-plus-serial wall time the runner will actually take.
- */
+/** Price the distinct files of one leg. One path can run in several projects. Its measured cost
+ * includes them all, but a red or untimed observation makes its own green price unknown. */
 export function diagnosticAdmission(baseline: Baseline, selected: readonly string[]): DiagnosticAdmission {
   const entry = baseline.commands.test;
-  // The CURRENT capacity is validated on its own first: an unstamped (absent) baseline capacity is comparable
-  // to anything, so it must never wave through a zero, negative, NaN, infinite or fractional current one.
   const current = resolvedCapacity();
-  if (readCapacity(current).state !== "present" || !sameCapacity(entry?.capacity, current)) return { admitted: false, reason: "diagnostic-capacity-mismatch" };
-  const raw: unknown = entry?.infra ? [] : classifiedFileDurations(entry) ?? [];
+  const partial = entry?.partial === true && entry.infra === true && entry.invalidCause === "ceiling-kill";
+  if (readCapacity(current).state !== "present" || !sameCapacity(entry?.capacity, current) || (partial && !entry.capacity))
+    return { admitted: false, reason: "diagnostic-capacity-mismatch" };
   const unknown = { admitted: false, reason: "diagnostic-unknown-cost" } as const;
-  // Every input is checked BEFORE any arithmetic touches it: an entry that is not an object whose duration
-  // is a finite number > 0 (0 ms, negative, NaN, non-numeric, an object with no primitive value), selected
-  // or not, is unknown cost — never a free screen and never a throw.
-  const measured = (f: unknown): f is { file: string; durationMs: number } => {
-    const d = typeof f === "object" && f !== null ? (f as { durationMs?: unknown }).durationMs : undefined;
-    return typeof d === "number" && Number.isFinite(d) && d > 0;
-  };
-  if (!Array.isArray(raw) || !raw.every(measured) || !selected.length) return unknown;
-  const files = raw as { file: string; durationMs: number }[];
-  // Baseline capture keeps one entry per (project, file): a file's cost is the sum of its measurements.
-  const cost = new Map<string, number>();
-  for (const f of files) cost.set(f.file, (cost.get(f.file) ?? 0) + f.durationMs);
-  const total = files.reduce((sum, f) => sum + f.durationMs, 0);
-  // Finite inputs can still overflow: a non-finite total or estimate is no comparable evidence either.
-  if (!(total > 0) || !Number.isFinite(total) || selected.some((file) => !((cost.get(file) ?? 0) > 0))) return unknown;
-  // A selected file that was RED in the baseline ended early there: its cost is unknown, never cheap.
-  if (files.some((f) => (f as { failed?: unknown }).failed === true && selected.includes(f.file))) return unknown;
-  const estimatedMs = selected.reduce((sum, file) => sum + cost.get(file)!, 0);
+  if (!entry || (entry.infra && !partial) || !Array.isArray(entry.fileDurations) || !selected.length) return unknown;
+  // Zero is a valid, untimed module. A malformed persisted measurement still fails closed.
+  if (entry.fileDurations.some(d => !d || typeof d.file !== "string" || !Number.isFinite(d.durationMs) || d.durationMs < 0)) return unknown;
+  const files = classifiedFileDurations(entry)!;
+  const sample = files.map(f => f.durationMs).filter(ms => ms > 0).sort((a, b) => a - b);
+  if (!sample.length) return unknown;
+  const percentileMs = sample[Math.ceil(sample.length * DIAGNOSTIC_PRICE_PERCENTILE) - 1]!;
+  const denominatorMs = partial ? entry.durationMs : sample.reduce((sum, ms) => sum + ms, 0);
+  if (denominatorMs === undefined || !Number.isFinite(denominatorMs) || denominatorMs <= 0) return unknown;
+  const prices = [...new Set(selected)].map((file): FilePrice => {
+    const records = files.filter(f => f.file === file);
+    if (records.some(f => f.failed)) return { file, basis: "baseline-red", durationMs: percentileMs };
+    if (!records.length || records.some(f => f.durationMs === 0)) return { file, basis: "unmeasured", durationMs: percentileMs };
+    return { file, basis: "measured", durationMs: records.reduce((sum, f) => sum + f.durationMs, 0) };
+  });
+  const estimatedMs = prices.reduce((sum, price) => sum + price.durationMs, 0);
   if (!Number.isFinite(estimatedMs)) return unknown;
-  const costRatio = estimatedMs / total;
+  const costRatio = estimatedMs / denominatorMs;
   const reason = costRatio > DIAGNOSTIC_MAX_RATIO ? "diagnostic-cost-ratio"
     : estimatedMs > DIAGNOSTIC_MAX_ESTIMATE_MS ? "diagnostic-cost-estimate" : "diagnostic-admitted";
-  return { admitted: reason === "diagnostic-admitted", reason, costRatio, estimatedMs };
+  return { admitted: reason === "diagnostic-admitted", reason, costRatio, estimatedMs, prices, percentileMs, denominatorMs,
+    denominatorBasis: partial ? "elapsed-at-kill" : "sum-of-file-durations", positiveSamples: sample.length };
+}
+
+function usesPositionalArguments(script: string): boolean {
+  const source = script.replace(/^\s*#.*$|'[^']*'/gm, "");
+  return /\$\{?[1-9@*#]|\bfor\s+\w+\s*(?:;|\n)\s*do\b/.test(source);
+}
+
+/** The Vitest manifest parser validates both the command and its configured script body. The
+ * other supported entry points take positional file arguments directly, including the historical
+ * shell-script runner contract. Never append files to a compound shell program. */
+function selectableCommand(cmd: string, cwd: string): string | undefined {
+  if (isVitestTestCommand(cmd, cwd)) return vitestArgumentBase(cmd, cwd);
+  // A package script is selectable when its underlying command takes file arguments.
+  const manager = /^\s*(npm|pnpm|yarn)\s+(?:(?:run|run-script)\s+(?:-s\s+)?)?([\w:.-]+)(\s+--)?\s*$/.exec(cmd);
+  let body = cmd;
+  if (manager) {
+    try { body = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts?.[manager[2]!]; }
+    catch { return undefined; }
+  }
+  if (typeof body !== "string") return undefined;
+  const base = manager?.[1] === "npm" && !manager[3] ? `${cmd} --` : cmd;
+  // In sh -c 'program' name, name fills $0 so appended files start at $1.
+  const inline = /^[ \t]*(?:ba)?sh[ \t]+-c[ \t]+'([^']*)'[ \t]+[\w./-]+[ \t]*$/.exec(body);
+  if (inline) return usesPositionalArguments(inline[1]!) ? base : undefined;
+  if (/[;&|<>`$()\n#]/.test(body)) return undefined;
+  if (/^\s*(?:(?:npx\s+)?(?:jest|mocha)|node\s+--test)(?:\s|$)/.test(body)) return base;
+  const script = /^\s*(?:(?:ba)?sh\s+)?(?:'([^']+\.sh)'|"([^"]+\.sh)"|([^\s'"]+\.sh))\s*$/.exec(body);
+  if (!script) return undefined;
+  const path = script[1] ?? script[2] ?? script[3]!;
+  try {
+    // A fixed whole-suite script does not consume positional arguments.
+    const scriptPath = posix.resolve(cwd, path);
+    if (!statSync(scriptPath).isFile()) return undefined;
+    return usesPositionalArguments(readFileSync(scriptPath, "utf8")) ? base : undefined;
+  } catch { return undefined; }
+}
+
+function sameFiles(listed: readonly string[] | undefined, files: readonly string[]): boolean {
+  const want = [...files].sort();
+  return listed !== undefined && listed.length === want.length && [...listed].sort().every((file, i) => file === want[i]);
+}
+
+/** A selected verification can fail before its payload launches, even after a successful preflight. */
+function launchedTestPayload(result: GateResult): boolean {
+  const job = result.meta?.verificationJob as VerificationJobReport | undefined;
+  return job?.phases.some(phase => phase.phase === "first-pass" && phase.pid !== undefined) === true
+    || [result.evidenceReceipt, ...(result.evidenceReceipts ?? [])].some(receipt => receipt !== undefined
+      && !(receipt.nonce ?? receipt.invocationId).endsWith(LISTING_INVOCATION_SUFFIX)
+      && receipt.termination.kind !== "not-started" && receipt.termination.timedOut !== null);
+}
+
+/** A refusal that withdraws a measured result keeps the measurement's command evidence. */
+function withdrawResult(refusal: GateResult, measured: GateResult): GateResult {
+  const { selectedTests, manifest, fullSuite, nonce, recovery } = measured.meta ?? {};
+  const stamped = Object.hasOwn(measured, "capacityStamp");
+  return { ...refusal, evidenceReceipt: measured.evidenceReceipt, evidenceReceipts: measured.evidenceReceipts,
+    ...(stamped ? { capacityStamp: measured.capacityStamp, ...(measured.capacity ? { capacity: measured.capacity } : {}) } : {}),
+    meta: { ...refusal.meta, selectedTests, manifest, fullSuite, ...(stamped ? { nonce, recovery } : {}) } };
+}
+
+interface ScreenPlan {
+  reason: string;
+  files?: string[];
+  knownFailing?: { files: string[]; removedFiles: string[]; admitted: boolean; price: Omit<DiagnosticAdmission, "admitted"> };
+  covering?: { files: string[]; reason: string; price?: DiagnosticAdmission };
+  estimatedMs?: number;
+  costRatio?: number;
+}
+
+async function planRepairScreen(ctx: GateContext, required: readonly string[]): Promise<ScreenPlan> {
+  const unavailable = { reason: "required-repair-test-unavailable" };
+  if (!required.every(supportedTestPath)) return unavailable;
+  const listed = await shGit("git ls-files -z", ctx.worktree);
+  if (listed.code !== 0) return unavailable;
+  const tracked = listed.stdout.split("\0").filter(Boolean);
+  const trackedSet = new Set(tracked);
+  const surviving: string[] = [];
+  const removed = new Set<string>();
+  for (const file of new Set(required)) {
+    const state = candidateFileState(ctx.worktree, file);
+    if (trackedSet.has(file) && state === "regular") surviving.push(file);
+    else if (!trackedSet.has(file) && state === "absent") removed.add(file);
+    else return unavailable;
+  }
+  if (removed.size) {
+    // The failed file could itself have been added after baseRef. Look for its removal in
+    // candidate history without turning literal bracketed paths into Git pathspec patterns.
+    const paths = [...removed].map(file => shq(`:(literal)${file}`)).join(" ");
+    const history = await shGit(`git log --format= --name-only -z --diff-filter=D --no-renames ${shq(ctx.baseRef)}..HEAD -- ${paths}`, ctx.worktree);
+    const deleted = new Set(history.stdout.split("\0"));
+    if (history.code !== 0 || [...removed].some(file => !deleted.has(file))) return unavailable;
+  }
+  const found = await coveringTests(ctx.worktree, ctx.baseRef, tracked, removed);
+  // Cost is recorded for the required leg, but only the covering leg is subject to the bounds.
+  const { admitted: _withinBounds, ...requiredPrice } = diagnosticAdmission(ctx.baseline, surviving);
+  const knownFailing = { files: surviving.sort(), removedFiles: [...removed].sort(), admitted: surviving.length > 0, price: requiredPrice };
+  const files = (found.files ?? []).filter(file => !surviving.includes(file));
+  const price = files.length ? diagnosticAdmission(ctx.baseline, files) : undefined;
+  const covering = { files, reason: found.reason ?? price?.reason ?? "no-additional-covering-tests", ...(price ? { price } : {}) };
+  const selected = [...surviving, ...(price?.admitted ? files : [])].sort();
+  const { costRatio, estimatedMs } = price?.admitted ? price : requiredPrice;
+  return { reason: selected.length ? "diagnostic-admitted" : covering.reason, knownFailing, covering,
+    ...(selected.length ? { files: selected } : {}), costRatio, estimatedMs };
 }
 
 /** OBS-635: the full manifest the runner lists NOW, under the environment evaluateManifestedTest's own
@@ -471,32 +618,28 @@ async function runVitestManifestGate(
     allowStrandedRecovery: !retried,
   });
   const reportPath = outcome.reportPath;
-  const evidence = { evidenceReceipt: outcome.evidenceReceipt, evidenceReceipts: outcome.evidenceReceipts };
+  const capacity = combinePhaseCapacities(outcome.phaseCapacities, outcome.meta.nonce, outcome.meta.recovery);
+  const evidence = { evidenceReceipt: outcome.evidenceReceipt, evidenceReceipts: outcome.evidenceReceipts,
+    capacityStamp: { phases: outcome.phaseCapacities ?? [], eligible: capacity !== undefined }, ...(capacity ? { capacity } : {}) };
+  const result = stampStructuredInfra({ ...evidence, gate: "test", pass: outcome.pass, details: outcome.details,
+    meta: { ...outcome.meta, reportPath } });
   const disposition = failureDisposition(outcome);
   const shaped = disposition === "behavioral" && timeoutShaped(outcome.details) && RUNNER_INFRA_DIAGNOSTIC_RE.test(outcome.details);
   if (!retried && outcome.meta?.retryable !== false && retry.retryBaseCommand !== REOBSERVATION_RETRY_BASE
       && (shaped || (retry.authorizeRetry && disposition === "infrastructure"))) {
     const waitedMs = await waitForCalmWindow(executionSignal());
-    if (!calmWindowReady()) return { ...evidence, gate: "test", pass: false, details: outcome.details,
-      meta: { ...outcome.meta, reportPath, recoveryBlocked: "calm window unavailable within the existing wait ceiling" } };
+    if (!calmWindowReady()) return { ...result, meta: { ...result.meta, recoveryBlocked: "calm window unavailable within the existing wait ceiling" } };
     if (retry.authorizeRetry && !retry.authorizeRetry("infra")) {
-      return { ...evidence, gate: "test", pass: false, details: outcome.details,
-        meta: { ...outcome.meta, reportPath, recoveryBlocked: "infrastructure retry allowance exhausted or subject unavailable" } };
+      return { ...result, meta: { ...result.meta, recoveryBlocked: "infrastructure retry allowance exhausted or subject unavailable" } };
     }
-    const result = await runVitestManifestGate(worktree, cmd, baseline, selected, artifactDir, retry, true);
+    const retriedResult = await runVitestManifestGate(worktree, cmd, baseline, selected, artifactDir, retry, true);
     const rerun = { count: 1, waitedMs, firstReportPath: reportPath };
-    return { ...result, evidenceReceipts: [...(outcome.evidenceReceipts ?? []), ...(result.evidenceReceipts ?? [])],
-      meta: { ...result.meta, ...(shaped
+    return { ...retriedResult, evidenceReceipts: [...(outcome.evidenceReceipts ?? []), ...(retriedResult.evidenceReceipts ?? [])],
+      meta: { ...retriedResult.meta, ...(shaped
         ? { remeasured: { ...rerun, first: { pass: outcome.pass, details: outcome.details, meta: outcome.meta } } }
         : { runnerInfraRerun: rerun }) } };
   }
-  return {
-    ...evidence,
-    gate: "test",
-    pass: outcome.pass,
-    details: outcome.details,
-    meta: { ...outcome.meta, reportPath, ...(selected ? { selectedTests: [...selected] } : {}) },
-  };
+  return selected ? { ...result, meta: { ...result.meta, selectedTests: [...selected] } } : result;
 }
 
 /** A retry base no runner invocation parses. evaluateManifestedTest builds its stranded single-fork
@@ -523,34 +666,84 @@ export async function reobserveTestFiles(worktree: string, testCmd: string, base
 
 const FAILURE_IDENTITY_RE = /\b(?:AssertionError|FAIL\s+\S|Tests?\s+\d+\s+failed|expected\s+.+\s+to\s+)\b/i;
 
-/** D1: apply the daemon's signal-only rider before either battery cache read or write. Its onGate
- * classification happens after persistence, too late to keep a scripted runner's non-verdict out.
- * Keep named failures as work verdicts and preserve details for failure-policy fingerprinting.
- * A baseline-forgiven "green" whose runner was signal-killed is the same non-verdict: a killed job
- * completed no suite. The termination receipt decides first: a signal-terminated job is killed whatever its
- * details say, and a green stands only on a receipt showing a normal exit — a receiptless CACHED one (an
- * older or planted entry) is unavailable proof, so a fresh job measures instead. A normal exit 1 can still
- * be a kill (a wrapper reports its killed worker and exits 1), and a forgiven green's details never carry
- * the runner's output, so this rider cannot see it: S19m4 — the shared forgiveness decision
- * (baseline.ts freshFailures) reads kill text beside a forgiven pass itself, turns one into infra that is
- * never cached, and marks the green it does publish `killTextRead`. A cached forgiven green without that
- * marker was written by an engine that never read kill text, so it is refused here — a normal exit 1
- * receipt included — and the job runs again. A fresh row is this invocation's own: every production
- * runner attaches its receipt, and the manifest path's verdict already requires a clean exit
- * (test-manifest.ts verifyManifestReport). A no-command skip ran nothing and claims none. */
-function classifySignalOnlyTest(g: GateResult, cached = false): void {
+/** A cached test green needs a normal exit receipt, and a forgiven one needs a kill-text check.
+ * Only historical results predate signal classification at the producer. */
+function classifyCachedTest(g: GateResult): void {
+  if (g.gate !== "test" || g.meta?.infra === true) return;
+  const legacy = g.infraStructured !== true;
+  if (!legacy && !g.pass) return; // A fresh producer already decided whether this red delivered a verdict.
   const termination = g.evidenceReceipt?.termination.kind;
   const exitCode = g.evidenceReceipt?.termination.exitCode;
-  const killed = termination === "signal" || exitCode === 137 || exitCode === 143 || (!g.pass && SIGNAL_EXIT_RE.test(g.details));
-  const killTextUnread = cached && Array.isArray(g.meta?.forgivenFingerprints) && g.meta.killTextRead !== true;
-  const unproven = g.pass && g.meta?.skipped !== true && (killTextUnread || termination !== "exit" && (cached || termination !== undefined));
-  if (g.gate !== "test" || g.meta?.infra === true || !(killed || unproven)) return;
-  const named = Array.isArray(g.meta?.failingTests) && g.meta.failingTests.length > 0;
-  if (!g.pass && (named || FAILURE_IDENTITY_RE.test(g.details))) return;
+  const killed = termination === "signal" || (legacy && (exitCode === 137 || exitCode === 143 || (!g.pass && SIGNAL_EXIT_RE.test(g.details))));
+  const killTextUnread = Array.isArray(g.meta?.forgivenFingerprints) && g.meta.killTextRead !== true;
+  const unproven = g.pass && g.meta?.skipped !== true && (killTextUnread || termination !== "exit");
+  if (!(killed || unproven)) return;
+  if (!g.pass) {
+    const named = Array.isArray(g.meta?.failingTests) && g.meta.failingTests.length > 0;
+    if (named || FAILURE_IDENTITY_RE.test(g.details)) return;
+  }
   g.pass = false;
   g.meta = { ...g.meta, classification: "infra", infra: true, retryable: false,
     kind: killed || (termination && termination !== "exit") ? "signal-exit" : termination ? "kill-text-unread" : "no-exit-receipt" };
 }
+
+// The Node child_process channel supplies the actual spawn and exit events, including when
+// inherited pipes keep the shell receipt pending after exit. Concurrent batteries have separate scopes.
+const testCommandScope = new AsyncLocalStorage<symbol>();
+async function observeTestLoad(
+  run: (onReceipt: (r: ShellReceipt) => void, onSample: (load: number) => void) => Promise<GateResult>,
+) {
+  const scope = Symbol("test command");
+  const ticks: number[] = [];
+  const byPid = new Map<number, number[]>();
+  const observeChild = (event: unknown) => {
+    if (testCommandScope.getStore() !== scope) return;
+    const { process: child } = event as { process: ChildProcess };
+    child.once("spawn", () => {
+      const pid = child.pid;
+      if (pid === undefined) return;
+      const from = ticks.length;
+      const first = loadProvider();
+      child.once("exit", () => byPid.set(pid, [first, ...ticks.slice(from), loadProvider()]));
+    });
+  };
+
+  let scriptedPid: number | undefined;
+  const children = channel("child_process");
+  children.subscribe(observeChild);
+  try {
+    const result = await testCommandScope.run(scope, () => run(r => { scriptedPid = r.pid; }, load => ticks.push(load)));
+    // A retry returns its own job report or scripted receipt. Only its payload PIDs can
+    // contribute, including both passes when they jointly produced a manifested verdict.
+    const job = result.meta?.verificationJob as VerificationJobReport | undefined;
+    const pids = job ? job.phases.filter(p => p.phase === "first-pass" || p.phase === "continuation").map(p => p.pid)
+      : [result.evidenceReceipt ? scriptedPid : undefined];
+    const samples = pids.flatMap(pid => pid === undefined ? [] : byPid.get(pid) ?? []);
+    return { result, samples };
+  } finally {
+    children.unsubscribe(observeChild);
+  }
+}
+
+/** Row 587 (a): the cell of the closed STORE table that refuses an executed test red a reusable verdict. */
+export type NotReusableCell = "hang-kill" | "signal-kill" | "mean-load" | "peak-load";
+/** Row 587 (a), the closed STORE table, over the executed invocation's OWN one-second load samples (never the summed
+ * telemetry stamp). The two structured kills refuse whether or not samples exist, read from typed fields only — a kill
+ * signal's name in output text is no evidence. Load refuses only a red that was eligible for the store; missing or
+ * non-finite samples, a green and any other gate are stored as before. An infra result keeps its classification. */
+export function storeRefusal(r: GateResult, samples: readonly number[] | undefined, cores = availableParallelism()): NotReusableCell | undefined {
+  if (r.gate !== "test" || r.pass) return undefined;
+  const continuation = r.meta?.continuation as { kind?: unknown } | undefined;
+  // The watchdog's structured kill, of the invocation itself or of its single-fork continuation.
+  if (r.meta?.kind === "hang" || continuation?.kind === "hang") return "hang-kill";
+  // The primary receipt belongs to the ending attempt. History can still contain a signal
+  // from an earlier attempt when a retry failed before it could produce a receipt.
+  if (r.evidenceReceipt?.termination.kind === "signal") return "signal-kill";
+  if (isInfraResult(r) || !samples?.length || !samples.every(Number.isFinite)) return undefined;
+  if (meanLoadReached(samples.reduce((sum, value) => sum + value, 0) / samples.length, cores)) return "mean-load";
+  return Math.max(...samples) >= 4 * cores ? "peak-load" : undefined;
+}
+const notReusable = (r: GateResult, cell: NotReusableCell): GateResult => ({ ...r, meta: { ...r.meta, notReusable: cell } });
 
 /** OBS-1151: one parsed judgment as the journal keeps it — the judged commit, the seat, and per criterion
  * its subject key, ruling and cited paths. Never a verdict to reuse: only a subject to compare against. */
@@ -644,11 +837,43 @@ async function adjudicationSubjectChange(dir: string, commit: string, s0: Subjec
   return undefined;
 }
 
+/**
+ * Queue row 575: gates.dataFixtures as the run STARTED with it — the run-start row's journaled effective policy,
+ * never the configuration a resume reloaded nor the task's worktree. A gate call with no run journal (standalone
+ * verify, whose configuration is the candidate checkout's) and a run journal with no readable declaration (a
+ * historical run, a malformed row) declare no fixture, so the class fails closed to logic. Journal.append masks
+ * credential shapes, and a masked glob no longer names what was declared (a resumed glob redacting to it may differ),
+ * so a masked declaration declares nothing: the resumed configuration never supplies or restores a glob.
+ */
+export function runStartDataFixtures(ctx: Pick<GateContext, "artifactDir" | "runJournalDir" | "verificationScope">): string[] {
+  const dir = ctx.runJournalDir ?? (ctx.verificationScope === "standalone" ? undefined : ctx.artifactDir);
+  if (!dir) return [];
+  let declared: unknown;
+  try {
+    // Preserve the journal bytes until the run-start row is found. Lossy UTF-8 decoding
+    // could turn an unreadable declaration into one that matches a different path.
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    for (const line of readFileSync(join(dir, "journal.jsonl"), "latin1").split("\n")) {
+      if (!line.includes('"run-start"')) continue;
+      const row = JSON.parse(decoder.decode(Buffer.from(line, "latin1"))) as {
+        event?: unknown; data?: { effectivePolicy?: { config?: { gates?: { dataFixtures?: unknown } } } };
+      };
+      if (row.event !== "run-start") continue;
+      declared = row.data?.effectivePolicy?.config?.gates?.dataFixtures;
+      break;
+    }
+  } catch { return []; }
+  if (!Array.isArray(declared) || !declared.every((glob) => typeof glob === "string" && glob.length > 0 && !glob.includes(MASK))) return [];
+  return declared;
+}
+
 export async function runGates(
   task: Task,
   ctx: GateContext,
 ): Promise<{ results: GateResult[]; commits: string[] }> {
   const results: GateResult[] = [];
+  const dataFixtures = runStartDataFixtures(ctx);
+  const fixtureCfg: TickmarkrConfig = { ...ctx.cfg, gates: { ...ctx.cfg.gates, dataFixtures } };
   const evidence: GateEvidenceOptions = {
     artifactDir: ctx.artifactDir,
     runId: ctx.buildReceiptIdentity?.runId ?? ctx.artifactDir ?? "standalone",
@@ -691,18 +916,42 @@ export async function runGates(
     await receiptNotes;
   };
   let selectionDecision: Record<string, unknown> | undefined;
+  let lastSelected: GateResult | undefined;
+  const selectedRed = () => lastSelected?.pass === false && lastSelected.meta?.skipped !== true;
+  const attributedRepair = task.gates.includes("test") && (ctx.requiredRepairTests?.length ?? 0) > 0;
+  const byGateOrder = (a: GateResult, b: GateResult) => GATE_NAMES.indexOf(a.gate as GateName) - GATE_NAMES.indexOf(b.gate as GateName);
+  const projectResults = () => {
+    const projected = [...results];
+    if (attributedRepair && !projected.some(r => r.gate === "test")) {
+      // A decisive sibling can stop the round before full verification. The returned test entry
+      // describes that skip without making the screen's infrastructure failure a second blocker.
+      projected.push(lastSelected && lastSelected.meta?.skipped !== true ? lastSelected : stampStructuredInfra({
+        gate: "test", pass: false, details: "full verification job skipped because the round ended early",
+        meta: { skipped: true, selectionDecision, selectedTests: lastSelected?.meta?.selectedTests },
+      }));
+    }
+    return projected.sort(byGateOrder);
+  };
   // OBS-635: a stale in-battery full green buys one fresh merge-candidate job (see answersNow).
   let rerunFull = false;
   let commits: string[] = [];
+  // Row 486: stamp the tree sampled for the cache lookup, before the test command can change it.
+  // Rows without a test identity (for example a skipped gate) record the current tree if readable.
+  const withTestTree = async (result: GateResult, measuredTree?: string): Promise<GateResult> => {
+    if (!ctx.journalTestTree || result.gate !== "test") return result;
+    const tree = measuredTree ?? await getWorktreeTree(ctx.worktree);
+    return tree ? { ...result, meta: { ...result.meta, tree } } : result;
+  };
   // Check before cache identity, npm policy probes, or any gate command.
   const dependencyRefusal = dependencyLinkRefusal(ctx.worktree);
   if (dependencyRefusal) {
     const gate = GATE_NAMES.find(g => task.gates.includes(g)) ?? "build";
-    const result: GateResult = { gate, pass: false, details: dependencyRefusal,
-      meta: { infra: true, classification: "infra", retryable: false, kind: "workspace-dependency" } };
+    const result = stampStructuredInfra(await withTestTree({ gate, pass: false, details: dependencyRefusal,
+      meta: { infra: true, classification: "infra", retryable: false, kind: "workspace-dependency" } }));
     await noBuild("refused", dependencyRefusal);
     await ctx.onGate?.({ phase: "end", gate, result });
-    return { results: [result], commits: [] };
+    results.push(result);
+    return { results: projectResults(), commits: [] };
   }
   const stateDir = ctx.stateDir ?? resolveStateDir(ctx.worktree, ctx.artifactDir);
   const verdictStore = getVerdictStore(stateDir);
@@ -758,7 +1007,7 @@ export async function runGates(
   // v2.6.7 T1 (closed order table): after the cheap build/lint/evidence/scope checks, acceptance and
   // review run BEFORE any test-gate payload for every candidate — fresh, semantic repair, or a test-red
   // repair without an admitted diagnostic — so a decisive semantic red costs zero test starts. Only a
-  // concrete attributed behavioral test-red repair may buy one cheap diagnostic first (see below).
+  // attributed behavioral test-red repair may run its known failures and admitted covering files first.
   // A review that returned NO verdict is not a red that ends the round before its test proof: the
   // daemon re-asks only the review (runReviewRecovery) and merges on the rows beside it, so the round
   // still buys its full job. The row stays red; the round is unsatisfied until that recovery answers.
@@ -773,15 +1022,23 @@ export async function runGates(
   // gate's screen and its full suite) sums to its own cost and never to the span between them.
   const spans = new Map<string, GateTelemetry>();
   const loadSamples = new Map<string, number[]>();
+  // Row 587 (a): a refused red leaves no older reusable entry under its identity, green or red, so the next round executes.
+  const forget = (...ids: (VerificationIdentity | undefined)[]) => {
+    for (const id of ids) if (id?.tree) rmSync(join(verdictStore.dir, `verdict-${verificationIdentityKey(id)}.json`), { force: true });
+  };
   // The test gate's two halves, kept apart as well as summed: `durationMs` alone cannot say whether
   // a slow round was a slow subset or a slow full suite, and the parked scheduler's threshold is
   // defined over the full-suite cost.
   let selectedDurationMs: number | undefined;
   let fullDurationMs: number | undefined;
-  const startMeasurement = () => {
+  const startMeasurement = (onSample?: (load: number) => void) => {
     const at = Date.now();
     const samples = [loadProvider()];
-    const timer = setInterval(() => samples.push(loadProvider()), 1_000);
+    const timer = setInterval(() => {
+      const load = loadProvider();
+      samples.push(load);
+      onSample?.(load);
+    }, 1_000);
     timer.unref();
     return () => {
       clearInterval(timer);
@@ -801,8 +1058,8 @@ export async function runGates(
       load1Mean: samples.reduce((sum, value) => sum + value, 0) / samples.length,
     });
   };
-  const measure = async <T>(gate: string, run: () => Promise<T>): Promise<T> => {
-    const finish = startMeasurement();
+  const measure = async <T>(gate: string, run: () => Promise<T>, onSample?: (load: number) => void): Promise<T> => {
+    const finish = startMeasurement(onSample);
     try {
       return await run();
     } finally {
@@ -812,7 +1069,8 @@ export async function runGates(
   // The measurement is attached at the ONE seam every result leaves this function through, so a
   // path that forgets to measure is visibly missing its telemetry rather than carrying a fabricated
   // zero. The daemon lifts these off `meta` onto the gate-result row (src/run/daemon.ts).
-  const withTelemetry = (result: GateResult): GateResult => {
+  const withTelemetry = async (result: GateResult, tree?: string): Promise<GateResult> => {
+    result = stampStructuredInfra(await withTestTree(result, tree));
     // OBS-1106: retry provenance must not change a behavioral red's fingerprint. A slow
     // timeout can buy an in-round rerun while its next fresh observation runs at normal speed.
     // Keep the retry's timing and both receipts, but publish the same failure details for each.
@@ -821,8 +1079,9 @@ export async function runGates(
       const prefix = `${rerun}: `;
       if (result.details.startsWith(prefix)) result = { ...result, details: result.details.slice(prefix.length) };
     }
-    if (result.gate === "test" && selectionDecision) {
-      result = { ...result, meta: { ...result.meta, selectionDecision } };
+    if (result.gate === "test") {
+      const selectedTests = result.meta?.selectedTests ?? lastSelected?.meta?.selectedTests;
+      if (selectionDecision || selectedTests) result = { ...result, meta: { ...result.meta, selectionDecision, selectedTests } };
     }
     const span = spans.get(result.gate);
     if (!span) return { ...result, meta: { ...result.meta, verification } };
@@ -844,10 +1103,28 @@ export async function runGates(
 
   // The stamp lands here, on the ONE object that is both pushed and published, so the round's record
   // and its event stream carry byte-identical results — an invariant the fixtures pin.
-  const record = async (result: GateResult) => {
-    const stamped = withTelemetry(result);
+  const record = async (result: GateResult, tree?: string) => {
+    const stamped = await withTelemetry(result, tree);
     results.push(stamped);
     await ctx.onGate?.({ phase: "end", gate: stamped.gate as GateName, result: stamped });
+  };
+
+  const recordSelected = async (result: GateResult, files: string[], tree?: string, reused = false) => {
+    let row: GateResult | undefined;
+    if (reused || launchedTestPayload(result)) {
+      // An infrastructure result is evidence that this leg ran, but it supplies no verdict.
+      const inconclusive = !result.pass && result.meta?.dirtyWorktree !== true && isInfraResult(result);
+      row = await withTelemetry({ ...result, meta: { ...result.meta, selectedTests: files,
+        ...(inconclusive ? { skipped: true } : {}) } }, tree);
+      // A reuse row keeps the cached verdict's scope and receipt. Only launches update this round's selection.
+      if (!reused) lastSelected = row;
+      await ctx.onGate?.({ phase: "end", gate: "test", result: row });
+    }
+    // Each leg and the full job measure from zero and keep their separate intervals.
+    spans.delete("test");
+    loadSamples.delete("test");
+    selectedDurationMs = undefined;
+    return row;
   };
 
   const emitStart = async (gate: GateName, parentAt?: number) => {
@@ -856,7 +1133,6 @@ export async function runGates(
 
   // The returned array stays in GATE_NAMES order however few gates a short-circuiting round reached.
   const done = async () => {
-    const sorted = [...results].sort((a, b) => GATE_NAMES.indexOf(a.gate as GateName) - GATE_NAMES.indexOf(b.gate as GateName));
     // v1.87 T5: no round returns a MERGEABLE GREEN on a dirty tree. The battery is not the only gate
     // that executes shell in this worktree — the acceptance gate runs command and named-test oracles
     // (acceptance.ts:264,275) and both verdict gates dispatch a vendor CLI here — so the last word on
@@ -864,37 +1140,49 @@ export async function runGates(
     // daemon merges on (daemon.ts `results.every(gateSatisfied)`), so the withdrawal lands there; the
     // journal keeps both the green and its retraction, the honest record of a verdict that did not
     // survive its own round.
-    const last = sorted[sorted.length - 1];
-    if (last && sorted.every((r) => r.pass || r.meta?.skipped === true)) {
-      const dirt = await dirtyWorktree();
-      if (dirt) {
-        const refusal = withTelemetry(await dirtyRoundRefusal(last.gate as GateName, dirt));
-        results[results.indexOf(last)] = refusal;
-        sorted[sorted.length - 1] = refusal;
-        await ctx.onGate?.({ phase: "end", gate: refusal.gate as GateName, result: refusal });
-      }
+    const last = [...results].sort(byGateOrder).at(-1);
+    const satisfied = last && !selectedRed() && results.every((r) => r.pass || r.meta?.skipped === true);
+    const proof = results.find((r) => r.gate === "test" && r.pass && r.meta?.reused !== true
+      && r.meta?.skipped !== true && r.meta?.staleProof !== true && typeof r.meta?.reportPath === "string");
+    const dirt = satisfied ? await dirtyWorktree() : undefined;
+    if (satisfied && dirt) {
+      const dirty = await dirtyRoundRefusal(last.gate as GateName, dirt);
+      const refusal = await withTelemetry(last.gate === "test" ? withdrawResult(dirty, last) : dirty,
+        typeof last.meta?.tree === "string" ? last.meta.tree : undefined);
+      results[results.indexOf(last)] = refusal;
+      await ctx.onGate?.({ phase: "end", gate: refusal.gate as GateName, result: refusal });
+    }
+    // Row 560: a fresh full proof must pass the final cleanliness check even when the round's
+    // withdrawal lands on a different gate or a reviewer no-verdict leaves the round unsatisfied.
+    if (proof && !dirt) {
+      // Report-only: a row that cannot be built, persisted or journaled leaves the accepted results untouched.
+      try {
+        const clean = satisfied || !(await dirtyWorktree());
+        const row = clean ? buildTestCostRow(ctx.worktree, proof, ctx.baseline) : undefined;
+        if (row) {
+          persistTestCost(ctx.artifactDir, task.id, row);
+          await ctx.onGate?.({ phase: "note", gate: "test", name: "test-cost", payload: { ...row } });
+        }
+      } catch { /* report-only: never a verdict */ }
     }
     // D-974 (closed missing-proof table): owed rows land ONLY when the round holds no decisive red —
     // every unsatisfied row is infra or no-verdict and could be recovered — so a review-only recovery
     // can never merge over a gate the round never ran. After a decisive rejection the gates it left
-    // unrun owe nothing. A selected diagnostic green is not full proof, so it is owed too. Gates the
+    // unrun owe nothing. Selected rows live outside results, so an unrun full test is owed too. Gates the
     // task omits or its shape disables are outside `sequence` and create no debt.
     const unsatisfied = results.filter((r) => !(r.pass || r.meta?.skipped === true) || r.meta?.infra === true);
+    const decisiveSelection = selectedRed() ? lastSelected : undefined;
+    if (decisiveSelection) unsatisfied.push(decisiveSelection);
     if (proofOwed && unsatisfied.length && unsatisfied.every((r) => r.meta?.infra === true || r.meta?.noVerdict === true)) {
       for (const gate of sequence) {
-        if (gate === "test" && ctx.commands.test === undefined) continue;
-        const at = results.findIndex((r) => r.gate === gate);
-        const diagnosticOnly = gate === "test" && at >= 0 && results[at]!.pass
-          && Array.isArray(results[at]!.meta?.selectedTests) && results[at]!.meta?.fullSuite !== true;
-        if (at >= 0 && !diagnosticOnly) continue;
-        if (at >= 0) results.splice(at, 1);
+        if (gate === "test" && (ctx.commands.test === undefined || decisiveSelection)) continue;
+        if (results.some(r => r.gate === gate)) continue;
         await record({ gate, pass: false, details: `${gate} not run — the round ended on a recoverable non-verdict before `
           + `${gate === "test" ? "its full verification job" : "this gate published a verdict"}; that proof is still owed on this subject`,
         meta: { skipped: true, infra: true, classification: "infra", retryable: false, gateOwed: gate, ...(gate === "test" ? { testOwed: true } : {}) } });
       }
-      return { results: [...results].sort((a, b) => GATE_NAMES.indexOf(a.gate as GateName) - GATE_NAMES.indexOf(b.gate as GateName)), commits };
     }
-    return { results: sorted, commits };
+    return { results: projectResults(), commits };
   };
 
   const toolGates = (["build", "lint"] as const).filter(enabled);
@@ -1192,7 +1480,16 @@ export async function runGates(
       cause === "infra" ? "infrastructure" : "host-starved") }
     : {};
 
-  const runBattery = async (commands: Record<string, string>, selected?: string[], gates: readonly GateName[] = toolGates): Promise<void> => {
+  const runTest = (commands: Record<string, string>, identity: VerificationIdentity | undefined, selected?: string[]) =>
+    observeTestLoad((onReceipt, onSample) => measure("test", async () => {
+      const opts = { ...retryOptions(identity), evidence };
+      if (commands.test !== undefined && isVitestTestCommand(commands.test, ctx.worktree))
+        return runVitestManifestGate(ctx.worktree, commands.test, ctx.baseline, selected, ctx.artifactDir,
+          { ...opts, ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
+      return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, onReceipt }))[0]!;
+    }, onSample));
+
+  const runBattery = async (commands: Record<string, string>, selected?: string[], gates: readonly GateName[] = toolGates): Promise<GateResult | undefined> => {
     if (!gates.length) return;
     // T4 (OBS-265): one command at a time, stopping at the first red — a failed build no longer buys
     // any later tool before anyone reads its verdict.
@@ -1200,8 +1497,10 @@ export async function runGates(
       await emitStart(g);
       const cmd = commands[g];
       let r: GateResult | undefined;
+      let ownSamples: number[] | undefined;
       let cached = false;
       let identity: VerificationIdentity | undefined;
+      let lookedUp: VerificationIdentity | undefined; // the identity the cache read; a stale green re-samples `identity`
       if (cmd !== undefined) {
         identity = await computeVerificationIdentity({
           worktree: ctx.worktree,
@@ -1215,7 +1514,8 @@ export async function runGates(
         // Row 337 (D-2181 D2): a single-execution round's test IS its one fresh execution — no cached
         // test verdict answers it, green or red; every other gate keeps its existing reuse.
         const hit = ctx.singleExecution && g === "test" ? undefined : verdictStore.get(identity);
-        if (hit) classifySignalOnlyTest(hit, true); // Older entries predate classification at the write seam.
+        lookedUp = identity;
+        if (hit) classifyCachedTest(hit); // Older entries predate classification at the write seam.
         if (hit && identity && !isInfraResult(hit) && (hit.pass || (ctx.verificationScope ?? "battery") === "battery")
             && !(await discardCachedRed(g, hit))) {
           // RE-PROOF: a cached FULL green is reused only after the current manifest listing, then cleanliness
@@ -1232,17 +1532,18 @@ export async function runGates(
       if (!r) {
         if (g === "build" && !cmd) await noBuild("skipped", "no build command detected");
         try {
-          // VL-1: a detected vitest test command is judged by its own invocation-bound report — the
-          // stdout-count/file-count path (compareToBaseline's fileCountDeficit) never runs for it. Any
-          // other scripted test command keeps today's exit-code contract byte-identically.
-          const useManifest = g === "test" && commands.test !== undefined && isVitestTestCommand(commands.test, ctx.worktree);
-          r = useManifest
-            ? await measure(g, () => runVitestManifestGate(ctx.worktree, commands.test!, ctx.baseline, selected, ctx.artifactDir, { ...retryOptions(identity), evidence, ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) }))
-            : (await measure(g, () => compareToBaseline(ctx.worktree, commands, ctx.baseline, [g], { ...retryOptions(identity), evidence, ...(g === "build" ? { onReceipt: buildReceipt, taskBuildAttribution: beginBuild } : {}), ...(g === "test" && selected ? { selected } : {}) })))[0];
+          if (g === "test") {
+            ({ result: r, samples: ownSamples } = await runTest(commands, identity, selected));
+          } else {
+            r = (await measure(g, () => compareToBaseline(ctx.worktree, commands, ctx.baseline, [g], {
+              ...retryOptions(identity), evidence, ...(g === "build" ? { onReceipt: buildReceipt, taskBuildAttribution: beginBuild } : {}),
+            })))[0];
+          }
         } finally { await receiptNotes; }
       }
       // the screen's interval IS the test gate's first interval, so the split needs no second clock
       if (g === "test" && selected) selectedDurationMs = spans.get("test")?.durationMs ?? 0;
+      const tree = cmd === undefined ? undefined : identity?.tree ?? "";
       // The pre-battery check proves the tree clean ONCE; a command that exits 0 having rewritten a
       // tracked file makes it dirty again, and every gate after it — including the next shell gate,
       // which would then run against bytes HEAD does not hold — inherits that. So re-check after each
@@ -1251,11 +1552,13 @@ export async function runGates(
       if (!cached && r!.pass && commands[g]) {
         const dirt = await dirtyWorktree();
         if (dirt) {
-          await record({ ...await dirtyRefusal(g, dirt, commands[g]!), evidenceReceipt: r!.evidenceReceipt, evidenceReceipts: r!.evidenceReceipts });
+          const refusal = await dirtyRefusal(g, dirt, commands[g]!);
+          const withdrawn = withdrawResult(refusal, r!);
+          if (g === "test" && selected) return recordSelected(withdrawn, selected, tree);
+          await record(withdrawn, tree);
           return;
         }
       }
-      if (r) classifySignalOnlyTest(r);
       // Every round's in-battery full job is its first — test-only verification included: stale, it is
       // published unverdicted and buys one fresh merge-candidate job below, whose own stale green fails closed.
       // A single-execution round (row 337, D-2181 D2) buys none: its stale green fails closed here.
@@ -1263,27 +1566,13 @@ export async function runGates(
         r = staleProof(r!, !ctx.singleExecution);
         rerunFull = !ctx.singleExecution;
       }
-      if (!cached && identity && r && !isInfraResult(r)) {
+      const refused = !cached && r ? storeRefusal(r, ownSamples) : undefined;
+      if (refused) { r = notReusable(r!, refused); forget(identity, lookedUp); }
+      else if (!cached && identity && r && !isInfraResult(r)) {
         verdictStore.set(identity, stored(r));
       }
-      if (g === "test" && selected) {
-        // v2.6.7 T1: the attributed diagnostic. A behavioral red IS the round's verdict and ends it
-        // before semantics. An infrastructure red is no verdict either way: it is published UNVERDICTED
-        // (skipped — the journal row keeps its infra evidence and receipts but no `pass`, so the review
-        // round counter never reads it as a decisive test red) and never enters the round's results, so
-        // it can neither end the round nor become green — semantics and the full job decide. A green is
-        // published as its own selected row; the full job afterwards replaces it in the results.
-        const inconclusive = !r!.pass && isInfraResult(r!);
-        const screened = withTelemetry({ ...r!, meta: { ...r!.meta, selectedTests: selected, ...(inconclusive ? { skipped: true } : {}) } });
-        if (!inconclusive) results.push(screened);
-        await ctx.onGate?.({ phase: "end", gate: "test", result: screened });
-        // The diagnostic's interval now lives on its own row; the full job measures from zero.
-        spans.delete("test");
-        loadSamples.delete("test");
-        selectedDurationMs = undefined;
-      } else {
-        await record(r!);
-      }
+      if (g === "test" && selected) return recordSelected(r!, selected, tree, cached);
+      await record(r!, tree);
       if (failed()) return;
     }
   };
@@ -1416,7 +1705,11 @@ export async function runGates(
           ctx.baseRef,
           { adapter: instrumented!, model, effort },
           via,
-          { testCmd: ctx.commands.test, diffCap: ctx.cfg.gates.diffCap },
+          {
+            testCmd: ctx.commands.test, diffCap: ctx.cfg.gates.diffCap, dataFixtures,
+            head: dataFixtures.length ? ctx.reviewHead : undefined,
+            reviewedCommit: ctx.reviewClosure && "reviewedCommit" in ctx.reviewClosure ? ctx.reviewClosure.reviewedCommit : undefined,
+          },
         ));
       // The instrumented adapter is reached only by runLlm. Deterministic oracles and diff-cap exits
       // never call headlessCommand, so they produce no clock and cannot manufacture an invocation.
@@ -1554,7 +1847,7 @@ export async function runGates(
     // again as its pane is bound (onSlot runs inside llm.ts's launch guard, which closes that pane unrun), and
     // a driver that still awaits lookups before it submits the terminal (Orca's runtime probe and worktree
     // lookup) re-reads it at that submission (withLaunchGuard): a retired seat is never launched, and dispatch
-    // picks again under the live exclusions (atPick) — the next eligible seat, or none. Bounded: each
+    // picks again under the live exclusions — the next eligible seat, or none. Bounded: each
     // withdrawal is a seat newly retired, and the pool is finite.
     let launching: { seat?: string; withdrawn?: boolean } = {};
     const refuseRetired = () => {
@@ -1582,12 +1875,12 @@ export async function runGates(
     // empty capture means reviewGate returned before asking anyone — a policy skip, a pre-dispatch diff
     // cap, or no eligible seat. Reading `noEligibleReviewer` alone missed the first two and invented
     // an "unknown" span for each.
-    const dispatch = async (run: (adapters: WorkerAdapter[]) => Promise<GateResult>): Promise<GateResult> => {
+    const dispatch = async (run: (adapters: WorkerAdapter[], withdrawn: readonly string[]) => Promise<GateResult>): Promise<GateResult> => {
       const withdrawn: string[] = [];
       let picked: GateResult;
       for (;;) {
         launching = {};
-        const captured = await withLaunchGuard(refuseRetired, () => captureLlmDispatches(ctx.adapters.map(guarded), run));
+        const captured = await withLaunchGuard(refuseRetired, () => captureLlmDispatches(ctx.adapters.map(guarded), (adapters) => run(adapters, withdrawn)));
         invocations.push(...captured.invocations);
         picked = captured.value;
         if (cancelled || !launching.withdrawn) break;
@@ -1599,6 +1892,8 @@ export async function runGates(
       if (rv.meta?.noVerdict === true || rv.meta?.unparseable === true) {
         // Row 417; D-2187 add.78: the note journals its row synchronously; the strike below joins the tally in the
         // SAME tick, before the note is awaited, so a readmit landing meanwhile cannot erase a row it never saw.
+        // Row 491 (b): the payload is the whole meta, so the note carries the seat's run time (seatDurationMs) —
+        // readReviewDurationHistory counts a timeout's sample from this note, never from the gate row repeating it.
         const noted = ctx.onGate?.({ phase: "note", gate: "review", name: "review-no-verdict", payload: { ...rv.meta }, result: rv });
         // v2.6.8 T1: a seat that never LAUNCHED (any launchCause, checkout-proof-timeout or none) said
         // nothing about the work or about itself: no run-scoped strike and no soft demotion. It gets one
@@ -1634,29 +1929,39 @@ export async function runGates(
     // journal. demotedReviewers is only a soft preference, live or replayed on resume — it ranks a seat
     // last and never excludes or retires it; history or prefer can never resurrect a retired seat.
     // The tally is shared across the run's tasks, so it is read LIVE at every pick — after every awaited
-    // notification and inside reviewGate after its promotion reads (atPick), since another task can retire a
+    // notification and inside reviewGate after its promotion reads, since another task can retire a
     // seat inside any await: a seat retired while this round's dispatch, note or read is pending is out of
     // the initial pick, the launch retry, the re-emission and the re-route alike — and one retired after its
     // pick is refused at launch (dispatch, above).
-    const retired = retiredNow();
-    // reviewGate awaits its promotion path reads BEFORE it picks, and another task can retire a seat inside
-    // that await too. So the exclusions every reviewGate call is handed are a live view: each read — the pick's
-    // included — answers from `fixed` plus the tally as it stands at that read, never a copy taken before.
-    // ponytail: a read-through Proxy because review.ts takes a plain list; a live-exclusion parameter there retires it.
-    const atPick = (fixed: readonly string[]): string[] => new Proxy<string[]>([], {
-      get: (_target, prop) => {
-        const now = [...new Set([...fixed, ...retiredNow()])];
-        const value: unknown = Reflect.get(now, prop);
-        return typeof value === "function" ? value.bind(now) : value;
-      },
-    });
+    const excludedChannels = new Set(ctx.excludeReviewers);
+    const excludedAdapters = new Set<string>();
+    const exclusions = () => [...excludedChannels, ...retiredNow(),
+      ...ctx.channels.filter((c) => excludedAdapters.has(c.adapter)).map(channelKey)];
+    const only = (key: string) => () => [...retiredNow(), ...ctx.channels.map(channelKey).filter((other) => other !== key)];
     // RF-1: THIS task's prior reviewers — earlier rounds' seats plus the seats that produced garbage for
     // it (excludeReviewers names only dispatched seats). Kept apart from the eligibility exclusions the
     // retry below adds for a flaked seat's whole adapter: those sibling channels never reviewed.
     const priorReviewers = [...(ctx.priorReviewers ?? []), ...(ctx.excludeReviewers ?? [])];
     const carriedAuthors = ctx.carriedAuthors ?? [];
-    let exclusions = [...(ctx.excludeReviewers ?? []), ...retired];
-    let rv = await dispatch((adapters) => reviewGate(task, ctx.worktree, ctx.baseRef, ctx.author, ctx.channels, adapters, ctx.cfg, reviewVia, atPick(exclusions), ctx.artifactDir, ctx.reviewHistory, ctx.demotedReviewers, ctx.carriedFindings, priorReviewers, carriedAuthors, ctx.operatorContext, ctx.modelAuthExclusions));
+    const dispatchReview = (seatVia: GateVia | undefined, exclude: () => string[], prior: PriorReviewer[], retry?: string) =>
+      dispatch((adapters, withdrawn) => reviewGate(
+        task, ctx.worktree, ctx.baseRef, ctx.author, ctx.channels, adapters, fixtureCfg,
+        seatVia, exclude, ctx.artifactDir, ctx.reviewHistory, ctx.demotedReviewers, ctx.carriedFindings, prior, carriedAuthors,
+        ctx.operatorContext, ctx.modelAuthExclusions, ctx.reviewMedians, {
+          closure: ctx.reviewClosure, head: ctx.reviewHead, retired: retiredNow,
+          onPick: async (decision, pick) => {
+            if (pick) {
+              const fallbackReason = [retry, ...withdrawn.map((key) => `replaced ${key}: retired before launch`),
+                pick.fallbackReason].filter(Boolean).join("; ");
+              await ctx.onGate?.({ phase: "note", gate: "review", name: "review-pick", payload: {
+                reviewer: decision.reviewer, ...pick, ...(fallbackReason ? { fallbackReason } : {}),
+              } });
+            }
+            await ctx.onGate?.({ phase: "note", gate: "review", name: "review-closure-pick", payload: { ...decision } });
+          },
+        },
+      ));
+    let rv = await dispatchReview(reviewVia, exclusions, priorReviewers, ctx.reviewFallbackReason);
     // OBS-193/574: an unparseable review verdict retries the REVIEW, preferring a different adapter. Only
     // a single-adapter eligible pool may fall back to another channel on the flaked adapter. The flaked
     // verdict never enters results; an exhausted pool preserves its cause.
@@ -1681,17 +1986,13 @@ export async function runGates(
       // (fresh launch identity, fresh nonce, same subject) before any other seat is picked, journaled as
       // the review-infra-retry naming that seat; its verdict decides. A second refusal re-routes below. A
       // seat two real no-verdicts retired — before the note, while it was awaited, or during the relaunch's
-      // own promotion read (atPick) — is never relaunched: the withdrawn retry is said in the round's
+      // own promotion read — is never relaunched: the withdrawn retry is said in the round's
       // details, and the re-route below excludes the seat.
       if (rv.meta.cause === "seat-launch-failed" && !launchRetried.has(flaked) && !retiredNow().includes(flaked)) {
         launchRetried.add(flaked);
         await ctx.onGate?.({ phase: "note", gate: "review", name: "review-infra-retry", payload: { reviewer: flaked, cause: "seat-launch-failed",
           sameSeat: true, ...(rv.meta.launchCause ? { launchCause: rv.meta.launchCause } : {}) }, result: rv });
-        const others = ctx.channels.map(channelKey).filter((key) => key !== flaked);
-        const again = retiredNow().includes(flaked) ? undefined : await dispatch((adapters) => reviewGate(
-          task, ctx.worktree, ctx.baseRef, ctx.author, ctx.channels, adapters, ctx.cfg,
-          retryVia, atPick(others), ctx.artifactDir, ctx.reviewHistory, ctx.demotedReviewers, ctx.carriedFindings, retryPrior, carriedAuthors, ctx.operatorContext, ctx.modelAuthExclusions,
-        ));
+        const again = retiredNow().includes(flaked) ? undefined : await dispatchReview(retryVia, only(flaked), retryPrior, `retry ${flaked}: seat failed to launch`);
         if (again && again.meta?.noEligibleReviewer !== true) {
           // The relaunch that completes a malformed verdict's re-emission (the re-emission was what failed to
           // launch) publishes that delivery, so the seat is a delivery flake again, not a bad reviewer.
@@ -1713,11 +2014,7 @@ export async function runGates(
       // nonce-bound verdict can answer — the malformed bytes are never salvaged into one.
       if (rv.meta.cause === "malformed-verdict" && rv.meta.closureInvalid !== true && !reemitted.has(flaked) && !retiredNow().includes(flaked)) {
         reemitted.add(flaked);
-        const others = ctx.channels.map(channelKey).filter((key) => key !== flaked);
-        const again = await dispatch((adapters) => reviewGate(
-          task, ctx.worktree, ctx.baseRef, ctx.author, ctx.channels, adapters, ctx.cfg,
-          retryVia, atPick(others), ctx.artifactDir, ctx.reviewHistory, ctx.demotedReviewers, ctx.carriedFindings, retryPrior, carriedAuthors, ctx.operatorContext, ctx.modelAuthExclusions,
-        ));
+        const again = await dispatchReview(retryVia, only(flaked), retryPrior, `re-ask ${flaked}: malformed verdict`);
         if (again.meta?.noEligibleReviewer !== true) {
           await ctx.onGate?.({ phase: "note", gate: "review", name: "review-reemission", payload: { reviewer: flaked, cause: "malformed-verdict",
             delivered: again.meta?.unparseable !== true && again.meta?.noVerdict !== true }, result: again });
@@ -1743,22 +2040,20 @@ export async function runGates(
       // and the prior reviewers' tiers, the flaked seat's own included, so a retry never drops a tier.
       retryPrior = [...retryPrior, flaked];
       const retryFloor = gateReviewerFloor(task, ctx.cfg, ctx.author, ctx.channels, retryPrior).floor;
-      exclusions = [...new Set([...exclusions, ...retiredNow()])];
       const crossAdapter = pickReviewer(
-        ctx.author, ctx.channels, [...exclusions, ...adapterExclusions],
+        ctx.author, ctx.channels, [...exclusions(), ...adapterExclusions],
         ctx.cfg.review.prefer ?? [], retryFloor, undefined, undefined, undefined, carriedAuthorVendors(ctx.channels, carriedAuthors),
+        carriedAuthors.length ? carriedAuthors : undefined, ctx.reviewMedians,
       );
       const exclusion = crossAdapter ? "adapter" : "channel";
-      exclusions = [...exclusions, ...(crossAdapter ? adapterExclusions : [flaked])];
-      const second = await dispatch((adapters) => reviewGate(
-        task, ctx.worktree, ctx.baseRef, ctx.author, ctx.channels, adapters, ctx.cfg,
-        retryVia, atPick(exclusions), ctx.artifactDir, ctx.reviewHistory, ctx.demotedReviewers, ctx.carriedFindings, retryPrior, carriedAuthors, ctx.operatorContext, ctx.modelAuthExclusions,
-      ));
+      if (crossAdapter) excludedAdapters.add(flakedAdapter);
+      else excludedChannels.add(flaked);
+      const route = crossAdapter
+        ? `different-adapter retry; excluded flaked adapter ${flakedAdapter}`
+        : `same-adapter fallback; excluded flaked channel ${flaked}`;
+      const second = await dispatchReview(retryVia, exclusions, retryPrior, `${route} after ${flaked}: ${rv.meta.cause}`);
       if (second.meta?.noEligibleReviewer !== true) {
         const retried = typeof second.meta?.reviewer === "string" ? second.meta.reviewer : "none";
-        const route = exclusion === "adapter"
-          ? `different-adapter retry; excluded flaked adapter ${flakedAdapter}`
-          : `same-adapter fallback; excluded flaked channel ${flaked}`;
         const produced = emptyOutput ? "EMPTY output" : rv.meta.cause === "closure-mismatch" ? "a verdict closing no carried fingerprint"
           : rv.meta.cause === "seat-launch-failed" ? "no verdict (it failed to launch)" : "no parseable verdict";
         // `details` is lifted onto the journal's gate-result row; meta.reviewRetry is not. Keep every
@@ -1825,6 +2120,25 @@ export async function runGates(
   // The judge and the reviewer, together. Returns true when the round ends here: a red, or a
   // cancelled sibling — a cancelled seat's round never goes on to borrow a test row.
   const runSemantics = async (): Promise<boolean> => {
+    // Sample once, after the cheap gates and any selected test. A missing identity can only miss.
+    const tip = (ctx.journalTestTree || ctx.reusedSemantics) && await shGit("git rev-parse HEAD", ctx.worktree);
+    const head = tip && tip.code === 0 ? tip.stdout.trim() : undefined;
+    const tree = head && (!ctx.reviewHead || head === ctx.reviewHead) ? await getWorktreeTree(ctx.worktree) : "";
+    const recordSemantic = (r: GateResult) => record(tree ? {
+      ...r, meta: { ...r.meta, subjectHead: head, tree,
+        ...(ctx.semanticVerdictKey && { semanticInputs: ctx.semanticVerdictKey(r) }) },
+    } : r);
+    const needsExecution = async (gate: "acceptance" | "review") => {
+      if (!enabled(gate)) return false;
+      const hit = ctx.reusedSemantics?.[gate];
+      if (!tree || !hit?.pass || hit.gate !== gate || hit.meta?.tree !== tree || hit.meta.subjectHead !== head) return true;
+      const reused = { ...hit, meta: { ...hit.meta, reused: true } };
+      await ctx.onGate?.({ phase: "note", gate, name: "gate-reused-verdict", result: reused, payload: {
+        gate, pass: hit.pass, subject: hit.meta.commit, tree, sourceAttempt: hit.meta.sourceAttempt, sourceTs: hit.meta.sourceTs,
+      } });
+      await recordSemantic(reused);
+      return false;
+    };
     // Judge and review are launched TOGETHER (96m of serialization over 5 runs). Enforcement is
     // unchanged — it is still the AND of both, both still fail closed, and neither reads the other's
     // verdict: each gets the same commit and the same brief it always got, and neither promise is
@@ -1833,10 +2147,12 @@ export async function runGates(
     // Both starts are emitted before either gate is launched, so the stream's order is the round's
     // order and not a race between two dispatches. BOTH ARE IN FLIGHT BEFORE EITHER IS AWAITED:
     // whichever adapter is slower no longer decides when the other one runs.
-    if (enabled("acceptance")) await emitStart("acceptance", parentAt);
-    if (enabled("review")) await emitStart("review", parentAt);
-    const judging = enabled("acceptance") ? measure("acceptance", runAcceptance) : undefined;
-    const reviewing = enabled("review") ? measure("review", runReview) : undefined;
+    const judge = await needsExecution("acceptance");
+    if (judge) await emitStart("acceptance", parentAt);
+    const review = await needsExecution("review");
+    if (review) await emitStart("review", parentAt);
+    const judging = judge ? measure("acceptance", runAcceptance) : undefined;
+    const reviewing = review ? measure("review", runReview) : undefined;
     // Attach BOTH publication handlers before awaiting either. Dispatch concurrency alone is not
     // enough: an acceptance-first await withholds a completed review behind a slow/hung judge and a
     // process death can lose that already-earned verdict. The returned result is still sorted into
@@ -1857,13 +2173,13 @@ export async function runGates(
       // D-974: a seatless judge beside an already-settled no-verdict review has no sibling to cancel —
       // acceptance is MISSING proof: its row is owed and the round still buys its full job.
       const missing = seatless(outcome.result) && results.some((r) => r.gate === "review" && r.meta?.noVerdict === true);
-      await withJudgeInvocationEvidence(outcome.invocations, () => record(missing
+      await withJudgeInvocationEvidence(outcome.invocations, () => recordSemantic(missing
         ? { ...outcome.result, meta: { ...outcome.result.meta, skipped: true, gateOwed: "acceptance" } } : outcome.result));
       if (seatless(outcome.result) && !missing) cancelSemantic();
     }).catch(fail);
     const reviewed = reviewing?.then(async (outcome) => {
       if (cancelled) return;
-      await record(outcome);
+      await recordSemantic(outcome);
     }).catch(fail);
     // ponytail: a headless seat has no slot to close; it is awaited to its own timeout, never abandoned.
     await Promise.all([judged, reviewed]);
@@ -1875,57 +2191,69 @@ export async function runGates(
 
   proofOwed = true;
   const testRuns = enabled("test") && ctx.commands.test !== undefined;
-  // v2.6.7 T1 (closed order table): the ONE diagnostic a round may buy before semantics — a concrete
-  // attributed behavioral test-red repair (the caller's known failing files) whose diagnostic covers
-  // every required failing file plus the conservatively selected tests reaching its diff, admitted only
-  // on comparable harness timing with ratio <= 0.15 AND estimate <= 60000 ms. Selection disabled,
-  // unsupported attribution, the analyzable-path cap or unknown/over-bound timing skip it: semantics
-  // then precede the one full job, never an expensive screen standing in front of them. Test-only
-  // verification (no semantic gate) or an explicit full recheck (no selection) keeps its full scope.
-  let diagnostic: string[] | undefined;
-  let decision: { reason: string; costRatio?: number; estimatedMs?: number } | undefined;
+  // Row 561: the repair and covering legs have separate admission and price evidence. Leg one reruns
+  // the surviving known failing files alone whatever their cost; leg two, only when an admitted covering
+  // set adds a file, runs one manifest of both. Each executed leg publishes its own row.
   const required = ctx.requiredRepairTests ?? [];
-  if (testRuns && ctx.selectTests === true && required.length && !semantic) decision = { reason: "test-only-verification" };
-  else if (testRuns && ctx.selectTests === true && required.length) {
-    const safe = required.every((path) => posix.normalize(path) === path && !path.startsWith("../")
-      && !path.startsWith("/") && TEST_FILE_RE.test(path) && existsSync(join(ctx.worktree, path)));
-    const listed = safe ? await shGit(`git ls-files -z -- ${required.map(shq).join(" ")}`, ctx.worktree) : undefined;
-    const tracked = new Set(listed?.stdout.split("\0").filter(Boolean));
-    const covering = await coveringTests(ctx.worktree, ctx.baseRef);
-    if (!listed || listed.code !== 0 || required.some((path) => !tracked.has(path))) decision = { reason: "required-repair-test-unavailable" };
-    else if (!covering.files) decision = { reason: covering.reason! };
+  let decision: ScreenPlan | undefined;
+  let argumentBase: string | undefined;
+  if (testRuns && ctx.selectTests && required.length) {
+    if (!semantic) decision = { reason: "test-only-verification" };
+    else if (ctx.recheck || ctx.selectionReason === "recheck-full-suite") decision = { reason: "recheck-full-suite" };
+    else if (!(argumentBase = selectableCommand(ctx.commands.test!, ctx.worktree))) decision = { reason: "unsupported-test-command" };
     else {
-      const files = [...new Set([...covering.files, ...required])].sort();
-      // An exact full green already answers the full job; reusing it is the full job, not a screen.
       const id = await fullTestIdentity();
       const hit = verdictStore.get(id);
-      if (hit) classifySignalOnlyTest(hit, true);
-      if (hit?.pass === true && !ctx.pendingFreshForce && !isInfraResult(hit) && await answersNow(id, hit, false)) decision = { reason: "full-green-cache" };
-      else {
-        decision = diagnosticAdmission(ctx.baseline, files);
-        if ((decision as DiagnosticAdmission).admitted) diagnostic = files;
-      }
+      if (hit) classifyCachedTest(hit);
+      decision = hit?.pass === true && !ctx.pendingFreshForce && !isInfraResult(hit) && await answersNow(id, hit, false)
+        ? { reason: "full-green-cache" } : await planRepairScreen(ctx, required);
     }
   }
-  // The recorded reason is the one that actually decided scope: with no decision above, it is the
-  // eligibility check that failed. Selection off: the caller's reason is what turned it off (an explicit
-  // full recheck, a distrusted history) — unless it names selection itself, which cannot have disabled it.
-  if (ctx.selectionReason) selectionDecision = {
-    scope: diagnostic ? "selected" : "full",
+  const legs: [reason: string, files: string[]][] = [];
+  if (decision?.files) {
+    if (decision.knownFailing?.files.length) legs.push(["known-failing-rerun", decision.knownFailing.files]);
+    if (decision.covering?.price?.admitted) legs.push(["diagnostic-admitted", decision.files]);
+  }
+  if (ctx.selectionReason || decision) selectionDecision = {
+    scope: legs.length ? "selected" : "full",
     reason: decision?.reason ?? (ctx.selectTests !== true
       ? (ctx.selectionReason === "known-failing-files" ? "selection-disabled" : ctx.selectionReason)
       : !required.length ? "no-required-repair-tests" : "test-gate-disabled"),
     requiredFiles: [...required],
+    ...(decision?.knownFailing ? { knownFailing: decision.knownFailing, covering: decision.covering,
+      baselineCapacity: ctx.baseline.commands.test?.capacity, currentCapacity: resolvedCapacity() } : {}),
     ...(decision?.costRatio !== undefined ? { costRatio: decision.costRatio } : {}),
     ...(decision?.estimatedMs !== undefined ? { estimatedMs: decision.estimatedMs } : {}),
   };
+  const planned = selectionDecision;
+  const vitest = testRuns && isVitestTestCommand(ctx.commands.test!, ctx.worktree);
   let diagnosed = false;
-  if (diagnostic) {
-    await runBattery({ ...ctx.commands, test: testCommandForFiles(ctx.commands.test!, diagnostic) }, diagnostic, ["test"]);
-    if (failed()) return done();
-    diagnosed = results.some((r) => r.gate === "test");
-    // An inconclusive (infrastructure) diagnostic answered nothing: the full job's row says so.
-    if (!diagnosed && selectionDecision) selectionDecision = { ...selectionDecision, scope: "full", reason: "diagnostic-inconclusive" };
+  for (const [reason, files] of legs) {
+    const prior = selectionDecision;
+    const command = `${argumentBase} ${files.map(shq).join(" ")}`;
+    // Vitest filters are substrings and a configured command may carry its own filters or exclusions: the leg
+    // launches only when the runner lists exactly its files, else it would run (or stamp) files it never meant.
+    if (vitest && !sameFiles(await listFullManifest(command, ctx.worktree), files)) {
+      if (!diagnosed) selectionDecision = { ...planned, scope: "full", reason: "selected-manifest-mismatch" };
+      break;
+    }
+    const price = reason === "known-failing-rerun" ? decision!.knownFailing!.price : undefined;
+    selectionDecision = { ...planned, reason, ...(price ? { requiredFiles: [...files],
+      costRatio: price.costRatio, estimatedMs: price.estimatedMs } : {}) };
+    const verdict = await runBattery({ ...ctx.commands, test: command }, files, ["test"]);
+    // An inconclusive leg or a failure to launch leaves the full job to decide.
+    if (!verdict || verdict.meta?.skipped === true) {
+      selectionDecision = { ...(diagnosed ? prior : planned), scope: diagnosed ? "selected" : "full", reason: "diagnostic-inconclusive" };
+      diagnosed ||= verdict !== undefined;
+      break;
+    }
+    diagnosed = true;
+    if (!verdict.pass) {
+      if (verdict.meta?.reused === true) {
+        results.push({ ...verdict, meta: { ...verdict.meta, selectedTests: lastSelected?.meta?.selectedTests } });
+      }
+      return done();
+    }
   }
 
   if (semantic) {
@@ -1935,8 +2263,6 @@ export async function runGates(
     // not the committed subject, so no full job measures it and no cached green row answers for it.
     const dirt = testRuns ? await dirtyWorktree() : undefined;
     if (dirt && !await clearSeatLitter(dirt)) {
-      const at = results.findIndex((r) => r.gate === "test");
-      if (at >= 0) results.splice(at, 1);
       await emitStart("test");
       await record(await dirtyRefusal("test", dirt));
       return done();
@@ -1955,10 +2281,9 @@ export async function runGates(
 
   // The merge-candidate round: every other gate is green, so THIS round is the one that can merge —
   // the full suite runs on the exact gated commit before the pipeline reports green. Nothing merges
-  // on a subset (spec: "nothing merges without a complete green suite"). Its verdict replaces the
-  // screen's entry in the returned record (one `test` entry), and `fullSuite` says which suite spoke
-  // while `selectedTests` keeps what the screen ran. In the stream the diagnostic keeps its own
-  // earlier event and this is the second.
+  // on a subset (spec: "nothing merges without a complete green suite"). `fullSuite` says which
+  // suite supplied the returned verdict, and the stamp carries the last launched leg's files
+  // alongside this full job's own manifest and receipts. Each selected leg already published its row.
   // OBS-635 (answersNow): a diagnosed round's full job is its first, so, like the in-battery job, a stale
   // green buys one fresh job (published unverdicted); a stale last job fails closed. Neither is cached.
   let spare = diagnosed && !ctx.singleExecution ? 1 : 0;
@@ -1972,10 +2297,11 @@ export async function runGates(
     let full: GateResult | undefined;
     let cached = false;
     let identity: VerificationIdentity | undefined;
+    let lookedUp: VerificationIdentity | undefined;
     if (ctx.commands.test !== undefined) {
-      identity = await fullTestIdentity();
+      identity = lookedUp = await fullTestIdentity();
       const hit = ctx.singleExecution ? undefined : verdictStore.get(identity); // row 337: as in the battery
-      if (hit) classifySignalOnlyTest(hit, true);
+      if (hit) classifyCachedTest(hit);
       if (hit && identity && !isInfraResult(hit) && (hit.pass || (ctx.verificationScope ?? "battery") === "battery")
           && !(await discardCachedRed("test", hit))) {
         // RE-PROOF, as in the battery: listing, then cleanliness and identity; stale, a fresh job measures now.
@@ -1986,24 +2312,20 @@ export async function runGates(
         } else identity = await fullTestIdentity();
       }
     }
-    if (!full) {
-      const fullUsesManifest = ctx.commands.test !== undefined && isVitestTestCommand(ctx.commands.test, ctx.worktree);
-      full = fullUsesManifest
-        ? await measure("test", () => runVitestManifestGate(ctx.worktree, ctx.commands.test!, ctx.baseline, undefined, ctx.artifactDir, { ...retryOptions(identity), evidence }))
-        : (await measure("test", () => compareToBaseline(ctx.worktree, ctx.commands, ctx.baseline, ["test"], { ...retryOptions(identity), evidence })))[0];
-    }
+    let ownSamples: number[] | undefined;
+    if (!full) ({ result: full, samples: ownSamples } = await runTest(ctx.commands, identity));
     fullDurationMs = spans.get("test") ? spans.get("test")!.durationMs - (selectedDurationMs ?? 0) : 0;
     const dirt = (!cached && full!.pass) ? await dirtyWorktree() : undefined;
-    if (full) classifySignalOnlyTest(full);
     const stale = !cached && !dirt && full!.pass && !(await answersNow(identity, full!, false, true));
-    if (!cached && identity && full && !dirt && !stale && !isInfraResult(full)) {
+    const refused = !cached ? storeRefusal(full!, ownSamples) : undefined;
+    if (refused) { full = notReusable(full!, refused); forget(identity, lookedUp); }
+    else if (!cached && identity && full && !dirt && !stale && !isInfraResult(full)) {
       verdictStore.set(identity, stored(full));
     }
     const spoke = stale ? staleProof(full!, spare > 0) : full!;
-    const merged = withTelemetry(dirt
-      ? { ...await dirtyRefusal("test", dirt, ctx.commands.test!), evidenceReceipt: full!.evidenceReceipt, evidenceReceipts: full!.evidenceReceipts }
-      : { ...spoke, meta: { ...spoke.meta, fullSuite: true, selectedTests: diagnosed ? diagnostic : undefined } });
-    merged.evidenceReceipts = [...(full?.evidenceReceipts ?? [])];
+    const result = dirt ? withdrawResult(await dirtyRefusal("test", dirt, ctx.commands.test!), spoke) : spoke;
+    const merged = await withTelemetry({ ...result, meta: { ...result.meta, fullSuite: true },
+      evidenceReceipts: [...(result.evidenceReceipts ?? [])] }, ctx.commands.test === undefined ? undefined : identity?.tree ?? "");
     if (stale && spare-- > 0) {
       await ctx.onGate?.({ phase: "end", gate: "test", result: merged });
       // The superseded job keeps its own interval; the replacement measures from zero.
@@ -2011,7 +2333,9 @@ export async function runGates(
       loadSamples.delete("test");
       continue;
     }
-    results[results.findIndex((r) => r.gate === "test")] = merged;
+    // Replace a superseded full job. Selected legs have their own published rows.
+    const at = results.findIndex((r) => r.gate === "test");
+    if (at >= 0) results[at] = merged; else results.push(merged);
     await ctx.onGate?.({ phase: "end", gate: "test", result: merged });
     break;
   }

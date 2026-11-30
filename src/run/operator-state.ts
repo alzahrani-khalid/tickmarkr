@@ -1,6 +1,6 @@
 import { graphDefinitionHash } from "../graph/graph.js";
 import { GATE_NAMES, type RunGraph } from "../graph/schema.js";
-import { engagementComparable, type JournalEvent, type OwedFold } from "./journal.js";
+import { engagementComparable, removedTasks, type JournalEvent, type OwedFold } from "./journal.js";
 
 /** An evidence identity is a physical journal line, never a filtered row ordinal. */
 export interface EvidenceIdentity { source: string; line: number; id: string; generation?: number }
@@ -38,10 +38,19 @@ export interface OperatorSnapshot {
   approvedResumeRequired: boolean;
   /** I2: CURRENT owed-check debt from the authority this observation supplied; "unknown" when absent or stale. */
   debt: number | "unknown"; outstanding: readonly string[];
+  /** Row 581: tasks a task-removed row names — counted in no bucket and never unresolved; their task rows stay. */
+  removed?: readonly RemovedTask[];
 }
+/** Row 581: a removed task is its own fact beside the task states, never a task-state value. */
+export interface RemovedTask { id: string; cause: string | null; prior: string | null }
 /** I2: foldOwedChecks over the complete effective journal, tagged with the journal basis it read. A result
  * whose basis is not the observation's own is stale and counts as unknown debt, never as zero. */
 export interface OwedAuthority { basis: string; fold: OwedFold }
+interface OperatorSnapshotOptions {
+  graph?: RunGraph; definitionGraph?: RunGraph; sequence?: number; observedAt?: number;
+  readable?: boolean; graphAvailability?: OperatorSnapshot["graphAvailability"]; daemonDead?: boolean;
+  owed?: OwedAuthority; basis?: string;
+}
 const bucketNames = ["failed", "human", "blocked", "pending"] as const;
 const strings = (value: unknown): string[] | undefined => Array.isArray(value) && value.every(v => typeof v === "string") ? [...value] : undefined;
 const identity = ({ source, line, id, generation }: EvidenceIdentity): EvidenceIdentity => ({ source, line, id, generation });
@@ -74,6 +83,7 @@ export class OperatorStateFold {
   private escalations = 0;
   private passed = 0;
   private total = 0;
+  private removed = new Map<string, RemovedTask>();
 
   apply(record: OperatorRecord): void {
     const { event: e } = record;
@@ -116,6 +126,9 @@ export class OperatorStateFold {
       if (e.data.pass) this.passed++;
     }
     if (!e.taskId) return;
+    for (const id of removedTasks([e])) {
+      this.removed.set(id, { id, cause: typeof e.data.cause === "string" ? e.data.cause : null, prior: typeof e.data.prior === "string" ? e.data.prior : null });
+    }
     const t = this.task(e.taskId);
     t.evidence = ref;
     if (e.event === "task-dispatch") {
@@ -174,27 +187,27 @@ export class OperatorStateFold {
   }
   /** A run-end is the latest lifecycle boundary: the only state whose headline consults owed-check debt. */
   get ended(): boolean { return !!this.end && !this.active; }
+  get removedTasks(): RemovedTask[] { return [...this.removed.values()].map(task => ({ ...task })); }
+
   /** `daemonDead`: this run's lock holder was observed provably dead (lock.ts liveness). It is an observation,
    * not a journal row, so it settles the projection only and the fold keeps no trace of it.
+   * `definitionGraph` supplies the comparison identity when status projects a subset of its tasks.
    * `owed`/`basis` (I2): COMPLETE needs a known-empty debt computed over this very journal basis. */
-  snapshot({ graph, sequence = 0, observedAt = Date.now(), readable = true, graphAvailability, daemonDead = false, owed, basis }: {
-    graph?: RunGraph; sequence?: number; observedAt?: number; readable?: boolean; graphAvailability?: OperatorSnapshot["graphAvailability"]; daemonDead?: boolean;
-    owed?: OwedAuthority; basis?: string;
-  } = {}): OperatorSnapshot {
-    const hash = graph && graphDefinitionHash(graph);
+  snapshot({ graph, definitionGraph, sequence = 0, observedAt = Date.now(), readable = true, graphAvailability, daemonDead = false, owed, basis }: OperatorSnapshotOptions = {}): OperatorSnapshot {
+    const hash = graph && graphDefinitionHash(definitionGraph ?? graph);
     const comparable = this.comparableTo(hash);
     const ids = comparable ? [...graph!.tasks.map(t => t.id), ...[...this.tasks.keys()].filter(id => !graph!.tasks.some(t => t.id === id))] : [...this.tasks.keys()];
     const tasks = ids.map(id => {
       const t = this.tasks.get(id) ?? { id, state: "unknown" as const, merged: false, dispatches: 0, reviewRounds: 0, parks: 0, gates: emptyGates() };
       return { ...t, title: comparable ? graph!.tasks.find(g => g.id === id)?.title : undefined, gates: settled(t.gates, daemonDead), ...(daemonDead ? { gateActivity: undefined } : {}) };
     });
-    const buckets = Object.fromEntries(bucketNames.map(k => [k, this.end?.buckets[k] === undefined ? undefined : [...this.end.buckets[k]!]])) as OperatorSnapshot["buckets"];
+    const buckets = Object.fromEntries(bucketNames.map(k => [k, this.end?.buckets[k]?.filter(id => !this.removed.has(id))])) as OperatorSnapshot["buckets"];
     // A matching graph contributes planned tasks even when the journal has never named them.
     // Their silence is unknown evidence, not completion. Comparison itself is also required for
     // green: without the recorded graph identity there is no trustworthy planned denominator.
     const merged = tasks.filter(t => t.merged && (!comparable || graph!.tasks.some(g => g.id === t.id))).length;
     const planned = comparable ? graph!.tasks.length : undefined;
-    const unresolved = tasks.some(t => ["unknown", "failed", "human", "blocked", "pending", "running"].includes(t.state));
+    const unresolved = tasks.some(t => !this.removed.has(t.id) && ["unknown", "failed", "human", "blocked", "pending", "running"].includes(t.state));
     const allPlannedMerged = comparable && merged === planned;
     const currentTip = this.active ? "pending" : this.tipFailed ? "failed" : this.end?.tip ?? "unknown";
     const current = owed !== undefined && basis !== undefined && owed.basis === basis && owed.fold.known && typeof owed.fold.debt === "number";
@@ -212,6 +225,7 @@ export class OperatorStateFold {
       gatesRan: { passed: this.passed, total: this.total }, latestRunEnd: this.end?.evidence,
       approvedResumeRequired: this.approved,
       debt, outstanding: current ? owed!.fold.outstanding.map(o => `${o.taskId} ${o.gate}`) : [],
+      ...(this.removed.size ? { removed: this.removedTasks } : {}),
     };
   }
   private comparableTo(hash: string | undefined): boolean {
@@ -222,15 +236,17 @@ export class OperatorStateFold {
   }
 }
 
-/** C1/C6 share this pure reader; callers supply the same observation and journal snapshot. */
-export function readOperatorState({ events, source = "journal.jsonl", ...options }: {
-  events: readonly (JournalEvent | OperatorRecord)[]; source?: string; graph?: RunGraph;
-  sequence?: number; observedAt?: number; readable?: boolean; daemonDead?: boolean;
-  owed?: OwedAuthority; basis?: string;
-}): OperatorSnapshot {
+export function foldOperatorState(events: readonly (JournalEvent | OperatorRecord)[], source = "journal.jsonl"): OperatorStateFold {
   const fold = new OperatorStateFold();
   events.forEach((event, i) => fold.apply(typeof event.event === "object" ? event as OperatorRecord : {
     source, line: i + 1, id: `${source}#L${i + 1}`, event: event as JournalEvent,
   }));
-  return fold.snapshot(options);
+  return fold;
+}
+
+/** C1/C6 share this pure reader; callers supply the same observation and journal snapshot. */
+export function readOperatorState({ events, source, ...options }: {
+  events: readonly (JournalEvent | OperatorRecord)[]; source?: string;
+} & OperatorSnapshotOptions): OperatorSnapshot {
+  return foldOperatorState(events, source).snapshot(options);
 }

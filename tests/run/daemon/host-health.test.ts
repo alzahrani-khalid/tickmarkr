@@ -12,6 +12,9 @@ import { HOST_PROBE_SAMPLE_MS, observeHost, resetHostLatencySampleForTests, rese
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
 
 beforeEach(() => {
+  // SCOPE-2290 A4: this file is the real-host witness, so the suite's recorded latency (tests/setup.ts) is off here;
+  // every case below installs its own sample or runs the real probe.
+  resetHostLatencySampleForTests();
   vi.stubEnv("TICKMARKR_LEASE_TOKEN", undefined);
   setLiveSuiteCountForTests(async () => 0);
   setApprovalWindowForTests(1);
@@ -31,6 +34,30 @@ function fixture() {
   return { ...setupRepo([T("T1")], { tasks: { T1: [{ shell: `echo done > done.txt && ${COMMIT} done`,
     result: { ok: true, summary: "done" } }] } }, `gates: { test: 'cd ${dir} && npm run -s test' }\n`), marker };
 }
+
+test("with the suite seam off the real probe starts its exec-latency children and the daemon journals a real host observation", async () => {
+  const { repo, fake, marker } = fixture();
+  const children: Array<ReturnType<typeof spawn>> = [];
+  setHostProbeSpawnForTests(((binary, args, options) => {
+    const child = spawn(binary, args, options);
+    children.push(child);
+    return child;
+  }) as typeof spawn);
+  try {
+    const summary = await runDaemon(repo, { adapters: [fake], runId: "run-real-host" });
+    expect(summary.done).toEqual(["T1"]);
+    expect(existsSync(marker)).toBe(true);
+    // Three sequential exec-latency children per observation, each the real `node -e ""` probe.
+    expect(children.length).toBeGreaterThanOrEqual(3);
+    expect(children.length % 3).toBe(0);
+    for (const child of children) expect(child.spawnargs.slice(1)).toEqual(["-e", ""]);
+    const reference = Journal.open(repo, "run-real-host").read().find(row => row.event === "host-reference")?.data;
+    const samples = reference?.samplesMs as number[];
+    expect(samples).toHaveLength(3);
+    for (const sample of samples) { expect(sample).toBeGreaterThan(0); expect(sample).toBeLessThanOrEqual(HOST_PROBE_SAMPLE_MS); }
+    expect(reference?.medianMs).toBe([...samples].sort((a, b) => a - b)[1]);
+  } finally { for (const child of children) child.kill("SIGKILL"); }
+});
 
 test("host failure before a configured baseline is persisted closes the run as a fatal baseline failure", async () => {
   // OBS-1160 review: a normal infra park here advertised resume despite missing baseline.json.

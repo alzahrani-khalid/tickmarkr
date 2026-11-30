@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { dirname } from "node:path";
 import { FakeAdapter } from "../../src/adapters/fake.js";
+import { setStartupBannersForTests } from "../../src/adapters/startup-banners.js";
 import { shq, type Assignment, type Invocation } from "../../src/adapters/types.js";
 import type { Task } from "../../src/graph/schema.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
@@ -588,25 +589,29 @@ describe("daemon v1.2 interactive workers (fake adapter, zero tokens)", () => {
 
 test("test: a worker pane whose first screen carries a model auth or not-found banner is concluded startup-failure inside one poll with no attempt idling to the ceiling and every task-dispatch row carries the exclusion set in force so a reroute's honouring is readable from that row alone whereas a daemon that reads the banner as idle for five minutes or journals the exclusion only on consult-verdict fails", async () => {
   const { repo, fake } = setupRepo(
-    [T("T1", { timeoutMinutes: 5 })],
-    { tasks: { T1: [
-      { shell: "true" },
-      { shell: `echo recovered > recovered.txt && ${COMMIT} recovered`, result: { ok: true, summary: "recovered" } },
-    ] } },
+    [T("T1", { timeoutMinutes: 5, gates: ["build", "test", "lint", "scope", "evidence", "acceptance"],
+      acceptance: [{ oracle: "command", command: "test -f recovered.txt" }] })],
+    { tasks: { T1: [{ shell: `echo recovered > recovered.txt && ${COMMIT} recovered`, result: { ok: true, summary: "recovered" } }] } },
     "visibility:\n  worker: interactive\n",
   );
-  const inner = new SubprocessDriver();
-  const driver = idriver({
-    run: (slot: Slot, cmd: string) => slot.name.includes("-a0-") ? Promise.resolve() : inner.run(slot, cmd),
-    waitOutput: (slot: Slot, pattern: string, ms: number, opts?: { regex?: boolean }) =>
-      slot.name.includes("-a0-") ? Promise.resolve(false) : inner.waitOutput(slot, pattern, ms, opts),
-    read: (slot: Slot, lines?: number) => slot.name.includes("-a0-")
-      ? Promise.resolve("Error: requested model deployment was not found (404)\n")
-      : inner.read(slot, lines),
-  });
-  await runDaemon(repo, { adapters: [fake], runId: "run-startup-failure", driver }); // a five-minute idle path cannot finish inside this test budget
-  const events = Journal.open(repo, "run-startup-failure").read();
+  setStartupBannersForTests(fake, [/^Error: requested model deployment was not found \(404\)$/]);
+  const driver = idriver();
+  const { run, read } = driver;
+  let firstSlot: Slot | undefined;
+  driver.run = async (slot, cmd) => {
+    if (!firstSlot && slot.name.includes("-worker-")) { firstSlot = slot; return; }
+    await run(slot, cmd);
+  };
+  driver.read = (slot, lines) => slot.id === firstSlot?.id
+    ? Promise.resolve("Error: requested model deployment was not found (404)\n")
+    : read(slot, lines);
+  const summary = await runDaemon(repo, { adapters: [fake], runId: "run-startup-failure", driver });
+  expect(summary.done).toEqual(["T1"]);
+  const journal = Journal.open(repo, "run-startup-failure");
+  const events = journal.read();
   expect(events.find((e) => e.event === "worker-result")?.data.cause).toBe("startup-failure");
+  expect(events.filter((e) => e.event === "channel-exclusion")).toHaveLength(0);
+  expect(journal.replayExcludedChannels().size).toBe(0);
   const dispatches = events.filter((e) => e.event === "task-dispatch");
   expect(dispatches).toHaveLength(2);
   expect(dispatches[0]!.data.excludedChannels).toEqual([]);

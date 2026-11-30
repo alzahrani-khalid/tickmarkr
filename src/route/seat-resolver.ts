@@ -2,8 +2,8 @@
 // (primary, failover and adjudicating seat), the review gate's reviewer pick, the escalation consult's
 // seat walk and `tickmarkr fleet --pick` (pickRole) all rank through resolveSeats; no other ranking of
 // those seats remains at those seams. Pure: it reads the pool, the configuration and the doctor cache it
-// is handed and imports nothing from src/gates, src/run or src/cli. Behaviour-preserving: every seat
-// order is the one each seam had at the base (tests/fixtures/seat-resolver/goldens.base.json).
+// is handed and imports nothing from src/gates, src/run or src/cli. The base seat orders are preserved
+// when no review medians are supplied (tests/fixtures/seat-resolver/goldens.base.json).
 import type { Assignment, AuthHealth, BillingChannel, WorkerAdapter } from "../adapters/types.js";
 import { channelKey } from "../adapters/types.js";
 import { type TickmarkrConfig, TIER_RANK, type Tier } from "../config/config.js";
@@ -40,8 +40,8 @@ export interface WorkerSeatRequest { role: "worker"; pool: readonly BillingChann
 
 /**
  * Review. With `author` it is the review gate's reviewer (pickReviewer): cross-vendor, cross-provider
- * and cross-base-model against every author, a known vendor, the author-tier floor, then preference,
- * demotion and rotation. Without one it is the strict preference pick fleet --pick review makes.
+ * and cross-base-model against every author, a known vendor, and the author-tier floor. Lawful seats
+ * rank by demotion, median review time, rotation and preference. Without an author, preference is strict.
  */
 export interface ReviewSeatRequest extends ConfiguredView {
   role: "review";
@@ -53,6 +53,7 @@ export interface ReviewSeatRequest extends ConfiguredView {
   exclude?: readonly string[];
   history?: readonly string[];
   demoted?: ReadonlySet<string>;
+  medians?: ReadonlyMap<string, number>;
   excludeVendors?: ReadonlySet<string>;
   eligible?: (c: BillingChannel) => boolean;
 }
@@ -138,7 +139,6 @@ interface Eligibility { reason: SkipReason; detail?: string }
 
 function resolveReview(req: ReviewSeatRequest): SeatResolution<BillingChannel> {
   const { pool, prefer, author } = req;
-  const exclude = req.exclude ?? [];
   const excludeVendors = req.excludeVendors ?? new Set<string>();
   if (!author) {
     // fleet --pick review at the base: strict preference, no author, no floor.
@@ -153,11 +153,16 @@ function resolveReview(req: ReviewSeatRequest): SeatResolution<BillingChannel> {
         pick ? (c) => reviewPreferenceTieBreak(c, pick) : undefined, (c) => strictIneligible(c, excludeVendors)),
     };
   }
-  const authors = req.authors ?? [channelKey(author)];
-  // Resolve every actual author, never guess a vendor from an adapter id.
+  return effectiveReviewPool(req);
+}
+
+/** Both plan and the gate draw from this pool. Preferences rank all eligible seats, including
+ * unlisted ones. A closure may retain a member of that same set after the task filters run. */
+export function effectiveReviewPool(req: ReviewSeatRequest, retain?: string): SeatResolution<BillingChannel> & { pickReason?: string } {
+  const { pool, prefer, author, exclude = [], excludeVendors = new Set<string>() } = req;
+  const authors = req.authors ?? (author ? [channelKey(author)] : []);
   const authorChannels = authors.map((key) => pool.find((c) => channelKey(c) === key));
-  // RF-1: a reviewer is never seated below its author.
-  const floor: Tier = req.floor !== undefined && TIER_RANK[req.floor] > TIER_RANK[author.tier] ? req.floor : author.tier;
+  const floor = author && (!req.floor || TIER_RANK[author.tier] > TIER_RANK[req.floor]) ? author.tier : req.floor;
   // The diversity filter runs BEFORE preference ranking, so prefer cannot resurrect an excluded channel.
   const ineligible = (c: BillingChannel): Eligibility | null => {
     if (excludeVendors.has(c.vendor)) return { reason: "excluded-vendor", detail: c.vendor };
@@ -166,7 +171,7 @@ function resolveReview(req: ReviewSeatRequest): SeatResolution<BillingChannel> {
       const axis = a ? sharedAxis(c, a) : null;
       if (axis) return { reason: "author", detail: `shares ${axis} with author ${authors[i]}` };
     }
-    if (TIER_RANK[c.tier] < TIER_RANK[floor]) return { reason: "below-floor", detail: `${c.tier} below the ${floor} floor` };
+    if (floor && TIER_RANK[c.tier] < TIER_RANK[floor]) return { reason: "below-floor", detail: `${c.tier} below the ${floor} floor` };
     if (exclude.includes(channelKey(c))) return { reason: "excluded" };
     return null;
   };
@@ -179,18 +184,38 @@ function resolveReview(req: ReviewSeatRequest): SeatResolution<BillingChannel> {
   });
   const demoted = req.demoted ?? new Set<string>();
   const history = req.history ?? [];
-  // Demotion, then run-scoped rotation (least recently picked first), then preference.
-  const ranked = [...byPreference].sort((a, b) =>
-    Number(demoted.has(channelKey(a))) - Number(demoted.has(channelKey(b)))
-    || history.lastIndexOf(channelKey(a)) - history.lastIndexOf(channelKey(b))
-    || byPreference.indexOf(a) - byPreference.indexOf(b));
+  // Stable sort leaves equal priorities in preference order.
+  const priorities = [
+    { rank: (c: BillingChannel) => Number(demoted.has(channelKey(c))), reason: "non-demoted reviewer" },
+    { rank: (c: BillingChannel) => req.medians?.get(channelKey(c)) ?? -1, reason: "review duration ranking (unmeasured first, then shortest median)" },
+    { rank: (c: BillingChannel) => history.lastIndexOf(channelKey(c)), reason: "least recently used reviewer" },
+  ];
+  const decidingPriority = (a: BillingChannel, b: BillingChannel) => priorities.find((p) => p.rank(a) !== p.rank(b));
+  const ranked = [...byPreference].sort((a, b) => {
+    const priority = decidingPriority(a, b);
+    return priority ? priority.rank(a) - priority.rank(b) : 0;
+  });
+  const kept = retain === undefined ? -1 : ranked.findIndex((c) => channelKey(c) === retain && c.vendor);
+  if (kept > 0) {
+    const [retained] = ranked.splice(kept, 1);
+    ranked.unshift(retained);
+  }
   const pick = ranked[0] ?? null;
+  // Explain a later seat against the preference leader it displaced. The next-ranked seat
+  // may have displaced that leader for the same reason, and would conceal it as a tie.
+  const alternative = pick === byPreference[0] ? ranked[1] : byPreference[0];
+  const pickReason = kept >= 0 ? "kept lawful closure seat" : pick && alternative
+    ? decidingPriority(pick, alternative)?.reason ?? "review preference, tier and cost order" : "only eligible reviewer";
   return {
-    pick, ranked,
+    pick, ranked, ...(pick ? { pickReason } : {}),
     skips: skipRows(req, pool, "review", prefer, pick, pick ? preferIndex(pick, prefer) : prefer.length,
       pick ? (c) => reviewPreferenceTieBreak(c, pick) : undefined, ineligible),
     ...(pick ? { seat: { seat: byPreference.indexOf(pick) + 1, count: byPreference.length } } : {}),
   };
+}
+
+export function reviewPreferenceFallback(c: BillingChannel, prefer: readonly string[]): string | undefined {
+  return prefer.length > 0 && preferIndex(c, prefer) === prefer.length ? "eligible outside review.prefer" : undefined;
 }
 
 const strictIneligible = (c: Seat, excludeVendors?: ReadonlySet<string>): Eligibility | null =>

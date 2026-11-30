@@ -1,7 +1,7 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
 import {
-  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, watch, writeFileSync,
 } from "node:fs";
 import { release, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { beat } from "../../src/cli/commands/beat.js";
 import { dispatch } from "../../src/cli/index.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
 import { TeardownLedger } from "../helpers/owned-process.js";
+import { fakeProcessTable } from "../setup.js";
 import {
   BEAT_GENERATION_ENV, beatClaimPath, beatLogPath, beatOwnerPath, defaultBeatDeps, readProcessIdentity,
   type BeatLifecycleDeps, type BeatOwner, type ProcessIdentity,
@@ -45,7 +46,39 @@ import {
 const ROOT = join(import.meta.dirname, "../..");
 // The loader `node --import tsx` resolves to, absolute so children in temp repos find it.
 const TSX = pathToFileURL(join(ROOT, "node_modules/tsx/dist/loader.mjs")).href;
-const CLI = [process.execPath, "--import", TSX, join(ROOT, "src/cli/index.ts")];
+const SEAMED_BEAT_MS = 2_000;
+const BEAT_POLL_MS = 20;
+
+// Use the CLI dependency to launch a real process through dispatch and beat with its own sleep.
+// Keep the wall-clock timestamps coherent across processes: first-beat read-back compares the
+// child's timestamp with the parent's startedAt. Only sleeps use the shorter durations.
+const clockCli = join(realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-clock-"))), "cli.mjs");
+writeFileSync(clockCli, `
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { dispatch } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/index.ts")).href)};
+import { beat } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/commands/beat.ts")).href)};
+import { defaultBeatDeps } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/run/beat-lifecycle.ts")).href)};
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const base = defaultBeatDeps();
+  const sleep = async (ms) => {
+    if (ms === ${SUPERVISION_BEAT_MS} && process.connected) {
+      const resume = once(process, "message");
+      process.send("first beat sleep");
+      await resume;
+      process.disconnect();
+      return;
+    }
+    await base.sleep(ms === ${SUPERVISION_BEAT_MS} ? ${SEAMED_BEAT_MS} : Math.min(ms, ${BEAT_POLL_MS}));
+  };
+  const [command, ...args] = process.argv.slice(2);
+  const { out, code } = await dispatch(command, args, { beat: (argv) => beat(argv, undefined, { ...base, sleep }) });
+  if (out) (code === 1 ? console.error : console.log)(out);
+  process.exitCode = code;
+}
+`);
+const CLI = [process.execPath, "--import", TSX, clockCli];
+const PRODUCTION_CLI = [process.execPath, "--import", TSX, join(ROOT, "src/cli/index.ts")];
 const RECEIPT = join(ROOT, "tests/fixtures/beat-lifecycle/darwin-detach.receipt.json");
 
 const cleanupKill: BeatLifecycleDeps["kill"] = (pid, signal) => {
@@ -54,6 +87,9 @@ const cleanupKill: BeatLifecycleDeps["kill"] = (pid, signal) => {
 };
 const processes = new TeardownLedger();
 const spawned = processes.children;
+// SCOPE-2290 A4: identity comes from a fake process table, not a blocking ps and lsof per read; the real reader keeps
+// its witness below ("the real-host witness ...") and every pid the table never spawned is still read for real.
+const table = fakeProcessTable(readProcessIdentity);
 afterEach(() => processes.teardown(cleanupKill));
 
 const mkRepo = (state = true) => {
@@ -67,11 +103,13 @@ const deps = (over: Partial<BeatLifecycleDeps> = {}): BeatLifecycleDeps => {
   const base = defaultBeatDeps();
   const env = { ...process.env };
   delete env[BEAT_GENERATION_ENV];
-  return {
-    ...base, cli: CLI, env,
-    spawn: (command, args, options) => { const child = spawn(command, args, options); processes.addChild(child); return child; },
+  const d: BeatLifecycleDeps = {
+    ...base, cli: CLI, env, sleep: (ms) => base.sleep(Math.min(ms, BEAT_POLL_MS)),
+    spawn: (command, args, options) => { const child = spawn(command, args, options); processes.addChild(child); return table.add(child, command, args, options); },
+    identity: (pid) => table.identity(pid),
     ...over,
   };
+  return { ...d, kill: (pid, signal) => { table.signalled(pid); d.kill(pid, signal); } };
 };
 
 const run = (repo: string, argv: string[], d: BeatLifecycleDeps = deps()) =>
@@ -81,7 +119,7 @@ const owner = (repo: string, tier: SupervisionTier) =>
   JSON.parse(readFileSync(beatOwnerPath(repo, tier), "utf8")) as { pid: number; generation: string; seat: string; pgid: number };
 const beatRecord = (repo: string, tier: SupervisionTier) =>
   JSON.parse(readFileSync(supervisionBeatPath(repo, tier), "utf8")) as { armId?: string; pid?: number; beatAt: string };
-const alive = (pid: number) => readProcessIdentity(pid) !== "DEAD";
+const alive = (pid: number) => table.identity(pid) !== "DEAD";
 const bytes = (path: string) => existsSync(path) ? readFileSync(path, "utf8") : undefined;
 const until = async (predicate: () => boolean, ms = 15_000) => {
   const deadline = Date.now() + ms;
@@ -101,10 +139,11 @@ function ownedArm(repo: string, tier: SupervisionTier, armId: string): string {
 
 /** A real process this test owns that never beats, recorded as the tier's owner (or as a foreign one). */
 async function recordedProcess(repo: string, tier: SupervisionTier, seat: string, generation = "gen-fixture") {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", generation], { cwd: repo, detached: true, stdio: "ignore" });
+  const args = ["-e", "setInterval(() => {}, 1000)", generation];
+  const child = table.add(spawn(process.execPath, args, { cwd: repo, detached: true, stdio: "ignore" }), process.execPath, args, { cwd: repo, detached: true });
   processes.addChild(child);
-  await until(() => typeof readProcessIdentity(child.pid!) === "object");
-  const id = readProcessIdentity(child.pid!) as ProcessIdentity;
+  await until(() => typeof table.identity(child.pid!) === "object");
+  const id = table.identity(child.pid!) as ProcessIdentity;
   put(beatOwnerPath(repo, tier), JSON.stringify({
     tier, seat, generation, armId: generation, cwd: repo, startedAt: new Date().toISOString(), armEpoch: ownedArm(repo, tier, generation),
     pid: child.pid, birth: id.birth, command: id.command, pgid: id.pgid,
@@ -194,7 +233,7 @@ async function detachedBeatSpawn(env: NodeJS.ProcessEnv) {
   const calls: Array<{ command: string; args: readonly string[]; options: SpawnOptions }> = [];
   try {
     const result = await run(repo, ["start", "overseer", "--seat", "row-366"], deps({
-      env,
+      env, cli: PRODUCTION_CLI,
       spawn: (command, args, options) => {
         calls.push({ command, args, options });
         throw new Error("row 366 captured spawn");
@@ -206,12 +245,70 @@ async function detachedBeatSpawn(env: NodeJS.ProcessEnv) {
     const generation = args.at(-1)!;
     expect(generation).toEqual(expect.any(String));
     expect(generation).not.toBe("");
-    expect([command, ...args]).toEqual([...CLI, "beat", "overseer", "--seat", "row-366", "--loop", "--arm-id", generation]);
+    expect([command, ...args]).toEqual([...PRODUCTION_CLI, "beat", "overseer", "--seat", "row-366", "--loop", "--arm-id", generation]);
     expect(options).toMatchObject({ cwd: repo, detached: true, stdio: ["ignore", expect.any(Number), expect.any(Number)] });
     expect(options.env).toBeDefined();
     return { env: options.env!, generation };
   } finally { rmSync(repo, { recursive: true, force: true }); }
 }
+
+// SCOPE-2290 A4: this file's ONE real-host witness. Every other identity read above comes from the fake process table;
+// here the lifecycle runs on the real reader (real ps plus the platform's own cwd read: /proc on Linux, lsof on
+// Darwin) against a live child, and the table must answer that same child with the real reader's argv, cwd and group.
+test("test: the real-host witness starts, reads and stops a live beat child through real ps and the platform's own cwd read, and the fake process table answers that child with the real reader's argv, cwd and process group", async () => {
+  const repo = mkRepo();
+  const real = deps({ identity: (pid) => readProcessIdentity(pid) });
+  expect(await run(repo, ["start", "overseer", "--seat", "witness"], real)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as witness") });
+  const recorded = JSON.parse(readFileSync(beatOwnerPath(repo, "overseer"), "utf8")) as ProcessIdentity & { pid: number };
+  const read = readProcessIdentity(recorded.pid);
+  expect(read).toMatchObject({ cwd: repo, pgid: recorded.pid, birth: recorded.birth, command: recorded.command });
+  expect(recorded.birth).toMatch(/^\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4}$/); // ps lstart, never the table's token
+  const platformCwd = process.platform === "linux" ? readlinkSync(`/proc/${recorded.pid}/cwd`)
+    : spawnSync("lsof", ["-a", "-p", String(recorded.pid), "-d", "cwd", "-Fn"], { encoding: "utf8" }).stdout.split("\n").find((line) => line.startsWith("n"))?.slice(1);
+  expect(platformCwd).toBe(repo);
+  const { birth: _real, ...seen } = read as ProcessIdentity;
+  const { birth: _faked, ...faked } = table.identity(recorded.pid) as ProcessIdentity;
+  expect(faked).toEqual(seen);
+  expect(await run(repo, ["status", "overseer", "--seat", "witness"], real)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED (witness)") });
+  expect(await run(repo, ["stop", "overseer", "--seat", "witness"], real)).toMatchObject({ code: 0, out: expect.stringContaining(`retired detached pid ${recorded.pid}`) });
+  expect(readProcessIdentity(recorded.pid)).toBe("DEAD");
+});
+
+// SCOPE-2290 A5: the one real-clock witness uses the production CLI and sleep; the other
+// tests use BeatLifecycleDeps.sleep. The second beat is the verdict and has a planted control below.
+test("the beat-lifecycle real-clock witness waits its real window and reds when its verdict is planted one window early", async () => {
+  const repo = mkRepo();
+  const env = { ...process.env };
+  delete env[BEAT_GENERATION_ENV];
+  const real = deps({ env, cli: PRODUCTION_CLI, sleep: defaultBeatDeps().sleep });
+  expect(await run(repo, ["start", "overseer", "--seat", "clock"], real)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as clock") });
+  const { pid } = owner(repo, "overseer");
+  const first = beatRecord(repo, "overseer");
+  await until(() => beatRecord(repo, "overseer").beatAt !== first.beatAt, SUPERVISION_BEAT_MS + 15_000);
+  const verdict = beatRecord(repo, "overseer");
+  const check = (next: { pid?: number; beatAt: string }) => {
+    expect(next.pid).toBe(pid);
+    // lower bound; 100 ms covers the writer's own work between a tick's wake and its stamp, which differs per tick
+    expect(Date.parse(next.beatAt) - Date.parse(first.beatAt)).toBeGreaterThanOrEqual(SUPERVISION_BEAT_MS - 100);
+  };
+  check(verdict);
+  // Planted control: the earliest next beat the window allows, planted one window early (back at the first beat), must
+  // red the same check; it is dated from the window, not from the observed gap, so a late real beat cannot mask it.
+  const planted = { ...verdict, beatAt: new Date(Date.parse(first.beatAt) + SUPERVISION_BEAT_MS - SUPERVISION_BEAT_MS).toISOString() };
+  expect(() => check(planted)).toThrow();
+  expect(await run(repo, ["stop", "overseer", "--seat", "clock"], real)).toMatchObject({ code: 0, out: expect.stringContaining(`retired detached pid ${pid}`) });
+}, 60_000);
+
+test("the beat clock seam leaves an unrelated SUPERVISION_BEAT_MS timer at its full delay in a child that inherits it", () => {
+  const probe = `import(${JSON.stringify(pathToFileURL(clockCli).href)}).then(() => {
+  const timer = setTimeout(() => {}, ${SUPERVISION_BEAT_MS});
+  process.stdout.write(JSON.stringify({ delay: timer._idleTimeout, usesNodeTimer: setTimeout === require("node:timers").setTimeout }));
+  clearTimeout(timer);
+});`;
+  const child = spawnSync(process.execPath, ["--import", TSX, "-e", probe], { encoding: "utf8" });
+  expect(child.status, child.stderr).toBe(0);
+  expect(JSON.parse(child.stdout)).toEqual({ delay: SUPERVISION_BEAT_MS, usesNodeTimer: true });
+});
 
 test("row 366 cell 1: a detached beat omits HC_SCOPE while retaining HC_TERMINAL_ID, HC_TERMINAL_SOCKET and its generation", async () => {
   const parent = { HC_SCOPE: "synthetic-arming-scope", HC_TERMINAL_ID: "t-fixture", HC_TERMINAL_SOCKET: "/fixture/core.sock" };
@@ -559,7 +656,7 @@ test("test: stop and start rollback wait through a Linux argv teardown ([comm] b
     },
     identity: (pid) => {
       if (kills.length > 0 && lastSeen && altered < 2) { altered++; return lastIdentityRead = { ...lastSeen, command: "[node]" }; }
-      const id = readProcessIdentity(pid);
+      const id = table.identity(pid);
       if (typeof id === "object") lastSeen = id;
       return lastIdentityRead = id;
     },
@@ -727,7 +824,7 @@ describe("beat start", () => {
         // Real identity inspection can lose cwd after ps observed a process that our SIGTERM is
         // retiring. That UNKNOWN must wait for confirmed death, not abandon the owned rollback.
         if (lateKills.length > 0 && !unreadableExit) { unreadableExit = true; return "UNKNOWN"; }
-        return readProcessIdentity(pid);
+        return table.identity(pid);
       },
       kill: (pid, signal) => { lateKills.push([pid, signal]); process.kill(pid, signal); },
     });
@@ -803,7 +900,7 @@ describe("beat start", () => {
     const shifted = await run(changes, ["start", "overseer", "--seat", "s"], deps({
       kill: (pid) => { changeKills.push(pid); },
       identity: (pid) => {
-        const id = readProcessIdentity(pid);
+        const id = table.identity(pid);
         if (typeof id !== "object") return id;
         changed ||= existsSync(supervisionBeatPath(changes, "overseer")) && beatRecord(changes, "overseer").pid === pid;
         return changed ? { ...id, birth: "Thu Jan  1 00:00:00 1970" } : id;
@@ -854,7 +951,7 @@ describe("beat start", () => {
         if (++identityReads === 3) {
           put(beatOwnerPath(replacedDuringRead, "overseer"), JSON.stringify({ ...owner(replacedDuringRead, "overseer"), generation: "replacement" }) + "\n");
         }
-        return readProcessIdentity(pid);
+        return table.identity(pid);
       },
     }));
     expect(unsignalled).toMatchObject({ code: 1, out: expect.stringContaining("rollback stopped — the owner record no longer names this generation") });
@@ -870,7 +967,7 @@ describe("beat start", () => {
         now: clock,
         identity: (pid: number) => {
           if (!fired && boundChild(repo, "overseer", pid)) { fired = true; act(); }
-          return readProcessIdentity(pid);
+          return table.identity(pid);
         },
       };
     };
@@ -1032,7 +1129,7 @@ describe("beat stop", () => {
           const arm = JSON.parse(readFileSync(supervisionArmPath(epochRace, "overseer"), "utf8")) as Record<string, string>;
           put(supervisionArmPath(epochRace, "overseer"), JSON.stringify({ ...arm, armEpoch: new Date(Date.parse(arm.armEpoch) + 1).toISOString() }) + "\n");
         }
-        return readProcessIdentity(pid);
+        return table.identity(pid);
       },
     }))).toMatchObject({ code: 1, out: expect.stringContaining("replaced generation") });
     expect(kills.filter(([pid]) => pid === raced.pid)).toEqual([]);
@@ -1078,7 +1175,7 @@ describe("beat stop", () => {
         if (++calls === 2) {
           put(beatOwnerPath(barrier, "overseer"), JSON.stringify({ ...owner(barrier, "overseer"), generation: "replacement" }) + "\n");
         }
-        return readProcessIdentity(pid);
+        return table.identity(pid);
       },
     }));
     expect(replaced).toMatchObject({ code: 1, out: expect.stringContaining("was replaced before its stop") });
@@ -1097,7 +1194,7 @@ describe("beat stop", () => {
       if (!during) rmSync(supervisionArmPath(armGone, "overseer"));
       let seen = 0;
       const refused = await run(armGone, ["stop", "overseer", "--seat", "s"], watched({
-        identity: (pid) => { if (during && ++seen === 2) rmSync(supervisionArmPath(armGone, "overseer")); return readProcessIdentity(pid); },
+        identity: (pid) => { if (during && ++seen === 2) rmSync(supervisionArmPath(armGone, "overseer")); return table.identity(pid); },
       }));
       expect(refused, String(during)).toMatchObject({ code: 1, out: expect.stringContaining("durable arm (absent)") });
       expect(kills.filter(([pid]) => pid === bare.pid)).toEqual([]);
@@ -1115,7 +1212,7 @@ describe("beat stop", () => {
       const tear = () => put(supervisionBeatPath(torn, "overseer"), "{}\n");
       let seen = 0;
       const refused = await run(torn, ["stop", "overseer", "--seat", "s"], watched({
-        identity: (pid) => { if (at === "identity" && ++seen === 2) tear(); return readProcessIdentity(pid); },
+        identity: (pid) => { if (at === "identity" && ++seen === 2) tear(); return table.identity(pid); },
         kill: (pid, signal) => { if (at === "signal") tear(); kills.push([pid, signal]); process.kill(pid, signal); },
       }));
       expect(refused, at).toMatchObject({ code: 1, out: expect.stringContaining("UNREADABLE — beat record") });
@@ -1299,9 +1396,14 @@ test("test: a real detached loop whose generation is replaced exits nonzero on i
     };
     syncBuiltinESMExports();
   `)}`;
+  const firstSleeps = new Map<ChildProcess, unknown>();
+  const spawnOwned = deps().spawn;
   const observedDeps = deps({ spawn: (command, args, options) => {
-    const child = spawn(command, ["--import", observer(String(options.cwd)), ...args], options);
-    processes.addChild(child);
+    if (!Array.isArray(options.stdio)) throw new Error("expected log descriptors for the observed beat");
+    const child = spawnOwned(command, ["--import", observer(String(options.cwd)), ...args], {
+      ...options, stdio: [...options.stdio, "ipc"],
+    });
+    child.once("message", (message) => { firstSleeps.set(child, message); });
     return child;
   } });
   const exitEvent = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null
@@ -1326,18 +1428,29 @@ test("test: a real detached loop whose generation is replaced exits nonzero on i
     { replace: [beatOwnerPath, supervisionArmPath], reason: /superseded — the owner record binds arm \S+ \(epoch .*\), not this writer's arm/ },
   ].map((row) => ({ ...row, repo: mkRepo() }));
   const control = mkRepo();
-  // Launched together so the three loops tick in the same intervals.
-  for (const repo of [...rows.map((row) => row.repo), control]) {
+  const repos = [...rows.map((row) => row.repo), control];
+  for (const repo of repos) {
     const started = await run(repo, ["start", tier, "--seat", "s"], observedDeps);
     expect(started.code, started.out).toBe(0);
   }
-  const children = spawned.slice(-4);
+  const children = spawned.slice(-repos.length);
+  // A shortened timer can wake during another child's startup or between its own beat rename and ledger append.
+  // Hold each first sleep until all observers have logged the first beat and the replacements are on disk.
+  await until(() => firstSleeps.size === repos.length);
+  for (const [index, child] of children.entries()) {
+    expect(firstSleeps.get(child)).toBe("first beat sleep");
+    expect(records(repos[index]!).map((row) => row.kind)).toEqual(["beat"]);
+  }
   const controlBeat = bytes(supervisionBeatPath(control, tier));
   const frozen = rows.map((row) => {
     for (const path of row.replace) bump(path(row.repo, tier));
     markReplacement(row.repo);
     return recordSnapshot(row.repo, tier);
   });
+  for (const child of children) {
+    child.ref(); // This test owns the detached child's exit after the IPC channel closes.
+    child.send("beat again");
+  }
   for (const [index, row] of rows.entries()) {
     const child = children[index]!;
     await exitEvent(child);
@@ -1404,7 +1517,7 @@ function shellOf(line: string, repo: string, tier: string, seat: string): string
 
 function cliBin(): string {
   const bin = mkdtempSync(join(tmpdir(), "tickmarkr-bin-"));
-  writeFileSync(join(bin, "tickmarkr"), `#!/bin/sh\nexec '${process.execPath}' --import '${TSX}' '${join(ROOT, "src/cli/index.ts")}' "$@"\n`);
+  writeFileSync(join(bin, "tickmarkr"), `#!/bin/sh\nexec '${process.execPath}' --import '${TSX}' '${clockCli}' "$@"\n`);
   chmodSync(join(bin, "tickmarkr"), 0o755);
   return bin;
 }

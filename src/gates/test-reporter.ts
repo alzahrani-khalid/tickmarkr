@@ -1,16 +1,31 @@
+import { FAILURE_HEAD_BYTES } from "./host-fault.js";
+
 /** Loaded by the configured Vitest process. Atomic snapshots expose live lifecycle records to
  * the supervisor; only onTestRunEnd emits the terminal record. This is a completeness protocol,
  * not authentication against the installed runner (which the gate already trusts). */
-export const TEST_REPORTER_SOURCE = String.raw`
+export function testReporterSource(capture?: { path: string; nonce: string }): string {
+  // A capture binds its destination in the reporter passed to the parent CLI. No timing sink
+  // is exported to the tests or to a nested runner they launch.
+  return String.raw`
 import { writeFileSync, renameSync, realpathSync } from 'node:fs';
 import { relative, sep } from 'node:path';
 export default class TickmarkrReporter {
   constructor() {
-    this.report = { nonce: process.env.TICKMARKR_TEST_NONCE, requested: [], started: {}, completed: {}, duplicateCompletions: [] };
-    this.path = process.env.TICKMARKR_TEST_REPORT;
+    this.report = { nonce: ${capture ? JSON.stringify(capture.nonce) : "process.env.TICKMARKR_TEST_NONCE"}, requested: [], started: {}, completed: {}, duplicateCompletions: [], fileDurations: {} };
+    this.path = ${capture ? JSON.stringify(capture.path) : "process.env.TICKMARKR_TEST_REPORT"};
     this.cwd = realpathSync(process.cwd());
   }
   file(module) { return relative(this.cwd, module.moduleId).split(sep).join('/'); }
+  failureHead(error) {
+    if (typeof error?.name !== 'string' || typeof error.message !== 'string') return null;
+    // Buffer.write only copies complete UTF-8 characters that fit in the shared byte budget.
+    const bytes = Buffer.alloc(${FAILURE_HEAD_BYTES});
+    const nameEnd = bytes.write(error.name);
+    const firstLine = error.message.slice(0, bytes.length + 1).split(/[\r\n\u2028\u2029]/, 1)[0];
+    const length = bytes.write(firstLine, nameEnd);
+    return { name: bytes.toString('utf8', 0, nameEnd), message: bytes.toString('utf8', nameEnd, nameEnd + length),
+      ...(length < Buffer.byteLength(firstLine) ? { truncated: true } : {}) };
+  }
   // Bounded assertion evidence, kept BESIDE the failure fingerprint and never inside it: the
   // fingerprint is the failure's identity (the repeated-failure cap compares it), the evidence is
   // what the runner knew and the message elided. ONE 4096-byte budget per failed test, shared by
@@ -48,8 +63,14 @@ export default class TickmarkrReporter {
   onTestModuleEnd(module) {
     const file = this.file(module);
     const failed = module.state() === 'failed';
+    const durationMs = module.diagnostic?.()?.duration;
+    if (Number.isFinite(durationMs) && durationMs >= 0) {
+      const project = module.project?.name ?? '';
+      this.report.fileDurations[JSON.stringify([file, project])] = { file, project, durationMs, ...(failed ? { failed: true } : {}) };
+    }
     const failures = [];
     const evidence = [];
+    const failureHeads = [];
     // R41: count test bodies by their own state so a module whose every test was skipped (a
     // describe.skipIf gate) is recorded as SKIPPED — present in the lifecycle, but never as
     // executed test-body success. 'passed'/'failed' executed; anything else did not run.
@@ -61,8 +82,9 @@ export default class TickmarkrReporter {
         if (failed) {
           const errors = test.result().errors || [];
           const name = file + ' > ' + test.fullName;
+          failureHeads.push(this.failureHead(errors[0]));
           evidence.push(this.evidence(name, errors));
-          failures.push(...(errors.length ? errors.map(e => 'FAIL ' + file + ' > ' + test.fullName + ': ' + e.message) : ['FAIL ' + file + ' > ' + test.fullName]));
+          failures.push(...(errors.length ? errors.map(e => 'FAIL ' + file + ' > ' + test.fullName + ': ' + e?.message) : ['FAIL ' + file + ' > ' + test.fullName]));
         }
       } else if (state === 'passed') tests.passed++;
       else tests.skipped++;
@@ -70,7 +92,7 @@ export default class TickmarkrReporter {
     if (failed && !failures.length) failures.push('FAIL ' + file);
     const status = failed ? 'failed' : tests.passed + tests.failed === 0 ? 'skipped' : 'passed';
     if (file in this.report.completed) this.report.duplicateCompletions.push(file);
-    this.report.completed[file] = { at: Date.now(), status, failures, tests, ...(evidence.length ? { evidence } : {}) };
+    this.report.completed[file] = { at: Date.now(), status, failures, tests, ...(evidence.length ? { evidence, failureHeads } : {}) };
     this.save();
   }
   onTestRunEnd(modules, errors, reason) {
@@ -85,3 +107,6 @@ export default class TickmarkrReporter {
   }
 }
 `;
+}
+
+export const TEST_REPORTER_SOURCE = testReporterSource();

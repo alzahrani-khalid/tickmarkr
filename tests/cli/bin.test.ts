@@ -1,15 +1,15 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test } from "vitest";
 import { COMMANDS } from "../../src/cli/index.js";
 import { commandHelp, PROFILE_HELP } from "../../src/cli/help.js";
-import { prepareBuiltCli } from "../helpers/built-cli.js";
+import { buildInto, disposeBuiltCli, privateBuiltCli } from "../helpers/built-cli.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const ENTRY = join(ROOT, "dist/cli/index.js");
 const BINS = ["tickmarkr", "tkr"];
 const retiredBanner = `${["dro", "vr"].join("")} —`;
 const CONSUMER_SKILLS = ["skills/tickmarkr-loop/SKILL.md", "skills/tickmarkr-auto/SKILL.md"];
@@ -34,6 +34,19 @@ const packedPaths = (): string[] => packFiles(execFileSync("npm", ["pack", "--dr
 
 const asArrayShape = (paths: string[]) => JSON.stringify([{ files: paths.map((path) => ({ path })) }]);
 const asObjectShape = (paths: string[]) => JSON.stringify({ tickmarkr: { files: paths.map((path) => ({ path })) } });
+
+// v2.29.0 T2 (SCOPE-2290 A3, R64 Q1): this file pools beside the fan-out, so it builds into a private tree it owns
+// and never rewrites the ROOT dist other files read (OBS-96). Every file's bytes, or null when ROOT dist is absent.
+const rootDistBytes = (): Record<string, string> | null => {
+  const dist = join(ROOT, "dist");
+  if (!existsSync(dist)) return null;
+  return Object.fromEntries(readdirSync(dist, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+    .map((e) => join(e.parentPath, e.name))
+    .sort()
+    .map((path) => [path, createHash("sha256").update(readFileSync(path)).digest("hex")]));
+};
+
+afterAll(disposeBuiltCli);
 
 describe("package bins", () => {
   test("declares only tickmarkr and tkr", () => {
@@ -86,28 +99,50 @@ describe("package bins", () => {
     expect(packedPaths()).toEqual(expect.arrayContaining([...OVERSEER_SKILLS, ...CONSUMER_SKILLS]));
   });
 
-  test("the built CLI responds identically through every bin symlink", () => {
-    execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "pipe" });
+  // The bin symlink invocations: each bin name linked to `entry`, run bare and with `version`. Both tests below run
+  // exactly this, so the root-bytes proof surrounds the same launch path the identity test asserts.
+  const runThroughEveryBin = (entry: string) => {
     const dir = mkdtempSync(join(tmpdir(), "tickmarkr-bin-"));
     try {
-      const outputs = BINS.map((name) => {
+      const runs = BINS.map((name) => {
         const bin = join(dir, name);
-        symlinkSync(ENTRY, bin);
+        symlinkSync(entry, bin);
         const result = spawnSync(process.execPath, [bin], { cwd: dir, encoding: "utf8" });
-        expect(result.status).toBe(0);
+        expect(result.status, result.stderr).toBe(0);
         expect(result.stderr).toBe("");
-        return result.stdout;
+        const version = spawnSync(process.execPath, [bin, "version"], { cwd: dir, encoding: "utf8", timeout: 30_000 });
+        expect(version.status, version.stderr).toBe(0);
+        expect(version.stdout).toBe(`${JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version}\n`);
+        return { target: readlinkSync(bin), stdout: result.stdout };
       });
+      const outputs = runs.map((run) => run.stdout);
       expect(outputs).toEqual([outputs[0], outputs[0]]);
       expect(outputs[0]).toContain("usage: tickmarkr");
       expect(outputs[0]).not.toContain(retiredBanner);
+      return runs.map((run) => run.target);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  };
+
+  test("the built CLI responds identically through every bin symlink", () => {
+    const entry = privateBuiltCli();
+    expect(runThroughEveryBin(entry)).toEqual(BINS.map(() => entry));
+  }, 300_000);
+
+  test("the bin symlink test builds into a private output directory and runs that entry, leaving the root dist bytes unchanged", () => {
+    const before = rootDistBytes();
+    // a fresh private build inside the snapshot, never the memoized entry an earlier test built
+    const entry = privateBuiltCli(buildInto);
+    expect(entry.startsWith(ROOT + "/")).toBe(false);
+    expect(existsSync(join(dirname(entry), "../../package.json"))).toBe(true);
+    // the identity test's own invocations, and every link points at the private entry, never at ROOT dist
+    expect(runThroughEveryBin(entry)).toEqual(BINS.map(() => entry));
+    expect(rootDistBytes()).toEqual(before);
+  }, 300_000);
 
   test("both installed bin names serve every command and profile operation's help on stdout without changing seeded state", () => {
-    prepareBuiltCli();
+    const entry = privateBuiltCli();
     const dir = mkdtempSync(join(tmpdir(), "tickmarkr-bin-help-"));
     try {
       mkdirSync(join(dir, ".tickmarkr"));
@@ -126,7 +161,7 @@ describe("package bins", () => {
       ];
       for (const name of BINS) {
         const bin = join(dir, name);
-        symlinkSync(ENTRY, bin);
+        symlinkSync(entry, bin);
         for (const [command, ...args] of operations) {
           for (const flag of ["--help", "-h"]) {
             const result = spawnSync(process.execPath, [bin, command, ...args, flag], {

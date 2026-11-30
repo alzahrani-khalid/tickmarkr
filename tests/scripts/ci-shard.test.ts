@@ -11,7 +11,7 @@ import { expect, test } from "vitest";
 import type { TestModule, Vitest } from "vitest/node";
 import { readJson } from "../../scripts/ci/json.js";
 import CiRecordReporter, { headOf, parseRecord } from "../../scripts/ci/reporter.js";
-import LptSequencer, { DURATIONS_FILE, lptShards, readDurations, renderDurations } from "../../scripts/ci/shard.js";
+import LptSequencer, { DURATIONS_FILE, longestFirst, lptShards, readDurations, renderDurations } from "../../scripts/ci/shard.js";
 import { CI_RECORD_ENV, CI_RECORD_REPORTER, createVitestConfig } from "../../vitest.config.js";
 import { ownedFailures, runOwned } from "../helpers/owned-process.js";
 
@@ -131,7 +131,7 @@ test("test: a sharded run with a malformed or missing durations file fails close
   const durationsPath = join(scratch, DURATIONS_FILE);
   try {
     // the production seed shards; a malformed or missing table stops the sharded run before any test body
-    expect(readDurations(repoRoot)).toEqual({});
+    expect(Object.keys(readDurations(repoRoot)).length, "the seeded production table (SCOPE-2290 A8)").toBeGreaterThan(0);
     const sharded = () => vitestChild(scratch, ["--project", "suite", "--shard=1/2"]);
     const seeded = await sharded();
     expect(seeded.status, seeded.output).toBe(0);
@@ -336,5 +336,76 @@ test("test: a production-config run under the record variable writes one record 
     expect(readdirSync(root).sort()).toEqual(["good.record.json"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// SCOPE-2290 A8: sort() orders longest-first over BaseSequencer's order; the fake ctx's empty cache leaves BaseSequencer's
+// own order as the input order, so the assertions read the table alone.
+const sequencerCtx = (root: string, shard?: { index: number; count: number }) => ({
+  config: { root, shard },
+  cache: { getFileTestResults: () => undefined, getFileStats: () => undefined },
+  import: (id: string) => import(id),
+}) as unknown as Vitest;
+const specOf = (root: string, file: string) => ({ moduleId: join(root, file), project: { name: "suite" } }) as never;
+const fileOf = (root: string) => (spec: { moduleId: string }) => relative(root, spec.moduleId).split("\\").join("/");
+
+// Retired (R64, R108a; queue row 574): "the sequencer orders files longest-first by the seeded durations and places
+// unlisted files after them" — unlisted files now take the lower-median weight of the selection instead of going last.
+test("the sequencer weighs an unlisted file at the lower median of the known weights among the files it is handed", async () => {
+  const seeded = readDurations(repoRoot);
+  const listed = Object.keys(seeded).sort().slice(0, 7);
+  const median = listed.map((file) => seeded[file]!).sort((a, b) => a - b)[3]!;
+  const unlisted = ["tests/unlisted/z.test.ts", "tests/unlisted/a.test.ts"];
+  const input = [unlisted[0]!, ...listed.slice(0, 3), unlisted[1]!, ...listed.slice(3)];
+  const weight = (file: string) => seeded[file] ?? median;
+  const expected = [...input].sort((a, b) => weight(b) - weight(a));
+  const sorted = (await new LptSequencer(sequencerCtx(repoRoot)).sort(input.map((file) => specOf(repoRoot, file)))).map(fileOf(repoRoot));
+  expect(sorted).toEqual(expected);
+  expect(sorted.indexOf(unlisted[0]!)).toBeLessThan(sorted.length - 2); // among the listed files, not after them
+  expect(longestFirst([{ file: "u" }, { file: "a" }, { file: "b" }, { file: "c" }], { a: 1, b: 5, c: 9 }).map((item) => item.file)).toEqual(["c", "u", "b", "a"]);
+});
+
+test("an even selection ignores a table entry outside it and sorts weight ties in input order", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ci-sort-")));
+  try {
+    mkdirSync(join(root, "scripts", "ci"), { recursive: true });
+    // selection weights 1, 3, 5, 9: lower median 3; counting the outside entry (100) would make it 5
+    writeFileSync(join(root, DURATIONS_FILE), renderDurations({ "t/a.test.ts": 1, "t/b.test.ts": 5, "t/c.test.ts": 3, "t/d.test.ts": 9, "t/out.test.ts": 100 }));
+    const input = ["t/u.test.ts", "t/a.test.ts", "t/c.test.ts", "t/b.test.ts", "t/d.test.ts", "t/v.test.ts"];
+    const sorted = await new LptSequencer(sequencerCtx(root)).sort(input.map((file) => specOf(root, file)));
+    expect(sorted.map(fileOf(root))).toEqual(["t/d.test.ts", "t/b.test.ts", "t/u.test.ts", "t/c.test.ts", "t/v.test.ts", "t/a.test.ts"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an all-unlisted selection keeps its input order", async () => {
+  const unlisted = ["tests/unlisted/z.test.ts", "tests/unlisted/a.test.ts", "tests/unlisted/m.test.ts"];
+  const sorted = await new LptSequencer(sequencerCtx(repoRoot)).sort(unlisted.map((file) => specOf(repoRoot, file)));
+  expect(sorted.map(fileOf(repoRoot))).toEqual(unlisted);
+
+  // no table on an unsharded run: BaseSequencer's order; a sharded run without one still fails hard
+  const bare = realpathSync(mkdtempSync(join(tmpdir(), "ci-sort-")));
+  try {
+    const files = ["tests/c.test.ts", "tests/a.test.ts", "tests/b.test.ts"];
+    expect((await new LptSequencer(sequencerCtx(bare)).sort(files.map((file) => specOf(bare, file)))).map(fileOf(bare))).toEqual(files);
+    await expect(new LptSequencer(sequencerCtx(bare, { index: 1, count: 2 })).sort(files.map((file) => specOf(bare, file))))
+      .rejects.toMatchObject({ name: "DurationsError" });
+  } finally {
+    rmSync(bare, { recursive: true, force: true });
+  }
+});
+
+test("sorting keeps every shard's file set for the same durations table", async () => {
+  const seeded = readDurations(repoRoot);
+  const files = [...Object.keys(seeded).sort().slice(0, 9), "tests/unlisted/x.test.ts", "tests/unlisted/y.test.ts"];
+  const specs = files.map((file) => specOf(repoRoot, file));
+  const planned = lptShards(files.map((file) => ({ file, project: "suite" })), seeded, 3).map((shard) => shard.map((item) => item.file).sort());
+  for (let index = 1; index <= 3; index++) {
+    const sequencer = new LptSequencer(sequencerCtx(repoRoot, { index, count: 3 }));
+    const sharded = (await sequencer.shard(specs)).map(fileOf(repoRoot));
+    const sorted = (await sequencer.sort((await sequencer.shard(specs)))).map(fileOf(repoRoot));
+    expect([...sorted].sort(), `shard ${index}`).toEqual(planned[index - 1]);
+    expect([...sharded].sort(), `shard ${index}`).toEqual(planned[index - 1]);
   }
 });

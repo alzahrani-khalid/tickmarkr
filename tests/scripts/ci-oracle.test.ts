@@ -174,6 +174,8 @@ function productionScratch(fixtures: Record<string, string>): string {
     cpSync(join(repoRoot, file), join(scratch, file));
   }
   symlinkSync(realpathSync(join(repoRoot, "node_modules")), join(scratch, "node_modules"), "dir");
+  // SCOPE-2290 A8: this file's plans assume an empty table, so it pins its own instead of the seeded production one
+  writeFileSync(join(scratch, DURATIONS_FILE), renderDurations({}));
   for (const [file, source] of Object.entries(fixtures)) {
     mkdirSync(dirname(join(scratch, file)), { recursive: true });
     writeFileSync(join(scratch, file), source);
@@ -191,7 +193,7 @@ test("test: the production wrapper holds a real production-config shard to its p
   const names = ["a", "b", "c", "d"];
   const scratch = productionScratch(Object.fromEntries(names.map((name) =>
     [probe(name), `import { test } from "vitest";\ntest(${JSON.stringify(name)}, () => {});\n`])));
-  // the committed empty durations seed: every file weighs 1, so the plan is a c | b d
+  // this file's own empty durations table: every file weighs 1, so the plan is a c | b d
   expect(lptShards(names.map((name) => ({ file: probe(name), project: "suite" })), {}, 2).map((shard) => shard.map((item) => item.file)))
     .toEqual([[probe("a"), probe("c")], [probe("b"), probe("d")]]);
   // the scratch is its own committed repository: the record's head is its HEAD, so the record verdict reads it

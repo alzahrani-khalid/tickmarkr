@@ -9,7 +9,7 @@ import type { BillingChannel } from "../../src/adapters/types.js";
 import { pickReviewer } from "../../src/gates/review.js";
 import { HUMAN_AUTHOR, HUMAN_CHANNEL, parseCriteria, verify, verifyStateDir } from "../../src/cli/commands/verify.js";
 import { doctorAgeMs, initDoctorReuse, readDoctor, writeDoctor } from "../../src/adapters/registry.js";
-import { withRepositoryLease } from "../../src/run/lease.js";
+import * as lease from "../../src/run/lease.js";
 import { LAUNCHSERVICES_PROBE_CEILING_MS, resetLaunchServicesProbeForTests, setLaunchServicesProbeForTests, type ProbeTimer } from "../../src/run/launchservices-check.js";
 import { approve } from "../../src/cli/commands/approve.js";
 import { saveGraph } from "../../src/graph/graph.js";
@@ -62,6 +62,26 @@ describe("tickmarkr verify — standalone gate battery", () => {
     expect(r.code).toBe(2);
     expect(r.out).toContain("FAIL test");
   }, 60_000);
+
+  test("verify records a blocked suite as infrastructure and reports every orphan", async () => {
+    const repo = repoWithBranch();
+    const holder = { pid: 123, cwd: repo, at: 1, token: "fixture" };
+    const blockers = [{ pid: 456, executable: "node", cwd: repo }, { pid: 457, executable: "sh", cwd: repo }];
+    const expiry = new lease.LeaseOrphanTimeout(holder, blockers, lease.REPOSITORY_LEASE_ORPHAN_BOUND_MS);
+    const reserve = vi.spyOn(lease, "withRepositoryLease").mockRejectedValueOnce(expiry);
+    const result = await verify(["--no-review", "--json"], repo);
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(repo, expect.any(Function), expect.objectContaining({
+      orphanBoundMs: lease.REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: lease.REPOSITORY_LEASE_WAIT_REPEAT_MS,
+    }));
+    expect(result.code).toBe(2);
+    const { results, artifactPath, green } = JSON.parse(result.out);
+    expect(green).toBe(false);
+    expect(results).toContainEqual(expect.objectContaining({
+      gate: "test", pass: false, details: expect.stringContaining(expiry.message),
+      meta: expect.objectContaining({ classification: "infra", infra: true, retryable: false, blockers }),
+    }));
+    expect(JSON.parse(readFileSync(artifactPath, "utf8")).gateRows).toEqual(results);
+  });
 
   test("--files enforces scope: an out-of-scope edit is named and fails closed", async () => {
     const repo = repoWithBranch({ outOfScope: true });
@@ -232,7 +252,7 @@ describe("tickmarkr verify — standalone gate battery", () => {
       const releasing = new Promise<void>((r) => { release = r; });
       let holding!: () => void;
       const holds = new Promise<void>((r) => { holding = r; });
-      const holder = withRepositoryLease(repo, async () => { holding(); await releasing; }, { pollMs: 50 });
+      const holder = lease.withRepositoryLease(repo, async () => { holding(); await releasing; }, { pollMs: 50 });
       await holds;
       errors.mockClear();
       const pending = verify(["--no-review", "--json"], repo);

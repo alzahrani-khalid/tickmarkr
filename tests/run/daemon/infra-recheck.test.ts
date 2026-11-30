@@ -28,13 +28,15 @@ const testRows = (evs: JournalEvent[]) => of(evs, "gate-result").filter((e) => e
 afterEach(() => vi.restoreAllMocks());
 
 /** Strip `infra` (and optionally the classification) off every red test result BEFORE the daemon's
- * onGate sees it — a legacy/metadata-poor verifier whose only infra evidence is the fingerprint. */
+ * onGate sees it — a legacy/metadata-poor verifier whose only infra evidence is the fingerprint. Row 557:
+ * the producer's structured-infra stamp goes too, since only an unstamped (legacy) row reads its details. */
 const stripInfraMeta = (keepClassification: boolean) => {
   const original = gateRunner.runGates;
   vi.spyOn(gateRunner, "runGates").mockImplementation((task, ctx, ...rest) => original(task, {
     ...ctx,
     onGate: async (event) => {
       if (event.phase === "end" && event.result.gate === "test" && !event.result.pass) {
+        delete event.result.infraStructured;
         const { infra: _infra, classification, ...meta } = event.result.meta ?? {};
         event.result.meta = keepClassification ? { ...meta, classification } : meta;
       }
@@ -267,6 +269,7 @@ describe("OBS-1106 — infrastructure rechecks repark without buying a repair", 
         .toEqual([["build", true, subject2, 0], ["test", false, subject2, 0]]);
       const replayedRed = testRows(post2).at(-1)!;
       expect(replayedRed.data).toMatchObject({ pass: false, infra: true, attempt: 1, replayedFromAttempt: 0, commit: subject2 });
+      expect(replayedRed.data).not.toHaveProperty("infraStructured");
       expect(of(post2, "gate-reused")).toEqual([]);
       // parked as infra; the repair ledger is unchanged: one funded, charged once, nothing minted
       expect(of(post2, "task-human").at(-1)!.data.kind).toBe("infra");
@@ -301,7 +304,7 @@ describe("OBS-1106 — infra-shaped reds are re-observed before a charge", () =>
     }, ...rest));
   };
   /** The full run is a timeout-shaped red; a narrowed invocation (a file argument) is the rerun. */
-  const repoWith = (diagnostic: string, timeout: string, rerun: string) => {
+  const repoWith = (diagnostic: string, timeout: string, rerun: string, extraConfig: Record<string, unknown> = {}) => {
     withDiagnostic(diagnostic);
     const dir = makeTestTempDir("tickmarkr-reobserve-");
     const script = join(dir, "gate.sh");
@@ -315,7 +318,7 @@ describe("OBS-1106 — infra-shaped reds are re-observed before a charge", () =>
       { consult: { action: "human", notes: "operator decides" },
         tasks: { T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } },
           ...Array.from({ length: 4 }, () => ({ shell: "true", result: { ok: true, summary: "nothing" } }))] } },
-      stringify({ gates: { build: "true", test: `sh ${script}`, lint: "true" } }),
+      stringify({ ...extraConfig, gates: { build: "true", test: `sh ${script}`, lint: "true" } }),
     );
     mkdirSync(join(made.repo, "tests"), { recursive: true });
     writeFileSync(join(made.repo, SLOW), "// the attributed failing file\n");
@@ -327,6 +330,21 @@ describe("OBS-1106 — infra-shaped reds are re-observed before a charge", () =>
     const second = evs.findIndex((e) => e.taskId === "T1" && e.event === "task-dispatch" && e.data.attempt === 1);
     return second === -1 ? evs : evs.slice(0, second);
   };
+
+  test("a thrown isolated rerun is journaled as structured infrastructure", async () => {
+    const { repo, fake } = repoWith(NEVER_STARTED, TIMEOUT, "exit 0", { visibility: { llm: "pane" } });
+    const rerun = vi.spyOn(gateRunner, "reobserveTestFiles").mockRejectedValue(new Error("runner unavailable"));
+    const runId = "run-rerun-failed";
+    const result = await runDaemon(repo, { adapters: [fake], runId, approvalWindowMs: 1 });
+    expect(result.human).toEqual(["T1"]);
+    expect(rerun).toHaveBeenCalledTimes(1);
+    const all = rows(repo, runId);
+    expect(of(all, "gate-reobserved").map((row) => row.data)).toMatchObject([{
+      pass: false, infra: true, infraStructured: true, details: "infra: rerun failed: runner unavailable", outcome: "ambiguous",
+    }]);
+    expect(of(all, "task-human").at(-1)?.data.kind).toBe("infra");
+    expect(of(all, "repair-attempt")).toEqual([]);
+  }, 60_000);
 
   test("test: the production daemon charges only a reproduced assertion after one isolated rerun of attributed timeout or wall-budget failures accompanied by never-started or worker-RPC diagnostics, versus parking a pass or ambiguous rerun under the unresolved original red", async () => {
     const WALL = "echo 'AssertionError: expected 1180 to be less than 1000'";

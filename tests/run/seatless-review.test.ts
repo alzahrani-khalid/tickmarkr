@@ -103,6 +103,16 @@ beforeAll(async () => {
   expect(seat.calls).toBe(2); // the third round cannot dispatch the retired seat
 }, 120_000);
 
+test("the seatless review park reason leads with the remedy line before its release menu", () => {
+  const seatless = parks.filter((p) => p.name.includes("seatless"));
+  expect(seatless).toHaveLength(2);
+  for (const p of seatless) {
+    const reason = newestPark(p.rows, p.taskId)!.reason;
+    const remedy = "nearest configured review model fake:fake-2: below the frontier floor — set tiers.fake.models.fake-2: frontier";
+    expect(reason?.startsWith(`${remedy}\nresume after changing the config: a running daemon reads its config once — release with \`tickmarkr approve ${p.runId} ${p.taskId} `)).toBe(true);
+  }
+});
+
 test("test: every park a review seat outcome causes in the production daemon prints release commands for exactly the verbs the approve command admits there, approve and recheck on an infrastructure park, waive, recheck and uphold on a review gate-fail park, so a reason telling the operator to waive an infrastructure park fails", async () => {
   expect(parks.map((p) => p.name)).toEqual(["gate-time seatless", "rechecked seatless", "no-verdict pool", "retired-only recovery", "replayed retired-only recovery"]);
   for (const p of parks) {
@@ -176,8 +186,10 @@ test("test: the production daemon whose only otherwise-eligible cross-vendor rev
       expect(row.data.details).not.toMatch(/diversity rule|--waive/);
     }
   }
-  // Exercise verify's own registry → context → review wiring with the registered two-vendor fake.
-  const f = setupRepo([T("T41", { files: ["work.txt"], acceptance: [{ oracle: "command", command: "true" }] })], { tasks: {} });
+  // Verify registers the built-in CLIs as well. Prefer the fake at their shared frontier tier
+  // so both halves of the probe control exercise this same configured model.
+  const f = setupRepo([T("T41", { files: ["work.txt"], acceptance: [{ oracle: "command", command: "true" }] })],
+    { tasks: {} }, "review: { prefer: [fake:fake-2] }");
   process.env.TICKMARKR_FAKE_SCRIPT = f.scriptPath;
   writeFileSync(join(f.repo, "work.txt"), "feature\n");
   await shOk(`${COMMIT} feature`, f.repo);
@@ -192,7 +204,7 @@ test("test: the production daemon whose only otherwise-eligible cross-vendor rev
   }
 }, 120_000);
 
-test("test: an unprobed review seat that shares the author's vendor or sits below the review floor leaves the seatless result's own cause, the diversity rule or the floor, and never names the doctor command, so a doctor remedy for a seat that could never review fails", async () => {
+test("an unprobed independent seat names its floor or deny remedy before doctor, and a same-vendor seat gets no doctor remedy", async () => {
   for (const [name, tier, vendor, policy] of [
     ["same-vendor", "frontier", "fake-a", ""],
     ["below-floor", "mid", "independent", ""],
@@ -205,8 +217,13 @@ test("test: an unprobed review seat that shares the author's vendor or sits belo
     expect((await runDaemon(f.repo, { runId, adapters: [f.author, seat] })).human).toEqual(["T53"]);
     const row = Journal.open(f.repo, runId).read().find((r) => r.event === "gate-result" && r.data.gate === "review")!;
     expect(row.data.details, name).toContain("no cross-vendor reviewer available at or above frontier floor");
-    expect(row.data.details, name).toContain("diversity rule");
-    expect(row.data.details, name).not.toMatch(/tickmarkr doctor|--waive/);
+    if (name === "same-vendor") expect(row.data.details).not.toMatch(/tickmarkr doctor|review-seat:review-model/);
+    else {
+      const remedy = name === "below-floor" ? "set tiers.review-seat.models.review-model: frontier"
+        : "remove review-seat from routing.deny.adapters";
+      expect(row.data.details, name).toContain(`${remedy}; no model auth verdict — run tickmarkr doctor`);
+    }
+    expect(row.data.details, name).not.toContain("--waive");
     expect(seat.calls, name).toBe(0);
   }
 }, 120_000);

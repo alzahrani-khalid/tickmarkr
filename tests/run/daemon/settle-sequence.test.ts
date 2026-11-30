@@ -105,7 +105,7 @@ test("frozen production runDaemon settlement sequences preserve every nonempty f
     expect(sequence.length, `${path}/${scenario}`).toBeGreaterThan(0);
     // Positive collection checks make accidental early exits distinguishable from settlement.
     expect(sequence.some(e => ["task-done", "task-human"].includes(e.event)), `${path}/${scenario}`).toBe(true);
-    const expectedPark = ({ "tip-twice": "tip-moved", conflict: path === "resume" ? "merge-conflict" : "consult-human", "no-eligible": "gate-fail", "no-eligible-and-infra": "gate-fail", infra: "infra", "diff-cap": "diff-cap", "shaped-passed": "infra", authoring: "authoring", "outside-scope": "gate-fail" } as Record<string, string>)[scenario];
+    const expectedPark = ({ "tip-twice": "tip-moved", conflict: path === "resume" ? "merge-conflict" : "consult-human", "no-eligible": "gate-fail", "no-eligible-and-infra": "gate-fail", infra: "infra", "diff-cap": "diff-cap", "shaped-passed": "infra", authoring: "authoring", "outside-scope": "infra" } as Record<string, string>)[scenario];
     if (expectedPark) {
       const park = sequence.filter(e => e.event === "task-human").at(-1);
       // Fresh consult verdicts carry the trigger kind; pin the observed conflict authority below.
@@ -113,7 +113,8 @@ test("frozen production runDaemon settlement sequences preserve every nonempty f
     }
     if (["merged", "tip-once"].includes(scenario)) expect(sequence.at(-1)?.event, `${path}/${scenario}`).toBe("merge");
     if (scenario === "conflict") expect(sequence.filter(e => e.event === "consult-verdict").length, `${path}/${scenario}`).toBe(path === "fresh" ? 1 : 0);
-    if (scenario === "outside-scope") expect(sequence.some(e => e.event === "gate-fresh-forced"), `${path}/${scenario}`).toBe(true);
+    // Rows 486, 508 (b): the outside red is re-run alone before any charge; the scripted rerun names no manifest.
+    if (scenario === "outside-scope") expect(sequence.some(e => e.event === "gate-reobserved" && e.outcome === "ambiguous"), `${path}/${scenario}`).toBe(true);
     if (scenario.startsWith("shaped")) expect(sequence.some(e => e.event === "gate-reobserved" && e.outcome === (scenario === "shaped-passed" ? "passed" : "reproduced")), `${path}/${scenario}`).toBe(true);
     captured[`${path}/${scenario}`] = sequence;
   }

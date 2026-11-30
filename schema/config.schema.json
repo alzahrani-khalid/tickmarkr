@@ -650,6 +650,13 @@
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
         },
+        "dataFixtures": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "evidenceQuotaBytes": {
           "type": "integer",
           "minimum": 0,

@@ -1,7 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync,
+  realpathSync, rmSync, statSync, symlinkSync, writeFileSync, type BigIntStats,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 
 // v2.6.7 T4 (GHSA-2): a seat-run linked worktree's gitdir is seat-writable (the Codex worker grant), so its
 // `commondir` and `config.worktree` can redirect every later unsandboxed host git in that checkout to a
@@ -93,21 +96,76 @@ export function trustedCommonDir(cwd: string): string {
 }
 
 /** One key of the trusted common config. Read failures and unparseable values never become clean authority. */
-function trustedConfig(common: string, key: string, type?: "bool"): string | undefined {
-  const config = join(common, "config");
+function trustedConfig(config: string, key: "extensions.worktreeConfig" | "extensions.refStorage", type?: "bool"): string | undefined {
   if (!present(config)) throw new GitTrustRefusal(config, "the trusted common config is missing");
   try {
     return execFileSync("git", ["config", "--file", config, ...(type ? [`--type=${type}`] : []), "--get", key], {
       cwd: "/", encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15_000,
     }).trim();
   } catch (error) {
-    const e = error as { status?: number | null; stderr?: string };
-    if (e.status === 1 && !e.stderr?.trim()) return undefined; // the key is absent
+    const e = error as { status?: number | null; stderr?: string; signal?: string; code?: string };
+    if (e.status === 1 && !e.signal && !e.code && !e.stderr?.trim()) return undefined; // the key is absent
     throw new GitTrustRefusal(config, `cannot read ${key} (${(e.stderr ?? String(error)).trim().split("\n")[0]})`);
   }
 }
 
-const worktreeConfigEnabled = (common: string): boolean => trustedConfig(common, "extensions.worktreeConfig", "bool") === "true";
+const fileStamp = (s: BigIntStats): string => `${s.dev}:${s.ino}:${s.ctimeNs}:${s.size}`;
+
+/** Identify the executable this lookup of "git" would run. Relative PATH entries depend on the child's cwd. */
+function gitBinaryKey(path: string | undefined): string | undefined {
+  const dirs = path?.split(delimiter);
+  if (!dirs?.every(isAbsolute)) return undefined;
+  for (const dir of dirs) {
+    const candidate = `${dir}/git`; // execvp resolves symlinks before "..", unlike path.join
+    try { accessSync(candidate, constants.X_OK); } catch (error) {
+      if (["ENOENT", "ENOTDIR", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+      return undefined;
+    }
+    try {
+      const real = realpathSync.native(candidate, { encoding: "buffer" });
+      const fd = openSync(real, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+      try {
+        const s = fstatSync(fd, { bigint: true });
+        if (s.isDirectory()) continue;
+        if (!s.isFile()) return undefined;
+        // A wrapper can change behaviour without changing its own bytes. Read the header from the stamped file.
+        const header = Buffer.alloc(2);
+        if (readSync(fd, header, 0, 2, 0) !== 2 || header.toString("latin1") === "#!") return undefined;
+        return `${real.toString("hex")}\0${fileStamp(s)}`;
+      } finally { closeSync(fd); }
+    } catch { return undefined; } // an executable we cannot identify still shadows everything later on PATH
+  }
+  return undefined;
+}
+
+/** Bypass both caches if any input is unidentifiable. Each answer is keyed by the binary that supplied it. */
+function ownGitInputs(config: string, env: NodeJS.ProcessEnv) {
+  let s: BigIntStats;
+  try { s = lstatSync(config, { bigint: true }); } catch { return undefined; }
+  if (!s.isFile()) return undefined; // a symlink's stamp says nothing about changes to its target
+  const probeGit = gitBinaryKey(env.PATH);
+  if (!probeGit) return undefined;
+  // trustedConfig inherits the host environment even when the probe has an explicit child PATH.
+  const readerGit = env.PATH === process.env.PATH ? probeGit : gitBinaryKey(process.env.PATH);
+  if (readerGit) return { probeGit, readerGit, configStamp: fileStamp(s) };
+}
+
+const configValues = new Map<string, { stamp: string; value: string | undefined }>();
+function ownGitConfigReader(env: NodeJS.ProcessEnv): typeof trustedConfig {
+  return (config, key, type) => {
+    const before = ownGitInputs(config, env);
+    if (!before) return trustedConfig(config, key, type);
+    const slot = [config, key, type, before.readerGit].join("\0");
+    const cached = configValues.get(slot);
+    if (cached?.stamp === before.configStamp) return cached.value;
+    const value = trustedConfig(config, key, type);
+    const after = ownGitInputs(config, env);
+    if (after?.readerGit === before.readerGit && after.configStamp === before.configStamp) {
+      configValues.set(slot, { stamp: before.configStamp, value });
+    }
+    return value;
+  };
+}
 
 /** commondir's identity: ctime moves on every write, rename, unlink/recreate or restore, and no caller can set it. */
 const stampOf = (path: string): string | undefined => {
@@ -116,8 +174,7 @@ const stampOf = (path: string): string | undefined => {
 
 const isSymlink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
 
-/** The checked authority for `cwd` (see assertGitTrust), with the canonical worktree root the gitfile sits in. */
-export function checkedAuthority(cwd: string): (Authority & { worktree: string; stamp?: string }) | undefined {
+function checkAuthority(cwd: string, readConfig: typeof trustedConfig): (Authority & { worktree: string; stamp?: string }) | undefined {
   const dotGit = dotGitOf(cwd);
   if (!dotGit) return undefined;
   const { gitdir, common, linked } = authorityOf(dotGit);
@@ -138,10 +195,15 @@ export function checkedAuthority(cwd: string): (Authority & { worktree: string; 
     if (!actual.equals(Buffer.from(common))) throw new GitTrustRefusal(commondir, `resolves to ${actual.toString()}, not the expected common directory ${common}`);
   }
   const worktreeConfig = join(gitdir, "config.worktree");
-  if (linked && present(worktreeConfig) && worktreeConfigEnabled(common)) {
+  if (linked && present(worktreeConfig) && readConfig(join(common, "config"), "extensions.worktreeConfig", "bool") === "true") {
     throw new GitTrustRefusal(worktreeConfig, `extensions.worktreeConfig is enabled in ${join(common, "config")}, so git would read this seat-writable file`);
   }
   return { gitdir, common, linked, worktree: dirname(dotGit), stamp };
+}
+
+/** The checked authority for `cwd` (see assertGitTrust), with the canonical worktree root the gitfile sits in. */
+export function checkedAuthority(cwd: string) {
+  return checkAuthority(cwd, trustedConfig);
 }
 
 /**
@@ -228,10 +290,10 @@ function refStoreView(common: string): { uri: string; release: () => void; unvie
   return { uri: `files://${view}`, release, unview: (text) => text.split(view).join(common) };
 }
 
-function assertFilesRefStore(common: string): void {
-  const format = trustedConfig(common, "extensions.refStorage") ?? "files";
+function assertFilesRefStore(config: string, readConfig: typeof trustedConfig): void {
+  const format = readConfig(config, "extensions.refStorage") ?? "files";
   if (format !== "files") {
-    throw new GitTrustRefusal(join(common, "config"), `extensions.refStorage is ${format}; tickmarkr's own git can pin only the files ref store, so it is refused instead of running unpinned`);
+    throw new GitTrustRefusal(config, `extensions.refStorage is ${format}; tickmarkr's own git can pin only the files ref store, so it is refused instead of running unpinned`);
   }
 }
 
@@ -242,7 +304,7 @@ const PROBE_REF = "refs/tickmarkr/ref-pin-probe", PROBE_TARGET = "refs/tickmarkr
 /**
  * Whether, before the child spawns, the git its PATH resolves honours GIT_REFERENCE_BACKEND (git >= 2.54): a fresh
  * probe repository whose own refs lack PROBE_REF, pinned to a fresh store that holds it as a symbolic ref. A git that
- * ignores the pin reads the probe repository's own refs. Nothing is cached: each attempt probes again.
+ * ignores the pin reads the probe repository's own refs.
  * Queue row 21: only a git that RAN TO COMPLETION and answered something else has shown it ignores the pin. A spawn
  * error (EAGAIN, EMFILE, ENOENT), a timeout or a kill is no answer at all — "unknown", never "git < 2.54".
  */
@@ -279,6 +341,22 @@ function refStorePinProbe(env: NodeJS.ProcessEnv): RefStorePinProbe {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+const knownPins = new Map<string, "honoured" | "ignored">();
+function ownRefStorePin(config: string, env: NodeJS.ProcessEnv): RefStorePinProbe {
+  const binary = () => ownGitInputs(config, env)?.probeGit;
+  let before = binary();
+  const known = before && knownPins.get(before);
+  if (known) return { pin: known };
+  let result = refStorePinProbe(env);
+  if (result.pin === "unknown") {
+    // Queue row 21 retries the actual probe. The second answer belongs to the git this retry measured.
+    before = binary();
+    result = refStorePinProbe(env);
+  }
+  if (result.pin !== "unknown" && before && before === binary()) knownPins.set(before, result.pin);
+  return result;
+}
+
 let warnedRefStorePin = false;
 /** Said once per process: the fallback below is a weaker guard, and the operator should know why and what lifts it. */
 function warnRefStorePinUnavailable(): void {
@@ -306,14 +384,19 @@ function warnRefStorePinUnavailable(): void {
 export function ownGitPin(cwd: string, env: NodeJS.ProcessEnv, capability: OwnGitCapability | DetachedAddCapability | TrustedStoreCapability = {}): OwnGitPin | undefined {
   if ("store" in capability) return storePin(capability.store, env);
   const { createsWorktree } = capability;
-  const authority = checkedAuthority(cwd);
+  // SCOPE-2290 A2 / GHSA-2: own git caches the stamped binary's ref-store pin capability and the trusted
+  // extensions.refStorage and extensions.worktreeConfig values. Every spawn still derives gitfile authority,
+  // checks commondir and config.worktree, and owns its ref view and post-exit recheck. Generic reads stay fresh.
+  const readConfig = ownGitConfigReader(env);
+  const authority = checkAuthority(cwd, readConfig);
   if (!authority?.linked) return undefined;
   const { gitdir, common, worktree, stamp } = authority;
   const child: NodeJS.ProcessEnv = { ...env, GIT_DIR: gitdir, GIT_COMMON_DIR: common, GIT_WORK_TREE: worktree,
     GIT_CONFIG_PARAMETERS: `${env.GIT_CONFIG_PARAMETERS?.trim() ?? ""} ${NO_BACKGROUND_GIT}`.trim() };
   // GIT_REF_STORAGE_FORMAT only chooses a NEW repository's format; an inherited one is never a store this child follows
   delete child.GIT_REF_STORAGE_FORMAT;
-  assertFilesRefStore(common);
+  const config = join(common, "config");
+  assertFilesRefStore(config, readConfig);
   const commondir = join(gitdir, "commondir");
   const recheck = () => {
     if (stampOf(commondir) !== stamp) {
@@ -326,8 +409,7 @@ export function ownGitPin(cwd: string, env: NodeJS.ProcessEnv, capability: OwnGi
   // commondir file, so a rewrite between check and exit can reach the hostile store before the recheck refuses.
   // Queue row 21: a probe that never answered is asked once more; a second non-answer refuses, because dropping to
   // the weaker guard on a spawn error or timeout under load would silently weaken own git and blame the git version.
-  let pin = refStorePinProbe(child);
-  if (pin.pin === "unknown") pin = refStorePinProbe(child);
+  const pin = ownRefStorePin(config, child);
   if (pin.pin === "unknown") {
     // infra, not a verdict: the ref-store pin probe never answered — name the probe and its cause
     throw new GitTrustRefusal(common, `could not tell whether this git honours the ref-store pin: the probe (git symbolic-ref ${PROBE_REF}) did not complete twice (${pin.cause}), so tickmarkr's own git does not run here without it`);

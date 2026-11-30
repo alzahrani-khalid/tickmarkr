@@ -611,7 +611,7 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
       await runDaemon(r.repo, { adapters: [r.fake], runId: recheckId, resume: true });
       vi.restoreAllMocks();
       const after = afterResume(rows(r.repo, recheckId));
-      expect([r.executions(), of(after, "gate-reused-verdict").map((e) => e.data.gate)]).toEqual([3, ["lint"]]);
+      expect([r.executions(), of(after, "gate-reused-verdict").map((e) => e.data.gate)]).toEqual([3, ["lint", "acceptance"]]);
       expect(testRows(after).map((e) => [executedFullTest(e.data), e.data.disposition])).toEqual([[true, "interrupted"]]);
       expect([of(after, "task-human").at(-1)!.data.kind, of(after, "task-done")]).toEqual(["infra", []]);
     }

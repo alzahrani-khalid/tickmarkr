@@ -8,7 +8,7 @@ import { gitSync } from "../../run/git.js";
 import { integrationAnchor } from "../../run/daemon.js";
 import { separabilityConflicts, surfaceErrors, taskBudgetErrors } from "../../compile/collateral.js";
 import { GATE_NAMES, type GateName, type Task } from "../../graph/schema.js";
-import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, noVerdictReview, parseBindingToken, physicalLine, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
+import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, noVerdictReview, parseBindingToken, physicalLine, removedTasks, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
 
 export const APPROVAL_DISPOSITIONS = ["dispatch", "waive-gate", "re-dispatch", "fund-fixed-attempt", "fresh-budget"] as const;
 export type ApprovalDisposition = (typeof APPROVAL_DISPOSITIONS)[number];
@@ -57,7 +57,7 @@ export interface NewestPark {
   kind: string | undefined;
   reason: string | undefined;
   approveCommand?: string;
-  /** The newest failed gate before the park — the gate a waive would satisfy. */
+  /** A diff-cap park records its triggering gate. Other parks read their preceding gate evidence. */
   failedGate: string | undefined;
   /** A pre-dispatch human gate whose reason marks it permanent by design (see isTombstonePark). */
   tombstone: boolean;
@@ -90,8 +90,10 @@ export function newestPark(
     if (e.event !== "task-human" || e.taskId !== taskId) continue;
     const kind = typeof e.data.kind === "string" ? e.data.kind : undefined;
     const reason = typeof e.data.reason === "string" ? e.data.reason : undefined;
-    const failed = failedGateRowBeforePark(events, taskId, i);
-    const failedGate = failed?.gate;
+    // Row 584 (D-2187 add.670): a sibling red may follow the cap trip in the same battery.
+    const failed = kind === "diff-cap" ? undefined : failedGateRowBeforePark(events, taskId, i);
+    const failedGate = kind === "diff-cap" && (e.data.failedGate === "acceptance" || e.data.failedGate === "review")
+      ? e.data.failedGate : failed?.gate;
     return {
       index: i, line: sourceIndexes?.[i] === undefined ? physicalLine(events, i) : sourceIndexes[i]! + 1, ts: typeof e.ts === "string" ? e.ts : undefined, kind, reason,
       approveCommand: typeof e.data.approveCommand === "string" ? e.data.approveCommand : undefined,
@@ -241,8 +243,11 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
 
   try {
   const journal = Journal.open(cwd, runId);
+  const history = journal.read();
+  if (removedTasks(history).has(taskId)) throw new Error(`task ${taskId} was removed from run ${runId} — nothing appended`);
+  if (bound === "malformed") throw new Error("--park requires the <line>@<ts> token `tickmarkr status` prints for the park");
   // 2.8.1 T3 (ANL-023 §7.3): a marked run's recheck counts against its journal anchor; an unreadable one admits nothing.
-  const anchor = integrationAnchor(journal.read());
+  const anchor = integrationAnchor(history);
   if (recheck && anchor && "unreadable" in anchor) {
     throw new Error(`refusing to recheck ${taskId} in ${runId}: its journal names no readable published tip (${anchor.unreadable})`);
   }
@@ -287,7 +292,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
   const gateFailPark = park?.kind === "gate-fail";
   const authoringRunnerPark = park?.kind === "authoring" && isToolGate(park.failedGate);
   const reapFailurePark = park?.kind === "stall" && park.reapFailure !== undefined;
-  const failedGate = gateFailPark || authoringRunnerPark ? park?.failedGate : undefined;
+  const failedGate = gateFailPark || authoringRunnerPark || park?.kind === "diff-cap" ? park?.failedGate : undefined;
   const parkBinding = requireBound(runId, taskId, bound, park?.ts === undefined ? undefined : { line: park.line, ts: park.ts }, "park");
   if (namedGate !== undefined && namedGate !== park?.failedGate) {
     throw new Error(`refusing mismatched gate for ${taskId}: --gate ${namedGate} but park ${bindingToken(parkBinding)} failed ${park?.failedGate ?? "no gate"} — nothing appended`);
@@ -475,7 +480,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
   // OBS-1007: a cap trip is re-gated under a raised cap, never re-bought — plain approve would fund a
   // worker the production oracle (permittedDecisionVerbs) says this park cannot buy.
   if (park?.kind === "diff-cap") {
-    throw new Error(`task ${taskId} is parked on a diff cap; plain approve would fund another worker — raise gates.diffCap and pass --recheck (disposition re-dispatch)`);
+    throw new Error(`task ${taskId}${failedGate ? ` (failed gate ${failedGate})` : ""} is parked on a diff cap; plain approve would fund another worker — raise gates.diffCap and pass --recheck (disposition re-dispatch)`);
   }
 
   journal.append("task-approved", taskId, {
@@ -616,7 +621,8 @@ function failedTaskCommitsAhead(cwd: string, journal: Journal, runId: string, ta
 function disposition(cwd: string, runId: string, token: ApprovalDisposition, message: string, contended: boolean, enacts?: string): string {
   const owner = runLockOwner(cwd);
   const run = ownedByLiveDaemon(owner, runId);
-  const out = `approval disposition ${token}: ${message}; ${approvalEnactment(token, run, enacts)}`;
+  const funding = token === "re-dispatch" ? "\nThe daemon decides whether to fund a requested repair after the battery finishes." : "";
+  const out = `approval disposition ${token}: ${message}; ${approvalEnactment(token, run, enacts)}${funding}`;
   if (!owner && !contended) return out;
   const status: ApprovalStatus = run.live ? "deferred-live" : "recorded-no-owner";
   const record = {
@@ -633,7 +639,7 @@ function disposition(cwd: string, runId: string, token: ApprovalDisposition, mes
 interface ParsedArgs {
   files?: string[];
   /** OBS-1178: `--park <line>@<ts>` — the park (or failed task's failure) this decision answers. */
-  park?: DecisionBinding;
+  park?: DecisionBinding | "malformed";
   /** OBS-1178: `--gate <gate>` — the failed gate the bound park must carry. */
   gate?: string;
   runId: string;
@@ -660,7 +666,7 @@ const USAGE = "usage: tickmarkr approve <run-id> <task-id> [--park <line>@<ts>] 
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   let files: string[] | undefined;
-  let park: DecisionBinding | undefined;
+  let park: ParsedArgs["park"];
   let gate: string | undefined;
   let by: string | undefined;
   let reason: string | undefined;
@@ -678,8 +684,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       files = value.split(",");
     } else if (a === "--park") {
       const value = argv[++i];
-      park = value === undefined ? undefined : parseBindingToken(value);
-      if (!park) throw new Error("--park requires the <line>@<ts> token `tickmarkr status` prints for the park");
+      if (park !== "malformed") park = parseBindingToken(value ?? "") ?? "malformed";
     } else if (a === "--gate") {
       gate = argv[++i];
       if (!gate || !(GATE_NAMES as readonly string[]).includes(gate)) throw new Error(`--gate requires one of ${GATE_NAMES.join(", ")}`);

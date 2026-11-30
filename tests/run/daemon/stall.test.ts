@@ -15,6 +15,7 @@ import { tickmarkrDir } from "../../../src/graph/graph.js";
 import { EARLY_LAUNCH_LIVENESS_MS, NUDGEABLE_ADAPTERS, resetContactUnreadableDeadlineMsForTests, resetDeadChannelFastKillMsForTests, resetEarlyLaunchLivenessMsForTests, resetNudgeTimingForTests, resetPageRepeatMsForTests, resetQuotaBannerSilentMsForTests, runDaemon, setContactUnreadableDeadlineMsForTests, setDeadChannelFastKillMsForTests, setEarlyLaunchLivenessMsForTests, setNudgeTimingForTests, setPageRepeatMsForTests, setQuotaBannerSilentMsForTests, WORKER_NUDGE_MESSAGE } from "../../../src/run/daemon.js";
 import { Journal } from "../../../src/run/journal.js";
 import { processLivenessHost } from "../../../src/run/process-liveness.js";
+import * as gitModule from "../../../src/run/git.js";
 import { shGit } from "../../../src/run/git.js";
 import { PANE_READ_ROWS, resetRowRearmTokenFlatMsForTests, setRowRearmTokenFlatMsForTests, workerReapHost, WorkerTreeCpuAccountant } from "../../../src/run/stall.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
@@ -995,15 +996,68 @@ describe("T1 stall detection (OBS-262/263, fake adapter, zero tokens)", () => {
 // Queue row 233 (D-2130): each small-window fixture owns its deadline seam.
 afterEach(resetAttemptHardTimeoutMsForTests);
 
+type PrintWaitDelay = "silent" | "deadline" | "metered";
+type PrintWakeSchedule = { startupPause?: "before-head" | "before-dispatch"; lateWakeMs?: number };
+const PRINT_WAKE_DELAY_MS = { silent: 2_000, deadline: 2_000, metered: 3_500 } as const;
+const PRINT_STARTUP_PAUSE_MS = 600;
+const PRINT_FINAL_CHUNK = "queue-row-233-final\n";
+
 // Queue row 233 (D-2130): the FIFO writer belongs to the test, outside the worker's tree;
 // the worker only relays it with cat. CPU and connections cannot conceal a broken output signal.
 type PrintByteOptions = {
   channel: "stdout" | "stderr"; stream: "below" | "rows" | "buffer";
   committed: boolean; ending: "trailer" | "silent" | "deadline";
   windowMs?: number; durationMs?: number; hardMs?: number | null; metered?: boolean;
+  delay?: PrintWaitDelay;
+  schedule?: PrintWakeSchedule;
 };
+// Rows 493, 508: the print loop calls waitOutput once per iteration and checks its deadline right after it,
+// so a wait IS a poll. Each stamp is when a worker wait began and returned, and each byte stamp when a
+// transportState read returned and the received-byte count it carried.
+type WaitStamp = { begin: number; end: number };
+type PollStamps = { waits: WaitStamp[]; bytes: { at: number; bytes: number }[] };
+type PollProperty =
+  | { kind: "deadline"; attemptStart: number; deadlineMs: number } // no wait begins at or after the hard deadline
+  | { kind: "silent"; windowMs: number } // none begins at/after the last byte growth + window + the loop's 100 ms slice
+  | { kind: "writer"; lastWriteAt: number } // the still-streaming writer wrote after the last wait began
+  | { kind: "wake"; returnedAt: number }; // none begins at or after the terminating (delayed) wake returned
+const MIN_SLICE_MS = 100;
+function pollViolations(stamps: PollStamps, properties: PollProperty[]): string[] {
+  const begins = stamps.waits.map((w) => w.begin);
+  if (begins.length === 0) return ["no worker wait was recorded"];
+  const lastBegin = Math.max(...begins);
+  let lastGrowthAt: number | undefined, prior = 0;
+  for (const read of stamps.bytes) {
+    if (read.bytes > prior) lastGrowthAt = read.at;
+    prior = read.bytes;
+  }
+  return properties.flatMap((p): string[] => {
+    if (p.kind === "deadline") {
+      const late = begins.filter((b) => b >= p.attemptStart + p.deadlineMs);
+      return late.length ? [`deadline: ${late.length} wait(s) began at or after attemptStart + ${p.deadlineMs}`] : [];
+    }
+    if (p.kind === "silent") {
+      if (lastGrowthAt === undefined) return ["silent: no byte-growth transportState return was recorded"];
+      const late = begins.filter((b) => b >= lastGrowthAt! + p.windowMs + MIN_SLICE_MS);
+      return late.length ? [`silent: ${late.length} wait(s) began at or after the last growth + ${p.windowMs} + ${MIN_SLICE_MS}`] : [];
+    }
+    if (p.kind === "writer") return p.lastWriteAt > lastBegin ? [] : ["writer: the last wait began after the writer's last write"];
+    // The loop is sequential, so a wait beginning at the very ms the wake returned is still a later wait.
+    const late = begins.filter((b) => b >= p.returnedAt);
+    return late.length ? [`wake: ${late.length} wait(s) began at or after the terminating wake returned`] : [];
+  });
+}
+
+async function pausePrintFixture(ms: number): Promise<number> {
+  const startedAt = Date.now();
+  for (let remaining = ms; remaining > 0; remaining = ms - (Date.now() - startedAt)) {
+    await new Promise<void>((resolve) => setTimeout(resolve, remaining));
+  }
+  return startedAt;
+}
+
 async function printByteCase(options: PrintByteOptions) {
-  const { channel, stream, committed, ending, windowMs = 1200, durationMs = 2800, hardMs = 12_000 } = options;
+  const { channel, stream, committed, ending, windowMs = 1200, durationMs = 2800, hardMs = 12_000, delay, schedule } = options;
   const dir = makeTestTempDir("tickmarkr-print-bytes-");
   const fifo = join(dir, "stream"), stateFile = join(dir, "state.json");
   execFileSync("mkfifo", [fifo]);
@@ -1051,7 +1105,7 @@ async function printByteCase(options: PrintByteOptions) {
       const started = Date.now();
       const timer = setInterval(() => {
         if (${JSON.stringify(ending)} !== 'deadline' && Date.now() - started >= ${durationMs}) {
-          clearInterval(timer); send('queue-row-233-final\\n', true);
+          clearInterval(timer); send(${JSON.stringify(PRINT_FINAL_CHUNK)}, true);
         } else send(${JSON.stringify(stream)} === 'below' ? '⠋\\r' : 'streaming\\n');
       }, 50);
     });
@@ -1062,7 +1116,59 @@ async function printByteCase(options: PrintByteOptions) {
   const collect = fake.collectUsage.bind(fake);
   fake.collectUsage = (cwd, since) => { attemptStart ||= since; return collect(cwd, since); };
   if (options.metered) fake.contextUsage = () => ({ tokens: 500 });
+  const stamps: PollStamps = { waits: [], bytes: [] };
+  let workerWt = "", startupPaused = false, lateWakeElapsedMs: number | undefined;
+  let delayed: { wait: WaitStamp; startedAt: number } | undefined;
+  let finalByteRead: PollStamps["bytes"][number] | undefined;
+  const pauseStartup = async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, PRINT_STARTUP_PAUSE_MS));
+    startupPaused = true;
+  };
   class RecordingPrintDriver extends SubprocessDriver {
+    override async slot(...args: Parameters<SubprocessDriver["slot"]>) {
+      const made = await super.slot(...args);
+      if (made.name.includes("-worker-") && !workerWt) workerWt = args[0];
+      return made;
+    }
+    override async run(slot: Slot, command: string) {
+      if (slot.name.includes("-worker-") && schedule?.startupPause === "before-dispatch" && !startupPaused) {
+        await pauseStartup();
+      }
+      await super.run(slot, command);
+    }
+    override async waitOutput(slot: Slot, pattern: string, timeoutMs: number, opts?: { regex?: boolean }) {
+      if (!slot.name.includes("-worker-")) return super.waitOutput(slot, pattern, timeoutMs, opts);
+      const begin = Date.now();
+      const priorWaits = stamps.waits.length;
+      // A delayed deadline wait can cross the deadline from the first poll. Metered output
+      // needs the first wake to sample tokens, so hold the next poll with the count already flat.
+      // For silence, hold the first poll after the daemon has seen the final byte growth.
+      const delayThisWait = !delayed && (delay === "silent" && finalByteRead !== undefined
+        || delay === "deadline" && priorWaits === 0
+        || delay === "metered" && priorWaits === 1);
+      const matched = await super.waitOutput(slot, pattern, timeoutMs, opts);
+      if (priorWaits === 0 && schedule?.lateWakeMs) {
+        const startedAt = await pausePrintFixture(schedule.lateWakeMs);
+        lateWakeElapsedMs = Date.now() - startedAt;
+      }
+      const startedAt = delay && delayThisWait ? await pausePrintFixture(PRINT_WAKE_DELAY_MS[delay]) : undefined;
+      const wait = { begin, end: Date.now() };
+      stamps.waits.push(wait);
+      if (startedAt !== undefined) delayed = { wait, startedAt };
+      return matched;
+    }
+    override async transportState(slot: Slot) {
+      const state = await super.transportState(slot);
+      if (slot.name.includes("-worker-")) {
+        // Observe the final write in the same stream as the byte sample. The FIFO child's state
+        // file can be published before or after the relay receives those bytes.
+        const final = delay === "silent" && !finalByteRead && (await super.read(slot, 2)) === PRINT_FINAL_CHUNK;
+        const stamp = { at: Date.now(), bytes: state.bytes ?? 0 };
+        stamps.bytes.push(stamp);
+        if (final) finalByteRead = stamp;
+      }
+      return state;
+    }
     override async close(slot: Slot) {
       if (slot.name.includes("-worker-") && !stoppedAt) stoppedAt = Date.now();
       await super.close(slot);
@@ -1074,6 +1180,14 @@ async function printByteCase(options: PrintByteOptions) {
   setHarvestCpuFlatMsForTests(100);
   if (hardMs === null) resetAttemptHardTimeoutMsForTests(); else setAttemptHardTimeoutMsForTests(hardMs);
   if (options.metered) setRowRearmTokenFlatMsForTests(350);
+  // The launch-head lookup is the first await after attemptStart. Pausing here exercises a gap
+  // before the old fixture could sample its own anchor. collectUsage gives us the actual start.
+  const originalHead = gitModule.gitHead;
+  const headSpy = schedule?.startupPause === "before-head"
+    ? vi.spyOn(gitModule, "gitHead").mockImplementation(async (cwd: string) => {
+      if (cwd === workerWt && !startupPaused) await pauseStartup();
+      return originalHead(cwd);
+    }) : undefined;
   try {
     const runId = "run-print-received-bytes";
     const summary = await runDaemon(repo, { adapters: [fake], runId, driver: new RecordingPrintDriver() });
@@ -1084,8 +1198,9 @@ async function printByteCase(options: PrintByteOptions) {
     };
     expect(state.writes).toBeGreaterThan(3);
     if (stream === "buffer") expect(state.bytes).toBeGreaterThan(2 * 1024 * 1024);
-    return { summary, events, state, attemptStart, stoppedAt };
+    return { summary, events, state, attemptStart, stoppedAt, stamps, delayed, finalByteRead, startupPaused, lateWakeElapsedMs };
   } finally {
+    headSpy?.mockRestore();
     writer.kill("SIGKILL");
     await writerDone;
     sandboxReap?.mockRestore();
@@ -1106,24 +1221,38 @@ test("test: an uncommitted print-mode worker streaming on stdout or stderr past 
       expect(active.summary.done).toEqual(["T1"]);
       expect(active.events.find(e => e.event === "worker-result")?.data).toMatchObject({ finished: true, ok: true });
       expect(active.events.filter(e => e.event === "worker-harvest" || e.event === "worker-result-harvested")).toEqual([]);
-      const quiet = await printByteCase({ channel, stream, committed: false, ending: "silent" });
-      expect(quiet.summary.human).toEqual(["T1"]);
-      expect(quiet.state.finalAt).toBeGreaterThan(quiet.state.firstAt);
-      expect(quiet.stoppedAt - quiet.state.finalAt).toBeGreaterThanOrEqual(1200);
-      expect(quiet.stoppedAt - quiet.state.finalAt).toBeLessThanOrEqual(1200 + 1500);
-      expect(quiet.events.find(e => e.event === "worker-result")?.data.cause).toBe("stall-timeout");
-      expect(quiet.events.filter(e => e.event === "worker-harvest" || e.event === "worker-result-harvested")).toEqual([]);
+      // v2.29.0 T4 (SCOPE-2290 A5): the stdout/below silent cell runs once, in the file's real-clock witness below,
+      // which carries every assertion of this loop for it.
+      if (channel !== "stdout" || stream !== "below") {
+        // The task timeout supplies the stall window. The separate hard-timeout setter is the backstop.
+        const windowMs = 500;
+        const quiet = await printByteCase({ channel, stream, committed: false, ending: "silent", windowMs, durationMs: 800, hardMs: 5_000 });
+        expect(quiet.summary.human).toEqual(["T1"]);
+        expect(quiet.state.finalAt).toBeGreaterThan(quiet.state.firstAt);
+        expect(quiet.stoppedAt - quiet.state.finalAt).toBeGreaterThanOrEqual(windowMs);
+        expect(pollViolations(quiet.stamps, [{ kind: "silent", windowMs }])).toEqual([]);
+        // Loose guard on the time from the final write to closing the worker slot.
+        expect(quiet.stoppedAt - quiet.state.finalAt).toBeLessThan(10_000);
+        expect(quiet.events.find(e => e.event === "worker-result")?.data.cause).toBe("stall-timeout");
+        expect(quiet.events.filter(e => e.event === "worker-harvest" || e.event === "worker-result-harvested")).toEqual([]);
+      }
       // Queue row 233 (D-2130): every stream shape exercises both the unseamed formula and the existing seam.
-      for (const hardMs of [null, 2200]) {
+      for (const hardMs of [null, 1_750]) {
         const windowMs = 350, deadlineMs = hardMs ?? windowMs * 4;
         const deadline = await printByteCase({ channel, stream, committed: false, ending: "deadline", windowMs, hardMs });
         expect(deadline.state.finalAt).toBe(0);
-        expect(deadline.stoppedAt - deadline.state.lastAt).toBeLessThan(500);
         expect(deadline.stoppedAt - deadline.attemptStart).toBeGreaterThanOrEqual(deadlineMs);
-        expect(deadline.stoppedAt - deadline.attemptStart).toBeLessThanOrEqual(deadlineMs + 1500);
+        expect(pollViolations(deadline.stamps, [
+          { kind: "deadline", attemptStart: deadline.attemptStart, deadlineMs },
+          { kind: "writer", lastWriteAt: deadline.state.lastAt },
+        ])).toEqual([]);
+        // Loose guard on how long after the hard deadline the worker slot closes.
+        expect(deadline.stoppedAt - deadline.attemptStart).toBeLessThan(deadlineMs + 10_000);
         expect(deadline.events.find(e => e.event === "worker-result")?.data.cause).toBe("hard-timeout");
         expect(deadline.events.find(e => e.event === "worker-reaped-before-harvest")?.data.cause).toBe("hard-timeout");
-        expect(deadline.events.filter(e => e.event === "worker-hard-timeout")).toHaveLength(1);
+        const verdicts = deadline.events.filter(e => e.event === "worker-hard-timeout");
+        expect(verdicts).toHaveLength(1);
+        expect(Date.parse(verdicts[0]!.ts) - deadline.attemptStart).toBeGreaterThanOrEqual(deadlineMs);
         expect(deadline.events.filter(e => e.event === "worker-result-harvested")).toEqual([]);
         expect(deadline.summary.human).toEqual(["T1"]);
       }
@@ -1136,11 +1265,155 @@ test("test: a metered print-mode worker whose token count stays flat past the fl
     const result = await printByteCase({ channel, stream: "rows", committed: false, ending: "deadline", metered: true, hardMs: 10_000 });
     expect(result.summary.human).toEqual(["T1"]);
     expect(result.state.finalAt).toBe(0);
-    expect(result.stoppedAt - result.state.lastAt).toBeLessThan(500);
     expect(result.stoppedAt - result.attemptStart).toBeGreaterThanOrEqual(1200);
-    expect(result.stoppedAt - result.attemptStart).toBeLessThan(4500);
+    expect(pollViolations(result.stamps, [
+      { kind: "deadline", attemptStart: result.attemptStart, deadlineMs: 10_000 },
+      { kind: "writer", lastWriteAt: result.state.lastAt },
+    ])).toEqual([]);
+    // Loose guard on time from attempt start to close, bounded by the 10 s hard deadline.
+    expect(result.stoppedAt - result.attemptStart).toBeLessThan(10_000);
     expect(result.events.find(e => e.event === "worker-result")?.data.cause).toBe("stall-timeout");
     expect(result.events.find(e => e.event === "worker-reaped-before-harvest")?.data.cause).toBe("stall-timeout");
     expect(result.events.filter(e => e.event === "worker-hard-timeout" || e.event === "worker-result-harvested")).toEqual([]);
   }
 }, 30_000);
+
+// v2.29.0 T4 (SCOPE-2290 A5): the file's one real-clock witness. Every other wait here runs on the real clock for
+// a duration a daemon set*MsForTests seam or the task's own window injects; this case pins that the production
+// loop decides the stall: an uncommitted worker falling silent is decided stalled no sooner than its window after the
+// last byte growth the daemon observed. The decision is stamped when the liveness reading that concludes it returns
+// (the loop breaks on that "silent" reading), before the reap and the slot close, so a slow reap cannot hide it.
+function expectStallAfterWindow(verdict: { decidedAt: number | undefined; lastGrowthAt: number | undefined; cause: unknown }, windowMs: number): void {
+  expect(verdict.cause).toBe("stall-timeout");
+  expect(verdict.decidedAt).toBeTypeOf("number");
+  expect(verdict.lastGrowthAt).toBeTypeOf("number");
+  expect(verdict.decidedAt! - verdict.lastGrowthAt!).toBeGreaterThanOrEqual(windowMs);
+}
+
+test("the stall real-clock witness waits its real window and reds when its verdict is planted one window early", async () => {
+  expect(vi.isFakeTimers()).toBe(false);
+  const windowMs = 1200; // the task's own stall window (timeoutMinutes); no stall-window setter exists or is used
+  const readConnection = processLivenessHost.connection.bind(processLivenessHost);
+  const readings: { startedAt: number; endedAt: number; reading: string }[] = [];
+  const recorder = vi.spyOn(processLivenessHost, "connection").mockImplementation(async (group, timeoutMs) => {
+    const startedAt = Date.now();
+    const reading = await readConnection(group, timeoutMs);
+    readings.push({ startedAt, endedAt: Date.now(), reading });
+    return reading;
+  });
+  let quiet: Awaited<ReturnType<typeof printByteCase>>;
+  try {
+    // The matrix's stdout/below silent cell, run only here: every assertion that loop makes for it, then the witness.
+    quiet = await printByteCase({ channel: "stdout", stream: "below", committed: false, ending: "silent", windowMs });
+  } finally { recorder.mockRestore(); }
+  expect(quiet.summary.human).toEqual(["T1"]);
+  expect(quiet.state.finalAt).toBeGreaterThan(quiet.state.firstAt);
+  expect(quiet.stoppedAt - quiet.state.finalAt).toBeGreaterThanOrEqual(1200);
+  expect(pollViolations(quiet.stamps, [{ kind: "silent", windowMs: 1200 }])).toEqual([]);
+  // Loose guard on the time from the final write to closing the worker slot.
+  expect(quiet.stoppedAt - quiet.state.finalAt).toBeLessThan(10_000);
+  expect(quiet.events.filter(e => e.event === "worker-harvest" || e.event === "worker-result-harvested")).toEqual([]);
+  let lastGrowthAt: number | undefined, prior = 0;
+  for (const read of quiet.stamps.bytes) { if (read.bytes > prior) lastGrowthAt = read.at; prior = read.bytes; }
+  const decision = readings.filter(r => r.startedAt < quiet.stoppedAt).at(-1);
+  expect(decision?.reading).toBe("none");
+  const verdict = { decidedAt: decision?.endedAt, lastGrowthAt, cause: quiet.events.find(e => e.event === "worker-result")?.data.cause };
+  expectStallAfterWindow(verdict, windowMs);
+  // Planted control: the earliest stall decision the window allows, planted one window early (at the last growth), reds;
+  // it is dated from the window, not from the observed decision, so a late real decision cannot mask it.
+  expect(() => expectStallAfterWindow({ ...verdict, decidedAt: lastGrowthAt! + windowMs - windowMs }, windowMs)).toThrow();
+}, 30_000);
+
+async function expectDelayedPrintWake(delay: PrintWaitDelay, schedule?: PrintWakeSchedule) {
+  const deadlineMs = delay === "deadline" ? 2200 : 10_000;
+  const windowMs = delay === "deadline" ? 350 : 1200;
+  const result = await printByteCase({ channel: "stdout", stream: "rows", committed: false,
+    ending: delay === "silent" ? "silent" : "deadline", metered: delay === "metered",
+    hardMs: delay === "silent" ? 12_000 : deadlineMs, windowMs, delay, schedule });
+  if (schedule?.startupPause) {
+    expect(result.startupPaused).toBe(true);
+    expect(result.stamps.waits[0].begin - result.attemptStart).toBeGreaterThanOrEqual(PRINT_STARTUP_PAUSE_MS);
+  }
+  if (schedule?.lateWakeMs) expect(result.lateWakeElapsedMs).toBeGreaterThanOrEqual(schedule.lateWakeMs);
+  expect(result.events.find(e => e.event === "worker-result")?.data.cause)
+    .toBe(delay === "deadline" ? "hard-timeout" : "stall-timeout");
+  expect(result.delayed, "the scheduled wait returned without the fixture delay").toBeDefined();
+  const { wait, startedAt } = result.delayed!;
+  expect(wait.end - startedAt).toBeGreaterThanOrEqual(PRINT_WAKE_DELAY_MS[delay]);
+  expect(result.stoppedAt).toBeGreaterThanOrEqual(wait.end);
+  const properties: PollProperty[] = [{ kind: "wake", returnedAt: wait.end }];
+  if (delay === "silent") {
+    expect(result.state.finalAt).toBeGreaterThan(result.state.firstAt);
+    expect(result.finalByteRead?.bytes).toBeGreaterThanOrEqual(result.state.bytes);
+    expect(wait).toBe(result.stamps.waits.find(w => w.begin >= result.finalByteRead!.at));
+    expect(wait.end - result.state.finalAt).toBeGreaterThanOrEqual(windowMs);
+    properties.push({ kind: "silent", windowMs });
+    // Loose guard on the time from the final write to closing the worker slot.
+    expect(result.stoppedAt - result.state.finalAt).toBeLessThan(10_000);
+  } else {
+    expect(wait).toBe(result.stamps.waits[delay === "deadline" ? 0 : 1]);
+    expect(result.state.finalAt).toBe(0);
+    properties.push({ kind: "deadline", attemptStart: result.attemptStart, deadlineMs },
+      { kind: "writer", lastWriteAt: result.state.lastAt });
+    const timeToClose = result.stoppedAt - result.attemptStart;
+    if (delay === "deadline") {
+      expect(wait.end - result.attemptStart).toBeGreaterThanOrEqual(deadlineMs);
+      // Loose guard on how long after the seamed deadline the worker slot closes.
+      expect(timeToClose - deadlineMs).toBeLessThan(10_000);
+    } else {
+      expect(timeToClose).toBeGreaterThanOrEqual(windowMs);
+      // Loose guard on time from attempt start to close, bounded by the 10 s hard deadline.
+      expect(timeToClose).toBeLessThan(deadlineMs);
+    }
+  }
+  expect(pollViolations(result.stamps, properties)).toEqual([]);
+}
+
+describe("rows 493, 508: print-mode stops asserted at the wake after the window (fake adapter, zero tokens)", () => {
+  test("a silent uncommitted print-mode worker whose wait after its window is delayed two seconds stops at that wake, by stall-timeout, with no later wait", async () => {
+    await expectDelayedPrintWake("silent");
+  }, 30_000);
+
+  test("a print-mode worker streaming at its seamed deadline whose last wait before the deadline is delayed two seconds stops at that wake, by hard-timeout, with no later wait", async () => {
+    await expectDelayedPrintWake("deadline");
+  }, 30_000);
+
+  test("a metered print-mode worker with flat tokens whose wait after the window is delayed three and a half seconds ends by stall-timeout at that wake", async () => {
+    await expectDelayedPrintWake("metered");
+  }, 30_000);
+
+  // R14's bounded schedules go through runDaemon with the same wait oracle as the three base cases.
+  test.each([
+    { delay: "deadline", scenario: "600 ms pause before dispatch", schedule: { startupPause: "before-dispatch" } },
+    { delay: "metered", scenario: "600 ms pause before dispatch", schedule: { startupPause: "before-dispatch" } },
+    { delay: "deadline", scenario: "600 ms pause before launch head", schedule: { startupPause: "before-head" } },
+    { delay: "metered", scenario: "600 ms pause before launch head", schedule: { startupPause: "before-head" } },
+    { delay: "silent", scenario: "110 ms late wake", schedule: { lateWakeMs: 110 } },
+    { delay: "deadline", scenario: "383 ms late wake", schedule: { lateWakeMs: 383 } },
+    { delay: "metered", scenario: "201 ms late wake", schedule: { lateWakeMs: 201 } },
+    { delay: "deadline", scenario: "600 ms startup and 396 ms late wake", schedule: { startupPause: "before-head", lateWakeMs: 396 } },
+    { delay: "metered", scenario: "600 ms startup and 828 ms late wake", schedule: { startupPause: "before-head", lateWakeMs: 828 } },
+  ] satisfies { delay: PrintWaitDelay; scenario: string; schedule: PrintWakeSchedule }[])(
+    "the $delay worker reaches the same delayed wait and stops at its wake with $scenario", async ({ delay, schedule }) => {
+    await expectDelayedPrintWake(delay, schedule);
+  }, 30_000);
+
+  test("the poll checker flags a stamp list holding one more wait after the terminating wake", () => {
+    const attemptStart = 1_000, deadlineMs = 2_200, windowMs = 1_200;
+    const waits = [{ begin: 1_100, end: 1_300 }, { begin: 1_400, end: 1_600 }, { begin: 3_100, end: 5_100 }];
+    const bytes = [{ at: 1_050, bytes: 10 }, { at: 1_350, bytes: 20 }, { at: 1_900, bytes: 30 }];
+    const properties: PollProperty[] = [
+      { kind: "deadline", attemptStart, deadlineMs },
+      { kind: "silent", windowMs },
+      { kind: "writer", lastWriteAt: 3_150 },
+      { kind: "wake", returnedAt: 5_100 },
+    ];
+    expect(pollViolations({ waits, bytes }, properties)).toEqual([]);
+    const extra = pollViolations({ waits: [...waits, { begin: 5_150, end: 5_350 }], bytes }, properties);
+    expect(extra.map((v) => v.split(":")[0])).toEqual(["deadline", "silent", "writer", "wake"]);
+    // Review a1: the boundary — one more wait beginning at the very ms the wake returned.
+    const boundary = pollViolations({ waits: [...waits, { begin: 5_100, end: 5_300 }], bytes }, [{ kind: "wake", returnedAt: 5_100 }]);
+    expect(boundary).toEqual(["wake: 1 wait(s) began at or after the terminating wake returned"]);
+    expect(pollViolations({ waits: [], bytes }, properties)).toEqual(["no worker wait was recorded"]);
+  });
+});

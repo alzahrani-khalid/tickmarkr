@@ -209,14 +209,16 @@ describe("OBS-1201 disjoint wall budget", () => {
 
     const text = (await report(["run-wall"], repo)).split("\n");
     const md = (await report(["run-wall", "--md"], repo)).split("\n");
-    // The record's own tip reading leads beside finished work, exactly as its verification line states it.
-    const tip = /\*\*verification:\*\* (\w+)/u.exec(md.join("\n"))![1]!.toLowerCase();
+    // A close claiming a pass with no verification rows fails the plain cockpit reading.
+    // Markdown has no completed verification cycle to cite.
     expect(text.slice(0, 3)).toEqual([
-      `finished 2/2 done · tip verify ${tip} · end-to-end first pass 0/2`,
+      "finished 2/2 done · tip verify failed · end-to-end first pass 0/2",
       time,
       "needs you: outstanding 0 · 0 parked · 0 failed",
     ]);
-    expect(md.slice(0, 3)).toEqual(text.slice(0, 3).map((line) => `- ${line}`));
+    expect(md.slice(0, 3)).toEqual(["- finished 2/2 done · tip verify absent · end-to-end first pass 0/2",
+      `- ${time}`, "- needs you: outstanding 0 · 0 parked · 0 failed"]);
+    expect(md.join("\n")).toContain("**verification:** absent");
     // --bundle's receipt follows the lead on both report surfaces, never pushing needs you off line three.
     const bundlePath = join(j.dir, "bundle.json");
     const bundled = { text: (await report(["run-wall", "--bundle", bundlePath], repo)).split("\n"), md: (await report(["run-wall", "--md", "--bundle", bundlePath], repo)).split("\n") };

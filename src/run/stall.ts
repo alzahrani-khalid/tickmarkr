@@ -131,9 +131,15 @@ const below = (root: string, path: string): boolean => {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 };
 // Every probe is async and bounded like the CPU accountant's ps: a loaded host is slow, not unreadable.
-const probeExec = (command: string, args: string[]): Promise<string> => new Promise((resolve, reject) =>
-  execFile(command, args, { encoding: "utf8", timeout: 15_000, maxBuffer: 4 * 1024 * 1024 },
+const PROBE_TIMEOUT_MS = 15_000;
+const probeExec = (command: string, args: string[], timeout = PROBE_TIMEOUT_MS): Promise<string> => new Promise((resolve, reject) =>
+  execFile(command, args, { encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 },
     (error, stdout) => (error ? reject(error) : resolve(stdout))));
+
+// v2.29.0 T4 (SCOPE-2290 A5): test-only seam for the lsof cwd read's timeout alone; ps keeps PROBE_TIMEOUT_MS.
+let lsofProbeTimeoutMs: number | undefined;
+export function setLsofProbeTimeoutMsForTests(ms: number): void { lsofProbeTimeoutMs = ms; }
+export function resetLsofProbeTimeoutMsForTests(): void { lsofProbeTimeoutMs = undefined; }
 
 /** Bounded host boundary, also used to inject unreadability and pid reuse in regressions. */
 export const workerReapHost = {
@@ -172,7 +178,7 @@ export const workerReapHost = {
         env = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
       } else {
         const [open, command] = await Promise.all([
-          probeExec("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"]),
+          probeExec("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], lsofProbeTimeoutMs ?? PROBE_TIMEOUT_MS),
           probeExec("ps", ["eww", "-p", String(pid), "-o", "command="]),
         ]);
         const path = open.split("\n").find((line) => line.startsWith("n"))?.slice(1);

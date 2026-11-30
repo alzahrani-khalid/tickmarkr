@@ -1,16 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type EvidenceArtifact, type GateEvidenceReceipt, type ShellReceipt } from "../run/protocol.js";
 import { EVICTION_TOMBSTONE_LIMIT, EVICTION_TOMBSTONES_FILE, type EvictionTombstone, parseEvictionTombstones } from "../run/receipt-resolver.js";
-import { existsSync, readFileSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, rmdirSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, rmdirSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { DEFAULT_EVIDENCE_QUOTA_BYTES, type TickmarkrConfig } from "../config/config.js";
 import type { AcceptanceItem } from "../graph/schema.js";
 import { dependencyLinkRefusal, gitSync, DEFAULT_SHELL_TIMEOUT_MS, describeCapacity, type RunCapacity, sameCapacity, sh, type ShellOptions, type ShResult } from "../run/git.js";
 import { executionSignal } from "../run/execution-budget.js";
 import type { GateOutcome } from "../run/outcome.js";
 import type { GateResult } from "./types.js";
-import { isVitestTestCommand, manifestChildEnv, manifestFileCount } from "./test-manifest.js";
+import { stampStructuredInfra } from "./cache.js";
+import { shq } from "../adapters/types.js";
+import { testReporterSource } from "./test-reporter.js";
+import { captureTestManifest, isVitestTestCommand, manifestChildEnv, manifestFileCount, provesBaselineRerun, readTestReport, singleForkRetryCommand, type TestReport } from "./test-manifest.js";
 
 /**
  * T7: the capacity a gate's own command ran under rides the RESULT, beside the verdict it explains,
@@ -280,6 +284,8 @@ export interface BaselineCommand {
   /** v2.6.7 close: set when fileTiming classified each duration's outcome (`failed` on a red file). A red capture
    * without it (an older binary, a cached or hand-supplied baseline) never says which files were red. */
   fileOutcomes?: true;
+  /** Only completed modules observed before the shell killed the capture at its ceiling. */
+  partial?: true;
   /** The ceiling that measurement implies, persisted so every later battery uses the same number. */
   ceilingMs?: number;
   /**
@@ -296,10 +302,24 @@ export interface BaselineCommand {
   infra?: true;
   /** Runner-level exhaustion lines that invalidated a completed capture. */
   invalidatingLines?: string[];
+  /** Row 570: sha256 of the command this entry measured, so a later capture knows the prior measured the same thing. */
+  commandIdentity?: string;
+  /** A signalled shell cannot supply a slowdown reference, even when its exit code is synthetic. */
+  signalExit?: true;
+  /** File counts for the one recovery of a manifested red capture. */
+  recovery?: {
+    rerunFiles: number;
+    /** Previously failed files whose first-pass failures were discarded. */
+    droppedFiles: number;
+    /** Manifest files without a first-pass completion, or null when discovery could not finish. */
+    firstPassStrandedFiles: number | null;
+  };
 }
 
 export interface BaselineFileDuration {
   file: string;
+  /** Absent on legacy timings scraped from the terminal. */
+  project?: string;
   durationMs: number;
   /** The file was RED in this capture (× or ❯): its duration ended early and is no measure of its green runtime. */
   failed?: true;
@@ -321,14 +341,60 @@ export interface Baseline {
   provenance?: BaselineProvenance;
   /** Observational capture receipts stay outside the forgiveness-bearing command entries. */
   evidenceReceipts?: Record<string, GateEvidenceReceipt>;
+  recoveryEvidenceReceipts?: Record<string, GateEvidenceReceipt>;
   commands: Record<string, BaselineCommand>;
   warnings?: BaselineWarning[];
 }
 
-export interface BaselineWarning {
+export type BaselineWarning = WrongEnvironmentWarning | DegradedCaptureWarning;
+
+export interface WrongEnvironmentWarning {
   kind: "wrong-environment";
   commands: string[];
   reason: string;
+}
+
+/** Row 570: the capture's own figures say the host was starved while it measured. Never a gate input. */
+export interface DegradedCaptureWarning {
+  kind: "degraded-capture";
+  commands: [string];
+  reason: string;
+  durationMs: number;
+  /** A comparable prior's duration, or null when no comparable reference exists. */
+  referenceMs: number | null;
+  rerunFiles: number;
+  droppedFiles: number;
+  firstPassStrandedFiles: number | null;
+}
+
+const commandIdentity = (cmd: string): string => createHash("sha256").update(cmd).digest("hex");
+
+/** Row 570: a reference is comparable only for a valid prior of the same command identity and capacity. */
+function comparableReferenceMs(prior: unknown, cmd: string, capacity: RunCapacity | undefined): number | null {
+  if (prior === null || typeof prior !== "object") return null;
+  const p = prior as Partial<BaselineCommand>;
+  const { exitCode } = p;
+  if (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255) return null;
+  if (p.missingCommand === true || p.signalExit === true) return null;
+  if (p.infra === true || p.invalidCause !== undefined || p.partial === true || (p.invalidatingLines?.length ?? 0) > 0) return null;
+  if (p.commandIdentity !== commandIdentity(cmd)) return null;
+  if (typeof p.durationMs !== "number" || !Number.isFinite(p.durationMs) || p.durationMs <= 0) return null;
+  if (p.capacity === undefined || capacity === undefined) return null;
+  return sameCapacity(p.capacity, capacity) ? p.durationMs : null;
+}
+
+export function degradedCaptureWarning(name: string, cmd: string, entry: BaselineCommand, durationMs: number,
+  capacity: RunCapacity | undefined, prior: unknown): DegradedCaptureWarning | undefined {
+  const referenceMs = comparableReferenceMs(prior, cmd, capacity);
+  const { rerunFiles = 0, droppedFiles = 0, firstPassStrandedFiles = null } = entry.recovery ?? {};
+  const slow = referenceMs !== null && durationMs >= HOST_STARVED_DURATION_FACTOR * referenceMs;
+  if (rerunFiles <= 0 && (firstPassStrandedFiles ?? 0) <= 0 && !slow) return undefined;
+  return {
+    kind: "degraded-capture", commands: [name],
+    reason: `degraded baseline capture for "${name}": took ${durationMs}ms against ${referenceMs === null ? "an unknown reference" : `a ${referenceMs}ms reference`}; `
+      + `reran ${rerunFiles}, dropped ${droppedFiles}, stranded ${firstPassStrandedFiles ?? "unknown"} files`,
+    durationMs, referenceMs, rerunFiles, droppedFiles, firstPassStrandedFiles,
+  };
 }
 
 // incident #2 (run-20260709-104447): a vitest ✓ PASS line with "error" in the test NAME, wrapped in ANSI
@@ -581,24 +647,7 @@ const captureInvalidatingLines = (output: string): string[] => {
 
 const normalizeLine = (l: string) => l.replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
 
-// Vitest's default reporter names file durations as
-// `✓ |project| tests/example.test.ts (12 tests) 1.23s` (❯ for a red file). The runner may be
-// turbo-prefixed, but a test-name timing has no parenthesized file tally and therefore cannot enter
-// this measurement. These are observations of runner output, not a promise that every runner exposes
-// them — callers record null, never zero, when no line matches.
-const FILE_DURATION_RE = /^\s*(?:(?:[\w@./-]+:\s*)*)([✓✔×❯])\s+(?:\|[^|\r\n]+\|\s+)?(\S+)\s+\([^\r\n)]*\)\s+(\d+(?:\.\d+)?)\s*(ms|s|m)\b/;
-
-const durationUnitMs = (unit: string): number => unit === "m" ? 60_000 : unit === "s" ? 1_000 : 1;
-
-function fileTiming(output: string, wallClockMs: number): Pick<BaselineCommand, "fileDurationSumMs" | "impliedParallelism" | "longestFile" | "fileDurations" | "fileOutcomes"> {
-  const files: BaselineFileDuration[] = [];
-  for (const line of output.split("\n")) {
-    const match = FILE_DURATION_RE.exec(line.replace(ANSI_RE, ""));
-    if (!match) continue;
-    const durationMs = Number(match[3]) * durationUnitMs(match[4]);
-    // vitest marks a red file ❯ (suiteFail) and a red test × (taskFail)
-    if (Number.isFinite(durationMs)) files.push({ file: match[2], durationMs, ...(match[1] === "×" || match[1] === "❯" ? { failed: true as const } : {}) });
-  }
+function fileTiming(files: BaselineFileDuration[], wallClockMs: number): Pick<BaselineCommand, "fileDurationSumMs" | "impliedParallelism" | "longestFile" | "fileDurations" | "fileOutcomes"> {
   if (!files.length) return { fileDurationSumMs: null, impliedParallelism: null, longestFile: null, fileDurations: null };
   const fileDurationSumMs = files.reduce((sum, entry) => sum + entry.durationMs, 0);
   const longestFile = files.reduce((longest, entry) => entry.durationMs > longest.durationMs ? entry : longest);
@@ -974,13 +1023,28 @@ export function ceilingKillResult(gate: string, r: ShResult, ceilingMs: number):
   if (r.timedOut !== true) return undefined;
   // no measurement only when a caller synthesized the result; a real kill fires AT the ceiling
   const durationMs = r.durationMs ?? ceilingMs;
-  return {
+  return stampStructuredInfra({
     gate,
     pass: false,
     details: `ceiling-kill: SIGKILLed after ${durationMs}ms at the configured ${ceilingMs}ms ceiling — `
       + `the battery never returned a verdict, so this gate verified nothing (exit ${r.code} is the kill, not a test result)`,
     meta: { classification: "infra" satisfies FailureClassification, infra: true, kind: "ceiling-kill", durationMs, ceilingMs },
-  };
+  });
+}
+
+/** Signal evidence belongs to the runner result. A diagnostic heading can label output as a
+ * regression without supplying a fresh failure identity. */
+export function signalExitResult(gate: string, run: ShResult, verdict: FreshFailureVerdict, classification: FailureClassification | undefined): GateResult | undefined {
+  const test = gate === "test";
+  const signalStatus = test && (run.code === 137 || run.code === 143);
+  // A red baseline's forgiveness path retains the matched fingerprints beside the kill.
+  const killLine = test && run.code !== 0 && !verdict.baselineRed ? verdict.killLine : undefined;
+  if (!run.signalExit && !signalStatus && killLine === undefined) return undefined;
+  const freshRegression = classification === "regression" && (verdict.failing.length > 0 || (!test && !verdict.baselineRed));
+  if (classification === "infra" || freshRegression) return undefined;
+  const reason = run.signalExit ? "terminated by signal" : signalStatus ? `exits ${run.code}` : "reported a runner kill";
+  return stampStructuredInfra({ gate, pass: false, details: `infra; ${gate} ${reason} without a fresh failure verdict`,
+    meta: { classification: "infra", infra: true, retryable: false, kind: "signal-exit" } });
 }
 
 /**
@@ -1035,8 +1099,7 @@ const invalidCaptureEntry = (
 // OBS-1044: a vitest command's count is the manifest discovery seam's (the same listing the gate
 // asks the report to certify), never a sum of every summary line in stdout — tests that spawn
 // nested runners echo their own summaries through the filter and inflated a baseline by two files,
-// so any diff that changed the nested echo read as a deficit. The listing is a collection, not a
-// run: the suite still runs exactly once here. Any other command keeps the stdout sum.
+// so any diff that changed the nested echo read as a deficit. Any other command keeps the stdout sum.
 const captureFileCount = async (cwd: string, cmd: string, raw: string): Promise<Pick<BaselineCommand, "fileCount" | "fileCountSource">> => {
   if (!isVitestTestCommand(cmd, cwd)) return { fileCount: runnerFileCount(raw) };
   const fileCount = await manifestFileCount(cmd, cwd);
@@ -1061,8 +1124,108 @@ export interface BaselineReceiptOptions {
   taskBuildAttribution?: ShellOptions["receiptAttribution"];
 }
 
+declare module "./test-manifest.js" {
+  interface TestReport {
+    fileDurations?: Record<string, BaselineFileDuration>;
+  }
+}
+
+/** Use the same supported Vitest invocation as manifest discovery. A shell program that cannot
+ * forward reporter options still runs exactly as configured and yields no per-module measurements. */
+export function vitestArgumentBase(cmd: string, cwd: string): string | undefined {
+  try { return singleForkRetryCommand(cmd, cwd, [], []).trimEnd(); }
+  catch { return undefined; }
+}
+
+async function runCapture(name: string, cmd: string, cwd: string, ceilingMs: number, opts: BaselineReceiptOptions, env: NodeJS.ProcessEnv | undefined, reporterBase?: string) {
+  const nonce = reporterBase ? randomUUID() : undefined;
+  const evidence = beginGateEvidence(cwd, name, cmd, opts.evidence, nonce);
+  const run = async (command: string) => {
+    const result = await sh(command, cwd, ceilingMs, {
+      env, onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
+    });
+    return { result, receipt: evidence.finish(result.stdout, result.stderr) };
+  };
+  if (!reporterBase || !nonce) return { ...await run(cmd), report: undefined };
+  const dir = mkdtempSync(join(tmpdir(), "tickmarkr-capture-"));
+  try {
+    const path = join(dir, "report.json");
+    const reporter = join(dir, "reporter.mjs");
+    writeFileSync(reporter, testReporterSource({ path, nonce }));
+    // Keep the runner's ordinary output for the existing verdict and fingerprint readers.
+    const invocation = await run(`${reporterBase} --reporter=default --reporter=${shq(reporter)}`);
+    const report = readTestReport(path);
+    return { ...invocation, report: report?.nonce === nonce ? report : undefined };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+const reportDiagnostics = (report: TestReport | undefined): string =>
+  Array.isArray(report?.certificate?.diagnostics) ? report.certificate.diagnostics.join("\n") : "";
+
+const captureInfraLines = (output: string): string[] => withoutVitestEchoBlocks(output).filter(line => {
+  const clean = line.replace(ANSI_RE, "");
+  const evidence = stripTurboPrefix(clean) ?? clean;
+  return !PASS_LINE_RE.test(evidence) && !OPERATOR_LINE_RE.test(evidence) && isInfraLine(evidence);
+});
+
+async function recoverRedCapture(name: string, cmd: string, cwd: string, first: TestReport, durationMs: number, remainingMs: () => number,
+  opts: BaselineReceiptOptions, env: NodeJS.ProcessEnv): Promise<{ entry: BaselineCommand; receipt?: GateEvidenceReceipt }> {
+  const failed = new Set(Object.keys(first.completed).filter(file => first.completed[file]!.status === "failed"));
+  // A later project may have overwritten the completion for the same path. The reporter keeps
+  // each project's measured outcome, including the failed one.
+  for (const timing of Object.values(first.fileDurations ?? {})) {
+    if (timing.failed) failed.add(timing.file);
+  }
+  const listingBudget = remainingMs();
+  const manifest = listingBudget > 0 ? await captureTestManifest(cmd, cwd, { env, remainingMs: listingBudget }) : null;
+  const stranded = manifest?.filter(file => !Object.hasOwn(first.completed, file));
+  const recovery = { rerunFiles: 0, droppedFiles: failed.size, firstPassStrandedFiles: stranded?.length ?? null };
+  const count = manifest ? { fileCount: manifest.length, fileCountSource: "manifest" as const } : { fileCount: null };
+  const invalid = (cause: BaselineCommand["invalidCause"] = "infra", lines?: string[]) =>
+    ({ ...invalidCaptureEntry(durationMs, cause, lines), ...count, recovery });
+  if (!manifest || !stranded || [...failed].some(file => !manifest.includes(file))) return { entry: invalid() };
+  const selected = [...new Set([...failed, ...stranded])].sort();
+  if (!selected.length) return { entry: invalid() };
+  let invocation: Awaited<ReturnType<typeof runCapture>>;
+  try {
+    const targets = new Set(selected);
+    // CLI pool options force one live fork even where the projects set their own fork limits.
+    const retry = `${singleForkRetryCommand(cmd, cwd, selected, manifest.filter(file => !targets.has(file))).trimEnd()} --pool=forks --poolOptions.forks.singleFork --no-file-parallelism`;
+    const timeout = remainingMs();
+    if (timeout <= 0) return { entry: invalid() };
+    recovery.rerunFiles = selected.length;
+    invocation = await runCapture(name, cmd, cwd, timeout, opts, env, retry);
+  } catch (error) {
+    if (executionSignal()?.aborted) throw error;
+    return { entry: invalid() };
+  }
+
+  const { result, report, receipt } = invocation;
+  if (result.timedOut) return { entry: invalid("ceiling-kill"), receipt };
+  const output = result.stdout + "\n" + result.stderr;
+  const exhaustion = captureInvalidatingLines(output + "\n\n" + reportDiagnostics(report));
+  if (exhaustion.length) return { entry: invalid("resource-exhaustion", exhaustion), receipt };
+  const infrastructure = captureInfraLines(output);
+  if (result.signalExit || result.code === 137 || result.code === 143 || result.reapedGroup || result.reapError
+    || firstKillLine(output) || infrastructure.length || remainingMs() <= 0
+    || !provesBaselineRerun(report, receipt.nonce, selected, result.code)) {
+    return { entry: invalid("infra", infrastructure), receipt };
+  }
+
+  recovery.droppedFiles = [...failed].filter(file => report.completed[file]!.status === "passed").length;
+  const raw = output.split(cwd).join("");
+  return {
+    entry: {
+      ...count, recovery, exitCode: result.code, fingerprintVersion: 2,
+      fingerprints: result.code === 0 ? [] : fingerprintOccurrences(raw).map(o => o.id).sort(),
+    },
+    receipt,
+  };
+}
+
 export async function captureBaseline(cwd: string, commands: Record<string, string>, opts: BaselineReceiptOptions & { priors?: Record<string, unknown> } = {}): Promise<Baseline> {
   const base: Baseline = { commands: {} };
+  const measured: Record<string, { durationMs: number; capacity?: RunCapacity; signalExit?: boolean }> = {};
   const refusal = dependencyLinkRefusal(cwd);
   if (refusal) {
     base.refusal = refusal;
@@ -1075,18 +1238,22 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     if (name === "tipTest" && commands.test !== undefined && cmd === commands.test) {
       continue;
     }
-    const evidence = beginGateEvidence(cwd, name, cmd, opts.evidence);
     // Queue row 104 (D-1644): a manifested test command is captured under the test gate's own runner environment
     // (node_modules/.bin first), so a bare repo-local runner resolves here exactly as it does in the gate — built on the
     // caller's own evidence environment when it supplies one (D-1659), never in place of it.
-    const env = (name === "test" || name === "tipTest") && isVitestTestCommand(cmd, cwd) ? manifestChildEnv(cwd, opts.evidence?.env) : opts.evidence?.env;
+    const vitest = (name === "test" || name === "tipTest") && isVitestTestCommand(cmd, cwd);
+    const env = vitest ? manifestChildEnv(cwd, opts.evidence?.env) : opts.evidence?.env;
     const ceilingMs = captureCeilingMs(opts.priors?.[name]);
-    const r = await sh(cmd, cwd, ceilingMs, { env, onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); } });
-    (base.evidenceReceipts ??= {})[name] = evidence.finish(r.stdout, r.stderr);
+    const reporterBase = vitest ? vitestArgumentBase(cmd, cwd) : undefined;
+    const startedAt = performance.now();
+    const { result: r, report, receipt } = await runCapture(name, cmd, cwd, ceilingMs, opts, env, reporterBase);
+    (base.evidenceReceipts ??= {})[name] = receipt;
+    const files = Object.values(report?.fileDurations ?? {});
     // ponytail: strip the executing cwd so repo-root capture and worktree compare fingerprint identically; /private-vs-/tmp symlink variance is out of scope
     // ponytail: a capture that was itself killed records the ceiling as its "measurement", which
     // scales the next ceiling up — the right direction for a suite that never finished once.
     const durationMs = r.durationMs ?? (r.timedOut === true ? ceilingMs : 0);
+    measured[name] = { durationMs, capacity: r.capacity, signalExit: r.signalExit };
     const combinedOutput = r.stdout + "\n" + r.stderr;
     const raw = combinedOutput.split(cwd).join("");
     // OBS-534 (T2): a capture SIGKILLed at its ceiling never returned a verdict, so `r.code` is the
@@ -1095,8 +1262,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     // helped (the inflated ceiling is why every task gate passed); the same accident can mark a
     // GREEN command permanently red-at-baseline and hand every later gate free forgiveness for
     // failures the diff really did cause. So record the cause and nothing forgivable: no exit code,
-    // and none of the partial output the runner had flushed before the kill. The measurement stays —
-    // it is the one thing the kill did establish — and still scales the next ceiling up.
+    // and no fingerprints from partial output. The elapsed time and completed module prices survive.
     // `timedOut` is set in exactly one place (git.ts's kill timer), so no ordinary exit reaches here.
     if (r.timedOut === true) {
       // OBS-612: SAY SO. An unbaselinable command is invisible on every surface — `status` reports
@@ -1109,7 +1275,10 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
         + `it recorded NO fingerprints, so nothing is forgiven and every gate will treat a pre-existing `
         + `failure as a fresh one. Raise the ceiling or shorten the command.`,
       );
-      base.commands[name] = { ...invalidCaptureEntry(durationMs, "ceiling-kill"), ...await captureFileCount(cwd, cmd, raw) };
+      base.commands[name] = {
+        ...invalidCaptureEntry(durationMs, "ceiling-kill"), partial: true, ...fileTiming(files, durationMs),
+        ...(r.capacity ? { capacity: r.capacity } : {}), ...await captureFileCount(cwd, cmd, raw),
+      };
       continue;
     }
     // Run 2137: the child exited and printed ordinary FAIL/AssertionError lines, so the gate-side
@@ -1117,7 +1286,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     // `spawn EAGAIN`: the machine had run out of processes while the pristine-tree measurement was
     // being taken. A capture cannot know which red lines predated that shortage and which it caused,
     // so none may become a fingerprint every later task gets to forgive.
-    const invalidatingLines = captureInvalidatingLines(combinedOutput);
+    const invalidatingLines = captureInvalidatingLines(combinedOutput + "\n\n" + reportDiagnostics(report));
     if (invalidatingLines.length) {
       console.error(
         `tickmarkr: baseline capture for "${name}" completed with process/resource-exhaustion evidence — `
@@ -1128,11 +1297,24 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       base.commands[name] = { ...invalidCaptureEntry(durationMs, "resource-exhaustion", invalidatingLines), ...await captureFileCount(cwd, cmd, raw) };
       continue;
     }
+    if (env && report && r.code !== 0) {
+      const firstFinishedAt = performance.now();
+      const deadline = Math.min(startedAt + ceilingMs, firstFinishedAt + ceilingMs - durationMs);
+      const recovered = await recoverRedCapture(name, cmd, cwd, report, durationMs, () => Math.floor(deadline - performance.now()), opts, env);
+      if (recovered.receipt) (base.recoveryEvidenceReceipts ??= {})[name] = recovered.receipt;
+      base.commands[name] = {
+        ...recovered.entry, durationMs, ...fileTiming(files, durationMs), ceilingMs: effectiveCeilingMs({ durationMs }),
+        ...(r.capacity ? { capacity: r.capacity } : {}),
+      };
+      continue;
+    }
     // OBS-966: a worker RPC timeout is infra even beside an all-green summary.
     // Capture and both gate readers share this discriminator; genuine test failures still dominate.
     const runnerVerdict = classifyRunnerOutput(raw, r.code);
-    if (runnerVerdict === "infra") {
-      console.error(`tickmarkr: baseline capture for "${name}" carries runner-infrastructure evidence — it recorded NO verdict; nothing is forgiven for this command`);
+    const missingReport = vitest && !report;
+    if (missingReport || runnerVerdict === "infra") {
+      const reason = missingReport ? "has no valid invocation-bound report" : "carries runner-infrastructure evidence";
+      console.error(`tickmarkr: baseline capture for "${name}" ${reason} — it recorded NO verdict; nothing is forgiven for this command`);
       base.commands[name] = { ...invalidCaptureEntry(durationMs, "infra", withoutVitestEchoBlocks(combinedOutput).filter((line) => isInfraLine(line.replace(ANSI_RE, "")))), ...await captureFileCount(cwd, cmd, raw) };
       continue;
     }
@@ -1145,7 +1327,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       fingerprintVersion: 2,
       missingCommand: missingConfiguredCommand(cmd, r),
       durationMs,
-      ...fileTiming(raw, durationMs),
+      ...fileTiming(files, durationMs),
       ...await captureFileCount(cwd, cmd, raw),
       ceilingMs: effectiveCeilingMs({ durationMs }),
       // T7: the world this measurement was taken in, so a later reader can ask whether its own world
@@ -1155,8 +1337,17 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
   }
   const names = Object.keys(commands).filter((name) => !(name === "tipTest" && commands.test !== undefined && commands[name] === commands.test));
   const missing = names.filter((name) => base.commands[name]?.missingCommand === true);
+  const degraded: DegradedCaptureWarning[] = [];
+  for (const [name, { durationMs, capacity, signalExit }] of Object.entries(measured)) {
+    const entry = base.commands[name]!;
+    entry.commandIdentity = commandIdentity(commands[name]!);
+    if (signalExit) entry.signalExit = true;
+    const warning = degradedCaptureWarning(name, commands[name]!, entry, durationMs, capacity, opts.priors?.[name]);
+    if (warning) degraded.push(warning);
+  }
+  if (degraded.length) base.warnings = degraded;
   if (names.length > 0 && missing.length === names.length) {
-    base.warnings = [{
+    base.warnings = [...base.warnings ?? [], {
       kind: "wrong-environment",
       commands: missing,
       reason: `wrong environment: every configured baseline command was missing (${missing.join(", ")})`,
@@ -1245,7 +1436,12 @@ export interface RetryOptions {
   authorizeRetry?: (cause: "infra" | "host-starved") => boolean;
 }
 
-export async function compareToBaseline(
+// Row 557: each fresh result is stamped where produced, so its infra class comes from structured fields only.
+export async function compareToBaseline(...args: Parameters<typeof compareToBaselineFresh>): Promise<GateResult[]> {
+  return (await compareToBaselineFresh(...args)).map(stampStructuredInfra);
+}
+
+async function compareToBaselineFresh(
   cwd: string,
   commands: Record<string, string>,
   baseline: Baseline,
@@ -1346,7 +1542,8 @@ export async function compareToBaseline(
       continue;
     }
     const runner = shellToken(cmd) ?? name;
-    if (entry?.missingCommand === true || r.code === 127) {
+    // A signal from this invocation is evidence the runner launched, even if the capture lacked it.
+    if ((!r.signalExit && entry?.missingCommand === true) || r.code === 127) {
       const cause = entry?.missingCommand === true && r.code !== 127
         ? "the baseline capture recorded this runner as missing"
         : `the head command exited 127${/\bENOENT\b/i.test(`${r.stdout}\n${r.stderr}`) ? " (spawn ENOENT)" : ""}`;
@@ -1370,7 +1567,7 @@ export async function compareToBaseline(
     }
     // OBS-885/887: the same classifier the capture applied names a completed green suite on both sides.
     const runnerVerdict = classifyRunnerOutput(raw, r.code);
-    if (runnerVerdict === "green-teardown") {
+    if (runnerVerdict === "green-teardown" && !r.signalExit) {
       record({ gate: name, pass: true, details: `exit ${r.code} after a green suite summary; only the runner's teardown fingerprint followed it`, meta: { teardownFingerprint: true } });
       continue;
     }
@@ -1392,6 +1589,11 @@ export async function compareToBaseline(
     // `classifyRunnerOutput` remains the single discriminator. When there is no fresh fingerprint,
     // retain the whole-output read so a repeated infra abort can never be baseline-forgiven as green.
     const classification = classifyFreshRunnerOutput(entry, raw, r.code);
+    const signalled = signalExitResult(name, r, verdict, classification);
+    if (signalled) {
+      record(signalled);
+      continue;
+    }
     if (name === "test" && classification === "infra" && !rerunOf && !opts.infraRerun) {
       const waitedMs = await waitForCalmWindow(executionSignal());
       if (opts.authorizeRetry && !calmWindowReady()) {

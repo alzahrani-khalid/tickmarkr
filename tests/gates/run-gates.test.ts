@@ -809,7 +809,7 @@ const DIAGNOSED = [...DETERMINISTIC, "acceptance"];
 const judgeOk = () => fakeWith({ judge: { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] } }).adapter;
 
 describe("T4 — selection is a round's economy, never a merge's licence (OBS-265)", () => {
-  test("a diff pairing one changed source file with one changed source no test can reach screens nothing and runs the full suite once", async () => {
+  test("a diff pairing one changed source file with one changed source no test can reach screens only its required failure and runs the full suite once", async () => {
     const corpus: Array<{ shape: string; mutate: (repo: string) => void; selected?: string[] }> = [
       {
         shape: "a source file with a direct test mirror",
@@ -866,7 +866,7 @@ describe("T4 — selection is a round's economy, never a merge's licence (OBS-26
       // (and superseded by) the full suite's, never a second indistinguishable `test` gate-result.
       const testEnds = ends.filter((e) => e.gate === "test");
       const last = testEnds[testEnds.length - 1]!;
-      expect({ shape: member.shape, verdicts: testEnds.length }).toEqual({ shape: member.shape, verdicts: member.selected ? 2 : 1 });
+      expect({ shape: member.shape, verdicts: testEnds.length }).toEqual({ shape: member.shape, verdicts: 2 });
       expect({ shape: member.shape, verdict: last.phase === "end" && last.result }).toEqual({ shape: member.shape, verdict: testGate });
 
       if (member.selected) {
@@ -875,8 +875,10 @@ describe("T4 — selection is a round's economy, never a merge's licence (OBS-26
         expect({ shape: member.shape, runs }).toEqual({ shape: member.shape, runs: [member.selected.join(" "), ""] });
         expect({ shape: member.shape, full: testGate.meta?.fullSuite }).toEqual({ shape: member.shape, full: true });
       } else {
-        expect({ shape: member.shape, selected: testGate.meta?.selectedTests }).toEqual({ shape: member.shape, selected: undefined });
-        expect({ shape: member.shape, runs }).toEqual({ shape: member.shape, runs: [""] }); // one full run, never two
+        expect(testGate.meta?.selectedTests, member.shape).toEqual(["tests/a.test.ts"]);
+        expect(testGate.meta?.selectionDecision, member.shape).toMatchObject({ covering: { reason: "unsupported-attribution" } });
+        expect(runs, member.shape).toEqual(["tests/a.test.ts", ""]);
+        expect(testGate.meta?.fullSuite, member.shape).toBe(true);
       }
       expect({ shape: member.shape, pass: results.every((r) => r.pass) }).toEqual({ shape: member.shape, pass: true });
     }
@@ -915,8 +917,8 @@ describe("T4 — selection is a round's economy, never a merge's licence (OBS-26
       { selectTests: true, adapters: [judgeOk()], requiredRepairTests: ["tests/b.test.ts"] },
     );
     const testGate = results.find((r) => r.gate === "test")!;
-    expect(testGate.meta?.selectedTests).toBeUndefined();
-    expect(argvLines(repo).slice(1)).toEqual([""]);
+    expect(testGate.meta?.selectedTests).toEqual(["tests/b.test.ts"]);
+    expect(argvLines(repo).slice(1)).toEqual(["tests/b.test.ts", ""]);
   });
 
   // The corpus above pins the merge-candidate exit. This is the OTHER one: a round whose verdict gate
@@ -961,6 +963,7 @@ describe("T4 — selection is a round's economy, never a merge's licence (OBS-26
   test("test: a test gate whose selection covers fewer files than the baseline's recorded count passes on exit 0 and its row names the selection with no infra classification, while the same runner output on a full-suite run with fewer files than the baseline parks as infra naming both counts, so a selected screen is judged by its verdict and only a whole-suite run can be a deficit", async () => {
     const { repo } = corpusRepo();
     writeFileSync(join(repo, "run.sh"), [
+      'for file in "$@"; do test -f "$file" || exit 1; done',
       'echo " Test Files  1 passed (1)"',
       'echo " Tests 1 passed (1)"',
       'exit 0',

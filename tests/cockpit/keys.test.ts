@@ -1,10 +1,12 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   copyFileSync,
   cpSync,
+  existsSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -76,7 +78,7 @@ import {
   type RunCockpitData,
 } from "../../src/tui/cockpit/run-cockpit.js";
 import { ownedFailures, runOwned } from "../helpers/owned-process.js";
-import { resolveForkCap } from "../../vitest.config.js";
+import { KEYS_LEDGER_TESTS, resolveForkCap } from "../../vitest.config.js";
 
 const SURFACE_DECLARED_BRANCH_MODULES = [
   "src/tui/cockpit/keys.ts",
@@ -587,11 +589,15 @@ function sandboxRevision(sandbox: string): string {
 }
 
 /**
- * Owned ledger child starts, their wall time, the assertion-body time the children themselves report
- * (vitest's per-test durations in each child's JSON report) and the children that executed no test body,
- * per process. Every ledger child this file starts goes through runLedgerChild, so this is its whole cost.
+ * NOTES' CLOSED LEDGER ACCOUNTING (v2.29.0 suite-4 T3): owned ledger child starts, their wall time and the
+ * assertion-body time the children themselves report (vitest's per-test durations in each child's JSON report),
+ * counted apart from the validated control-only batch children (whose only executed test is their control) and the
+ * missing-title entry proofs those batches gave. Any other child that executes no test is unclassified and rejected.
+ * The standalone bounded cases use counters of their own.
  */
-const LEDGER_CHILDREN = { starts: 0, ms: 0, bodyMs: 0, noTest: 0 };
+const newLedgerCounts = () => ({ starts: 0, ms: 0, bodyMs: 0, controlOnlyBatches: 0, missingTitleProofs: 0, unclassified: 0 });
+type LedgerCounts = ReturnType<typeof newLedgerCounts>;
+const LEDGER_CHILDREN: LedgerCounts = newLedgerCounts();
 
 /** The fork cap every ledger child runs under, and the one this process's own vitest config resolved. */
 const INNER_FORK_CAP = 1;
@@ -603,18 +609,23 @@ type NamedLedgerTest = Pick<BranchLedgerEntry, "branch" | "testTitle"> & { reado
 async function runNamedLedgerTest(
   sandbox: string,
   entry: NamedLedgerTest,
+  counts = LEDGER_CHILDREN,
 ): Promise<NamedTestResult> {
-  return runLedgerChild(sandbox, entry.testFile, [entry.testTitle], entry.branch);
+  return runLedgerChild(sandbox, entry.testFile, [entry.testTitle], entry.branch, counts);
 }
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-/**
- * The assertion-body milliseconds a child's JSON report records for the tests it executed, or null when it
- * executed none (its named test deleted). A missing, unreadable or malformed report, or an executed test
- * without a duration, fails the measurement rather than counting as zero body time.
- */
-function reportedBodyMs(report: string, label: string): number | null {
+type ReportAssertion = {
+  readonly title?: string;
+  readonly status?: string;
+  readonly duration?: unknown;
+  readonly meta?: Record<string, unknown>;
+};
+type ReportFile = { readonly name?: string; readonly message?: string; readonly assertionResults: readonly ReportAssertion[] };
+
+/** A child's JSON report files; a missing, unreadable or malformed report throws rather than reading as empty. */
+function readChildReport(report: string, label: string): readonly ReportFile[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(report, "utf8"));
@@ -623,31 +634,49 @@ function reportedBodyMs(report: string, label: string): number | null {
   }
   const files = (parsed as { testResults?: unknown } | null)?.testResults;
   if (!Array.isArray(files)) throw new Error(`${label}: child JSON report carries no testResults`);
-  let executed = 0;
-  let bodyMs = 0;
   for (const file of files as ({ assertionResults?: unknown } | null)[]) {
-    const assertions = file?.assertionResults;
-    if (!Array.isArray(assertions)) throw new Error(`${label}: child JSON report file carries no assertionResults`);
-    for (const assertion of assertions as { title?: string; status?: string; duration?: unknown }[]) {
-      if (assertion.status !== "passed" && assertion.status !== "failed") continue;
-      if (typeof assertion.duration !== "number" || !Number.isFinite(assertion.duration)) {
-        throw new Error(`${label}: executed test ${JSON.stringify(assertion.title)} reported no duration`);
-      }
-      executed += 1;
-      bodyMs += assertion.duration;
-    }
+    if (!Array.isArray(file?.assertionResults)) throw new Error(`${label}: child JSON report file carries no assertionResults`);
   }
-  return executed === 0 ? null : bodyMs;
+  return files as ReportFile[];
 }
+
+const executedAssertions = (files: readonly ReportFile[]) =>
+  files.flatMap((file) => file.assertionResults.filter((assertion) => assertion.status === "passed" || assertion.status === "failed"));
+
+/**
+ * The assertion-body milliseconds a child's report records for the tests it executed, or null when it executed
+ * none. An executed test without a duration fails the measurement rather than counting as zero body time.
+ */
+function reportedBodyMs(files: readonly ReportFile[], label: string): number | null {
+  const executed = executedAssertions(files);
+  let bodyMs = 0;
+  for (const assertion of executed) {
+    if (typeof assertion.duration !== "number" || !Number.isFinite(assertion.duration)) {
+      throw new Error(`${label}: executed test ${JSON.stringify(assertion.title)} reported no duration`);
+    }
+    bodyMs += assertion.duration;
+  }
+  return executed.length === 0 ? null : bodyMs;
+}
+
+type LedgerChildResult = NamedTestResult & {
+  /** The child's fresh private report, or why it has none (a batch classifies that itself). */
+  readonly files?: readonly ReportFile[];
+  readonly reportError?: string;
+};
 
 async function runLedgerChild(
   sandbox: string,
   testFile: string,
   titles: readonly string[],
   label: string,
-): Promise<NamedTestResult> {
-  LEDGER_CHILDREN.starts += 1;
-  const report = join(sandbox, `.ledger-report-${LEDGER_CHILDREN.starts}.json`);
+  counts = LEDGER_CHILDREN,
+  kind: "named" | "batch" = "named",
+): Promise<LedgerChildResult> {
+  const nonce = randomUUID();
+  const report = join(sandbox, `.ledger-report-${nonce}.json`);
+  // a private report: no earlier run can have left these bytes
+  if (existsSync(report)) throw new Error(`${label}: report path ${report} already exists`);
   const started = performance.now();
   try {
     // OBS-1167 / D-478 add.1: the nested runner is an owned subprocess — at its bound (or on any exit) its
@@ -662,7 +691,7 @@ async function runLedgerChild(
       "--reporter=json",
       `--outputFile.json=${report}`,
       "-t",
-      titles.length === 1 ? titles[0]! : `(?:${titles.map(escapeRegExp).join("|")})`,
+      titles.length === 1 && kind === "named" ? titles[0]! : `(?:${titles.map(escapeRegExp).join("|")})`,
     ], {
       cwd: sandbox,
       ms: 45_000 * titles.length,
@@ -678,16 +707,33 @@ async function runLedgerChild(
         // a named child never inherits a benchmark invocation's schedule or record path
         TICKMARKR_KEYS_LEDGER_SCHEDULE: undefined,
         TICKMARKR_KEYS_LEDGER_RECORD: undefined,
+        TICKMARKR_CI_RECORD: undefined,
+        TICKMARKR_CI_COVERAGE_BLOB: undefined,
+        TICKMARKR_TEST_NONCE: nonce,
+        TICKMARKR_TEST_REPORT: report,
       },
     });
-    LEDGER_CHILDREN.ms += performance.now() - started;
+    if (run.pid === undefined) throw new Error(`${label}: named child did not start\n${run.err}`);
+    counts.starts += 1;
+    counts.ms += performance.now() - started;
     if (run.why === "expired") throw new Error(`${label}: named test exceeded ${45 * titles.length} seconds`);
     const owned = ownedFailures(run, label);
     if (owned.length > 0) throw new Error(owned.join("; "));
-    const bodyMs = reportedBodyMs(report, label);
-    if (bodyMs === null) LEDGER_CHILDREN.noTest += 1;
-    else LEDGER_CHILDREN.bodyMs += bodyMs;
-    return { status: run.exitCode, output: run.out + run.err };
+    const output = run.out + run.err;
+    let files: readonly ReportFile[];
+    try {
+      files = readChildReport(report, label);
+    } catch (error) {
+      if (kind === "named") throw error;
+      return { status: run.exitCode, output, reportError: error instanceof Error ? error.message : String(error) };
+    }
+    const bodyMs = reportedBodyMs(files, label);
+    if (bodyMs !== null) counts.bodyMs += bodyMs;
+    else if (kind === "named") {
+      counts.unclassified += 1;
+      throw new Error(`${label}: unclassified zero-test child — it executed no test and is neither a validated control-only batch nor a missing-title proof`);
+    }
+    return { status: run.exitCode, output, files };
   } finally {
     rmSync(report, { force: true });
   }
@@ -705,12 +751,142 @@ async function proveBaselines(
   sandbox: string,
   entries: readonly NamedLedgerTest[],
   passed: Set<string>,
+  counts = LEDGER_CHILDREN,
 ): Promise<void> {
   for (const entry of entries) {
     if (passed.has(ledgerIdentity(entry))) continue;
-    assertNamedTestPassed(entry, await runNamedLedgerTest(sandbox, entry));
+    assertNamedTestPassed(entry, await runNamedLedgerTest(sandbox, entry, counts));
     passed.add(ledgerIdentity(entry));
   }
+}
+
+/**
+ * NOTES' CLOSED GROUPING KEY (v2.29.0 suite-4 T3, R107 item 2, R111): entries batch together only when they share the
+ * named test file, its vitest project and the one configuration, with production unchanged; each distinct named title
+ * is one registration deleted from that file (entries naming the same title share one deletion). Every ledger file
+ * resolves to exactly one project of the one configuration, so no entry is left outside a group.
+ */
+const LEDGER_CONFIG = "vitest.config.ts";
+type LedgerGroupEntry = Pick<NamedLedgerTest, "branch" | "testFile" | "testTitle">;
+type LedgerGroup<E extends LedgerGroupEntry = LedgerGroupEntry> = {
+  readonly key: string;
+  readonly testFile: string;
+  readonly project: string;
+  readonly entries: readonly E[];
+  readonly titles: readonly string[];
+};
+const ledgerProject = (testFile: string) => (KEYS_LEDGER_TESTS.includes(testFile) ? "keys-ledger" : "suite");
+
+function groupLedgerEntries<E extends LedgerGroupEntry>(entries: readonly E[]): LedgerGroup<E>[] {
+  const groups = new Map<string, { key: string; testFile: string; project: string; entries: E[]; titles: string[] }>();
+  for (const entry of entries) {
+    const project = ledgerProject(entry.testFile);
+    const key = `${entry.testFile} | ${project} | ${LEDGER_CONFIG}`;
+    const group = groups.get(key) ?? { key, testFile: entry.testFile, project, entries: [], titles: [] };
+    groups.set(key, group);
+    group.entries.push(entry);
+    if (!group.titles.includes(entry.testTitle)) group.titles.push(entry.testTitle);
+  }
+  return [...groups.values()];
+}
+
+const LEDGER_GROUPS = groupLedgerEntries(BRANCH_LEDGER);
+
+type BatchVerdict = {
+  /** Why the batch child proves nothing at all, apart from any entry. */
+  readonly batchError?: string;
+  /** Entries whose exact title executed nothing beside a control that ran: their missing-title proofs. */
+  readonly rejected: readonly string[];
+  /** Entries whose named title still executed: each reds alone. */
+  readonly red: readonly string[];
+  /** True when the control was the only test the child executed. */
+  readonly controlOnly: boolean;
+};
+
+type BatchExpectation = Pick<LedgerGroup, "testFile" | "project" | "entries" | "titles"> & {
+  readonly sandbox: string;
+  readonly nonce: string;
+  readonly controlTitle: string;
+};
+
+const BATCH_CONTROL_TITLE = "keys ledger batch control";
+
+/**
+ * A batch counts only from its fresh private report of one successfully collected expected file in which the control
+ * executed, passed and marked this batch's nonce and expected project. An entry is rejected (proved) only when its exact
+ * title executed nothing; a title still executing reds that entry alone. A missing report, a collection failure, a
+ * wrong file, a missing or foreign control, or an executed test outside the batch reds the batch apart from any entry.
+ */
+function classifyBatch(child: LedgerChildResult, expected: BatchExpectation): BatchVerdict {
+  const none = (batchError: string): BatchVerdict => ({ batchError, rejected: [], red: [], controlOnly: false });
+  if (!child.files) return none(`no fresh report: ${child.reportError}`);
+  if (child.files.length !== 1) return none(`report names ${child.files.length} files, not ${expected.testFile} alone`);
+  const file = child.files[0]!;
+  const sameFile = (a: string, b: string) => {
+    try {
+      return realpathSync(a) === realpathSync(b);
+    } catch {
+      return false;
+    }
+  };
+  if (!file.name || !sameFile(file.name, join(expected.sandbox, expected.testFile))) {
+    return none(`wrong file reported: ${file.name}`);
+  }
+  if (file.message) return none(`collection failed: ${file.message}`);
+  const controls = file.assertionResults.filter((assertion) => assertion.title === expected.controlTitle);
+  if (controls.length !== 1 || controls[0]!.status !== "passed") return none("the control did not execute and pass");
+  const mark = controls[0]!.meta?.keysLedgerBatch as { nonce?: unknown; project?: unknown } | undefined;
+  if (mark?.nonce !== expected.nonce) return none("the control's report is not this batch's");
+  if (mark.project !== expected.project) return none(`the control ran in project ${String(mark.project)}, expected ${expected.project}`);
+  const others = executedAssertions([file]).filter((assertion) => assertion.title !== expected.controlTitle);
+  const stray = others.filter((assertion) => !expected.titles.includes(assertion.title ?? ""));
+  if (stray.length > 0) return none(`executed a test outside the batch: ${stray.map((assertion) => assertion.title).join(", ")}`);
+  const ran = new Set(others.map((assertion) => assertion.title));
+  return {
+    rejected: expected.entries.filter((entry) => !ran.has(entry.testTitle)).map((entry) => entry.branch),
+    red: expected.entries.filter((entry) => ran.has(entry.testTitle))
+      .map((entry) => `${entry.branch}: named test ${JSON.stringify(entry.testTitle)} still executed after its deletion`),
+    controlOnly: others.length === 0,
+  };
+}
+
+/**
+ * One real child for a group: production unchanged, every grouped title deleted (deleteTitles narrows that only to
+ * prove a title left in place) and one control test added to the batched copy; the test bytes are restored after.
+ */
+async function runMissingTitleBatch(
+  sandbox: string,
+  group: LedgerGroup,
+  { counts = LEDGER_CHILDREN, deleteTitles = group.titles }: { counts?: LedgerCounts; deleteTitles?: readonly string[] } = {},
+): Promise<BatchVerdict> {
+  const testPath = join(sandbox, group.testFile);
+  const original = readFileSync(testPath, "utf8");
+  const nonce = randomUUID();
+  const controlTitle = `${BATCH_CONTROL_TITLE} ${nonce}`;
+  let batched = original;
+  for (const title of deleteTitles) batched = deleteNamedTest(batched, group.testFile, title);
+  batched += `\ntest(${JSON.stringify(controlTitle)}, ({ task }) => {\n`
+    + `  task.meta.keysLedgerBatch = { nonce: ${JSON.stringify(nonce)}, project: task.file.projectName ?? null };\n});\n`;
+  let child: LedgerChildResult;
+  writeFileSync(testPath, batched);
+  try {
+    child = await runLedgerChild(sandbox, group.testFile, [...group.titles, controlTitle], `batch ${group.key}`, counts, "batch");
+  } finally {
+    writeFileSync(testPath, original);
+  }
+  const verdict = classifyBatch(child, { ...group, sandbox, nonce, controlTitle });
+  if (verdict.batchError === undefined) {
+    if (verdict.controlOnly) counts.controlOnlyBatches += 1;
+    counts.missingTitleProofs += verdict.rejected.length;
+  }
+  return verdict;
+}
+
+/** The ledger's use of a batch: every grouped entry proved, or a throw naming the batch or each entry that reds. */
+function requireBatch(group: LedgerGroup, verdict: BatchVerdict): readonly string[] {
+  if (verdict.batchError !== undefined) throw new Error(`${group.key}: batch proves nothing: ${verdict.batchError}`);
+  if (verdict.red.length > 0) throw new Error(`${group.key}: ${verdict.red.join("; ")}`);
+  return verdict.rejected;
 }
 
 /**
@@ -770,8 +946,11 @@ type CompleteLedgerRecord = {
   readonly grownBudgetPassed: boolean;
   readonly next: { readonly branch: string; readonly afterPredecessor: string; readonly alone: string };
   readonly childStarts: number;
-  readonly noTestChildren: number;
-  readonly deletedTestChildren: number;
+  /** The validated batch children, labelled by case and grouping key, in the order they ran. */
+  readonly batches: readonly string[];
+  readonly controlOnlyBatches: number;
+  readonly missingTitleProofs: number;
+  readonly unclassifiedChildren: number;
   readonly setupMs: number;
   readonly childTotalMs: number;
   readonly bodyMs: number;
@@ -834,7 +1013,7 @@ function proveCompleteLedger(): Promise<CompleteLedgerRecord> {
     };
     const broken: string[] = [];
     const missingTest: string[] = [];
-    let deletedTestChildren = 0;
+    const batches: string[] = [];
     let constructionOnlyRejected = false;
     let sharedStateRejected = false;
     let grownBudgetPassed = false;
@@ -850,13 +1029,14 @@ function proveCompleteLedger(): Promise<CompleteLedgerRecord> {
     await inCase("serialized", async (sandbox, expectRestored) => {
       const passed = casePassed();
       // This runs the named baseline, breaks the production arm, and requires that named test to fail.
-      await proveLedgerEntry(sandbox, first, passed);
+      await proveLedgerEntry(sandbox, first, passed, { proof: "compare" });
       expectRestored(`${first.branch}: passing mutation`);
-      // Removing the same test must then invalidate that evidence, not silently satisfy it.
-      await expect(proveLedgerEntry(sandbox, first, passed, { deleteNamedTest: true }))
-        .rejects.toThrow(/named test did not execute and fail/u);
-      deletedTestChildren += 1;
-      expectRestored(`${first.branch}: failing mutation`);
+      // Removing the same test must then invalidate that evidence, not silently satisfy it: a batch of this entry
+      // alone, beside a control that ran, rejects it.
+      const firstGroup = groupLedgerEntries([first])[0]!;
+      expect(await runMissingTitleBatch(sandbox, firstGroup)).toEqual({ rejected: [first.branch], red: [], controlOnly: true });
+      batches.push(`serialized: ${firstGroup.key}`);
+      expectRestored(`${first.branch}: deleted-title mutation`);
       // Grow the real ledger in the sandbox, then collect its actual test registrations again.
       // A flat timeout equal to today's formula must fail after this size perturbation.
       const testPath = join(sandbox, KEYS_TEST);
@@ -878,7 +1058,7 @@ function proveCompleteLedger(): Promise<CompleteLedgerRecord> {
     await inCase("broken sweep", async (sandbox, expectRestored) => {
       const passed = casePassed();
       for (const [index, entry] of BRANCH_LEDGER.entries()) {
-        await proveLedgerEntry(sandbox, entry, passed);
+        await proveLedgerEntry(sandbox, entry, passed, { proof: "in-process" });
         broken.push(entry.branch);
         if (index === nextIndex) afterPredecessor = "passed";
         expectRestored(`${entry.branch}: passing mutation`);
@@ -922,18 +1102,22 @@ function proveCompleteLedger(): Promise<CompleteLedgerRecord> {
 
     await inCase("missing-test sweep", async (sandbox, expectRestored) => {
       const passed = casePassed();
-      for (const entry of BRANCH_LEDGER) {
-        await expect(proveLedgerEntry(sandbox, entry, passed, { deleteNamedTest: true }))
-          .rejects.toThrow(/named test did not execute and fail/u);
-        missingTest.push(entry.branch);
-        deletedTestChildren += 1;
-        expectRestored(`${entry.branch}: failing mutation`);
-        // Production is broken, then the proof throws before any child starts; its finally must restore both.
-        const absent = { ...entry, testTitle: ABSENT_TEST_TITLE };
-        await expect(proveLedgerEntry(sandbox, absent, new Set([ledgerIdentity(absent)]), { deleteNamedTest: true }))
-          .rejects.toThrow(/named test is absent/u);
-        expectRestored(`${entry.branch}: throwing mutation`);
+      const rejected = new Set<string>();
+      // one real child per group of the closed grouping key; each entry keeps its green-alone baseline
+      for (const group of LEDGER_GROUPS) {
+        await proveBaselines(sandbox, group.entries, passed);
+        for (const branch of requireBatch(group, await runMissingTitleBatch(sandbox, group))) rejected.add(branch);
+        batches.push(`missing-test sweep: ${group.key}`);
+        for (const entry of group.entries) {
+          expectRestored(`${entry.branch}: deleted-title mutation`);
+          // Production is broken, then the proof throws before any child starts; its finally must restore both.
+          const absent = { ...entry, testTitle: ABSENT_TEST_TITLE };
+          await expect(proveLedgerEntry(sandbox, absent, new Set([ledgerIdentity(absent)]), { deleteNamedTest: true }))
+            .rejects.toThrow(/named test is absent/u);
+          expectRestored(`${entry.branch}: throwing mutation`);
+        }
       }
+      missingTest.push(...BRANCH_LEDGER.map((entry) => entry.branch).filter((branch) => rejected.has(branch)));
     });
 
     // alone in both schedules: a fresh sandbox and no positive result carried in from any other case
@@ -959,8 +1143,10 @@ function proveCompleteLedger(): Promise<CompleteLedgerRecord> {
       grownBudgetPassed,
       next: { branch: next.branch, afterPredecessor, alone },
       childStarts: LEDGER_CHILDREN.starts - from.starts,
-      noTestChildren: LEDGER_CHILDREN.noTest - from.noTest,
-      deletedTestChildren,
+      batches,
+      controlOnlyBatches: LEDGER_CHILDREN.controlOnlyBatches - from.controlOnlyBatches,
+      missingTitleProofs: LEDGER_CHILDREN.missingTitleProofs - from.missingTitleProofs,
+      unclassifiedChildren: LEDGER_CHILDREN.unclassified - from.unclassified,
       setupMs,
       childTotalMs: LEDGER_CHILDREN.ms - from.ms,
       bodyMs: LEDGER_CHILDREN.bodyMs - from.bodyMs,
@@ -971,7 +1157,8 @@ function proveCompleteLedger(): Promise<CompleteLedgerRecord> {
       innerForkCap: record.innerForkCap,
       sandboxes: record.sandboxes.length,
       childStarts: record.childStarts,
-      noTestChildren: record.noTestChildren,
+      controlOnlyBatches: record.controlOnlyBatches,
+      missingTitleProofs: record.missingTitleProofs,
       setupMs: Math.round(record.setupMs),
       childTotalMs: Math.round(record.childTotalMs),
       bodyMs: Math.round(record.bodyMs),
@@ -983,13 +1170,28 @@ function proveCompleteLedger(): Promise<CompleteLedgerRecord> {
 
 /** Every mutation proof the complete ledger must restore bytes after, by case, in the order it makes them. */
 const EXPECTED_RESTORED = [
-  ...["passing", "failing"].map((kind) => `serialized: ${BRANCH_LEDGER[0].branch}: ${kind} mutation`),
+  ...["passing", "deleted-title"].map((kind) => `serialized: ${BRANCH_LEDGER[0].branch}: ${kind} mutation`),
   "serialized: grown ledger budget",
   ...BRANCH_LEDGER.map((entry) => `broken sweep: ${entry.branch}: passing mutation`),
   "construction-only: construction-only arm",
-  ...BRANCH_LEDGER.flatMap((entry) =>
-    ["failing", "throwing"].map((kind) => `missing-test sweep: ${entry.branch}: ${kind} mutation`)),
+  ...LEDGER_GROUPS.flatMap((group) => group.entries.flatMap((entry) =>
+    ["deleted-title", "throwing"].map((kind) => `missing-test sweep: ${entry.branch}: ${kind} mutation`))),
 ];
+
+/** One validated batch per group of the missing-test sweep, after the serialized case's batch of the first entry. */
+const EXPECTED_BATCHES = [
+  `serialized: ${groupLedgerEntries([BRANCH_LEDGER[0]])[0]!.key}`,
+  ...LEDGER_GROUPS.map((group) => `missing-test sweep: ${group.key}`),
+];
+
+function expectedLedgerChildStarts(schedule: typeof LEDGER_SCHEDULE): number {
+  const namedBaselines = new Set(BRANCH_LEDGER.map(ledgerIdentity)).size;
+  const baselines = schedule === "shared" ? namedBaselines : 2 * namedBaselines + 2;
+  const brokenChildren = BRANCH_LEDGER.filter((entry) => !freshKeysDiagnostic(entry)).length;
+  // One batch per group; serialized broken/batched/grown, shared-state together/initializer/dependent, next alone
+  // (baseline and broken).
+  return baselines + brokenChildren + LEDGER_GROUPS.length + 8;
+}
 
 /** What one labelled benchmark invocation writes: its schedule's complete-ledger record as plain JSON. */
 type LedgerMeasurement = Omit<CompleteLedgerRecord, "baselines" | "next"> & {
@@ -1021,8 +1223,8 @@ function measurementProblems(value: unknown, schedule: LedgerMeasurement["schedu
   if (m.schedule !== schedule) fail(`labelled ${JSON.stringify(m.schedule)}`);
   if (typeof m.revision !== "string" || m.revision.length === 0) fail("no revision");
   for (const key of [
-    "outerForkCap", "innerForkCap", "childStarts", "processChildStarts", "noTestChildren", "deletedTestChildren",
-    "setupMs", "childTotalMs", "bodyMs",
+    "outerForkCap", "innerForkCap", "childStarts", "processChildStarts", "controlOnlyBatches", "missingTitleProofs",
+    "unclassifiedChildren", "setupMs", "childTotalMs", "bodyMs",
   ] as const) {
     if (typeof m[key] !== "number" || !Number.isFinite(m[key])) fail(`no ${key}`);
   }
@@ -1039,7 +1241,11 @@ function measurementProblems(value: unknown, schedule: LedgerMeasurement["schedu
   if (m.sharedStateRejected !== true) fail("shared-state baseline not rejected");
   if (m.grownBudgetPassed !== true) fail("grown ledger budget not proved");
   if (m.nextAlone !== "passed") fail(`next case alone ${JSON.stringify(m.nextAlone)}`);
-  if (m.noTestChildren !== m.deletedTestChildren) fail("a child outside the deleted-test proofs executed no test");
+  // NOTES' closed ledger accounting: one validated control-only batch per group and one missing-title proof per entry
+  if (!same(m.batches, EXPECTED_BATCHES)) fail("validated batches incomplete: one per group expected");
+  if (m.controlOnlyBatches !== EXPECTED_BATCHES.length) fail("a validated batch was not control-only");
+  if (m.missingTitleProofs !== BRANCH_LEDGER.length + 1) fail("missing-title proofs incomplete: one per ledger entry expected");
+  if (m.unclassifiedChildren !== 0) fail("a child outside the batches executed no test (unclassified)");
   if (m.childStarts !== m.processChildStarts) fail("children started outside the recorded ledger");
   return problems;
 }
@@ -1075,7 +1281,8 @@ async function runBenchmarkInvocation(schedule: LedgerMeasurement["schedule"]): 
   let measured: unknown;
   let ms = 0;
   await withBranchSandbox(async (sandbox) => {
-    const record = join(sandbox, `.keys-ledger-${schedule}.json`);
+    const nonce = randomUUID();
+    const record = join(sandbox, `.keys-ledger-${schedule}-${nonce}.json`);
     const started = performance.now();
     const run = await runOwned(process.execPath, [
       VITEST_BIN, "run", KEYS_TEST, "--configLoader", "runner", "-t", escapeRegExp(BENCHMARK_INVOCATION_TITLE),
@@ -1088,6 +1295,10 @@ async function runBenchmarkInvocation(schedule: LedgerMeasurement["schedule"]): 
         TICKMARKR_KEYS_LEDGER_SCHEDULE: schedule,
         TICKMARKR_KEYS_LEDGER_RECORD: record,
         TICKMARKR_KEYS_LEDGER_BENCHMARK: undefined,
+        TICKMARKR_CI_RECORD: undefined,
+        TICKMARKR_CI_COVERAGE_BLOB: undefined,
+        TICKMARKR_TEST_NONCE: nonce,
+        TICKMARKR_TEST_REPORT: record,
         FORCE_COLOR: "0",
         NO_COLOR: "1",
       },
@@ -1162,13 +1373,52 @@ function deleteNamedTest(source: string, fileName: string, title: string): strin
   return source.slice(0, statement.getFullStart()) + source.slice(statement.getEnd());
 }
 
+// Each dropped broken-sweep child witness has its own expected failure in the named body.
+// The missing-name proofs still collect the edited test in a child.
+const FRESH_KEYS_FAILURES = new Map([
+  ["run key handler: rail movement", "Down moves the rail selection"],
+  ["run key handler: rail open", "Enter opens the selected view"],
+  ["run key handler: tab switch", "Tab brings the setup tab forward"],
+  ["run key handler: help", "Question mark toggles help"],
+  ["run key handler: quit", "Q requests quit"],
+]);
+
+function freshKeysDiagnostic(entry: BranchLedgerEntry): string | undefined {
+  if (entry.module !== "src/tui/cockpit/keys.ts" || entry.testFile !== KEYS_TEST || entry.testTitle !== KEY_HANDLERS_TITLE) return;
+  return FRESH_KEYS_FAILURES.get(entry.branch);
+}
+
+type LoadedKeys = typeof keyContract & { ledgerLoadNonce?: string };
+const importKeys = (path: string): Promise<LoadedKeys> => import(/* @vite-ignore */ path);
+
+async function runFreshNamedKeysTest(sandbox: string, entry: BranchLedgerEntry, load = importKeys): Promise<void> {
+  if (!freshKeysDiagnostic(entry)) throw new Error(`no in-process named test for ${entry.branch}`);
+  const modulePath = join(sandbox, entry.module);
+  const nonce = randomUUID();
+  // Keep relative imports beside the original. A unique module id also bypasses Vite's transform cache.
+  const source = readFileSync(modulePath, "utf8");
+  const path = join(sandbox, "src/tui/cockpit", `keys-ledger-${nonce}.ts`);
+  writeFileSync(path, `${source}\nexport const ledgerLoadNonce = ${JSON.stringify(nonce)};\n`, { flag: "wx" });
+  try {
+    const keys = await load(path);
+    if (keys.ledgerLoadNonce !== nonce) throw new Error(`${entry.branch}: refused stale keys module before running "${entry.testTitle}"`);
+    await namedAdvertisedKeysTest(keys);
+  } finally {
+    rmSync(path, { force: true });
+  }
+}
+
 async function proveLedgerEntry(
   sandbox: string,
   entry: BranchLedgerEntry,
   passed: Set<string>,
-  options: { readonly deleteNamedTest?: boolean } = {},
+  options: {
+    readonly deleteNamedTest?: boolean;
+    readonly proof?: "in-process" | "compare";
+    readonly counts?: typeof LEDGER_CHILDREN;
+  } = {},
 ): Promise<void> {
-  await proveBaselines(sandbox, [entry], passed);
+  await proveBaselines(sandbox, [entry], passed, options.counts);
 
   const modulePath = join(sandbox, entry.module);
   const originalProduction = readFileSync(modulePath, "utf8");
@@ -1179,6 +1429,8 @@ async function proveLedgerEntry(
 
   const testPath = join(sandbox, entry.testFile);
   const originalTest = readFileSync(testPath, "utf8");
+  const diagnostic = freshKeysDiagnostic(entry);
+  if (options.proof === "compare") await runFreshNamedKeysTest(sandbox, entry);
   writeFileSync(modulePath, brokenProduction);
   try {
     if (options.deleteNamedTest === true) {
@@ -1187,7 +1439,16 @@ async function proveLedgerEntry(
         deleteNamedTest(originalTest, entry.testFile, entry.testTitle),
       );
     }
-    assertNamedTestFailed(entry, await runNamedLedgerTest(sandbox, entry));
+    if (diagnostic && options.proof) {
+      await expect(runFreshNamedKeysTest(sandbox, entry)).rejects.toMatchObject({
+        name: "AssertionError",
+        message: expect.stringContaining(diagnostic),
+      });
+      if (options.proof === "in-process") return;
+    }
+    const child = await runNamedLedgerTest(sandbox, entry, options.counts);
+    assertNamedTestFailed(entry, child);
+    if (options.proof === "compare") expect(child.output).toContain(diagnostic);
   } finally {
     writeFileSync(modulePath, originalProduction);
     writeFileSync(testPath, originalTest);
@@ -1413,8 +1674,9 @@ const EVENTS = {
 function mustResolve(
   bindings: readonly RunKeyBinding[],
   event: RunKeyEvent,
+  resolve = resolveRunKeyBinding,
 ): RunKeyBinding {
-  const binding = resolveRunKeyBinding(bindings, event);
+  const binding = resolve(bindings, event);
   if (binding === undefined) {
     throw new Error(`no registered handler owns ${JSON.stringify(event)}`);
   }
@@ -1431,35 +1693,37 @@ function mustResolve(
  */
 async function expectEveryAdvertisedKeyBehaves(
   bindings: readonly RunKeyBinding[],
+  keys = keyContract,
 ): Promise<void> {
-  const initial = initialRunInteractionState();
+  const initial = keys.initialRunInteractionState();
+  const handler = (event: RunKeyEvent) => mustResolve(bindings, event, keys.resolveRunKeyBinding);
   const initialFrame = await drawRunFrame(initial);
 
   // The pinned appearance: the initial state paints exactly the frame that
   // carries no interaction state at all.
   expect(initialFrame).toBe(await drawRunFrame());
 
-  const move = mustResolve(bindings, EVENTS.moveDown);
+  const move = handler(EVENTS.moveDown);
   expect(move.label).toBe("Move");
   const railFocused = { ...initial, panel: 1 };
   const moved = move.apply(railFocused, EVENTS.moveDown);
-  expect(moved.railSelection).toBe(1);
+  expect(moved.railSelection, "Down moves the rail selection").toBe(1);
   const movedFrame = await drawRunFrame(moved);
   expect(movedFrame).toContain(`${GLYPHS.pointer} Tasks`);
   const movedUp = move.apply(moved, EVENTS.moveUp);
   expect(movedUp.railSelection).toBe(0);
   expect(await drawRunFrame(movedUp)).toBe(await drawRunFrame(railFocused));
 
-  const open = mustResolve(bindings, EVENTS.open);
+  const open = handler(EVENTS.open);
   expect(open.label).toBe("Open");
   const opened = open.apply(moved, EVENTS.open);
-  expect(opened.activeView).toBe("tasks");
+  expect(opened.activeView, "Enter opens the selected view").toBe("tasks");
   const openedFrame = await drawRunFrame(opened);
   expect(openedFrame).not.toBe(movedFrame);
   expect(openedFrame).toContain(`${GLYPHS.pointer} TASKS`);
   expect(openedFrame).not.toContain("PROGRESS");
 
-  const back = mustResolve(bindings, EVENTS.back);
+  const back = handler(EVENTS.back);
   expect(back.label).toBe("Back");
   const returned = back.apply(opened, EVENTS.back);
   // Backing out of a view returns focus to the sidebar holding it, with that
@@ -1472,33 +1736,33 @@ async function expectEveryAdvertisedKeyBehaves(
   expect(returnedFrame).toContain(`${GLYPHS.pointer} Tasks`);
   expect(returnedFrame).not.toContain(`${GLYPHS.pointer} TASKS`);
 
-  const panel = mustResolve(bindings, EVENTS.panel);
+  const panel = handler(EVENTS.panel);
   const tabbed = panel.apply(opened, EVENTS.panel);
-  expect(tabbed.tab).toBe("setup");
+  expect(tabbed.tab, "Tab brings the setup tab forward").toBe("setup");
   const tabbedFrame = await drawRunFrame(tabbed);
   expect(tabbedFrame).not.toBe(openedFrame);
   expect(tabbedFrame).toContain("SECTIONS");
   expect(tabbedFrame).not.toContain(`${GLYPHS.pointer} TASKS`);
   expect(await drawRunFrame(panel.apply(tabbed, EVENTS.panel))).toBe(openedFrame);
 
-  const help = mustResolve(bindings, EVENTS.help);
+  const help = handler(EVENTS.help);
   expect(help.label).toBe("Help");
   const helping = help.apply(initial, EVENTS.help);
-  expect(helping.help).toBe(!initial.help);
+  expect(helping.help, "Question mark toggles help").toBe(!initial.help);
   const helpFrame = await drawRunFrame(helping);
   expect(helpFrame).not.toBe(initialFrame);
   expect(helpFrame).toContain("HELP");
   expect(await drawRunFrame(help.apply(helping, EVENTS.help))).toBe(initialFrame);
 
-  const quit = mustResolve(bindings, EVENTS.quit);
+  const quit = handler(EVENTS.quit);
   expect(quit.label).toBe("Quit");
   const quitting = quit.apply(initial, EVENTS.quit);
-  expect(quitting.quit).toBe(true);
+  expect(quitting.quit, "Q requests quit").toBe(true);
   expect(await drawRunFrame(quitting)).toContain(
     `${GLYPHS.toggleActive} Quit requested`,
   );
 
-  const follow = mustResolve(bindings, EVENTS.follow);
+  const follow = handler(EVENTS.follow);
   expect(follow.label).toBe("Follow");
   const following = follow.apply(initial, EVENTS.follow);
   expect(following.follow).toBe(!initial.follow);
@@ -1510,7 +1774,7 @@ async function expectEveryAdvertisedKeyBehaves(
   expect(await drawRunFrame(follow.apply(following, EVENTS.follow)))
     .toBe(initialFrame);
 
-  const filter = mustResolve(bindings, EVENTS.filter);
+  const filter = handler(EVENTS.filter);
   expect(filter.label).toBe("Filter");
   // The overview owns no list, so / is inert there.
   expect(filter.apply(initial, EVENTS.filter)).toBe(initial);
@@ -1521,16 +1785,24 @@ async function expectEveryAdvertisedKeyBehaves(
 
   // The prompt's own scope is not part of the roster under test here, so its
   // transitions are dispatched through the whole registry, as production does.
-  const typed = dispatchRunKey({ input: "x", key: {} }, prompting, RUN_INPUT_BINDINGS)!;
+  const typed = keys.dispatchRunKey({ input: "x", key: {} }, prompting, keys.RUN_INPUT_BINDINGS)!;
   expect(typed.filterQuery).toBe("x");
-  const cancelled = dispatchRunKey(
+  const cancelled = keys.dispatchRunKey(
     { input: "", key: { escape: true } },
     typed,
-    RUN_INPUT_BINDINGS,
+    keys.RUN_INPUT_BINDINGS,
   )!;
   expect(cancelled.filterQuery).toBe("");
   expect(await drawRunFrame(cancelled)).toBe(openedFrame);
 
+}
+
+async function namedAdvertisedKeysTest(keys: typeof keyContract): Promise<void> {
+  // The keys the keybar advertises are exactly the keys under test here.
+  expect(keys.keybarEntries(keys.RUN_KEY_BINDINGS).map((item) => item.key)).toEqual([
+    "↑↓", "⏎", "←", "Tab", "?", "q", "f", "/",
+  ]);
+  await expectEveryAdvertisedKeyBehaves(keys.RUN_KEY_BINDINGS, keys);
 }
 
 describe("run surface keys", () => {
@@ -1563,18 +1835,7 @@ describe("run surface keys", () => {
   });
 
   test("test: each advertised key of the run surface changes observable state when it is sent", async () => {
-    // The keys the keybar advertises are exactly the keys under test here.
-    expect(keybarEntries(RUN_KEY_BINDINGS).map((item) => item.key)).toEqual([
-      "↑↓",
-      "⏎",
-      "←",
-      "Tab",
-      "?",
-      "q",
-      "f",
-      "/",
-    ]);
-    await expectEveryAdvertisedKeyBehaves(RUN_KEY_BINDINGS);
+    await namedAdvertisedKeysTest(keyContract);
   });
 
   test("test: removing a handler makes that key's behaviour assertion fail, so a key that stops working cannot pass", async () => {
@@ -2838,6 +3099,32 @@ describe("run row identity and empty-view invariants", () => {
   });
 });
 
+/** A bounded fixture ledger: three entries in one sandbox-only file, beside a bystander no entry names. */
+const BATCH_FIXTURE = "tests/cockpit/ledger-batch.test.ts";
+const BATCH_FIXTURE_TITLES = [
+  "batch fixture entry one passes",
+  "batch fixture entry two passes",
+  "batch fixture entry three passes",
+] as const;
+const BATCH_FIXTURE_SOURCE = [
+  'import { expect, test } from "vitest";',
+  ...BATCH_FIXTURE_TITLES.map((title) => `test(${JSON.stringify(title)}, () => { expect(1).toBe(1); });`),
+  'test("batch fixture bystander outside the ledger", () => { expect(1).toBe(1); });',
+  "",
+].join("\n");
+const BATCH_FIXTURE_LEDGER = BATCH_FIXTURE_TITLES.map((testTitle, index) => ({
+  branch: `fixture entry ${index + 1}`,
+  testFile: BATCH_FIXTURE,
+  testTitle,
+}));
+
+async function withBatchFixture(run: (sandbox: string) => Promise<void>): Promise<void> {
+  await withBranchSandbox(async (sandbox) => {
+    writeFileSync(join(sandbox, BATCH_FIXTURE), BATCH_FIXTURE_SOURCE);
+    await run(sandbox);
+  });
+}
+
 describe("executed cockpit branch ledger", () => {
   test("test: the keys ledger sandbox copies the whole scripts directory and its revision digest changes when a scripts/ci file changes versus a digest blind to scripts", async () => {
     const files = (dir: string) => readdirSync(dir, { recursive: true, withFileTypes: true })
@@ -2883,7 +3170,7 @@ describe("executed cockpit branch ledger", () => {
     expect(ledger.sandboxes[0]).toBe("serialized");
     expect(ledger.restored.filter((mutation) => mutation.startsWith("serialized: "))).toEqual([
       `serialized: ${BRANCH_LEDGER[0].branch}: passing mutation`,
-      `serialized: ${BRANCH_LEDGER[0].branch}: failing mutation`,
+      `serialized: ${BRANCH_LEDGER[0].branch}: deleted-title mutation`,
       "serialized: grown ledger budget",
     ]);
     expect(ledger.grownBudgetPassed).toBe(true);
@@ -2920,7 +3207,8 @@ describe("executed cockpit branch ledger", () => {
     expect(ledger.broken).toEqual(BRANCH_LEDGER.map((entry) => entry.branch));
     // deleted named test, baseline already proved: every proof was rejected rather than satisfied by silence
     expect(ledger.missingTest).toEqual(BRANCH_LEDGER.map((entry) => entry.branch));
-    expect(ledger.noTestChildren).toBe(ledger.deletedTestChildren);
+    expect(ledger.batches).toEqual(EXPECTED_BATCHES);
+    expect(ledger.unclassifiedChildren).toBe(0);
   }, BRANCH_LEDGER_LEAF_TIMEOUT_MS);
 
   test("test: the complete keys ledger executes every baseline positive broken-production and missing-test proof with fewer than 123 owned child starts at outer fork cap 3 and inner cap 1; unchanged 123-start work or a reduced count obtained by omitting a proof fails", async ({ task }) => {
@@ -2933,16 +3221,21 @@ describe("executed cockpit branch ledger", () => {
     expect(ledger.sharedStateRejected).toBe(true);
     expect(ledger.grownBudgetPassed).toBe(true);
     expect(ledger.next.alone).toBe("passed");
-    // the count is every ledger child this process has started, auxiliary proofs included: none ran outside it
+    // Count every child of the complete ledger, including its auxiliary proofs.
     expect(ledger.childStarts).toBe(LEDGER_CHILDREN.starts);
-    // body time is accounted for every child: the only ones without an executed test are the deleted-test proofs
-    expect(ledger.noTestChildren).toBe(ledger.deletedTestChildren);
+    expect(ledger.childStarts).toBe(expectedLedgerChildStarts(ledger.schedule));
+    // NOTES' closed accounting: one control-only batch per group, one missing-title proof per entry, nothing unclassified
+    expect(ledger.batches).toEqual(EXPECTED_BATCHES);
+    expect(ledger.controlOnlyBatches).toBe(EXPECTED_BATCHES.length);
+    expect(ledger.missingTitleProofs).toBe(BRANCH_LEDGER.length + 1);
+    expect(ledger.unclassifiedChildren).toBe(0);
     task.meta.keysLedger = {
       schedule: ledger.schedule,
       outerForkCap: ledger.outerForkCap,
       innerForkCap: ledger.innerForkCap,
       childStarts: ledger.childStarts,
-      noTestChildren: ledger.noTestChildren,
+      controlOnlyBatches: ledger.controlOnlyBatches,
+      missingTitleProofs: ledger.missingTitleProofs,
       setupMs: ledger.setupMs,
       childTotalMs: ledger.childTotalMs,
       bodyMs: ledger.bodyMs,
@@ -2950,6 +3243,109 @@ describe("executed cockpit branch ledger", () => {
     // the task's fixed bound; the measured before/after comparison is the paired benchmark below
     expect(ledger.childStarts).toBeLessThan(123);
   }, BRANCH_LEDGER_LEAF_TIMEOUT_MS);
+
+  test("test: a bounded keys case loads an intact and a freshly broken module and reds only the broken one exactly as its child-runner run does", async () => {
+    const counts = newLedgerCounts();
+    const [first, ...rest] = BRANCH_LEDGER;
+    await withBranchSandbox(async (sandbox) => {
+      const passed = new Set<string>();
+      await proveLedgerEntry(sandbox, first, passed, { proof: "compare", counts });
+      const moved = rest.filter(freshKeysDiagnostic);
+      expect(moved.map((entry) => entry.branch)).toEqual([...FRESH_KEYS_FAILURES.keys()].slice(1));
+      for (const entry of moved) await proveLedgerEntry(sandbox, entry, passed, { proof: "in-process", counts });
+    });
+    expect(counts.starts).toBe(2);
+    expect(counts.unclassified).toBe(0);
+  }, 120_000);
+
+  test("test: a keys mutant served from the module cache is detected and refused as a vacuous pass", async () => {
+    const entry = BRANCH_LEDGER[0];
+    await withBranchSandbox(async (sandbox) => {
+      let cached: LoadedKeys | undefined;
+      await runFreshNamedKeysTest(sandbox, entry, async (path) => (cached = await importKeys(path)));
+      const modulePath = join(sandbox, entry.module);
+      const intact = readFileSync(modulePath, "utf8");
+      const broken = entry.breakProduction(intact);
+      expect(broken).not.toBe(intact);
+      writeFileSync(modulePath, broken);
+      // The intact namespace is what a stale import would return. Its named test already passed above.
+      await expect(runFreshNamedKeysTest(sandbox, entry, async () => cached!))
+        .rejects.toThrow(/refused stale keys module before running/u);
+    });
+  }, 120_000);
+
+  test("a batched missing-test child rejects exactly the grouped entries whose titles executed nothing beside a control that ran", async () => {
+    // the closed grouping key: one file, project and configuration per group; a shared title is one deletion
+    const [group, ...others] = groupLedgerEntries(BATCH_FIXTURE_LEDGER);
+    expect(others).toEqual([]);
+    expect(group!).toMatchObject({ testFile: BATCH_FIXTURE, project: "suite", titles: [...BATCH_FIXTURE_TITLES] });
+    const mixed = groupLedgerEntries([...BATCH_FIXTURE_LEDGER, { ...BATCH_FIXTURE_LEDGER[0]!, branch: "same title" }, BRANCH_LEDGER[0]]);
+    expect(mixed.map((each) => [each.project, each.entries.length, each.titles.length])).toEqual([["suite", 4, 3], ["keys-ledger", 1, 1]]);
+    expect(new Set(LEDGER_GROUPS.map((each) => each.testFile))).toEqual(new Set(BRANCH_LEDGER.map((entry) => entry.testFile)));
+    expect(LEDGER_GROUPS.length).toBeLessThan(BRANCH_LEDGER.length);
+    const counts = newLedgerCounts();
+    await withBatchFixture(async (sandbox) => {
+      const verdict = await runMissingTitleBatch(sandbox, group!, { counts });
+      expect(verdict).toEqual({ rejected: BATCH_FIXTURE_LEDGER.map((entry) => entry.branch), red: [], controlOnly: true });
+      expect(readFileSync(join(sandbox, BATCH_FIXTURE), "utf8")).toBe(BATCH_FIXTURE_SOURCE);
+    });
+    expect(counts).toMatchObject({ starts: 1, controlOnlyBatches: 1, missingTitleProofs: 3, unclassified: 0 });
+  }, 120_000);
+
+  test("a batch with one named title left in place reds that entry alone and a failed collection reds the batch apart from any entry", async () => {
+    const group = groupLedgerEntries(BATCH_FIXTURE_LEDGER)[0]!;
+    const [one, two, three] = BATCH_FIXTURE_LEDGER as [LedgerGroupEntry, LedgerGroupEntry, LedgerGroupEntry];
+    const counts = newLedgerCounts();
+    await withBatchFixture(async (sandbox) => {
+      const kept = await runMissingTitleBatch(sandbox, group, { counts, deleteTitles: [one.testTitle, three.testTitle] });
+      expect(kept.batchError).toBeUndefined();
+      expect(kept.rejected).toEqual([one.branch, three.branch]);
+      expect(kept.red).toEqual([`${two.branch}: named test ${JSON.stringify(two.testTitle)} still executed after its deletion`]);
+      expect(kept.controlOnly).toBe(false);
+      expect(() => requireBatch(group, kept)).toThrow(new RegExp(`^${escapeRegExp(group.key)}: ${escapeRegExp(two.branch)}: `, "u"));
+
+      // a module that throws while it is collected executes nothing, its control included
+      writeFileSync(join(sandbox, BATCH_FIXTURE), `${BATCH_FIXTURE_SOURCE}throw new Error("batch fixture collection failure");\n`);
+      const failed = await runMissingTitleBatch(sandbox, group, { counts });
+      expect(failed).toMatchObject({ rejected: [], red: [], controlOnly: false });
+      expect(failed.batchError).toMatch(/^collection failed: .*batch fixture collection failure/u);
+      expect(() => requireBatch(group, failed)).toThrow(/batch proves nothing: collection failed/u);
+    });
+    // a report of another file, or one whose control is not this batch's, proves nothing either
+    const expectation = { ...group, sandbox: PROJECT_ROOT, nonce: "this batch", controlTitle: "control" };
+    const control = { title: "control", status: "passed", duration: 1, meta: { keysLedgerBatch: { nonce: "this batch", project: "suite" } } };
+    const report = (name: string, meta = control.meta) => ({ status: 0, output: "", files: [{ name, message: "", assertionResults: [{ ...control, meta }] }] });
+    expect(classifyBatch(report(join(PROJECT_ROOT, KEYS_TEST)), expectation).batchError).toMatch(/^wrong file reported/u);
+    expect(classifyBatch(report(join(PROJECT_ROOT, BATCH_FIXTURE)), expectation).batchError).toMatch(/^wrong file reported/u);
+    const own = { ...expectation, testFile: KEYS_TEST };
+    expect(classifyBatch(report(join(PROJECT_ROOT, KEYS_TEST)), own)).toEqual({ rejected: group.entries.map((entry) => entry.branch), red: [], controlOnly: true });
+    expect(classifyBatch(report(join(PROJECT_ROOT, KEYS_TEST), { keysLedgerBatch: { nonce: "stale", project: "suite" } }), own).batchError)
+      .toMatch(/not this batch's/u);
+    expect(classifyBatch({ status: 1, output: "", reportError: "no report" }, own).batchError).toMatch(/^no fresh report/u);
+    expect(counts).toMatchObject({ starts: 2, controlOnlyBatches: 0, missingTitleProofs: 2, unclassified: 0 });
+  }, 180_000);
+
+  test("the keys ledger counts starts, control-only batches and missing-title proofs apart and rejects an unclassified zero-test child", async () => {
+    const group = groupLedgerEntries(BATCH_FIXTURE_LEDGER)[0]!;
+    const counts = newLedgerCounts();
+    await withBatchFixture(async (sandbox) => {
+      expect(requireBatch(group, await runMissingTitleBatch(sandbox, group, { counts }))).toHaveLength(3);
+      expect(counts).toMatchObject({ starts: 1, controlOnlyBatches: 1, missingTitleProofs: 3, unclassified: 0 });
+      // the same deleted title run as a plain named child executes nothing: it is no proof, so it is rejected
+      writeFileSync(join(sandbox, BATCH_FIXTURE), deleteNamedTest(BATCH_FIXTURE_SOURCE, BATCH_FIXTURE, BATCH_FIXTURE_TITLES[0]));
+      await expect(runNamedLedgerTest(sandbox, BATCH_FIXTURE_LEDGER[0]!, counts)).rejects.toThrow(/unclassified zero-test child/u);
+    });
+    expect(counts).toMatchObject({ starts: 2, controlOnlyBatches: 1, missingTitleProofs: 3, unclassified: 1 });
+    // the record oracle refuses an unclassified child, and the expected start count carries one child per group
+    const measured = (unclassifiedChildren: number) => measurementProblems({
+      schedule: "shared", batches: EXPECTED_BATCHES, controlOnlyBatches: EXPECTED_BATCHES.length,
+      missingTitleProofs: BRANCH_LEDGER.length + 1, unclassifiedChildren,
+    }, "shared").filter((problem) => /batch|missing-title|executed no test/u.test(problem));
+    expect(measured(0)).toEqual([]);
+    expect(measured(1)).toEqual(["shared: a child outside the batches executed no test (unclassified)"]);
+    expect(expectedLedgerChildStarts("shared") - expectedLedgerChildStarts("per-case"))
+      .toBe(new Set(BRANCH_LEDGER.map(ledgerIdentity)).size - (2 * new Set(BRANCH_LEDGER.map(ledgerIdentity)).size + 2));
+  }, 120_000);
 
   test("test: the keys ledger restores production and test bytes after passing failing and throwing mutations so the next case has the same result alone and after its predecessor", async () => {
     const ledger = await proveCompleteLedger();
@@ -2976,8 +3372,10 @@ describe("executed cockpit branch ledger", () => {
       nextAlone: "passed",
       childStarts,
       processChildStarts: childStarts,
-      noTestChildren: 2,
-      deletedTestChildren: 2,
+      batches: EXPECTED_BATCHES,
+      controlOnlyBatches: EXPECTED_BATCHES.length,
+      missingTitleProofs: BRANCH_LEDGER.length + 1,
+      unclassifiedChildren: 0,
       setupMs: 1,
       childTotalMs: 1,
       bodyMs: 1,
@@ -3007,7 +3405,10 @@ describe("executed cockpit branch ledger", () => {
       .toThrow(/per-case: case sandboxes differ from the per-case boundaries/u);
     expect(() => compareLedgerPair(before, { ...after, sharedStateRejected: false }))
       .toThrow(/shared: shared-state baseline not rejected/u);
-    expect(() => compareLedgerPair(before, { ...after, noTestChildren: 3 })).toThrow(/executed no test/u);
+    expect(() => compareLedgerPair(before, { ...after, unclassifiedChildren: 1 })).toThrow(/executed no test/u);
+    expect(() => compareLedgerPair(before, { ...after, batches: after.batches.slice(1) })).toThrow(/validated batches incomplete/u);
+    expect(() => compareLedgerPair(before, { ...after, controlOnlyBatches: 1 })).toThrow(/was not control-only/u);
+    expect(() => compareLedgerPair(before, { ...after, missingTitleProofs: 1 })).toThrow(/missing-title proofs incomplete/u);
     expect(() => compareLedgerPair(before, { ...after, processChildStarts: 10 })).toThrow(/outside the recorded ledger/u);
     expect(() => compareLedgerPair(before, complete("shared", 10))).toThrow(/shared started 10 children, not fewer than per-case's 10/u);
   });
@@ -3031,7 +3432,8 @@ describe("executed cockpit branch ledger", () => {
     const side = (m: LedgerMeasurement, invocationMs: number) => ({
       sandboxes: m.sandboxes.length,
       childStarts: m.childStarts,
-      noTestChildren: m.noTestChildren,
+      controlOnlyBatches: m.controlOnlyBatches,
+      missingTitleProofs: m.missingTitleProofs,
       setupMs: Math.round(m.setupMs),
       childTotalMs: Math.round(m.childTotalMs),
       bodyMs: Math.round(m.bodyMs),

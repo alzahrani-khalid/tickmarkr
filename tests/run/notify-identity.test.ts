@@ -58,7 +58,7 @@ function swapExact<T>(obj: T, from: string, to: string): T {
 // notifications could in principle make a gate slower or land it on a busier host; they cannot
 // change what it does. That the measurement is PRESENT on all seven gates is pinned by
 // tests/run/gate-telemetry.test.ts — this oracle only asks whether notifying changed the run.
-const MEASURED = new Set(["durationMs", "selectedDurationMs", "fullDurationMs", "load1Start", "load1End", "load1Max", "load1Mean"]);
+const MEASURED = new Set(["durationMs", "seatDurationMs", "selectedDurationMs", "fullDurationMs", "load1Start", "load1End", "load1Max", "load1Mean"]);
 function maskMeasured<T>(obj: T): T {
   if (Array.isArray(obj)) return obj.map(maskMeasured) as T;
   if (obj && typeof obj === "object") {
@@ -143,8 +143,8 @@ function normJournal(events: JournalEvent[], repo: string, runId: string, baseRe
       expect(judgment.commit).toMatch(/^[0-9a-f]{40}$/);
       row = { ...row, data: { ...row.data, judgment: { ...judgment, commit: "<COMMIT>" } } };
     }
-    // Row 337 (D-2181 D3): a test row names the git commit its subject was measured on — repository-specific too.
-    if (row.event === "gate-result" && row.data.gate === "test" && row.data.subjectHead !== undefined) {
+    // Test and semantic rows name the git commit their subject was measured on.
+    if (row.event === "gate-result" && ["test", "acceptance", "review"].includes(String(row.data.gate)) && row.data.subjectHead !== undefined) {
       expect(row.data.subjectHead).toMatch(/^[0-9a-f]{40}$/);
       row = { ...row, data: { ...row.data, subjectHead: "<COMMIT>" } };
     }

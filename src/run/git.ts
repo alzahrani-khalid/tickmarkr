@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { shq } from "../adapters/types.js";
@@ -165,6 +165,66 @@ export function sameCapacity(recorded: unknown, current: RunCapacity | undefined
   return read.capacity.forkCap === current.forkCap && read.capacity.cores === current.cores;
 }
 
+export interface PhaseCapacityStamp {
+  phase: "first-pass" | "continuation";
+  nonce: string;
+  capacity?: RunCapacity;
+}
+
+export interface ManifestCapacityStamp {
+  phases: readonly PhaseCapacityStamp[];
+  eligible: boolean;
+}
+
+/** The verdict's own nonce and continuation chain say which payloads have to prove their capacity. */
+export function combinePhaseCapacities(phases: unknown, nonce: unknown, recovery: unknown): RunCapacity | undefined {
+  if (!Array.isArray(phases) || typeof nonce !== "string" || !nonce) return undefined;
+  let firstNonce = nonce;
+  if (recovery !== undefined) {
+    if (!recovery || typeof recovery !== "object" || Array.isArray(recovery)) return undefined;
+    const chain = recovery as Record<string, unknown>;
+    if (typeof chain.firstNonce !== "string" || !chain.firstNonce || chain.firstNonce === nonce || chain.retryNonce !== nonce) return undefined;
+    firstNonce = chain.firstNonce;
+  }
+  if (phases.length !== (recovery === undefined ? 1 : 2)) return undefined;
+
+  let combined: RunCapacity | undefined;
+  for (const [index, phase] of phases.entries()) {
+    if (!phase || typeof phase !== "object" || Array.isArray(phase)) return undefined;
+    const stamp = phase as Record<string, unknown>;
+    if (stamp.phase !== (index === 0 ? "first-pass" : "continuation") || stamp.nonce !== (index === 0 ? firstNonce : nonce)) return undefined;
+    const read = readCapacity(stamp.capacity);
+    if (read.state !== "present" || (combined && !sameCapacity(read.capacity, combined))) return undefined;
+    combined = read.capacity;
+  }
+  return combined;
+}
+
+interface GateCapacityRecord {
+  capacity?: unknown;
+  capacityStamp?: unknown;
+  nonce?: unknown;
+  recovery?: unknown;
+  meta?: Record<string, unknown>;
+}
+
+/** Gate results and cache entries carry invocation identity in meta. Journal rows carry it inline. */
+export function readGateCapacity(row: GateCapacityRecord): CapacityRead {
+  if (!Object.hasOwn(row, "capacityStamp")) return readCapacity(row.capacity);
+  const stamp = row.capacityStamp as Partial<ManifestCapacityStamp> | undefined;
+  if (stamp?.eligible !== true) return { state: "malformed" };
+  const { nonce, recovery } = row.meta ?? row;
+  const combined = combinePhaseCapacities(stamp.phases, nonce, recovery);
+  const read = readCapacity(row.capacity);
+  return combined && read.state === "present" && sameCapacity(read.capacity, combined)
+    ? read : { state: "malformed" };
+}
+
+export function sameGateCapacity(row: GateCapacityRecord, current: RunCapacity | undefined): boolean {
+  const read = readGateCapacity(row);
+  return read.state === "absent" || (read.state === "present" && sameCapacity(read.capacity, current));
+}
+
 /**
  * R41: the verification PROTOCOL a verdict was produced under — which implementation of the manifest
  * discovery/report contract judged it, and the npm lifecycle policy its runner children ran with.
@@ -312,9 +372,8 @@ export const resetSpawnForTests = (): void => { spawnChild = undefined; };
  * cannot repeat a side effect. That argument is the whole safety case for retrying here, and it
  * holds for exactly one closed case — the kernel refused the fork for a temporary resource shortage
  * (EAGAIN: the fork table is full, which a gate burst does to a box twice in one night). Every
- * other spawn error is a standing fact about the machine — a missing interpreter above all — and
- * retrying it buys nothing while delaying every genuine failure by the whole backoff, so it returns
- * on the first read. The retry is also gated on the child having produced NO byte and never having
+ * other spawn error skips the resource backoff. A direct git lookup failure returns to the original
+ * bash launcher so bash can report it. Both paths are gated on the child having produced NO byte and never having
  * emitted `spawn`: past either, a command has run and re-running it is a side effect, never a retry.
  */
 const RETRYABLE_SPAWN_CODE = "EAGAIN";
@@ -424,6 +483,30 @@ interface ShellObservation {
   checkAbort: () => void;
 }
 
+/** D-2187 add.586 (GHSA-2): consume the entire command, accepting only bare words and the exact
+ * single-quoted form produced by shq. Callers must still shq dynamic arguments for the bash path. */
+export function parseOwnGitArgv(cmd: string): string[] | undefined {
+  // In Unicode mode a valid surrogate pair is one scalar outside the surrogate range.
+  if (!cmd.startsWith("git") || /[\0\r\n\u2028\u2029\uD800-\uDFFF]/u.test(cmd)) return undefined;
+  const argv: string[] = [];
+  // Each token includes its one separating space. Within quotes only '\'' interrupts the literal bytes.
+  const token = / (?:([A-Za-z0-9._/:=@^+-]+)|'([^']*(?:'\\''[^']*)*)')/y;
+  token.lastIndex = 3;
+  while (token.lastIndex < cmd.length) {
+    const match = token.exec(cmd);
+    if (!match) return undefined;
+    argv.push(match[1] ?? match[2]!.replaceAll("'\\''", "'"));
+  }
+  return argv;
+}
+
+function directGitEnvironment(env: NodeJS.ProcessEnv): boolean {
+  return env.BASH_ENV === undefined && env.ENV === undefined &&
+    env.SHELLOPTS === undefined && env.BASHOPTS === undefined &&
+    !Object.keys(env).some(key => key.startsWith("BASH_FUNC_")) &&
+    env.PATH !== undefined && env.PATH.split(delimiter).every(isAbsolute);
+}
+
 function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolean, options: ShellOptions, observation: ShellObservation, ownGit: OwnGitOptions | DetachedAddCapability | TrustedStoreCapability | undefined): Promise<ShResult> {
   observation.checkAbort();
   // OBS-74: scrub tickmarkr's own routing env seams from every child — a daemon carrying
@@ -470,10 +553,11 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
   const capacity: RunCapacity = { forkCap: Number(env[FORK_CAP_ENV]), cores: resolvedCapacity().cores };
   // v2.6.8 T2: the pin's post-exit recheck for the attempt that actually ran its child, and its ref view's release.
   let recheck: (() => void) | undefined, release: (() => void) | undefined, unview: ((text: string) => string) | undefined, store: string | undefined;
+  let fallbackToBash = false;
   const attempt = (): Promise<ShResult | SpawnRefusal> => new Promise((resolve) => {
     const startedAt = Date.now();
-    // detached: bash gets its own process group so a timeout can kill the whole tree —
-    // SIGKILLing bash alone orphans grandchildren (codex/pi) that hold the stdio pipes
+    // detached: the child gets its own process group so a timeout can kill the whole tree —
+    // SIGKILLing the leader alone orphans grandchildren (codex/pi) that hold the stdio pipes
     // open, so "close" never fires and the promise wedges forever (v1.33.1 init hang).
     let p: ReturnType<typeof spawn>;
     // v2.6.7 T4: the trust check runs before EVERY spawn attempt (retries included) and caches nothing — a
@@ -490,10 +574,16 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       observation.emit({ outcome: "spawn-failed", exitCode: null, signal: null, error: String(error) });
       throw error;
     }
+    const gitArgv = ownGit && !login && !agentChild && !fallbackToBash && directGitEnvironment(childEnv)
+      ? parseOwnGitArgv(cmd) : undefined;
+    const gitLookupFailed = (code: string | undefined) => gitArgv !== undefined && (code === "ENOENT" || code === "EACCES");
     try {
-      p = (spawnChild ?? spawn)("bash", [login ? "-lc" : "-c", agentChild ? agentShellCommand(cmd) : cmd], { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      p = (spawnChild ?? spawn)(gitArgv ? "git" : "bash", gitArgv ?? [login ? "-lc" : "-c", agentChild ? agentShellCommand(cmd) : cmd],
+        { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     } catch (error) {
       observation.emit({ outcome: "spawn-failed", exitCode: null, signal: null, error: String(error) });
+      const e = error as NodeJS.ErrnoException;
+      if (gitLookupFailed(e?.code)) { resolve({ refused: e }); return; }
       throw error;
     }
     let stdout = "", stderr = "";
@@ -598,7 +688,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     });
     p.on("error", (e: NodeJS.ErrnoException) => {
       spawnError = String(e);
-      if (!done && !started && !outputSeen && e.code === RETRYABLE_SPAWN_CODE) {
+      if (!done && !started && !outputSeen && (e.code === RETRYABLE_SPAWN_CODE || gitLookupFailed(e.code))) {
         done = true;
         clearTimeout(timer);
         options.signal?.removeEventListener("abort", abort);
@@ -640,6 +730,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
   });
   return (async () => {
     const startedAt = Date.now();
+    let forkRefusals = 0;
     for (let n = 1; ; n++) {
       if (n > 1) observation.begin(n);
       observation.checkAbort();
@@ -656,12 +747,14 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
         }
         return unview ? { ...r, stdout: unview(r.stdout), stderr: unview(r.stderr) } : r;
       }
+      // Give bash its original command for its own lookup and diagnostic. The next attempt takes a fresh pin.
+      if (r.refused.code !== RETRYABLE_SPAWN_CODE) { fallbackToBash = true; continue; }
       // Bounded, and the bound is what makes a persisting shortage a REPORTED failure rather than a
       // wedged daemon: past it the caller gets the refusal's own text under exit 127, as before.
-      if (n >= SPAWN_ATTEMPT_LIMIT) {
+      if (++forkRefusals >= SPAWN_ATTEMPT_LIMIT) {
         return { code: 127, stdout: "", stderr: String(r.refused), durationMs: Date.now() - startedAt, capacity };
       }
-      await new Promise((wake) => setTimeout(wake, SPAWN_RETRY_BACKOFF_MS * n));
+      await new Promise((wake) => setTimeout(wake, SPAWN_RETRY_BACKOFF_MS * forkRefusals));
     }
   })();
 }

@@ -8,7 +8,7 @@ import { createWorktree, shGit } from "../run/git.js";
 import { trustedCommonDir } from "../run/git-trust.js";
 import { isPidLive } from "../run/lock.js";
 import { readSupervision, readWatchBoard, requestWatchBoardStop, reserveWatchBoard, stopWatchBoard, supervisionPresencePath, WATCH_OWNER_ENV, watchBoardAcknowledged, type WatchBoardOwner } from "../run/supervision.js";
-import { ADDRESS_RE, HC_CALL_TIMEOUT_MS, HC_PLACEMENT_TIMEOUT_MS, HcClient, HcError, type AppLayout, type AppSplit, type HcList, type HcRead, type HcTerminal } from "./hc-client.js";
+import { ADDRESS_RE, HC_CALL_TIMEOUT_MS, HC_PLACEMENT_TIMEOUT_MS, HcClient, HcError, type AppLayout, type HcExecutor, type AppSplit, type HcList, type HcRead, type HcTerminal } from "./hc-client.js";
 import { tabLabelFor } from "./herdr.js";
 import { canonicalWorktreePath } from "./orca.js";
 import { herdrSealShellPrefix, MAX_BUF, SubprocessDriver } from "./subprocess.js";
@@ -209,6 +209,8 @@ export interface HerdrAppDriverOpts {
   pollMs?: number;
   /** How long a first task slot awaits its exact tab mapping (default 30 s). */
   placementMs?: number;
+  /** TEST-ONLY: handed to the HcClient as its in-process executor; absent, the hc binaries are spawned. */
+  hcExecutor?: HcExecutor;
 }
 
 const SYSTEM_TIME: HerdrAppTime = { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
@@ -243,7 +245,8 @@ export class HerdrAppDriver implements ExecutorDriver {
   constructor(private readonly opts: HerdrAppDriverOpts = {}) {
     this.env = opts.env ?? process.env;
     this.time = opts.time ?? SYSTEM_TIME;
-    this.client = new HcClient({ hcBin: opts.hcBin ?? "hc", appBin: opts.appBin, env: this.env, timeoutMs: opts.callTimeoutMs, outputCap: opts.outputCap, now: () => this.time.now() });
+    this.client = new HcClient({ hcBin: opts.hcBin ?? "hc", appBin: opts.appBin, env: this.env, timeoutMs: opts.callTimeoutMs,
+      outputCap: opts.outputCap, now: () => this.time.now(), sleep: (ms) => this.time.sleep(ms), executor: opts.hcExecutor });
     this.runId = opts.runId ?? `run-local-${randomBytes(4).toString("hex")}`;
   }
 

@@ -178,6 +178,43 @@ function executed(f: Fixture, name: string, row: Awaited<ReturnType<typeof round
   return got;
 }
 
+type ManifestRow = Awaited<ReturnType<typeof round>>;
+
+function privateFixtureReport(row: ManifestRow) {
+  const reportPath = String(row.meta?.reportPath);
+  const nonce = row.meta?.nonce;
+  const report = readTestReport(reportPath);
+  if (!report?.certificate || !nonce || report.nonce !== nonce
+    || row.evidenceReceipt?.invocationId !== nonce || report.certificate.exitCode !== row.meta?.processExit) {
+    throw new Error(`fixture runner report is missing, stale or incomplete: ${reportPath}`);
+  }
+  return report;
+}
+
+// Both regression cases need exactly one executed, failing assertion in a real manifested run.
+// Keep its pass and red module records distinct, and let each consumer check its own evidence.
+let assertionRun: Promise<ManifestRow> | undefined;
+function runAssertionFixture(): Promise<ManifestRow> {
+  return assertionRun ??= (async () => {
+    const f = fixture();
+    writeFileSync(join(f.repo, "tests/b.test.ts"), 'test("scope list", () => expect({ files: ["src/nested/in-scope.ts"] }).toEqual({ files: ["src/nested/other.ts"] }));');
+    commit(f.repo);
+    return round(f);
+  })();
+}
+
+// Both green cases use a skipped whole module and an executed module. Keep the real first run
+// and the later cache lookup distinct, while reusing the first run's private report.
+let skippedRun: Promise<{ f: Fixture; row: ManifestRow }> | undefined;
+function runSkippedFixture(): Promise<{ f: Fixture; row: ManifestRow }> {
+  return skippedRun ??= (async () => {
+    const f = fixture();
+    writeFileSync(join(f.repo, "tests/SIGTERM.test.ts"), 'describe.skipIf(true)("env-gated", () => { test("never runs here", () => expect(1).toBe(2)); });\n');
+    commit(f.repo);
+    return { f, row: await underLifecycle("false", () => round(f)) };
+  })();
+}
+
 test("through runGates the repository's installed vitest run with the gate's reporter passes on exit zero when its report carries the gate's nonce, succeeds and names every manifest file exactly once, passes the same way through a package script naming a custom config and project whose listed manifest is exactly that selection, and with one failing test is a work result carrying that test's fingerprint on its nonzero exit, while a stand-in runner resolved as the worktree's vitest whose report omits one listed manifest file is an infra result naming that file though its exit is zero, and whose report carries a prior invocation's nonce, names one file twice, or lacks its terminal record fails closed naming that fault, so a gate that trusts the exit code, the stdout file count, a listing taken from different arguments, or a report without completion fails", async () => {
   const f = fixture();
   const green = await round(f);
@@ -194,11 +231,13 @@ test("through runGates the repository's installed vitest run with the gate's rep
   expect(custom.pass, custom.details).toBe(true);
   expect(custom.meta!.manifest).toEqual(["tests/a.test.ts"]);
   expect(custom.meta!.spawnedCommand).toContain("npm run chosen -- -t 'alpha identity' --reporter=");
-  writeFileSync(join(f.repo, "tests/b.test.ts"), 'test("real failure fingerprint", () => expect(1).toBe(2));'); commit(f.repo);
-  const red = await round(f);
+  const red = await runAssertionFixture();
   expect(red.pass).toBe(false); expect(red.meta?.classification).toBe("regression");
-  expect(red.meta?.processExit).toBe(1); expect(red.details).toContain("real failure fingerprint");
+  expect(red.meta?.processExit).toBe(1); expect(red.details).toContain("scope list");
   expect(red.meta?.failingFiles).toEqual(["tests/b.test.ts"]);
+  expect(privateFixtureReport(red).completed["tests/b.test.ts"]).toMatchObject({
+    status: "failed", tests: { passed: 0, failed: 1 },
+  });
   for (const [mode, reason] of [["missing", "tests/b.test.ts"], ["stale", "prior-invocation"], ["duplicate", "more than once"], ["terminal", "terminal"]]) {
     const broken = fixture(false); fault(broken, mode, mode);
     expect(existsSync(receipt(broken, mode))).toBe(false);
@@ -206,27 +245,50 @@ test("through runGates the repository's installed vitest run with the gate's rep
     executed(broken, mode, row, "vitest run --globals");
     expect(row.pass).toBe(false); expect(row.meta?.classification).toBe("infra"); expect(row.details).toContain(reason);
   }
-}, 90_000);
+}, 240_000); // row 478: measured 23,138 ms (spec), 18,452 ms (worker); ten times, rounded up to 10 s
 
 test("a full green with a normal exit receipt stays green when its report names a skipped SIGTERM module, including cached reuse", async () => {
-  const f = fixture();
-  git(f.repo, "mv", "tests/b.test.ts", "tests/SIGTERM.test.ts");
-  writeFileSync(join(f.repo, "tests/SIGTERM.test.ts"), 'test.skip("skipped module", () => expect(1).toBe(2));\n');
-  commit(f.repo);
+  const { f, row: fresh } = await runSkippedFixture();
   for (const reused of [false, true]) {
-    const row = await round(f);
+    const row = reused ? await underLifecycle("false", () => round(f)) : fresh;
     expect(row.pass, row.details).toBe(true);
     expect(row.meta?.infra).not.toBe(true);
     expect(row.evidenceReceipt?.termination).toMatchObject({ kind: "exit", exitCode: 0 });
-    expect(row.meta).toMatchObject({ manifest: ["tests/SIGTERM.test.ts", "tests/a.test.ts"],
-      executedModules: 1, skippedModules: ["tests/SIGTERM.test.ts"] });
+    expect(row.meta).toMatchObject({ manifest: ["tests/SIGTERM.test.ts", "tests/a.test.ts", "tests/b.test.ts"],
+      executedModules: 2, skippedModules: ["tests/SIGTERM.test.ts"] });
     expect(row.details).toContain("tests/SIGTERM.test.ts");
     expect(row.meta?.reused === true).toBe(reused);
-    const report = readTestReport(row.meta!.reportPath as string)!;
+    const report = privateFixtureReport(row);
     expect(report.completed["tests/a.test.ts"]?.status).toBe("passed");
     expect(report.completed["tests/SIGTERM.test.ts"]?.status).toBe("skipped");
   }
-});
+}, 50_000); // row 478: measured 4,278 ms (spec), 3,889 ms (worker); ten times, rounded up to 10 s
+
+test("test: every test-manifest case moved into a shared child runner reports its own pass or failure from that runner's private report", async () => {
+  const { row: green } = await runSkippedFixture();
+  const red = await runAssertionFixture();
+  const skipped = privateFixtureReport(green);
+  const regression = privateFixtureReport(red);
+  expect(green.pass, green.details).toBe(true);
+  expect(red.pass, red.details).toBe(false);
+  expect(green.meta?.reportPath).not.toBe(red.meta?.reportPath);
+  expect(skipped.nonce).not.toBe(regression.nonce);
+  expect(skipped.completed).toMatchObject({
+    "tests/SIGTERM.test.ts": { status: "skipped", tests: { passed: 0, failed: 0, skipped: 1 } },
+    "tests/a.test.ts": { status: "passed", tests: { passed: 1, failed: 0 } },
+    "tests/b.test.ts": { status: "passed", tests: { passed: 1, failed: 0 } },
+  });
+  expect(regression.completed).toMatchObject({
+    "tests/a.test.ts": { status: "passed", tests: { passed: 1, failed: 0 } },
+    "tests/b.test.ts": { status: "failed", tests: { passed: 0, failed: 1 },
+      failures: [expect.stringContaining("scope list")] },
+  });
+  // A stale green with the right exit code and every expected member still supplies no verdict.
+  const stale = join(makeTestTempDir("manifest-stale-"), "report.json");
+  writeFileSync(stale, JSON.stringify({ ...skipped, nonce: regression.nonce }));
+  expect(() => privateFixtureReport({ ...green, meta: { ...green.meta, reportPath: stale } }))
+    .toThrow(/missing, stale or incomplete/);
+}, 60_000);
 
 test("failing file identities come from completed records, never failure prose or passed records", () => {
   const manifest = ["tests/a.test.ts", "tests/b.test.ts", "tests/c.test.ts"];
@@ -292,7 +354,7 @@ test("through runGates a round whose diff is covered by a selected screen passes
   const screen = snapshots.map(p => readTestReport(join(broken.artifacts,p))!).find(r => r.requested.length === 1 && r.completed["tests/a.test.ts"]);
   expect(screen?.certificate?.exitCode).toBe(0);
   executed(broken, "selected-full", bad, "vitest run --globals");
-}, 90_000);
+}, 130_000); // row 478: measured 12,188 ms (spec), 10,694 ms (worker); ten times, rounded up to 10 s
 
 test("a file that was RED in the baseline is budgeted as untimed at the finite battery ceiling, even beside a green per-project measurement of the same file, while a green file keeps the larger of three times its own duration and the longest, so a fixed slow file is never killed at a budget sized by its early-ending red run", () => {
   const timings = [{ file: "tests/red.test.ts", durationMs: 47, failed: true as const }, { file: "tests/red.test.ts", durationMs: 6 },
@@ -378,8 +440,8 @@ test("through runGates a fixture baseline with known per-file durations yields f
   const capture = fixture(false);
   writeFileSync(join(capture.repo,"timings.sh"), "printf ' ✓ tests/a.test.ts (1 test) 0ms\\n ✓ tests/b.test.ts (1 test) 12ms\\n ✓ tests/c.test.ts (1 test) 2s\\n'\n");
   const captured = await captureBaseline(capture.repo,{test:"sh timings.sh"});
-  expect(captured.commands.test.fileDurations).toEqual([{file:"tests/a.test.ts",durationMs:0},{file:"tests/b.test.ts",durationMs:12},{file:"tests/c.test.ts",durationMs:2000}]);
-}, 90_000);
+  expect(captured.commands.test.fileDurations).toBeNull(); // scripted stdout has no parent module diagnostics
+}, 280_000); // row 478: measured 25,121 ms (spec), 27,759 ms (worker); ten times, rounded up to 10 s
 
 test("test: a fast baseline's millisecond file timings no longer yield a millisecond hang budget — a 400 ms test file timed at 100 ms passes the real runner under the 10000 ms hang-budget floor, while the same round with the floor removed kills it as an infra hang at three times its own timing", async () => {
   expect(MIN_FILE_HANG_BUDGET_MS).toBe(10_000);
@@ -437,19 +499,16 @@ async function underLifecycle<T>(value: string | undefined, fn: () => Promise<T>
 }
 
 test("through runGates a vitest suite holding a module whose whole body is skipped by describe.skipIf lists that module in its file-specification manifest beside the two executed ones, its report completes it as skipped with zero executed test bodies, the passing row names two executed and one skipped module and persists the expected manifest with the exact filesOnly listing invocation beside the report, a selected screen over the changed source and the added skipped file lists exactly those two and passes on its one executed module while the merge-candidate full manifest keeps all three, a report whose only manifest module is skipped fails closed naming no executed module, a skipped record's failure prose is ignored as a passed record's is, and a completion with an unknown status or malformed counts is rejected before any verdict, so a discovery that omits skipped modules, a pass that counts a skipped module as executed, or a verdict with no executed test body fails", async () => {
-  const f = fixture();
-  writeFileSync(join(f.repo, "tests/c.test.ts"), 'describe.skipIf(true)("env-gated", () => { test("never runs here", () => expect(1).toBe(2)); });\n');
-  commit(f.repo);
-  const row = await underLifecycle("false", () => round(f));
+  const { f, row } = await runSkippedFixture();
   expect(row.pass, row.details).toBe(true);
-  expect(row.meta?.manifest).toEqual(["tests/a.test.ts", "tests/b.test.ts", "tests/c.test.ts"]);
+  expect(row.meta?.manifest).toEqual(["tests/SIGTERM.test.ts", "tests/a.test.ts", "tests/b.test.ts"]);
   expect(row.meta?.executedModules).toBe(2);
-  expect(row.meta?.skippedModules).toEqual(["tests/c.test.ts"]);
-  expect(row.details).toMatch(/3 manifest file\(s\) present exactly once; 2 executed, 1 skipped whole \(tests\/c\.test\.ts\)/);
+  expect(row.meta?.skippedModules).toEqual(["tests/SIGTERM.test.ts"]);
+  expect(row.details).toMatch(/3 manifest file\(s\) present exactly once; 2 executed, 1 skipped whole \(tests\/SIGTERM\.test\.ts\)/);
   expect(String(row.meta?.listingCommand)).toMatch(/ list --globals --filesOnly --json$/);
   expect(row.meta?.verification).toEqual({ protocol: VERIFICATION_PROTOCOL, lifecycle: "hooks", source: "explicit" });
-  const report = readTestReport(String(row.meta?.reportPath))!;
-  expect(report.completed["tests/c.test.ts"]).toMatchObject({ status: "skipped", tests: { passed: 0, failed: 0, skipped: 1 } });
+  const report = privateFixtureReport(row);
+  expect(report.completed["tests/SIGTERM.test.ts"]).toMatchObject({ status: "skipped", tests: { passed: 0, failed: 0, skipped: 1 } });
   expect(report.completed["tests/a.test.ts"]).toMatchObject({ status: "passed", tests: { passed: 1, failed: 0, skipped: 0 } });
   const manifestPath = String(row.meta?.manifestPath);
   expect(existsSync(manifestPath)).toBe(true);
@@ -647,7 +706,7 @@ test("test: a manifested vitest run whose report is green but whose runner print
   const absent = fixture(false);
   fault(absent, "absent", "absent");
   expect((await round(absent)).details).toContain("never-started unknown; reporter errors unknown");
-}, 60_000);
+}, 80_000); // row 478: measured 6,061 ms (spec), 7,093 ms (worker); ten times, rounded up to 10 s
 
 test("test: a manifested run with one module that fails to load yields a certificate carrying errors 1 and a gate row whose details name that module's load error while its classification and pass verdict are exactly what the same report produced before this change, so a load error recorded without its module name or a row whose verdict moved fails", async () => {
   const f = fixture();
@@ -670,18 +729,17 @@ test("test: a manifested run with one module that fails to load yields a certifi
 }, 60_000);
 
 test("test: through the test gate a vitest run holding one failing assertion yields a failed row whose meta carries that failure's evidence beside an unchanged regression classification, so a verdict that drops the evidence fails", async () => {
-  const f = fixture();
-  writeFileSync(join(f.repo, "tests/b.test.ts"), 'test("scope list", () => expect({ files: ["src/nested/in-scope.ts"] }).toEqual({ files: ["src/nested/other.ts"] }));'); commit(f.repo);
-  const red = await round(f);
+  const red = await runAssertionFixture();
   expect(red.pass).toBe(false);
   expect(red.meta?.classification).toBe("regression");
   expect(red.meta?.failingFiles).toEqual(["tests/b.test.ts"]);
   expect(red.meta?.failingTests).toHaveLength(1);
-  const evidence = red.meta?.failureEvidence as Array<{ test: string; text: string }>;
+  const evidence = red.meta?.failureEvidence as Array<Record<"test" | "text", string>>;
   expect(evidence).toHaveLength(1);
   expect(evidence[0]!.test).toBe("tests/b.test.ts > scope list");
   expect(evidence[0]!.text).toContain("src/nested/in-scope.ts");
   expect(Buffer.byteLength(evidence[0]!.text)).toBeLessThanOrEqual(4096);
+  expect(privateFixtureReport(red).completed["tests/b.test.ts"]?.evidence).toEqual(evidence);
 }, 60_000);
 
 test("test: a test gate receipt carries the invocation nonce beside the same artifact hash and count fields as build and lint, so a test row whose paths carry no hash fails", async () => {
@@ -742,7 +800,7 @@ test("test: one successful plus one failed executed command each under healthy o
     expect(scripted.pass).toBe(false); expect(failureDisposition(scripted)).toBe("infrastructure"); expect(scripted.evidenceReceipt?.availability).toBe("not-started");
     expect(scripted.evidenceReceipt?.termination.kind).toBe("not-started");
   } finally { resetSpawnForTests(); }
-}, 30_000);
+}, 100_000); // row 478: measured 9,198 ms (spec), 9,759 ms (worker); ten times, rounded up to 10 s
 
 test("test: a receipt survives the dirty worktree substitution at both battery seams and binds run task attempt gate plus subject commit under distinct invocation ids across a retry a selected screen or the full suite, so a receipt lost at substitution or reused invocation ids fail", async () => {
   const { GateEvidenceReceiptSchema } = await import("../../src/run/protocol.js");
@@ -832,7 +890,7 @@ test("manifest evidence with an undefined artifact override persists at its repo
 
 // A deterministic pool-boundary fault, with real child processes and independent invocation logs.
 // Only the runner's transport failure is injected; discovery, gate, receipts and tip journal are real.
-function strandedFixture(mutate = "", retryMode = "pass", allSkipped = false, retryMutation = "", mismatch = false) {
+function strandedFixture(mutate = "", retryMode = "pass", allSkipped = false, retryMutation = "", mismatch = false, faultFirstSingle = false) {
   const f = fixture(false);
   const files = ["tests/a.test.ts", "tests/parallel-skip.test.ts", "tests/single.test.ts", "tests/single-skip.test.ts"];
   const log = join(f.artifacts, "invocations.json");
@@ -845,7 +903,9 @@ const excluded = args.filter(a => a.startsWith('--exclude=')).map(a => a.slice(1
 const files = all.filter(f => (!filters.length || filters.some(q => path.resolve(f).includes(q))) && !excluded.includes(f));
 if (args[0] === 'list') { const listed = ${mismatch} && filters.length ? all : files; console.log(JSON.stringify(listed.map(file => ({ file: path.resolve(file) })))); process.exit(0); }
 const runs = fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : [];
-const retry = runs.length > 0, now = Date.now();
+// faultFirstSingle: only the first payload naming a single-fork file strands; earlier payloads run clean.
+const single = (r) => r.some(f => f.includes('single'));
+const retry = ${faultFirstSingle} ? runs.some(r => single(r.files)) || !single(files) : runs.length > 0, now = Date.now();
 const present = retry ? files : files.filter(f => !f.includes('single'));
 const report = { nonce: process.env.TICKMARKR_TEST_NONCE, requested: files,
  scheduling: Object.fromEntries(files.map(f => [f, { pool: 'forks', singleFork: f.includes('single') }])),
@@ -886,7 +946,7 @@ test("test: through the gate battery a first run whose single fork files never s
   expect(refused.pass).toBe(false);
   expect(refused.meta?.noExecutedModules).toBe(true);
   expect(noExecution.runs()).toHaveLength(2);
-}, 60_000);
+}, 80_000); // row 478: measured 7,319 ms (spec), 7,975 ms (worker); ten times, rounded up to 10 s
 
 test("test: OBS-1166 under a real vitest projects config a stranded single-fork retry built from the selected screen's narrowed command lists the whole selection, whereas one built from the un-narrowed command lists exactly the stranded file through both a direct runner command and an npm script, and a full-suite retry still lists exactly the stranded file, and through the gate battery a selected screen that strands its single fork file re-runs it with the stranded file as the only positional filter, so a retry that keeps the selection's filters or a gate that hands the narrowed command to the retry fails", async () => {
   const files = ["tests/p1.test.ts", "tests/p2.test.ts", "tests/s.test.ts"];
@@ -924,17 +984,18 @@ test("test: OBS-1166 under a real vitest projects config a stranded single-fork 
   // A full suite has no prior positional filters: the same construction still lists exactly the stranded set.
   expect(await listed(singleForkRetryCommand("vitest run --configLoader native", repo, stranded, completed))).toEqual(stranded);
 
-  // The gate battery: a selected screen over a changed parallel and single fork file strands the latter.
-  const f = strandedFixture();
+  // The gate battery: the known failing file reruns alone (row 561), then the screen over a changed parallel and
+  // single fork file strands the latter.
+  const f = strandedFixture("", "pass", false, "", false, true);
   writeFileSync(join(f.repo, "tests/single.test.ts"), 'import { a } from "../src/a"; test("single", () => expect(a).toBe(3));\n'); commit(f.repo);
   const row = await round(f, "vitest run --globals", { fileDurations: [{ file: "tests/a.test.ts", durationMs: 5_000 },
     { file: "tests/single.test.ts", durationMs: 5_000 }, { file: "tests/heavy.test.ts", durationMs: 80_000 }] }, true);
   expect(row.pass, row.details).toBe(true);
   const runs = f.runs();
-  expect(runs.slice(0, 2).map(r => r.files)).toEqual([["tests/a.test.ts", "tests/single.test.ts"], ["tests/single.test.ts"]]);
-  const retryFilters = runs[1]!.args.filter(a => !a.startsWith("-") && a !== "run");
+  expect(runs.slice(0, 3).map(r => r.files)).toEqual([["tests/a.test.ts"], ["tests/a.test.ts", "tests/single.test.ts"], ["tests/single.test.ts"]]);
+  const retryFilters = runs[2]!.args.filter(a => !a.startsWith("-") && a !== "run");
   expect(retryFilters).toEqual([join(realpathSync(f.repo), "tests/single.test.ts")]);
-  expect(runs[1]!.args).toContain("--exclude=tests/a.test.ts");
+  expect(runs[2]!.args).toContain("--exclude=tests/a.test.ts");
 }, 90_000);
 
 describe("test: a report stranding a whole parallel project or lacking the reporter's scheduling record or starting no file or holding an unexpected lifecycle member or a certificate exit that disagrees with the process or a failed or unfinished started file or a diagnostic other than a worker RPC timeout is never re-run and keeps today's fail-closed verdict, so a retry that launders a runner failure fails", () => {
@@ -960,7 +1021,7 @@ describe("test: a report stranding a whole parallel project or lacking the repor
       "delete report.scheduling;", "delete report.scheduling[all[0]];",
       "report.scheduling[all[0]].singleFork = undefined;", "report.scheduling[all[0]].pool = 'threads';",
     ]);
-  }, 60_000);
+  }, 100_000); // row 478: measured 7,870 ms (spec), 9,451 ms (worker); ten times, rounded up to 10 s
 
   test("a report starting no file is never re-run and keeps today's fail-closed verdict", async () => {
     await assertFailClosed(["report.started = {}; report.completed = {};"]);
@@ -973,15 +1034,15 @@ describe("test: a report stranding a whole parallel project or lacking the repor
       "report.nonce = 'old';", "report.requested.push(all[0]);", "report.duplicateCompletions = [all[0]];",
       "delete report.started[all[0]];",
     ]);
-  }, 60_000);
+  }, 170_000); // row 478: measured 13,380 ms (spec), 16,297 ms (worker); ten times, rounded up to 10 s
 
   test("a certificate exit that disagrees with the process is never re-run and keeps today's fail-closed verdict", async () => {
     await assertFailClosed(["report.certificate.exitCode = 0;", "code = 0;", "code = 2; report.certificate.exitCode = 2;"]);
-  }, 60_000);
+  }, 80_000); // row 478: measured 7,607 ms (worker); ten times, rounded up to 10 s
 
   test("a failed or unfinished started file is never re-run and keeps today's fail-closed verdict", async () => {
     await assertFailClosed(["report.completed[all[0]].status = 'failed';", "delete report.completed[all[0]];", "report.started[all[2]] = now;"]);
-  }, 60_000);
+  }, 100_000); // row 478: measured 9,691 ms (worker); ten times, rounded up to 10 s
 
   test("a diagnostic other than a worker RPC timeout, or none, is never re-run and keeps today's fail-closed verdict", async () => {
     await assertFailClosed([
@@ -990,7 +1051,7 @@ describe("test: a report stranding a whole parallel project or lacking the repor
       "report.certificate.diagnostics = ['Error: [vitest-api]: Timeout calling \"onTaskUpdate\"'];",
       "report.certificate.diagnostics = [];", "report.certificate.errors = 2;", "delete report.certificate;",
     ]);
-  }, 60_000);
+  }, 160_000); // row 478: measured 11,379 ms (spec), 15,885 ms (worker); ten times, rounded up to 10 s
 });
 
 test("test: a re-run whose own report fails or strands a file fails the gate naming both nonces and launches no second re-run while each invocation keeps its own receipt, so a retry that reports the first run's green or overwrites its evidence fails", async () => {
@@ -1134,7 +1195,7 @@ if (rows.filter(r => !r.listing).length === 1) {
       expect(outcome.details, label).toContain("single fork retry");
     }
   }
-}, 120_000);
+}, 170_000); // row 478: measured 13,756 ms (spec), 16,059 ms (worker); ten times, rounded up to 10 s
 
 test("test: baseline capture preserves successful versus failed discovery results while reclaiming exactly the owned listing directory in both cases, so one leaked directory or deletion of an unrelated sibling fails", async () => {
   // OBS-1155: TMPDIR is this file's recorded directory (tests/setup.ts), so every listing directory
@@ -1149,12 +1210,14 @@ test("test: baseline capture preserves successful versus failed discovery result
   // discovery does for the listing, so neither depends on the outer runner's PATH.
   const listed = fixture(false); fault(listed, "absent", "absent"); // list succeeds (two files); run exits 0
   const success = await captureBaseline(listed.repo, { test: "npm test" });
-  expect(success.commands.test).toMatchObject({ exitCode: 0, fileCount: 2, fileCountSource: "manifest" });
+  expect(success.commands.test).toMatchObject({ infra: true, invalidCause: "infra", fingerprints: [], fileCount: 2, fileCountSource: "manifest" });
+  expect(success.commands.test).not.toHaveProperty("exitCode");
   expect(existsSync(receipt(listed, "absent") + ".list.receipt")).toBe(true); // discovery really ran
 
   const refused = fixture(false); fault(refused, "list", "list"); // list exits 2; run exits 0
   const failure = await captureBaseline(refused.repo, { test: "npm test" });
-  expect(failure.commands.test.exitCode).toBe(0);
+  expect(failure.commands.test).toMatchObject({ infra: true, invalidCause: "infra", fingerprints: [] });
+  expect(failure.commands.test).not.toHaveProperty("exitCode");
   expect(failure.commands.test.fileCount).toBeNull();
   expect(failure.commands.test.fileCountSource).toBeUndefined();
   expect(existsSync(receipt(refused, "list") + ".list.receipt")).toBe(true);
@@ -1187,11 +1250,12 @@ test("held", async () => {
   for (const key of ["VITEST", "TEST", "VITEST_WORKER_ID", "VITEST_POOL_ID"]) delete env[key];
   const nested = async (cancel: boolean) => {
     const dir = makeTestTempDir("owned-vitest-");
-    const reportPath = join(dir, "report.json");
+    const nonce = randomBytes(16).toString("hex");
+    const reportPath = join(dir, `report-${nonce}.json`);
     const controller = new AbortController();
     const running = runOwned(process.execPath, [join(install, "vitest/vitest.mjs"), "run", `--reporter=${reporter}`], {
       cwd: repo, ms: 60_000, signal: controller.signal,
-      env: { ...env, TKR_HELD_DIR: dir, TICKMARKR_TEST_REPORT: reportPath, TICKMARKR_TEST_NONCE: "owned" },
+      env: { ...env, TKR_HELD_DIR: dir, TICKMARKR_TEST_REPORT: reportPath, TICKMARKR_TEST_NONCE: nonce },
     });
     const heldPid = () => { try { return Number(readFileSync(join(dir, "held.pid"), "utf8").trim()) || undefined; } catch { return undefined; } };
     for (const until = Date.now() + 45_000; heldPid() === undefined && Date.now() < until;) await new Promise((r) => setTimeout(r, 50));
@@ -1199,7 +1263,7 @@ test("held", async () => {
     if (cancel || held === undefined) controller.abort(); else writeFileSync(join(dir, "release"), "");
     const run = await running;
     const failures = [...ownedFailures(run, "nested vitest"), ...(run.exitCode === 0 ? [] : [`nested vitest: exit ${run.exitCode ?? run.signal}`])];
-    return { run, held, failures, report: readTestReport(reportPath) };
+    return { run, held, failures, nonce, report: readTestReport(reportPath) };
   };
 
   const cancelled = await nested(true);
@@ -1207,6 +1271,7 @@ test("held", async () => {
   expect(cancelled.held, label).toBeGreaterThan(0);
   expect(cancelled.run.why).toBe("cancelled");
   expect(cancelled.failures).toEqual(["nested vitest: cancelled", "nested vitest: exit SIGKILL"]);
+  expect(cancelled.report?.nonce).toBe(cancelled.nonce);
   expect(cancelled.report?.started[FILE], "the runner had started the held module when it was cancelled").toBeGreaterThan(0);
   expect(cancelled.report?.completed[FILE]).toBeUndefined();
   expect(cancelled.report?.certificate).toBeUndefined();
@@ -1223,6 +1288,8 @@ test("held", async () => {
   const completed = await nested(false);
   expect(completed.failures, `${completed.run.out}\n${completed.run.err}`).toEqual([]);
   expect(completed.run.why).toBe("settled");
+  expect(completed.report?.nonce).toBe(completed.nonce);
+  expect(completed.nonce).not.toBe(cancelled.nonce);
   expect(completed.report?.completed[FILE]?.status).toBe("passed");
   expect(completed.report?.certificate).toBeDefined();
   expect(completed.run.survivors).toEqual([]);
@@ -1318,7 +1385,7 @@ test("test: production task/tip gates classify a 156-second wall-only jump as in
       resetHangClocksForTests();
     }
   } finally { resetHangClocksForTests(); resetSleepEvidenceForTests(); }
-}, 90_000);
+}, 120_000); // row 478: measured 10,850 ms (spec), 11,837 ms (worker); ten times, rounded up to 10 s
 
 test("production manifest discovery completes a barrier-delayed listing within the 60000 ms fixture allowance while an injected never-completing listing released by execution-signal cancellation rejects with partial diagnostics and evidence receipts after cleanup inside an enclosing test timeout of at least 180000 ms", async () => {
   const { performance } = await import("node:perf_hooks");
@@ -1446,4 +1513,4 @@ test("test: production verification continues exactly the rediscovered stranded 
   const disabled = strandedFixture();
   expect((await evaluateManifestedTest("vitest run", disabled.repo, { artifactDir: disabled.artifacts, allowStrandedRecovery: false })).pass).toBe(false);
   expect(disabled.runs()).toHaveLength(1);
-}, 180_000);
+}, 240_000); // row 478: measured 22,748 ms (spec), 23,905 ms (worker); ten times, rounded up to 10 s

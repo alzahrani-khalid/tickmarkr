@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { describe, expect, test } from "vitest";
-import { ENTRY, prepareBuiltCli } from "../helpers/built-cli.js";
+import { afterAll, describe, expect, test } from "vitest";
+import { disposeBuiltCli, prepareBuiltCli } from "../helpers/built-cli.js";
 import { shellFixture } from "../fixtures/cockpit/final/capture-fixture.js";
 
 /**
@@ -159,6 +159,8 @@ finally:
 
 const python = spawnSync("python3", ["-c", "import pty"], { encoding: "utf8" }).status === 0;
 
+afterAll(disposeBuiltCli);
+
 describe.skipIf(process.env.TICKMARKR_E2E !== "1")("e2e: the cockpit on a real tty keeps hearing keys after a pointer report (OBS-965)", () => {
   test.skipIf(!python)("pointer report, then Down: the built CLI moves the selection", () => {
     // Pre-check the driver's own cleanup: a child that ignores SIGTERM, SIGALRM and SIGTERM delivered
@@ -175,10 +177,11 @@ describe.skipIf(process.env.TICKMARKR_E2E !== "1")("e2e: the cockpit on a real t
     expect(selfcheck.driverFailure, checkLine).toBeUndefined();
     expect(selfcheck.error, checkLine).toBeUndefined();
     expect(check.status, checkLine).toBe(0);
-    prepareBuiltCli();
+    // v2.29.0 T2: a stale ROOT dist yields a private entry this file owns; ROOT dist is never rebuilt here (OBS-96)
+    const entry = prepareBuiltCli();
     const f = shellFixture();
     try {
-      const r = spawnSync("python3", ["-", process.execPath, ENTRY, f.cwd, f.runId], { input: DRIVER, encoding: "utf8", timeout: 60_000, killSignal: "SIGTERM" });
+      const r = spawnSync("python3", ["-", process.execPath, entry, f.cwd, f.runId], { input: DRIVER, encoding: "utf8", timeout: 60_000, killSignal: "SIGTERM" });
       const line = r.stdout.split("\n").find(l => l.startsWith("DEAF_BOARD_RESULT "));
       if (!line) expect.fail(`pty driver produced no result\nstatus: ${r.status}\nstderr:\n${r.stderr}\nstdout:\n${r.stdout}`);
       const result = JSON.parse(line.slice("DEAF_BOARD_RESULT ".length)) as { painted: boolean; before: string | null; target: string | null; pressed: boolean; moved: boolean; after: string[]; exited: boolean; offsets: Record<string, number | null>; deadline?: string; driverFailure?: string };

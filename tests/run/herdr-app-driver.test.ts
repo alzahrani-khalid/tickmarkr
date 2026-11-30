@@ -59,6 +59,8 @@ describe("HerdrAppDriver through the daemon's resume harvest (contract P)", () =
       f.update((s) => { s.terminals.t1 = term; });
 
       // The interrupted attempt's terminal is bound through the REAL HerdrAppDriver; a recovery dispatch runs headless.
+      // SCOPE-2290 A7: this file's one real-process witness — no executor, so every hc call spawns the fake binary; the
+      // foreign-checkout mode is its defect control (the same trailer planted in the wrong checkout reds the harvest).
       const app = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH } });
       const inner = new SubprocessDriver();
       const adopted = new Set<Slot>();
@@ -77,6 +79,8 @@ describe("HerdrAppDriver through the daemon's resume harvest (contract P)", () =
       const post = all.slice(all.findIndex((e) => e.event === "run-resume") + 1);
       // Adoption never creates, labels or types: no terminal is created, no window touched, nothing sent.
       expect(f.calls().filter((c) => c.tool === "herdr-app" || ["run", "label", "keep", "send", "keys"].includes(c.argv[0]!)), mode).toEqual([]);
+      expect(f.calls().length, mode).toBeGreaterThan(0);
+      expect(f.inProcessCalls, mode).toBe(0);
 
       if (mode === "owned") {
         expect(f.hcCalls("read").length).toBeGreaterThan(0);
@@ -91,12 +95,15 @@ describe("HerdrAppDriver through the daemon's resume harvest (contract P)", () =
         expect(() => git(repo, "show", `tickmarkr/${runId}:redo.txt`)).toThrow();
         continue;
       }
-      // The identical trailer in a foreign checkout is never read as this worker: declined before any read, the
-      // terminal untouched, and the task recovers through an ordinary fresh dispatch that redoes the work.
+      // Defect control of the real-process witness: the identical trailer planted in a foreign checkout is never read as
+      // this worker — the spawned fake hc's adoption declines it before any read, the terminal untouched, no harvest, and
+      // the task recovers through an ordinary fresh dispatch that redoes the work.
       const declined = post.findIndex((e) => e.event === "resume-harvest-declined");
-      expect(post[declined]!.data).toEqual({ attempt: 0,
+      expect(declined, mode).toBeGreaterThanOrEqual(0);
+      expect(post[declined]!.data, mode).toEqual({ attempt: 0,
         reason: expect.stringMatching(/^pane unreadable: herdr-app adopt: t1 owned by \S+ sits in .*, not the task checkout .*; foreign$/) });
-      expect(f.hcCalls("read")).toEqual([]);
+      expect(post.filter((e) => e.event === "worker-result-harvested"), mode).toEqual([]);
+      expect(f.hcCalls("read"), mode).toEqual([]);
       expect([...f.hcCalls("kill"), ...f.hcCalls("rm")]).toEqual([]);
       expect(f.read().terminals.t1).toBeDefined();
       expect(post.filter((e) => ["worker-result-harvested", "worker-process-reaped"].includes(e.event) && e.data.attempt === 0)).toEqual([]);
@@ -142,7 +149,7 @@ describe("HerdrAppDriver through the daemon's resume harvest (contract P)", () =
           labels: { [OWNER_LABEL]: slot.name, [REPO_LABEL]: realpathSync(join(repo, ".git")), [SPACE_LABEL]: "spA", ...(mode === "tab label" ? { [TAB_LABEL]: "tbW" } : {}) },
           screen: { text: `ALT_FINISHED\n${trailer}`, complete: true }, history: { text: `working…\n${trailer}`, complete: false } };
       });
-      const app = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, runId, pollMs: 30,
+      const app = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, runId, pollMs: 30, hcExecutor: f.executor(),
         env: { PATH: process.env.PATH, HC_TERMINAL_ID: "t100", HC_TERMINAL_SOCKET: f.read().socket } });
       const s = await runDaemon(repo, { adapters: [fake], runId, resume: true, driver: app, approvalWindowMs: 1 });
       expect(s.done, mode).toEqual(["T1"]);
@@ -175,7 +182,7 @@ describe("HerdrAppDriver through the daemon's resume harvest (contract P)", () =
         die_with_parent: false, notify: false, keep: false, reported: false, status: null, exit_code: null, signal: null, reason: null, pid: 1, turn: 0,
         screen: { text: "", complete: true }, history: { text: "", complete: true } };
     });
-    const app = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, runId, pollMs: 30,
+    const app = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, runId, pollMs: 30, hcExecutor: f.executor(),
       env: { PATH: process.env.PATH, HC_TERMINAL_ID: "t100", HC_TERMINAL_SOCKET: f.read().socket } });
     const slots: { name: string; group?: string }[] = [];
     const slot = app.slot.bind(app);

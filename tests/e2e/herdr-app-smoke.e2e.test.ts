@@ -308,7 +308,8 @@ export function liveHost(hcBin: string, root: string): SmokeHost {
 /** Fake boundary effects only: all driver calls and lifecycle assertions remain the production ones.
  * Short payloads really execute using the fake core's base environment. Captured full-screen reads
  * model the renderer; fake interactive replies model OSC/input without opening a real terminal. */
-export function fakeHost(failure?: string): SmokeHost & { fake: FakeHerdrApp; dispose(): Promise<void> } {
+/** SCOPE-2290 A7: eligible calls use the in-process fake. The real-process witness passes `real: true`. */
+export function fakeHost(failure?: string, { real = false }: { real?: boolean } = {}): SmokeHost & { fake: FakeHerdrApp; dispose(): Promise<void> } {
   const dir = makeTestTempDir("hc-smoke-");
   const repo = makeRepo({ "README.md": "private smoke fixture\n" });
   const nonce = randomBytes(5).toString("hex");
@@ -322,8 +323,9 @@ export function fakeHost(failure?: string): SmokeHost & { fake: FakeHerdrApp; di
   };
   const f = new FakeHerdrApp(dir, { socket, execute: true, coreEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, TKR_SMOKE_CORE: nonce } });
   const env = { PATH: process.env.PATH, HC_SESSION: `tkr-${nonce}`, HC_SOCKET: socket, TKR_SMOKE_CLIENT_ONLY: "client" };
-  const client = new HcClient({ hcBin: f.hc, appBin: f.app, env });
-  const newDriver = () => new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env, pollMs: 20, readinessMs: 2_000, confirmMs: 2_000 });
+  const executor = real ? undefined : f.executor();
+  const client = new HcClient({ hcBin: f.hc, appBin: f.app, env, executor });
+  const newDriver = () => new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env, pollMs: 20, readinessMs: 2_000, confirmMs: 2_000, hcExecutor: executor });
   const driver = newDriver();
   let anchorProcess: ChildProcess | undefined, stopped = false, interactiveAddress: string | undefined;
   const h: SmokeHost & { fake: FakeHerdrApp; dispose(): Promise<void> } = {
@@ -376,17 +378,24 @@ export function fakeHost(failure?: string): SmokeHost & { fake: FakeHerdrApp; di
 // in that file (which would otherwise allow two live cores during an opt-in invocation).
 if (expect.getState().testPath === fileURLToPath(import.meta.url)) {
   test("test: fake-driven leaves in the e2e file exercise the production smoke lifecycle while a missing observation or cleanup cannot establish proof", { timeout: 90_000 }, async () => {
-    const h = fakeHost();
+    // The file's one real-process witness (every hc call spawns the fake binary); each dropped observation is its control.
+    const h = fakeHost(undefined, { real: true });
     let evidence: SmokeEvidence;
     try {
       evidence = await runSmoke(h);
       expect(smokeVerdict(evidence)).toEqual({ status: "passed", reasons: [] });
+      expect(h.fake.inProcessCalls).toBe(0);
       expect(h.fake.calls().every((c) => c.tool === "hc")).toBe(true);
       expect(h.fake.hcCalls("keys").some((args) => args.includes("enter"))).toBe(true);
       expect(h.fake.hcCalls("send").every((args) => !args.includes("--force"))).toBe(true);
+      // Defect control of the real-process witness: its own passing evidence, each required observation removed in
+      // turn, reds the verdict and names the missing observation.
       for (const key of REQUIRED_OBSERVATIONS) {
+        expect(evidence.observations[key], key).toBe(true);
         const observations = { ...evidence.observations }; delete observations[key];
-        expect(smokeVerdict({ ...evidence, observations }).status, key).toBe("failed");
+        const planted = smokeVerdict({ ...evidence, observations });
+        expect(planted.status, key).toBe("failed");
+        expect(planted.reasons, key).toEqual([`missing observation: ${key}`]);
       }
     } finally { await h.dispose(); }
     const broken = fakeHost("cleanup");
@@ -412,6 +421,17 @@ if (expect.getState().testPath === fileURLToPath(import.meta.url)) {
 
   test("row 360: one malformed smoke read recovers through a validated reread and completes every required observation", async () => {
     const h = fakeHost("read-once");
+    const created = h.created;
+    h.created = async (kind, address) => {
+      await created(kind, address);
+      if (kind !== "anchor") return;
+      const served = h.fake.inProcessCalls;
+      const lists = h.fake.hcCalls("ls").length;
+      expect(served).toBeGreaterThan(0);
+      expect((await h.client.list()).terminals).toContainEqual(expect.objectContaining({ address, state: "live" }));
+      expect(h.fake.hcCalls("ls")).toHaveLength(lists + 1);
+      expect(h.fake.inProcessCalls).toBe(served); // the real anchor's PID must be probed in the binary
+    };
     try {
       const result = await runSmoke(h);
       expect(smokeVerdict(result)).toEqual({ status: "passed", reasons: [] });

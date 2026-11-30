@@ -85,6 +85,7 @@ export interface ResumeState {
   attempts: number;
   tried: string[];
   lastAssignment?: Assignment;
+  suspectChannels?: string[];
   // OBS-189: set by a task-approved{release:review-upheld} replay — the upheld reviewer's findings,
   // carried into the next dispatch as the retry brief so the fix attempt knows what to fix.
   upheldFeedback?: string;
@@ -238,15 +239,17 @@ const ENACTS_DECISIONS = new Set([
  * around it. An enactment row also consumes the task's park and failure: a decision naming either
  * after the task moved on is stale, while the decisions that enactment already consumed stay effective.
  * `open` lists every unenacted, unrefused row with why it may not be enacted, and `refused` the lines
- * an approval-refused row answered.
+ * an approval-refused row answered. A removal cancels open decisions and permanently closes that task
+ * to new decisions. Its already enacted decisions remain effective historical evidence.
  */
-export function foldDecisions(events: readonly JournalEvent[]): { effective: Set<number>; open: OpenDecision[]; refused: Set<number> } {
+export function foldDecisions(events: readonly JournalEvent[]): { effective: Set<number>; open: OpenDecision[]; refused: Set<number>; removed: Set<string> } {
   const lineOf = (i: number): number => physicalLine(events, i);
   const token = (i: number | undefined): string => i === undefined ? "none" : bindingToken({ line: lineOf(i), ts: String(events[i]!.ts) });
   const names = (binding: DecisionBinding, i: number | undefined): boolean => i !== undefined && lineOf(i) === binding.line && events[i]!.ts === binding.ts;
   const parks = new Map<string, number>();
   const failures = new Map<string, number>();
   const pending = new Map<string, number[]>();
+  const removed = new Set<string>();
   const effective = new Set<number>();
   const refused = new Set<number>();
   // Why the decision at `index` may not be enacted against the rows read so far; `open` refuses an unbound row outright.
@@ -275,8 +278,14 @@ export function foldDecisions(events: readonly JournalEvent[]): { effective: Set
   };
   events.forEach((e, i) => {
     const taskId = e.taskId;
-    if (!taskId) return;
-    if (e.event === "task-approved") {
+    if (!taskId || removed.has(taskId)) return;
+    if (e.event === TASK_REMOVED_EVENT) {
+      // Row 581 (D-2187 add.669): cancel every open line without granting it enactment.
+      pending.delete(taskId);
+      parks.delete(taskId);
+      failures.delete(taskId);
+      removed.add(taskId);
+    } else if (e.event === "task-approved") {
       pending.set(taskId, [...(pending.get(taskId) ?? []), i]);
     } else if (e.event === APPROVAL_REFUSED) {
       // A refusal voids the rows its `lines` name (every open row of its task when it names none).
@@ -305,7 +314,7 @@ export function foldDecisions(events: readonly JournalEvent[]): { effective: Set
       open.push({ taskId, line: lineOf(at), ...(stale === undefined ? {} : { stale }) });
     }
   }
-  return { effective, open, refused };
+  return { effective, open, refused, removed };
 }
 
 /** The physical lines of the task-approved rows whose effects may apply (see foldDecisions). */
@@ -317,8 +326,19 @@ export const effectiveDecisions = (events: readonly JournalEvent[]): Set<number>
  * on their own.
  */
 export function effectiveEvents(events: readonly JournalEvent[]): JournalEvent[] {
-  const effective = effectiveDecisions(events);
-  return events.filter((e, i) => e.event !== "task-approved" || effective.has(physicalLine(events, i)));
+  return decisionEvents(events, "history");
+}
+
+/** A historical decision may have started before removal with its battery or dispatch still owed.
+ * Pending work and unanswered-approval reporting only consult decisions for tasks that can still act. */
+export function decisionEvents(events: readonly JournalEvent[], view: "history" | "current" | "unrefused"): JournalEvent[] {
+  const { effective, refused, removed } = foldDecisions(events);
+  return events.filter((e, i) => {
+    if (e.event !== "task-approved") return true;
+    if (view !== "history" && e.taskId && removed.has(e.taskId)) return false;
+    const line = physicalLine(events, i);
+    return view === "unrefused" ? !refused.has(line) : effective.has(line);
+  });
 }
 
 /** Per task, the open decisions that may not be enacted now — what the daemon refuses before enactment. */
@@ -1008,7 +1028,7 @@ export function repairsSinceApproval(events: JournalEvent[], taskId: string): nu
 /** Recheck releases not yet enacted by a battery (or by a legacy worker launch). */
 export function pendingRechecks(events: JournalEvent[]): Set<string> {
   const pending = new Set<string>();
-  for (const e of effectiveEvents(events)) { // OBS-1178: a refused or unsound recheck was never pending
+  for (const e of decisionEvents(events, "current")) {
     if (!e.taskId) continue;
     if (e.event === "task-approved" && e.data.release === RECHECK_RELEASE) pending.add(e.taskId);
     else if (e.event === "recheck-battery" || e.event === "worker-launch") pending.delete(e.taskId);
@@ -1044,7 +1064,7 @@ const ENACTED_BY: Record<Exclude<PendingApprovalAction["authority"], "inert">, r
  */
 export function pendingApprovalActions(events: JournalEvent[]): Map<string, PendingApprovalAction> {
   const pending = new Map<string, PendingApprovalAction>();
-  for (const e of effectiveEvents(events)) {
+  for (const e of decisionEvents(events, "current")) {
     if (!e.taskId) continue;
     if (e.event === "task-approved") {
       pending.set(e.taskId, approvalAction(e.taskId, e));
@@ -1559,6 +1579,14 @@ export interface InterruptedAttempt {
 // Any harvest row — a live daemon's no-trailer synthesis or a resume's — means the attempt's result is
 // on record: whichever daemon died after it, the next resume gates that record and never redispatches.
 const isHarvested = (e: JournalEvent): boolean => e.event === "worker-result-harvested";
+// Free reroutes reuse the attempt number. Only the suspect record for this dispatch and
+// its own worker-launch can refund it or close its interrupted harvest.
+function suspectClosesDispatch(suspect: JournalEvent, dispatch: JournalEvent, channel: string, launch?: JournalEvent): boolean {
+  return suspect.event === "channel-suspect" && suspect.data.channel === channel
+    && Number.isInteger(dispatch.data.attempt) && suspect.data.attempt === dispatch.data.attempt
+    && Number.isInteger(dispatch.data.workerDispatchOrdinal) && suspect.data.workerDispatchOrdinal === dispatch.data.workerDispatchOrdinal
+    && typeof launch?.data.nonce === "string" && launch.data.nonce.length > 0 && suspect.data.nonce === launch.data.nonce;
+}
 const newestDispatch = (events: JournalEvent[], taskId: string) => {
   const rows = effectiveEvents(events).filter((e) => e.taskId === taskId);
   const at = rows.map((e) => e.event).lastIndexOf("task-dispatch");
@@ -1584,8 +1612,13 @@ export function interruptedAttempt(events: JournalEvent[], taskId: string): Inte
   const attempt = dispatch.data.attempt;
   if (!assignment || !Number.isInteger(attempt)) return undefined; // no recorded author, no harvest
   const base = { attempt: attempt as number, assignment };
+  let launched: JournalEvent | undefined;
+  const channel = channelKey(assignment);
+  for (const row of since) {
+    if (row.event === "worker-launch" && row.data.attempt === attempt) launched = row;
+    else if (suspectClosesDispatch(row, dispatch, channel, launched)) return undefined;
+  }
   if (since.some(isHarvested)) return base;
-  const launched = [...since].reverse().find((e) => e.event === "worker-launch" && e.data.attempt === attempt);
   const slot = launched?.data.slot as Record<string, unknown> | undefined;
   const launch = typeof launched?.data.nonce === "string" && typeof launched.data.dispatchScript === "string"
     && typeof slot?.id === "string" && typeof slot.name === "string" && typeof slot.cwd === "string"
@@ -1775,8 +1808,9 @@ export function gateResultJournalData(
 // fold AND resume. The run-start event records graphDefinitionHash (over compiled task definitions only — see
 // graph.graphDefinitionHash); each audited graph-rehash row (resume --graph-changed) then moves the identity to
 // its `to`, so the recorded hash is the last audited rehash, else run-start. A row is audited when its `from`
-// names the identity it replaced, or the run-start one (all pre-OBS-978 daemons wrote); a row auditing neither
-// binds nothing — the journal is unbound until a release from null. unbound (also a pre-v1.44 journal) and
+// names the identity it replaced, or the run-start one (all pre-OBS-978 daemons wrote). Row 581 pairs a
+// removal rehash with its preceding tombstones to bind the target even when older approval audits are missing.
+// A rehash without either proof leaves the journal unbound until a release from null. Unbound and
 // mismatch are both not-comparable — status renders the notice either way; resume refuses either way and
 // distinguishes the reason only for its message and the --graph-changed release event.
 export function recordedGraphDefinitionHash(events: JournalEvent[]): string | undefined {
@@ -1784,13 +1818,14 @@ export function recordedGraphDefinitionHash(events: JournalEvent[]): string | un
   if (!start) return undefined;
   const origin = typeof start.data.graphDefinitionHash === "string" ? start.data.graphDefinitionHash : null;
   let recorded = origin;
+  const removalRehashes = removalTransitions(events).published;
   // OBS-1178: an approval's own rehash moves the identity only while that approval is effective.
   const granted = new Set(effectiveEvents(events).filter((e) => e.event === "task-approved" && e.data.amendment !== undefined)
     .map((e) => `${e.taskId}\0${e.ts}`));
-  for (const e of events) {
+  for (const [index, e] of events.entries()) {
     if (e.event !== "graph-rehash") continue;
     if (e.data.source === "approval" && e.data.replay !== true && !granted.has(`${e.taskId}\0${String(e.data.approval)}`)) continue;
-    const audited = e.data.from === recorded || e.data.from === origin;
+    const audited = e.data.from === recorded || e.data.from === origin || removalRehashes.has(index);
     recorded = audited && typeof e.data.to === "string" ? e.data.to : null;
   }
   return recorded ?? undefined;
@@ -1809,8 +1844,8 @@ export function engagementReleased(events: JournalEvent[]): boolean {
 
 /** The run's own graph.json — copied by the daemon at a fresh start only (resume never re-snapshots), so it holds
  * the definitions the run STARTED on, not those of a later --graph-changed engagement (row 339, D-2181). */
-function snapshotDefinitions(journal: Journal): Map<string, string> {
-  const path = join(journal.dir, "graph.json");
+function snapshotDefinitions(runDir: string): Map<string, string> {
+  const path = join(runDir, "graph.json");
   if (!existsSync(path)) return new Map();
   const snapshot = JSON.parse(readFileSync(path, "utf8")) as { tasks?: Task[] };
   return new Map((snapshot.tasks ?? []).map((t) => [t.id, taskDefinitionFingerprint(t)]));
@@ -1840,7 +1875,7 @@ const lapseKey = (taskId: string | undefined, park: unknown): string => `${taskI
 /** The active grants: effective scope amendments minus every grant a recorded lapse row names (durable in every fold). */
 function activeAmendments(events: JournalEvent[]): { event: JournalEvent; amendment: z.infer<typeof ScopeAmendmentSchema> }[] {
   const lapsed = new Set(events.filter((e) => e.event === SCOPE_LAPSE_EVENT).map((e) => lapseKey(e.taskId, e.data.park)));
-  return effectiveEvents(events).filter((e) => e.event === "task-approved" && e.data.amendment !== undefined)
+  return decisionEvents(events, "current").filter((e) => e.event === "task-approved" && e.data.amendment !== undefined)
     .map((event) => ({ event, amendment: ScopeAmendmentSchema.parse(event.data.amendment) }))
     .filter(({ event, amendment }) => !lapsed.has(lapseKey(event.taskId, amendment.parkLine)));
 }
@@ -1921,31 +1956,173 @@ function replayWithLapses(graph: RunGraph, events: JournalEvent[], release: bool
   return { graph: result, lapses, survived };
 }
 
-/** Publish/recover the audit before dispatch, even after a crash between approval and rehash. */
-export function applyScopeAmendments(graph: RunGraph, journal: Journal, auditReplay = false, release = false): RunGraph {
-  const events = journal.read();
-  const { graph: result, lapses, survived } = replayWithLapses(graph, events, release, release ? snapshotDefinitions(journal) : new Map()); // validate all before moving any identity
-  for (const lapse of lapses) journal.append(SCOPE_LAPSE_EVENT, lapse.taskId, lapse.data); // row 409: journaled once, skipped by every later fold
-  const approvals = activeAmendments(journal.read()).map(({ event }) => event);
-  for (const approval of approvals) {
-    const amendment = ScopeAmendmentSchema.parse(approval.data.amendment);
+/** Plan the audit against one snapshot, so resume can validate its projected identity before any append. */
+function planScopeAmendments(graph: RunGraph, events: JournalEvent[], definitions: ReadonlyMap<string, string>,
+  auditReplay: boolean, release: boolean): { graph: RunGraph; rows: JournalEvent[] } {
+  const { graph: result, lapses, survived } = replayWithLapses(graph, events, release, definitions);
+  const rows: JournalEvent[] = lapses.map(({ taskId, data }) => ({ ts: "", event: SCOPE_LAPSE_EVENT, taskId, data }));
+  const approvals = activeAmendments([...events, ...rows]);
+  const lastRemovalRehash = [...removalTransitions(events).published].at(-1);
+  for (const { event: approval, amendment } of approvals) {
+    // The published removal audited the projected graph, including surviving grants. Their old
+    // hash pairs no longer describe that graph, even if one of their approval audits is missing.
+    if (lastRemovalRehash !== undefined && events.indexOf(approval) < lastRemovalRehash) continue;
     if (!events.some((e) => e.event === "graph-rehash" && e.data.approval === approval.ts && e.taskId === approval.taskId
         && e.data.from === amendment.from && e.data.to === amendment.to)) {
-      journal.append("graph-rehash", approval.taskId, {
+      rows.push({ ts: "", event: "graph-rehash", taskId: approval.taskId, data: {
         from: amendment.from, to: amendment.to, approval: approval.ts, by: approval.data.by, source: "approval",
-      });
+      } });
     }
   }
-  const recorded = recordedGraphDefinitionHash(journal.read());
   // Row 409 (add.144): a replay that skipped a survivor's asserts never adopts an identity: its rehash is journaled
   // only onto the recorded identity, else nothing and the comparator refuses. A released one marks the transition.
-  if (auditReplay && graphDefinitionHash(graph) !== graphDefinitionHash(result) && approvals.length && (!survived || graphDefinitionHash(result) === recorded)) {
-    journal.append("graph-rehash", approvals.at(-1)!.taskId, {
-      from: recorded, to: graphDefinitionHash(result), approval: approvals.at(-1)!.ts, source: "approval", replay: true,
-      loaded: graphDefinitionHash(graph), ...(release ? { released: true } : {}),
-    });
+  const latest = approvals.at(-1)?.event;
+  if (auditReplay && latest) {
+    const loaded = graphDefinitionHash(graph);
+    const to = graphDefinitionHash(result);
+    const recorded = recordedGraphDefinitionHash([...events, ...rows]);
+    if (loaded !== to && (!survived || to === recorded)) {
+      rows.push({ ts: "", event: "graph-rehash", taskId: latest.taskId, data: {
+        from: recorded, to, approval: latest.ts, source: "approval", replay: true,
+        loaded, ...(release ? { released: true } : {}),
+      } });
+    }
   }
-  return result;
+  return { graph: result, rows };
+}
+
+/** Publish/recover the audit before dispatch, even after a crash between approval and rehash. */
+export function applyScopeAmendments(graph: RunGraph, journal: Journal, auditReplay = false, release = false): RunGraph {
+  const plan = planScopeAmendments(graph, journal.read(), release ? snapshotDefinitions(journal.dir) : new Map(), auditReplay, release);
+  for (const row of plan.rows) journal.append(row.event, row.taskId, row.data);
+  return plan.graph;
+}
+
+/** Row 581 (D-2187 add.632): the tombstone a graph-changed resume writes for a task the loaded graph lacks. */
+export const TASK_REMOVED_EVENT = "task-removed";
+export const REMOVAL_SPLIT_COMPLETE = "removal-split-complete";
+
+/** THE one reader of removed tasks: every task id a task-removed row names. */
+export function removedTasks(events: readonly JournalEvent[]): Set<string> {
+  return new Set(events.filter((e) => e.event === TASK_REMOVED_EVENT && e.taskId).map((e) => e.taskId!));
+}
+
+type RemovalRow = { taskId: string; data: { cause: "graph-changed"; prior: string; fingerprint: string } };
+type RemovalPlan = { ok: true; rows: RemovalRow[] } | { ok: false; reason: string };
+
+/**
+ * Row 581: the closed removal table (spec v2.29.0 NOTES, REMOVAL), classified before any removal or rehash row is
+ * written. Candidates are the tasks of the journal and of the run's recorded graph.json the loaded graph lacks and
+ * no task-removed row names yet. A merged task (merge or task-done row) refuses, its work being on the integration
+ * branch; one never dispatched is removed undispatched; any other keeps the state it last held.
+ */
+function classifyRemovals(events: JournalEvent[], snapshot: ReadonlyMap<string, string>, loadedIds: ReadonlySet<string>): RemovalPlan {
+  const removed = removedTasks(events);
+  // run-end buckets hold tasks no row names, e.g. one added by an earlier graph change and never dispatched
+  const BUCKETS = ["done", "failed", "human", "pending", "blocked"] as const;
+  const bucketed = events.filter((e) => e.event === "run-end")
+    .flatMap((e) => BUCKETS.flatMap((k) => Array.isArray(e.data[k]) ? e.data[k] as unknown[] : []));
+  const candidates = [...new Set([...events.map((e) => e.taskId), ...snapshot.keys(), ...bucketed])]
+    .filter((id): id is string => typeof id === "string" && id !== "" && !loadedIds.has(id) && !removed.has(id)).sort();
+  // the daemon's own startup fold: typed approval authority, battery approvals only with a recheck owed
+  const actions = pendingApprovalActions(events);
+  const rechecks = pendingRechecks(events);
+  const history = effectiveEvents(events);
+  const lastEnd = history.reduce((at, e, i) => e.event === "run-end" ? i : at, -1);
+  const blocked = history[lastEnd]?.data.blocked;
+  const rows: RemovalRow[] = [];
+  for (const id of candidates) {
+    const own = events.filter((e) => e.taskId === id);
+    if (own.some((e) => e.event === "merge" || e.event === "task-done")) {
+      return { ok: false, reason: `task ${id} is merged — its work is on the integration branch, so the loaded graph cannot remove it` };
+    }
+    let prior = "undispatched";
+    if (own.some((e) => e.event === "task-dispatch")) {
+      prior = "pending";
+      let lastTransition = -1;
+      for (const [index, e] of history.entries()) {
+        if (e.taskId !== id) continue;
+        if (e.event === "task-dispatch") prior = "pending";
+        else if (e.event === "task-approved" && approvalAction(id, e).authority !== "inert") prior = "pending";
+        else if (e.event === "task-failed") prior = "failed";
+        else if (e.event === "task-human") prior = "parked";
+        else continue;
+        lastTransition = index;
+      }
+      const action = actions.get(id);
+      if (action && action.authority !== "inert" && (action.authority !== "battery" || rechecks.has(id))) prior = "pending";
+      // Cleanup after run-end preserves its blocked evidence until the task transitions again.
+      if (prior === "pending" && lastEnd > lastTransition && Array.isArray(blocked) && blocked.includes(id)) prior = "blocked";
+    }
+    // the last PROVEN definition: the newest park that recorded one, else the run-start snapshot, else unknown
+    const parked = own.filter((e) => e.event === "task-human")
+      .map((e) => (e.data.definition as { fingerprint?: unknown } | undefined)?.fingerprint)
+      .filter((f): f is string => typeof f === "string" && f !== "").at(-1);
+    rows.push({ taskId: id, data: { cause: "graph-changed", prior, fingerprint: parked ?? snapshot.get(id) ?? "unknown" } });
+  }
+  return { ok: true, rows };
+}
+
+type GraphRehash = { from: string | null; to: string };
+type RemovalTransition = { target: string; published?: { line: number; rehash: GraphRehash } };
+
+/** The rehash publishes the new identity. The split checkpoint consumes it, even across run-resume. */
+export function pendingRemovalTransition(events: readonly JournalEvent[]): RemovalTransition | undefined {
+  return removalTransitions(events).pending;
+}
+
+function removalTransitions(events: readonly JournalEvent[]): { pending?: RemovalTransition; published: Set<number> } {
+  let pending: RemovalTransition | undefined;
+  const published = new Set<number>();
+  for (const [index, row] of events.entries()) {
+    if (row.event === TASK_REMOVED_EVENT && typeof row.data.graph === "string") {
+      pending = { target: row.data.graph };
+    } else if (pending && !pending.published && row.event === "graph-rehash" && row.data.to === pending.target) {
+      pending.published = { line: physicalLine(events, index),
+        rehash: { from: typeof row.data.from === "string" ? row.data.from : null, to: pending.target } };
+      published.add(index);
+    } else if (pending?.published && (
+      (row.event === REMOVAL_SPLIT_COMPLETE && row.data.rehashLine === pending.published.line)
+      // A non-fatal run-end also proves the split ran on engines that predate the checkpoint.
+      || (row.event === "run-end" && row.data.fatal !== true)
+    )) {
+      pending = undefined;
+    }
+  }
+  return { pending, published };
+}
+
+/** Row 581: classify, replay and compare in memory before the daemon can publish any rows. */
+export function planResumeGraph(graph: RunGraph, journal: Pick<Journal, "dir" | "runId">, events: JournalEvent[], graphChanged: boolean): {
+  graph: RunGraph; rows: JournalEvent[]; comparison: EngagementCompare;
+  loadedHash: string; needsRemovalRehash: boolean; release: boolean;
+} {
+  const refuse = (reason: string) => new Error(`refusing to resume ${journal.runId}: ${reason}`);
+  const loadedIds = new Set(graph.tasks.map((t) => t.id));
+  for (const id of removedTasks(events)) {
+    if (loadedIds.has(id)) throw refuse(`task ${id} was removed and cannot return to the loaded graph`);
+  }
+  const pending = pendingRemovalTransition(events);
+  const release = graphChanged || pending !== undefined;
+  const definitions = release ? snapshotDefinitions(journal.dir) : new Map<string, string>();
+  const removal = release ? classifyRemovals(events, definitions, loadedIds) : undefined;
+  if (removal && !removal.ok) throw refuse(removal.reason);
+
+  // Preview the tombstones first, so removed grants are already absent during scope replay. Their
+  // target is the resulting graph's identity, including any retained grants the replay reapplies.
+  const removals: JournalEvent[] = (removal?.rows ?? []).map(({ taskId, data }) =>
+    ({ ts: "", event: TASK_REMOVED_EVENT, taskId, data }));
+  const scope = planScopeAmendments(graph, [...events, ...removals], definitions, !pending?.published, release);
+  const loadedHash = graphDefinitionHash(scope.graph);
+  if (pending && pending.target !== loadedHash) {
+    throw refuse(`an interrupted removal names graph ${pending.target}, but the loaded graph resolves to ${loadedHash} — restore the graph named by the removal rows and resume`);
+  }
+  for (const row of removals) row.data.graph = loadedHash;
+  const rows = [...removals, ...scope.rows];
+  const comparison = engagementComparable([...events, ...rows], loadedHash);
+  const needsRemovalRehash = (removals.length > 0 || (pending !== undefined && !pending.published))
+    && !scope.rows.some((row) => row.event === "graph-rehash" && row.data.to === loadedHash);
+  return { graph: scope.graph, rows, comparison, loadedHash, needsRemovalRehash, release };
 }
 
 export type EngagementCompare =
@@ -2180,6 +2357,105 @@ export function readReviewNoVerdictHistory(repoRoot: string, window = REVIEW_NO_
     }
   }
   return history;
+}
+
+// Row 491 (b): observed review seat time, per reviewer channel, from the same run journals and window as the
+// no-verdict history above — no second state file. Display only: routing and the rotation never read it.
+export const REVIEW_DURATION_SAMPLES = 20;
+
+export interface ReviewDurationHistory {
+  runs: string[];
+  /** window journals with a row that did not parse — their samples are unknown, never zero */
+  unreadable: string[];
+  /** reviewer channel → its newest samples (oldest first) and their median */
+  channels: Map<string, { medianMs: number; count: number; newest: string }>;
+}
+
+// CLOSED SAMPLE TABLE: a delivered review verdict (pass, or a parsed fail: no cause) with its seat time, or a
+// review-no-verdict note whose cause is timeout. Every other cause, a seatless (no or blank reviewer), skipped,
+// declined, reused or replayed row (replayedFromAttempt: a verdict copied from an earlier dispatch), a bad
+// seatDurationMs, and the gate row repeating a timeout note (noVerdict, cause timeout) are not samples.
+function reviewDurationSample(event: JournalEvent): { reviewer: string; ms: number } | undefined {
+  const d = event.data ?? {};
+  const ms = d.seatDurationMs;
+  if (typeof d.reviewer !== "string" || !d.reviewer.trim() || typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return undefined;
+  if (d.reused === true || d.replayedFromAttempt !== undefined || d.skipped === true || d.verdict === "skipped") return undefined;
+  if (event.event === "review-no-verdict") return d.cause === "timeout" ? { reviewer: d.reviewer, ms } : undefined;
+  // infra is not read: the daemon's generic classifier can stamp it on a parsed fail from its finding text
+  const delivered = event.event === "gate-result" && d.gate === "review" && typeof d.pass === "boolean" && d.cause === undefined
+    && d.noVerdict !== true && d.unparseable !== true;
+  return delivered ? { reviewer: d.reviewer, ms } : undefined;
+}
+
+const isoTs = (ts: unknown): ts is string => typeof ts === "string" && /^\d{4}-\d{2}-\d{2}T/.test(ts) && Number.isFinite(Date.parse(ts));
+
+export function readReviewDurationHistory(
+  repoRoot: string,
+  opts: { runId?: string; window?: number } = {},
+): ReviewDurationHistory {
+  const window = opts.window ?? REVIEW_NO_VERDICT_RUN_WINDOW;
+  const history: ReviewDurationHistory = { runs: [], unreadable: [], channels: new Map() };
+  const dir = runsDir(repoRoot);
+  if (!existsSync(dir)) return history;
+  const runIds = readdirSync(dir)
+    .filter((runId) => runId.startsWith("run-") && existsSync(join(dir, runId, "journal.jsonl")))
+    .sort()
+    .reverse();
+  // the named current run takes the first slot, whatever its id sorts as (a resumed older run included)
+  const ordered = opts.runId && runIds.includes(opts.runId) ? [opts.runId, ...runIds.filter((id) => id !== opts.runId)] : runIds;
+  const samples = new Map<string, { ms: number; ts: string; at: number }[]>();
+  for (const runId of ordered) {
+    // an unreadable journal holds its slot, exactly as in readReviewNoVerdictHistory
+    if (history.runs.length + history.unreadable.length >= window) break;
+    const events = readJournalStrict(join(dir, runId, "journal.jsonl"));
+    const found = events?.flatMap((event) => {
+      const sample = reviewDurationSample(event);
+      return sample ? [{ ...sample, ts: event.ts }] : [];
+    });
+    // a sample whose date does not parse voids its journal too: unknown, never a wrong newest date
+    if (!events || !found || found.some((s) => !isoTs(s.ts))) {
+      history.unreadable.push(runId);
+      continue;
+    }
+    if (runId !== opts.runId && !runHasEnded(events)) continue;
+    history.runs.push(runId);
+    for (const s of found) samples.set(s.reviewer, [...(samples.get(s.reviewer) ?? []), { ms: s.ms, ts: s.ts, at: Date.parse(s.ts) }]);
+  }
+  history.runs.sort();
+  history.unreadable.sort();
+  for (const [reviewer, all] of samples) {
+    // newest by the row's own date, not the run id: a resumed run's fresh sample outranks an older run's
+    const kept = [...all].sort((a, b) => a.at - b.at).slice(-REVIEW_DURATION_SAMPLES);
+    const sorted = kept.map((s) => s.ms).sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    // a + (b - a) / 2: the mean of the middle two without overflowing near Number.MAX_VALUE
+    const medianMs = sorted.length % 2 ? sorted[mid]! : sorted[mid - 1]! + (sorted[mid]! - sorted[mid - 1]!) / 2;
+    history.channels.set(reviewer, { medianMs, count: kept.length, newest: kept[kept.length - 1]!.ts });
+  }
+  return history;
+}
+
+// fleet prints these rows as YAML comment lines: a line break from journal-derived text would end the comment
+const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+
+const reviewTime = (ms: number) => {
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)}m ${s % 60}s`;
+};
+
+/** doctor's "review times" rows; fleet --print prints the same rows as comment lines. */
+export function reviewDurationRows(history: ReviewDurationHistory): { channel: string; verdict: "pass" | "warn"; value: string }[] {
+  const unreadable = history.unreadable.length;
+  const rows = [...history.channels].sort(([a], [b]) => a.localeCompare(b)).map(([channel, c]) => {
+    const measured = `median ${reviewTime(c.medianMs)} over ${c.count} review${c.count === 1 ? "" : "s"} (newest ${c.newest.slice(0, 10)})`;
+    return unreadable
+      ? { channel, verdict: "warn" as const, value: `unknown — ${measured} in readable journals; ${unreadable} run journal${unreadable === 1 ? "" : "s"} unreadable` }
+      : { channel, verdict: "pass" as const, value: measured };
+  }).map((row) => ({ ...row, channel: oneLine(row.channel) }));
+  if (unreadable) {
+    rows.push({ channel: "unreadable", verdict: "warn", value: `unknown — ${oneLine(history.unreadable.join(", "))} did not parse; review times there are unmeasured` });
+  }
+  return rows;
 }
 
 /** One row per measured channel (plus one naming unreadable journals); doctor prints all, Fleet the warn rows. */
@@ -2479,13 +2755,38 @@ export class Journal {
     // OBS-547: what the last dispatch ADDED, so a scope-authoring event can take it back. An
     // unchargeable dispatch must replay as if it never happened — no attempt counted, no channel burned.
     const lastDispatch = new Map<string, {
+      dispatch: JournalEvent;
+      launch?: JournalEvent;
       addedKey?: string;
       prevAssignment?: Assignment;
       consumedReroute: boolean;
     }>();
     const lastReviewFail = new Map<string, string>(); // OBS-189: newest failed review details per task
+    // Row 572 (D-2187 add.668, add.669): only unlaunched, unsettled charges from this engagement
+    // are refundable at a halt. A rewind consumes its own dispatch and leaves earlier open charges.
+    const openDispatches = new Map<string, number>();
+    const closeRewoundDispatch = (taskId: string): boolean => {
+      if (!lastDispatch.delete(taskId)) return false;
+      const count = openDispatches.get(taskId) ?? 0;
+      if (count > 1) openDispatches.set(taskId, count - 1);
+      else openDispatches.delete(taskId);
+      return true;
+    };
     for (const e of events) {
+      if (e.event === "exit-cause" || e.event === "run-start" || e.event === "run-resume") {
+        if (e.event === "exit-cause" && e.data.cause === "deliberate") {
+          for (const [taskId, count] of openDispatches) {
+            m.get(taskId)!.attempts -= count;
+            lastDispatch.delete(taskId); // a later rewind cannot refund this dispatch again
+          }
+        }
+        openDispatches.clear();
+        continue;
+      }
       if (!e.taskId) continue;
+      if (["worker-launch", "worker-result", "gate-result", "task-human", "task-done", "task-failed"].includes(e.event)) {
+        openDispatches.delete(e.taskId);
+      }
       if (e.event === "gate-result" && e.data.gate === "review" && e.data.pass === false
           && typeof e.data.details === "string") {
         lastReviewFail.set(e.taskId, e.data.details);
@@ -2495,6 +2796,7 @@ export class Journal {
         const consumedReroute = pendingReroute.delete(e.taskId);
         let st = m.get(e.taskId);
         if (!st) { st = { attempts: 0, tried: [] }; m.set(e.taskId, st); }
+        openDispatches.set(e.taskId, (openDispatches.get(e.taskId) ?? 0) + 1);
         st.attempts++; // COUNT, never max(data.attempt)+1 — see rationale above
         const parsed = DispatchAssignmentSchema.safeParse(e.data.assignment);
         if (parsed.success) {
@@ -2503,16 +2805,31 @@ export class Journal {
           if (added) st.tried.push(key);
           if (st.escalated) delete st.escalated[key];
           lastDispatch.set(e.taskId, {
+            dispatch: e,
             ...(added ? { addedKey: key } : {}),
             prevAssignment: st.lastAssignment,
             consumedReroute,
           });
           st.lastAssignment = parsed.data;
         } else {
-          lastDispatch.set(e.taskId, { prevAssignment: st.lastAssignment, consumedReroute });
+          lastDispatch.set(e.taskId, { dispatch: e, prevAssignment: st.lastAssignment, consumedReroute });
           // fail closed: malformed assignment still COUNTS (above) but adds nothing to tried and
           // poisons only lastAssignment (a malformed LAST dispatch must not be restored).
           st.lastAssignment = undefined;
+        }
+      } else if (e.event === "worker-launch") {
+        const open = lastDispatch.get(e.taskId);
+        if (open && e.data.attempt === open.dispatch.data.attempt) open.launch = e;
+      } else if (e.event === "channel-suspect") {
+        const open = lastDispatch.get(e.taskId);
+        const st = m.get(e.taskId);
+        if (open && st?.lastAssignment) {
+          const channel = channelKey(st.lastAssignment);
+          if (suspectClosesDispatch(e, open.dispatch, channel, open.launch)) {
+            st.attempts--;
+            closeRewoundDispatch(e.taskId);
+            if (!st.suspectChannels?.includes(channel)) st.suspectChannels = [...(st.suspectChannels ?? []), channel];
+          }
         }
       } else if (e.event === "scope-authoring" || e.event === "scope-request") {
         // OBS-547: the dispatch this event closes was an authoring defect — the spec is missing a
@@ -2529,7 +2846,7 @@ export class Journal {
           if (undo.addedKey) st.tried = st.tried.filter((k) => k !== undo.addedKey);
           st.lastAssignment = undo.prevAssignment;
           if (undo.consumedReroute) pendingReroute.add(e.taskId);
-          lastDispatch.delete(e.taskId);
+          closeRewoundDispatch(e.taskId);
         }
       } else if (e.event === "capacity-requeue" || BOOTSTRAP_DEATH.has(e.event)) {
         // OBS-1161: a capacity requeue is free — the daemon re-dispatches the SAME attempt on the SAME
@@ -2538,7 +2855,7 @@ export class Journal {
         // burned). Idempotent by the same rule as the scope rewind: only the OUTSTANDING dispatch.
         // OBS-1169: a bootstrap death bought no worker turn either, retried in place or failed over.
         const st = m.get(e.taskId);
-        if (st && lastDispatch.delete(e.taskId)) st.attempts = Math.max(0, st.attempts - 1);
+        if (st && closeRewoundDispatch(e.taskId)) st.attempts = Math.max(0, st.attempts - 1);
         if (st && e.event === "bootstrap-failover") {
           // OBS-1169: the failover's routing disposition outlives the process too — its escalated
           // siblings stay excluded with their reason, and a crash before the destination's dispatch
@@ -2566,6 +2883,7 @@ export class Journal {
         // release resets the ladder, and it resets both halves: a fresh budget on a cleared seat list.
         const st = m.get(e.taskId);
         if (st) {
+          openDispatches.delete(e.taskId);
           st.attempts = 0;
           st.tried = [];
           st.lastAssignment = undefined;
@@ -2583,6 +2901,7 @@ export class Journal {
         // details into the funded attempt as its retry brief.
         const st = m.get(e.taskId);
         if (st) {
+          openDispatches.delete(e.taskId);
           st.attempts = 0;
           st.lastAssignment = undefined;
           const details = lastReviewFail.get(e.taskId);

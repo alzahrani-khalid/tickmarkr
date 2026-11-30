@@ -103,8 +103,13 @@ test("test: after a review-round-cap park that funded a repair it never launched
       expect(summary.human, `${kind}: ${JSON.stringify(events.filter((e) => ["task-failed", "task-human", "repair-attempt"].includes(e.event)))}`).toEqual(["T1"]);
       expect(funded, kind).toEqual([]);
       expect(dispatches, kind).toEqual([]);
-      expect(park?.data.kind).toBe(kind === "infra" ? "infra" : "gate-fail");
-      if (kind === "outside") expect(park?.data.reason).toContain("outside files[]");
+      // Rows 486, 508 (b): the outside red is re-run alone first; the scripted runner names no manifest, so that
+      // isolated observation is ambiguous and parks infrastructure uncharged under the unresolved original red.
+      expect(park?.data.kind).toBe(kind === "infra" || kind === "outside" ? "infra" : "gate-fail");
+      if (kind === "outside") {
+        expect(events.filter((e) => e.event === "gate-reobserved").map((e) => e.data)).toMatchObject([{ trigger: "outside-scope", files: ["outside.test.ts"], outcome: "ambiguous" }]);
+        expect(park?.data.reason).toContain("red wholly outside files[] was not reproduced by one isolated rerun of outside.test.ts (ambiguous)");
+      }
       if (kind === "review" || kind === "build") expect(park?.data.reason).toContain("post-approval gate failed");
     }
   }

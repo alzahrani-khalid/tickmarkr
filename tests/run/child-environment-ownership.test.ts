@@ -29,7 +29,7 @@ import { graphDefinitionHash, loadGraph, tickmarkrDir } from "../../src/graph/gr
 import { validateGraph } from "../../src/graph/schema.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { executionSignal, withExecutionBudget, type ExecutionBudgetEvent } from "../../src/run/execution-budget.js";
-import { addDetachedWorktree, createWorktree, gitHead, preserveWorktree, removeWorktree, resetSpawnForTests, setSpawnForTests, sh, shell, shGit, shGitOk, shOk, WORKTREES_DIR } from "../../src/run/git.js";
+import { addDetachedWorktree, createWorktree, gitHead, parseOwnGitArgv, preserveWorktree, removeWorktree, resetSpawnForTests, setSpawnForTests, sh, shell, shGit, shGitOk, shOk, WORKTREES_DIR } from "../../src/run/git.js";
 import { Journal } from "../../src/run/journal.js";
 import { releaseRunLock } from "../../src/run/lock.js";
 import { GitTrustRefusal, INERT_HOOKS_PATH, refStorePinProbeFailure } from "../../src/run/git-trust.js";
@@ -127,7 +127,7 @@ const linkedFixture = (files: Record<string, string> = { "a.txt": "one\n", "sub/
 // ---- the spawn seam: AFTER the trust check, BEFORE the git child exists, commondir is rewritten hostile (or
 // removed), and restored once the child has run — unless `persist`: then it stays hostile through every cleanup;
 // `out` keeps what that child itself printed; `afterArmedChild` runs once that child has run, inside its caller's context ----
-interface Seen { cmd: string; cwd: string; env: NodeJS.ProcessEnv; out?: string; view?: Record<string, string> }
+interface Seen { cmd: string; gitArgv?: string[]; cwd: string; env: NodeJS.ProcessEnv; out?: string; view?: Record<string, string> }
 interface Armed { gitdir: string; worktree: string; hostileCommon: string; rewrite: (target: string, content: string) => void; match?: RegExp; persist?: boolean }
 let armed: Armed | undefined;
 let refuseOnce: { match: string; onRefuse?: () => void } | undefined;
@@ -148,8 +148,10 @@ const replay = (r: SpawnSyncReturns<Buffer>) => fakeChild(r.pid, (child) => {
   child.emit("close", r.status, r.signal);
 });
 const installSeam = () => setSpawnForTests(((file: string, args: string[], opts: SpawnOptions) => {
-  const cmd = args[1]!, cwd = String(opts.cwd);
-  const entry: Seen = { cmd, cwd, env: { ...opts.env }, view: viewOf(opts.env?.GIT_REFERENCE_BACKEND) };
+  const gitArgv = file === "git" ? args : parseOwnGitArgv(args[1]!);
+  // Match the same operation at either spawn boundary. Only file and args are ever executed.
+  const cmd = gitArgv ? ["git", ...gitArgv].join(" ") : args[1]!, cwd = String(opts.cwd);
+  const entry: Seen = { cmd, gitArgv, cwd, env: { ...opts.env }, view: viewOf(opts.env?.GIT_REFERENCE_BACKEND) };
   seen.push(entry);
   if (refuseOnce && cmd.includes(refuseOnce.match)) {
     const onRefuse = refuseOnce.onRefuse; refuseOnce = undefined; onRefuse?.();
@@ -384,10 +386,10 @@ describe("v2.6.8 T2 closed environment and own-git tables", () => {
       [/^git diff --stat /, () => refusedAfter(f, () => evidenceGate(f.linked, f.base), "diff --stat"), (out) => expect(out).toMatch(/b\.txt [\s\S]*owner's worktree add report\.txt [\s\S]*package\.json/)],
       [/^git diff --name-only --no-renames -z /, () => refusedAfter(f, () => changedPaths(f.linked, f.base), "name-only"),
         (out) => expect(out.split("\0").filter(Boolean)).toEqual(["b.txt", owners, "package.json", "worktree add.txt"])],
-      [/^git diff --full-index -U0 .* -- 'package\.json'$/, () => observed(() => mirrorsVersionOnly(f.linked, f.base, "package.json"), false),
+      [/^git diff --full-index -U0 .* -- package\.json$/, () => observed(() => mirrorsVersionOnly(f.linked, f.base, "package.json"), false),
         (out) => expect(out).toContain('+  "version": "1.0.1"')],
-      [/^git diff --full-index '[^']+'$/, () => refusedAfter(f, () => fetchTaskDiff(f.linked, f.base), "full"), (out) => expect(out).toContain("+b")],
-      [/^git diff --full-index -U0 '[^']+'$/, () => refusedAfter(f, () => fetchTaskDiff(f.linked, f.base), "U0"), (out) => expect(out).toContain("@@ -0,0 +1 @@")],
+      [/^git diff --full-index \S+$/, () => refusedAfter(f, () => fetchTaskDiff(f.linked, f.base), "full"), (out) => expect(out).toContain("+b")],
+      [/^git diff --full-index -U0 \S+$/, () => refusedAfter(f, () => fetchTaskDiff(f.linked, f.base), "U0"), (out) => expect(out).toContain("@@ -0,0 +1 @@")],
       [/^git rev-parse --show-toplevel$/, () => refusedAfter(f, adopt, "adopt"), (out) => expect(out.trim()).toBe(f.worktree)],
       [/^git rev-parse HEAD$/, () => observed(jobCommit, null), (out) => expect(out.trim()).toBe(taskHead)],
     ];
@@ -400,8 +402,8 @@ describe("v2.6.8 T2 closed environment and own-git tables", () => {
     }
     // a quoted pathspec reading 'worktree add' selects no other pin: both review diffs of that file still read the
     // task's own change across the rewrite, never an empty or decoy diff, and still refuse after the child
-    for (const [file, spec, change] of [["worktree add.txt", "'worktree add\\.txt'", "+wt"], [owners, "'owner'\\\\''s worktree add report\\.txt'", '+  "version": "1.0.1"']]) {
-      for (const shape of [new RegExp(`^git diff --full-index '[^']+' -- ${spec}$`), new RegExp(`^git diff --full-index -U0 '[^']+' -- ${spec}$`)]) {
+    for (const [file, spec, change] of [["worktree add.txt", "worktree add\\.txt", "+wt"], [owners, "owner's worktree add report\\.txt", '+  "version": "1.0.1"']]) {
+      for (const shape of [new RegExp(`^git diff --full-index \\S+ -- ${spec}$`), new RegExp(`^git diff --full-index -U0 \\S+ -- ${spec}$`)]) {
         armed = { gitdir: f.gitdir, worktree: f.worktree, hostileCommon: f.hostileCommon, rewrite: directRewrite, match: shape };
         const out = await refusedAfter(f, () => fetchTaskDiff(f.linked, f.base, [file]), String(shape));
         expect(out, String(shape)).toContain(change);
@@ -991,7 +993,7 @@ setInterval(() => { const go = dir + '/go-' + n; if (!fs.existsSync(go)) return;
     armed = undefined;
     const adds = seen.filter(s => /^git worktree add --no-checkout --detach /.test(s.cmd));
     expect(adds).toHaveLength(1);
-    expect(adds[0]!.cmd).toContain(shq(linkedHead)); // the add names the object id, so no ref decides its checkout
+    expect(adds[0]!.gitArgv?.at(-1)).toBe(linkedHead); // the add names the object id, so no ref decides its checkout
     expectPinned(adds[0]!, f, "recapture add", "detached add");
     expect(existsSync(join(raced.journal.dir, "baseline.json"))).toBe(false);
     expect(raced.journal.read().filter(e => e.event === "baseline-recapture-complete")).toEqual([]);
@@ -1076,8 +1078,11 @@ setInterval(() => { const go = dir + '/go-' + n; if (!fs.existsSync(go)) return;
       expect(existsSync(join(dir, "a.txt")) || existsSync(join(dir, "base.txt")), commitish).toBe(true);
       expect(git(dir, "status", "--porcelain"), commitish).toBe("");
       expect(realpathSync(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")), commitish).toBe(f.common);
-      expect(seen.map(s => s.cmd)).toEqual([`git rev-parse --verify --end-of-options ${shq(`${commitish}^{commit}`)}`,
-        `git worktree add --no-checkout --detach ${shq(dir)} ${shq(want)}`, `git update-ref --no-deref HEAD ${shq(want)} && git update-ref -d refs/heads/.invalid && git reset -q --hard --no-recurse-submodules`]);
+      expect(seen.map(s => s.gitArgv ?? s.cmd)).toEqual([
+        ["rev-parse", "--verify", "--end-of-options", `${commitish}^{commit}`],
+        ["worktree", "add", "--no-checkout", "--detach", dir, want],
+        `git update-ref --no-deref HEAD ${shq(want)} && git update-ref -d refs/heads/.invalid && git reset -q --hard --no-recurse-submodules`,
+      ]);
       for (const [i, s] of seen.slice(0, 2).entries()) {
         if (cwd === repo) for (const k of PIN_KEYS) expect(s.env[k], `${s.cmd} ${k}`).toBeUndefined();
         else expectPinned(s, f, "detached capability", i === 0 ? "view" : "detached add");

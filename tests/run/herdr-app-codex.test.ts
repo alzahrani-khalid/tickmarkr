@@ -21,7 +21,8 @@ const CLAUDE_TRUST = JSON.parse(readFileSync(new URL("../fixtures/claude-trust/c
 const MCP_MODAL = (JSON.parse(CLAUDE_TRUST.files["not-trust-mcp-dialog/02-read-dialog.json"]!) as { text: string }).text;
 const KEYS_OK = CLAUDE_TRUST.files["03-keys-down.json"]!;
 
-async function codexOverApp(runId: string, frame: string) {
+// SCOPE-2290 A7: eligible calls use the in-process fake. The witness passes `real`.
+async function codexOverApp(runId: string, frame: string, real = false) {
   const { repo, fake } = setupRepo([T("T1")], {
     tasks: { T1: [{ shell: "sleep 30", result: { ok: true, summary: "never reached" } }] },
     consult: { action: "human", notes: "operator must unblock" },
@@ -32,19 +33,28 @@ async function codexOverApp(runId: string, frame: string) {
   // changes nothing, so the modal stays painted and a second automatic key would find it again.
   f.update((s) => { s.spawn = { state: "live", reported: true, status: { state: "blocked" }, screen: { text: frame, complete: true, how: "screen" } }; });
   f.rule({ match: ["keys"], output: KEYS_OK } satisfies FakeRule);
-  const driver = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, runId, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000 });
+  const driver = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, runId, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000,
+    hcExecutor: real ? undefined : f.executor() });
   await runDaemon(repo, { adapters: [fake], runId, driver });
   const created = f.hcCalls("run").length;
   return { f, created, events: Journal.open(repo, runId).read() };
 }
 
 test("captured Codex folder trust is answered once through the owned rendered key path while unrelated blocked modals receive no automatic key", async () => {
-  const trust = await codexOverApp("run-app-codex-trust", CODEX_TRUST);
+  // The real-process witness: the trust run spawns the fake hc binary for every call.
+  const trust = await codexOverApp("run-app-codex-trust", CODEX_TRUST, true);
+  expect(trust.f.inProcessCalls).toBe(0);
   expect(trust.created).toBeGreaterThan(0);
   const keys = trust.f.hcCalls("keys");
   const addresses = [...new Set(keys.map((k) => k[1]!))];
-  // One Enter per owned worker terminal, never a Down, never a second key while the same modal stays painted.
-  expect(keys.length).toBeGreaterThan(0);
+  /** One Enter per owned worker terminal, never a Down, never a second key while the same modal stays painted. */
+  const answeredOnce = (r: typeof trust): void => {
+    const k = r.f.hcCalls("keys");
+    expect(k.length).toBeGreaterThan(0);
+    expect(k).toEqual([...new Set(k.map((x) => x[1]!))].map((t) => ["keys", t, "enter", "--json"]));
+    expect(r.events.filter((e) => e.event === "trust-auto-answer").length).toBeGreaterThan(0);
+  };
+  answeredOnce(trust);
   expect(keys).toEqual(addresses.map((t) => ["keys", t, "enter", "--json"]));
   // The fake numbers terminals in creation order: t<n> is the n-th `hc run`, whose owner label it was created with.
   const ownerOf = (t: string) => trust.f.hcCalls("run")[Number(t.slice(1)) - 1]!.find((a) => a.startsWith(`${OWNER_LABEL}=`));
@@ -66,5 +76,8 @@ test("captured Codex folder trust is answered once through the owned rendered ke
     expect(other.f.hcCalls("keys"), modal).toEqual([]);
     expect(other.events.filter((e) => e.event === "trust-auto-answer" || e.event === "trust-answer-refused"), modal).toEqual([]);
     expect(other.events.some((e) => e.event === "operator-page"), modal).toBe(true);
+    // Defect control: the witness's answered-once check reds on the planted unrelated modal (served in-process).
+    expect(() => answeredOnce(other), modal).toThrow();
+    expect(other.f.inProcessCalls, modal).toBeGreaterThan(0);
   }
 }, 180_000);

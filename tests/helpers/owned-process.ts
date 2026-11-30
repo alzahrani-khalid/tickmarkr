@@ -232,13 +232,14 @@ export async function teardownTree(root: ChildProcess, o: {
 /**
  * Run `cmd` as an owned, detached root until it exits, prints `settleOn`, exhausts its wall-time bound
  * `ms` (armed at spawn, or at the first stdout match of `armOn` with `armCeilingMs` cutting a run that
- * never arms), or `signal` cancels it — then tear its tree down before returning. Its descendants are
+ * never arms), or `signal` cancels it — then tear its tree down before returning. `onArmed` runs right after
+ * the armOn match has set the `ms` timer; once the run settles nothing arms, though stdout is still collected. Its descendants are
  * tracked every TRACK_MS while it runs; a failed tracking pass leaves ownership unresolved. Never
  * throws: every path returns one record.
  */
 export async function runOwned(cmd: string, args: readonly string[], o: {
   cwd?: string; env?: NodeJS.ProcessEnv; ms?: number; armOn?: RegExp; armCeilingMs?: number;
-  settleOn?: RegExp; signal?: AbortSignal; ps?: PsTable; boundMs?: number;
+  settleOn?: RegExp; signal?: AbortSignal; ps?: PsTable; boundMs?: number; onArmed?: () => void;
   /**
    * Census fault injection only. These pids are appended to the survivor list AFTER the real tree
    * is killed and awaited. Omitted means the census is unchanged. This is not a reap-policy change:
@@ -279,6 +280,7 @@ export async function runOwned(cmd: string, args: readonly string[], o: {
   })();
   const timers: ReturnType<typeof setTimeout>[] = [];
   let onAbort = () => {};
+  let armable = true;
   const why = await new Promise<OwnedRun["why"]>((resolve) => {
     let armed = false;
     const arm = (ms: number) => timers.push(setTimeout(() => resolve("expired"), ms));
@@ -288,13 +290,18 @@ export async function runOwned(cmd: string, args: readonly string[], o: {
     if (o.signal?.aborted) onAbort(); else o.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout!.on("data", (d) => {
       out += d;
-      if (!armed && o.armOn?.test(out)) { armed = true; arm(o.ms!); }
+      if (armable && !armed && o.armOn?.test(out)) {
+        armed = true; arm(o.ms!);
+        // row 567: a throwing observer settles the run through the normal teardown and is recorded, never escapes
+        try { o.onArmed?.(); } catch (e) { err += `\nonArmed failed: ${message(e)}`; resolve("settled"); }
+      }
       if (o.settleOn?.test(out)) resolve("settled");
     });
     child.stderr!.on("data", (d) => { err += d; });
     child.once("exit", () => resolve("settled"));
     child.once("error", (e) => { err += `\n${e}`; resolve("settled"); });
   });
+  armable = false; // row 567: late stdout must not re-arm a settled run's timer
   for (const t of timers) clearTimeout(t);
   o.signal?.removeEventListener("abort", onAbort);
   tracking = false;

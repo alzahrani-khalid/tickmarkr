@@ -11,11 +11,20 @@ import { makeTestTempDir } from "../helpers/tmprepo.js";
 // Queue row 340; D-2180, closed CASE R. Importing the e2e module registers no tests here:
 // the only live leaf stays in its own file, and every host below has explicit executable fake paths.
 test("test: smoke availability satisfies the closed skip table while every post-start failure stays failed and missing observations cannot mint green", { timeout: 120_000 }, async () => {
-  const h = fakeHost();
+  // SCOPE-2290 A7: this witness spawns the fake hc binary for every call.
+  const h = fakeHost(undefined, { real: true });
   let good: SmokeEvidence;
   try {
     good = await runSmoke(h);
     expect(smokeVerdict(good)).toEqual({ status: "passed", reasons: [] });
+    expect(h.fake.inProcessCalls).toBe(0);
+    // Defect control of the real-process witness: each observation of its own run, corrupted in turn, reds the verdict
+    // and names exactly that observation.
+    for (const key of REQUIRED_OBSERVATIONS) {
+      expect(good.observations[key], key).toBe(true);
+      const corrupted = smokeVerdict({ ...good, observations: { ...good.observations, [key]: false } });
+      expect(corrupted, key).toEqual({ status: "failed", reasons: [`missing observation: ${key}`] });
+    }
     expect(Object.keys(good.observations).sort()).toEqual([...REQUIRED_OBSERVATIONS].sort());
     for (const key of REQUIRED_OBSERVATIONS) {
       for (const value of [undefined, false, "true"]) {
@@ -34,6 +43,7 @@ test("test: smoke availability satisfies the closed skip table while every post-
     expect(Object.keys(result.observations).sort()).toEqual([...REQUIRED_OBSERVATIONS].sort());
     const reads = recovered.fake.hcCalls("read");
     expect(reads[1]).toEqual(reads[0]);
+    expect(recovered.fake.inProcessCalls).toBeGreaterThan(0);
   } finally { await recovered.dispose(); }
 
   for (const [gate, installed, reason] of [[false, true, "TICKMARKR_E2E is not 1"], [false, false, "TICKMARKR_E2E is not 1"], [true, false, "hc is missing before private-core creation"]] as const) {

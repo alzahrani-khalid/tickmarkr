@@ -463,43 +463,12 @@
         "pass": false
       },
       {
-        "event": "repair-attempt"
-      },
-      {
-        "event": "escalation"
-      },
-      {
-        "event": "gate-fresh-forced",
-        "reason": "no-commit-out-of-scope-red"
-      },
-      {
-        "event": "gate-result",
-        "gate": "build",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "lint",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "evidence",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "scope",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "test",
-        "pass": false
+        "event": "gate-reobserved",
+        "outcome": "ambiguous"
       },
       {
         "event": "task-human",
-        "kind": "gate-fail"
+        "kind": "infra"
       }
     ],
     "fresh/authoring": [
@@ -1098,71 +1067,12 @@
         "pass": false
       },
       {
-        "event": "repair-attempt"
-      },
-      {
-        "event": "gate-result",
-        "gate": "build",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "lint",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "evidence",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "scope",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "test",
-        "pass": false
-      },
-      {
-        "event": "repair-attempt"
-      },
-      {
-        "event": "escalation"
-      },
-      {
-        "event": "gate-fresh-forced",
-        "reason": "no-commit-out-of-scope-red"
-      },
-      {
-        "event": "gate-result",
-        "gate": "build",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "lint",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "evidence",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "scope",
-        "pass": true
-      },
-      {
-        "event": "gate-result",
-        "gate": "test",
-        "pass": false
+        "event": "gate-reobserved",
+        "outcome": "ambiguous"
       },
       {
         "event": "task-human",
-        "kind": "gate-fail"
+        "kind": "infra"
       }
     ],
     "resume/authoring": [

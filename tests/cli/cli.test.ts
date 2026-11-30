@@ -1,8 +1,9 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { dispatch, USAGE } from "../../src/cli/index.js";
 import { parse } from "yaml";
 import { compile } from "../../src/cli/commands/compile.js";
@@ -24,9 +25,10 @@ import { gitHead } from "../../src/run/git.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { Journal } from "../../src/run/journal.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
+import { ownedFailures, runOwned } from "../helpers/owned-process.js";
 import { COMMIT, authedModels, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
-import { spawnCli, assertCliSuccess, assertCliExit, prepareBuiltCli, newestMtimeMs, ENTRY, type BuiltCliResult } from "../helpers/built-cli.js";
-import vitestConfig, { DIST_COUPLED_TESTS } from "../../vitest.config.js";
+import { spawnCli, assertCliSuccess, assertCliExit, buildInto, disposeBuiltCli, prepareBuiltCli, privateBuiltCli, newestMtimeMs, type BuiltCliResult } from "../helpers/built-cli.js";
+import vitestConfig, { DIST_COUPLED_TESTS, snapshotRootDist } from "../../vitest.config.js";
 
 // only fake is installed+authed, so discoverChannels yields fake channels ONLY — routing can never
 // pick a real CLI, and no real binary is invoked. Paired with TICKMARKR_FAKE_SCRIPT this keeps the
@@ -55,26 +57,24 @@ function repoWithPrd(): string {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
-describe("tickmarkr help", () => {
-  // The built-cli project runs bin.test.ts (the one mid-suite `npm run build`) and this file in ONE
-  // fork, but their ORDER comes from vitest's duration cache under node_modules — which in a
-  // tickmarkr worktree is a symlink into the shared root node_modules, so a sibling run can hand this
-  // file the first slot. And `pretest` cannot be relied on to have built dist either: an npmrc
-  // carrying `ignore-scripts=true` (the operator's does) skips it silently. When both fall the wrong
-  // way ENTRY simply does not exist and every spawnCli below exits 1 with MODULE_NOT_FOUND and empty
-  // stdout — a red that says nothing about the CLI. So this file owns the entry it spawns rather than
-  // inheriting it from whoever happened to run first — and it owns it by CURRENCY, not by mere
-  // existence, through the same shared preparation version.test.ts uses.
-  beforeAll(() => {
-    prepareBuiltCli();
-  }, 300_000);
+// v2.29.0 T2 (SCOPE-2290 A3, R64 Q1): the built-cli files pool beside the fan-out, so their order is anyone's, and
+// `pretest` cannot be relied on to have built dist either: an npmrc carrying `ignore-scripts=true` (the operator's
+// does) skips it silently. So this file owns the entry it spawns rather than inheriting it from whoever happened to run
+// first — and it owns it by CURRENCY, not by mere existence, through the same shared preparation version.test.ts uses:
+// a current ROOT entry is read as is, a missing or stale one yields a private entry built into a tree this file owns.
+let entry = "";
+beforeAll(() => {
+  entry = prepareBuiltCli();
+}, 300_000);
+afterAll(disposeBuiltCli);
 
+describe("tickmarkr help", () => {
   beforeEach(() => {
-    process.env.TICKMARKR_BUILT_CLI_ENTRY = ENTRY;
+    process.env.TICKMARKR_BUILT_CLI_ENTRY = entry;
   });
 
   test("test: the built CLI entry every spawnCli test targets exists before the first spawn, whatever order the built-cli project scheduled this file in", () => {
-    expect(existsSync(ENTRY)).toBe(true);
+    expect(existsSync(entry)).toBe(true);
   });
   test.each(["help", "-h", "--help"])("%s prints USAGE on stdout and exits 0", async (cmd) => {
     const r = await dispatch(cmd, []);
@@ -561,6 +561,12 @@ describe("built-cli helper (OBS-96 piece 1)", () => {
   };
   // the comparison this task replaces: it can only see whether the entry is there at all
   const existenceOnlyWouldBuild = (entry: string) => !existsSync(entry);
+  // a seam build: it records that it ran and writes a runnable private entry under the outDir the helper owns
+  const seamBuild = (built: string[], label: string, body = "") => (dir: string) => {
+    built.push(label);
+    mkdirSync(join(dir, "dist", "cli"), { recursive: true });
+    writeFileSync(join(dir, "dist", "cli", "index.js"), body);
+  };
 
   test("test: an entry whose modification time predates the newest source file makes the shared preparation run its build step while an entry newer than every source file makes it run none; a preparation deciding on existence alone runs none in both cases and fails", () => {
     const f = currencyFixture();
@@ -569,11 +575,11 @@ describe("built-cli helper (OBS-96 piece 1)", () => {
       for (const src of [f.top, f.nested]) setMtime(src, T0);
 
       setMtime(f.entry, T0 - 60_000); // built before the last source edit — stale
-      expect(prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: () => built.push("stale") })).toBe(true);
+      expect(prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: seamBuild(built, "stale") })).not.toBe(f.entry);
       const existenceOnStale = existenceOnlyWouldBuild(f.entry);
 
       setMtime(f.entry, T0 + 60_000); // built after every source edit — current
-      expect(prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: () => built.push("current") })).toBe(false);
+      expect(prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: seamBuild(built, "current") })).toBe(f.entry);
       const existenceOnCurrent = existenceOnlyWouldBuild(f.entry);
 
       expect(built).toEqual(["stale"]); // built exactly once, for the stale entry
@@ -600,8 +606,11 @@ describe("built-cli helper (OBS-96 piece 1)", () => {
       expect(forgetsMissing(f.entry, f.srcDir)).toBe(false);
       expect(existsSync(f.entry)).toBe(false); // …so the first spawn would have no entry at all
 
-      expect(prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: () => writeFileSync(f.entry, "built\n") })).toBe(true);
-      expect(existsSync(f.entry)).toBe(true);
+      const built: string[] = [];
+      const prepared = prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: seamBuild(built, "absent") });
+      expect(built).toEqual(["absent"]);
+      expect(existsSync(prepared)).toBe(true);
+      expect(existsSync(f.entry)).toBe(false); // the private entry stands in; the ROOT path is never written
     } finally {
       rmSync(f.dir, { recursive: true, force: true });
     }
@@ -625,18 +634,131 @@ describe("built-cli helper (OBS-96 piece 1)", () => {
       expect(shallowOnlyWouldBuild(f.entry, f.srcDir)).toBe(false);
 
       const built: string[] = [];
-      expect(prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: () => built.push("nested") })).toBe(true);
+      expect(prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: seamBuild(built, "nested") })).not.toBe(f.entry);
       expect(built).toEqual(["nested"]);
     } finally {
       rmSync(f.dir, { recursive: true, force: true });
     }
   });
 
+  // A scratch copy of this checkout whose ROOT dist holds one stale entry that fails visibly: it records its argv in a
+  // marker file and exits 86. Every reader runs there under the production configuration through its own launch path —
+  // one spawning test per file, the e2e board under TICKMARKR_E2E=1 — so a reader that reaches the ROOT entry in any form
+  // reds, while the helper's private entry (a real build of the scratch sources) passes.
+  const READER_TITLES: Readonly<Record<string, string>> = {
+    "tests/cli/bin.test.ts": "the built CLI responds identically through every bin symlink",
+    "tests/cli/cli.test.ts": "built CLI: help/-h/--help exit 0 with USAGE on stdout",
+    "tests/cli/version.test.ts": "the built CLI's version command reports the same version string as the package manifest",
+    "tests/e2e/deaf-board.e2e.test.ts": "pointer report, then Down: the built CLI moves the selection",
+  };
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  const staleRootCheckout = () => {
+    const scratch = mkdtempSync(join(tmpdir(), "tickmarkr-stale-root-"));
+    for (const dir of ["src", "tests", "scripts", "skills", "schema", "fixtures"]) cpSync(join(ROOT, dir), join(scratch, dir), { recursive: true });
+    for (const name of ["package.json", "package-lock.json", "tsconfig.json", "vitest.config.ts"]) cpSync(join(ROOT, name), join(scratch, name));
+    symlinkSync(join(ROOT, "node_modules"), join(scratch, "node_modules"), "dir");
+    const marker = join(scratch, "root-entry-ran");
+    const stale = join(scratch, "dist", "cli", "index.js");
+    mkdirSync(dirname(stale), { recursive: true });
+    writeFileSync(stale, `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.stderr.write("stale ROOT entry ran\\n");
+process.exit(86);
+`);
+    utimesSync(stale, 946_684_800, 946_684_800); // 2000-01-01: older than every copied source file
+    return { scratch, marker, stale };
+  };
+  const runReaders = async (scratch: string, files: string[]) => {
+    const report = join(scratch, "readers.json");
+    rmSync(report, { force: true });
+    const env: NodeJS.ProcessEnv = { ...process.env, TICKMARKR_E2E: "1", VITEST_MAX_FORKS: "2", NO_COLOR: "1", FORCE_COLOR: "0" };
+    for (const key of ["TICKMARKR_BUILT_CLI_ENTRY", "TICKMARKR_CI_RECORD", "TICKMARKR_CI_COVERAGE_BLOB"]) delete env[key];
+    const run = await runOwned(process.execPath, [join(ROOT, "node_modules/vitest/vitest.mjs"), "run", "--configLoader", "runner",
+      "--config", "vitest.config.ts", ...files, "--testNamePattern", files.map((rel) => escapeRe(READER_TITLES[rel]!)).join("|"),
+      "--reporter", "json", "--outputFile", report], { cwd: scratch, env, ms: 240_000 });
+    if (run.unresolved || run.survivors.length > 0) throw new Error(ownedFailures(run, "reader run").join("; "));
+    const json = existsSync(report) ? JSON.parse(readFileSync(report, "utf8")) as { testResults: { name: string; message?: string; assertionResults: { title: string; status: string; failureMessages?: string[] }[] }[] } : { testResults: [] };
+    const base = realpathSync(scratch); // the report names files by their real path (macOS tmp is a symlink)
+    const results = Object.fromEntries(json.testResults.flatMap((r) => r.assertionResults
+      .filter((a) => a.title === READER_TITLES[relative(base, r.name)])
+      .map((a) => [relative(base, r.name), { status: a.status, failures: (a.failureMessages ?? []).join("\n") }])));
+    const statuses = Object.fromEntries(Object.entries(results).map(([rel, r]) => [rel, r.status]));
+    const failures = json.testResults.flatMap((r) => [r.message ?? "", ...r.assertionResults.flatMap((a) => a.failureMessages ?? [])]).filter(Boolean);
+    return { run, results, statuses, log: [run.out, run.err, ...failures].join("\n").slice(-8_000) };
+  };
+  // the board's own probe (deaf-board.e2e.test.ts skips without a python3 that has pty)
+  const python = (() => { try { execFileSync("python3", ["-c", "import pty"], { stdio: "ignore" }); return true; } catch { return false; } })();
+
+  test("a stale root dist makes the built-cli helper return a private entry that every reader runs and never rewrites the root entry", async () => {
+    // 1) the helper's own decision, through its seams: stale ROOT entry in, private entry out, ROOT entry untouched
+    const f = currencyFixture();
+    try {
+      for (const src of [f.top, f.nested]) setMtime(src, T0);
+      setMtime(f.entry, T0 - 60_000); // a ROOT entry built before the last source edit — stale
+      const rootBytes = readFileSync(f.entry, "utf8");
+      const rootMtimeMs = statSync(f.entry).mtimeMs;
+      const built: string[] = [];
+      const prepared = prepareBuiltCli({ entry: f.entry, srcDir: f.srcDir, build: seamBuild(built, "private", 'process.stdout.write("private entry\\n");\n') });
+      expect(built).toEqual(["private"]);
+      expect(prepared).not.toBe(f.entry);
+      expect(prepared.startsWith(f.dir + "/")).toBe(false); // outside the tree whose ROOT entry is stale
+      // a real reader run of what the helper returned, through the readers' own spawn helper
+      const saved = process.env.TICKMARKR_BUILT_CLI_ENTRY;
+      process.env.TICKMARKR_BUILT_CLI_ENTRY = prepared;
+      try {
+        const r = spawnCli([]);
+        assertCliSuccess(r, "private entry");
+        expect(r.stdout).toBe("private entry\n");
+      } finally {
+        process.env.TICKMARKR_BUILT_CLI_ENTRY = saved;
+      }
+      // the stale ROOT entry is never rewritten: same bytes, same modification time
+      expect(readFileSync(f.entry, "utf8")).toBe(rootBytes);
+      expect(statSync(f.entry).mtimeMs).toBe(rootMtimeMs);
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+
+    // 2) every reader's real launch path in a checkout whose ROOT entry is stale and fails visibly
+    const c = staleRootCheckout();
+    try {
+      const staleBytes = readFileSync(c.stale, "utf8");
+      const staleMtimeMs = statSync(c.stale).mtimeMs;
+      const readers = await runReaders(c.scratch, [...DIST_COUPLED_TESTS]);
+      const board = "tests/e2e/deaf-board.e2e.test.ts";
+      expect(Object.keys(readers.results).sort(), readers.log).toEqual([...DIST_COUPLED_TESTS].sort());
+      for (const rel of DIST_COUPLED_TESTS.filter((r) => r !== board)) expect(readers.statuses[rel], `${rel}\n${readers.log}`).toBe("passed");
+      // the board's own red after it painted (OBS-965 selection evidence, outside this task) still proves its PTY launched a
+      // working entry: the stale ROOT entry exits 86 before any paint
+      const boardRun = readers.results[board]!;
+      if (!python) expect(boardRun.status).toBe("skipped");
+      else if (boardRun.status !== "passed") expect(boardRun.failures, readers.log).toContain('"painted":true');
+      expect(existsSync(c.marker), `no reader ran the stale ROOT entry: ${existsSync(c.marker) ? readFileSync(c.marker, "utf8") : ""}`).toBe(false);
+      expect(readFileSync(c.stale, "utf8")).toBe(staleBytes);
+      expect(statSync(c.stale).mtimeMs).toBe(staleMtimeMs);
+      expect(readdirSync(join(c.scratch, "dist"), { recursive: true, encoding: "utf8" }).sort()).toEqual(["cli", join("cli", "index.js")]);
+
+      // the control: the same run with one reader planted onto the ROOT entry reds and the marker records it
+      const version = join(c.scratch, "tests/cli/version.test.ts");
+      const source = readFileSync(version, "utf8");
+      const planted = source.replace("entry = prepareBuiltCli();", 'entry = (prepareBuiltCli(), join(ROOT, "dist", "cli", "index.js"));');
+      expect(planted, "the control plants the ROOT entry").not.toBe(source);
+      writeFileSync(version, planted);
+      const control = await runReaders(c.scratch, ["tests/cli/version.test.ts"]);
+      expect(control.run.exitCode, control.log).not.toBe(0);
+      expect(control.statuses).toEqual({ "tests/cli/version.test.ts": "failed" });
+      expect(readFileSync(c.marker, "utf8")).toBe('["version"]\n');
+      expect(statSync(c.stale).mtimeMs).toBe(staleMtimeMs);
+    } finally {
+      rmSync(c.scratch, { recursive: true, force: true });
+    }
+  }, 300_000);
+
   test("both test files that spawn the built entry take it from that one shared preparation, so a diff adding the currency comparison to one setup hook while the other still decides on existence alone fails", () => {
     for (const rel of ["tests/cli/cli.test.ts", "tests/cli/version.test.ts"]) {
       const src = readFileSync(join(ROOT, rel), "utf8");
-      // the setup hook calls the shared preparation with no arguments of its own…
-      expect(src).toMatch(/beforeAll\(\(\) => \{\s*prepareBuiltCli\(\);\s*\}/);
+      // the setup hook takes its entry from the shared preparation, called with no arguments of its own…
+      expect(src).toMatch(/beforeAll\(\(\) => \{\s*entry = prepareBuiltCli\(\);\s*\}/);
       // …and decides nothing locally: no file-local build step, and no existence test standing in
       // for the currency comparison.
       expect(src).not.toMatch(/\[\s*["']run["'],\s*["']build["']\s*\]/);
@@ -668,13 +790,16 @@ describe("built-cli helper (OBS-96 piece 1)", () => {
 
 describe("OBS-96 fix (piece 3) — dist mid-suite rewrite race", () => {
   // The rig's telemetry (scripts/repro-obs96.mjs REPRO_RECORD) captured the contended resource:
-  // bin.test.ts:37 rewrites ROOT dist (tsc truncate-then-write) while forks here + version.test.ts
-  // spawn node dist/cli/index.js and import a mid-rewrite module (dist/route/router.js, empty →
-  // SyntaxError, exit 1, no stdout). A first run in a freshly built dist passes iff the writer can
-  // never overlap the readers, so this pins the scheduling contract that makes that true — and its
-  // closure over the whole test tree, so a future dist reader/writer outside the set turns it red.
+  // bin.test.ts rewrote ROOT dist (tsc truncate-then-write) while forks here + version.test.ts
+  // spawned node dist/cli/index.js and imported a mid-rewrite module (dist/route/router.js, empty →
+  // SyntaxError, exit 1, no stdout). A first run in a freshly built dist passes iff no reader can
+  // overlap a writer of the dist it reads. Until v2.29.0 the remedy was scheduling: the dist-coupled
+  // files ran in one single fork after the parallel fan-out. v2.29.0 T2 (SCOPE-2290 A3, R64 Q1)
+  // removes the writer instead: no test writes ROOT dist, every build goes to a private tree its file
+  // owns, so the built-cli files pool beside every other file. The production runner snapshots
+  // root dist before the run and checks it after the pooled files and single-fork tail finish.
   //
-  // Fix verification record (2026-07-19, this host — darwin arm64 18-way):
+  // Fix verification record (2026-07-19, this host — darwin arm64 18-way), for the scheduling remedy:
   //   pre-fix c20c22f: rig cold attempt reproduced the target signature (probe crashes both files,
   //     missingDist:false, warm-control 1200 reads / 0 crashes green) — the rig is live, not an artifact;
   //   post-fix fd1f7dc: 5/5 independently cold rig attempts — cold `npm test` exit 0, failedFiles [],
@@ -692,42 +817,129 @@ describe("OBS-96 fix (piece 3) — dist mid-suite rewrite race", () => {
       poolOptions?: { forks?: { singleFork?: boolean } };
     };
   }
-
   test("test: the full suite passes on a first run in a freshly built dist directory with no prior warm run in the same process", () => {
-    // the rig-evidenced set: the one mid-suite dist writer + the two spawnCli readers, plus the
-    // OBS-965 real-tty e2e (rebuilds ROOT dist via prepareBuiltCli, then pty-spawns the built entry)
+    // the cold-start claim, kept by a bounded real build into an empty private tree and a real first run of it
+    const before = snapshotRootDist(ROOT);
+    const fresh = privateBuiltCli(buildInto); // an explicit build: never the memoized entry another test already ran
+    expect(fresh.startsWith(ROOT + "/")).toBe(false);
+    const saved = process.env.TICKMARKR_BUILT_CLI_ENTRY;
+    process.env.TICKMARKR_BUILT_CLI_ENTRY = fresh;
+    try {
+      const help = spawnCli(["--help"]);
+      assertCliSuccess(help, "first run of a freshly built private dist");
+      expect(help.stderr).toBe("");
+      expect(help.stdout).toBe(`${USAGE}\n`);
+      const version = spawnCli(["version"]);
+      assertCliSuccess(version, "version from the freshly built private dist");
+      expect(version.stdout).toBe(`${JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version}\n`);
+    } finally {
+      process.env.TICKMARKR_BUILT_CLI_ENTRY = saved;
+    }
+    expect(snapshotRootDist(ROOT)).toEqual(before);
+  }, 300_000);
+
+  test("no test reads the root dist directory while a build writes it, so a planted file that builds the root dist fails the closure", async () => {
+    const tree = mkdtempSync(join(tmpdir(), "tickmarkr-root-writer-"));
+    const seed = (rel: string, body: string) => {
+      mkdirSync(dirname(join(tree, rel)), { recursive: true });
+      writeFileSync(join(tree, rel), body);
+    };
+    try {
+      for (const dir of ["src", "scripts"]) cpSync(join(ROOT, dir), join(tree, dir), { recursive: true });
+      for (const file of ["vitest.config.ts", "package.json"]) cpSync(join(ROOT, file), join(tree, file));
+      symlinkSync(join(ROOT, "node_modules"), join(tree, "node_modules"), "dir");
+      seed("tests/setup.ts", "");
+      const config = {
+        compilerOptions: { target: "ES2022", module: "NodeNext", rootDir: "src", outDir: "dist", skipLibCheck: true, types: [] },
+        files: ["src/obs96-fixture.ts"],
+      };
+      const emitted = "export const obs96 = 96;\n";
+      seed("tsconfig.json", JSON.stringify(config));
+      seed("src/obs96-fixture.ts", emitted);
+      seed("scratch/tsconfig.json", JSON.stringify(config));
+      seed("scratch/package.json", '{"type":"module"}');
+      seed("scratch/src/obs96-fixture.ts", emitted);
+
+      // R86: two write paths independently exercise the run-level guard, and the direct tsc variants
+      // differ only in their destination. Keep the witnesses few to limit subprocess load during the fan-out.
+      const cases = [
+        { name: "shell-build", command: 'execSync("npm run -s build", { cwd: ROOT, timeout: 15_000 });' },
+        { name: "direct-tsc-root", command: 'compileInto(ROOT);' },
+        { name: "direct-tsc-scratch", command: 'compileInto(scratch);', privateBuild: true },
+      ];
+      const report = join(tree, "fixture.json");
+      const env: NodeJS.ProcessEnv = { ...process.env, VITEST_MAX_FORKS: "1", NO_COLOR: "1", FORCE_COLOR: "0" };
+      for (const key of ["TICKMARKR_CI_RECORD", "TICKMARKR_CI_COVERAGE_BLOB"]) delete env[key];
+
+      for (const { name, command, privateBuild } of cases) {
+        const file = `tests/cli/obs96-${name}.test.ts`;
+        const output = "dist/obs96-fixture.js";
+        const rootEntry = join(tree, output);
+        // Start warm with the exact output bytes. The guard must still flag a rewrite.
+        seed(output, emitted);
+        utimesSync(rootEntry, 946_684_800, 946_684_800);
+        seed(file, `
+          import { execFileSync, execSync } from "node:child_process";
+          import { readFileSync } from "node:fs";
+          import { join } from "node:path";
+          import { expect, test } from "vitest";
+          const ROOT = ${JSON.stringify(tree)};
+          const scratch = join(ROOT, "scratch");
+          const tsc = join(ROOT, "node_modules/typescript/bin/tsc");
+          const compileInto = (dir) => execFileSync(process.execPath, [tsc, "--outDir", join(dir, "dist")], { cwd: scratch, timeout: 15_000 });
+          test(${JSON.stringify(name)}, () => {
+            ${command}
+            expect(readFileSync(join(${privateBuild ? "scratch" : "ROOT"}, ${JSON.stringify(output)}), "utf8"))
+              .toBe(${JSON.stringify(emitted)});
+          }, 20_000);
+        `);
+        const before = statSync(rootEntry).mtimeMs;
+        rmSync(report, { force: true });
+        const run = await runOwned(process.execPath, [join(ROOT, "node_modules/vitest/vitest.mjs"), "run", "--configLoader", "runner",
+          "--config", "vitest.config.ts", file, "--reporter", "default", "--reporter", "json", "--outputFile.json", report],
+          { cwd: tree, env, ms: 45_000 });
+        const log = `${name}\n${run.out}\n${run.err}`;
+        expect(ownedFailures(run, name), log).toEqual([]);
+        expect(existsSync(report), log).toBe(true);
+        const json = JSON.parse(readFileSync(report, "utf8"));
+        expect(json.testResults, log).toHaveLength(1);
+        expect(json.testResults[0].assertionResults, log).toMatchObject([{ title: name, status: "passed" }]);
+        const diagnostic = `OBS-96: root dist changed during Vitest: ${output}`;
+        if (privateBuild) {
+          expect(statSync(rootEntry).mtimeMs).toBe(before);
+          expect(run.exitCode, log).toBe(0);
+          expect(log).not.toContain(diagnostic);
+        } else {
+          expect(statSync(rootEntry).mtimeMs, log).not.toBe(before);
+          expect(run.exitCode, log).toBe(1);
+          expect(log).toContain(diagnostic);
+        }
+      }
+    } finally {
+      rmSync(tree, { recursive: true, force: true });
+    }
+  }, 300_000);
+
+  test("the built CLI helper readers are all assigned exclusively to the built-cli project", () => {
+    const testFiles = readdirSync(join(ROOT, "tests"), { recursive: true, encoding: "utf8" }).filter((p) => p.endsWith(".test.ts"));
     expect([...DIST_COUPLED_TESTS].sort()).toEqual([
       "tests/cli/bin.test.ts",
       "tests/cli/cli.test.ts",
       "tests/cli/version.test.ts",
       "tests/e2e/deaf-board.e2e.test.ts",
     ]);
-
-    // 1) they run in ONE fork, files sequential, after the parallel fan-out — writer ∦ readers
+    const readers = testFiles.map((p) => join("tests", p)).filter((rel) =>
+      /TICKMARKR_BUILT_CLI_ENTRY|helpers\/built-cli|\bspawnCli\s*\(/.test(readFileSync(join(ROOT, rel), "utf8")));
+    expect(readers.sort()).toEqual([...DIST_COUPLED_TESTS].sort());
     const projects = (vitestConfig as { test?: { projects?: ProjectEntry[] } }).test?.projects ?? [];
     const builtCli = projects.find((p) => p.test.name === "built-cli");
     expect(builtCli).toBeDefined();
     expect(builtCli!.test.include).toEqual(DIST_COUPLED_TESTS);
-    expect(builtCli!.test.poolOptions?.forks?.singleFork).toBe(true);
-    expect(builtCli!.test.pool).toBeUndefined(); // forks is the default pool — singleFork applies
-
-    // 2) every OTHER project excludes all three, so no parallel fork can also pick them up
+    expect(builtCli!.test.pool).toBeUndefined(); // the forks pool, as every other project
     for (const p of projects) {
       if (p.test.name === "built-cli") continue;
       for (const f of DIST_COUPLED_TESTS) expect(p.test.exclude).toContain(f);
     }
-
-    // 3) closure: every test file that spawns the built CLI or rebuilds ROOT dist mid-suite is in
-    // the serialized set — nothing dist-coupled can run in a parallel fork
-    const testFiles = readdirSync(join(ROOT, "tests"), { recursive: true, encoding: "utf8" })
-      .filter((p) => p.endsWith(".test.ts"))
-      .map((p) => join("tests", p));
-    expect(testFiles.length).toBeGreaterThan(30); // the sweep saw the real tree
-    const distCoupled = testFiles.filter((rel) => {
-      const src = readFileSync(join(ROOT, rel), "utf8");
-      return /TICKMARKR_BUILT_CLI_ENTRY|helpers\/built-cli|\bspawnCli\s*\(/.test(src) || /\[\s*["']run["'],\s*["']build["']\s*\]/.test(src);
-    });
-    expect(distCoupled.sort()).toEqual([...DIST_COUPLED_TESTS].sort());
   });
 });
 

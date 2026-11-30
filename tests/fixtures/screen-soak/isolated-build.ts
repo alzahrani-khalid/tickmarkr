@@ -1,17 +1,13 @@
-import { execFileSync } from "node:child_process";
-import { copyFileSync, symlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { buildInto } from "../../helpers/built-cli.js";
 import { makeTestTempDir } from "../../helpers/tmprepo.js";
 
 let compiled: string | undefined;
-/** Compile into a test-owned tree; root dist may be rebuilt by the serialized CLI tests. */
+/** Compile into a test-owned tree: the screen-soak files never depend on whether ROOT dist is current, and since
+ * v2.29.0 T2 (SCOPE-2290 A3) no test writes ROOT dist at all. The build is the built-cli helper's own. */
 export function isolatedBuild(): string {
   if (compiled) return compiled;
-  const root = resolve(import.meta.dirname, "../../..");
   const destination = makeTestTempDir("c6-production-build-");
-  copyFileSync(join(root, "package.json"), join(destination, "package.json"));
-  symlinkSync(join(root, "node_modules"), join(destination, "node_modules"), "dir");
-  execFileSync(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), "--project", join(root, "tsconfig.json"), "--outDir", join(destination, "dist"), "--declaration", "false"], { cwd: root, stdio: "pipe" });
+  buildInto(destination);
   compiled = destination;
   return destination;
 }

@@ -176,7 +176,7 @@ const NESTED_RE = /^\s+- ([^\r\n]+)$/;
 // v1.19: a typed acceptance oracle line — "command: ...", "test: ...", or "judge: ...". Anything
 // without one of these prefixes is a plain-string judge criterion (compat path, emits a warning).
 const ORACLE_RE = new RegExp(`^(${ORACLES.join("|")}):\\s*([^\\r\\n]*)$`);
-const FIELDS = new Set(["goal", "shape", "deps", "files", "context", "complexity", "humangate", "pin", "floor", "gates", "acceptance", "timeout", "pins", "outofscope"]);
+const FIELDS = new Set(["goal", "shape", "deps", "files", "context", "complexity", "humangate", "pin", "floor", "gates", "acceptance", "timeout", "pins", "outofscope", "testbudget"]);
 
 interface Draft {
   id: string;
@@ -189,8 +189,9 @@ interface Draft {
   gates: string[];
   hasGates: boolean;
   pinsRaw: string[];
+  testBudgetRaw?: string[];
   outOfScope: string[];
-  list: "acceptance" | "gates" | "pins" | "outofscope" | null;
+  list: "acceptance" | "gates" | "pins" | "outofscope" | "testbudget" | null;
   // true while the last item of `list` may still absorb wrapped continuation lines; cleared by
   // any field bullet or blank line, so a dangling indented line elsewhere fails closed below.
   itemOpen: boolean;
@@ -200,8 +201,24 @@ interface Draft {
 const listItems = (draft: Draft) =>
   draft.list === "acceptance" ? draft.acceptanceRaw
     : draft.list === "pins" ? draft.pinsRaw
+    : draft.list === "testbudget" ? draft.testBudgetRaw!
     : draft.list === "outofscope" ? draft.outOfScope
     : draft.gates;
+
+function parseTestBudget(task: string, items: string[], pathSet: (value: string) => string[]): NonNullable<Task["testBudget"]> {
+  const fields = new Map<string, string>();
+  for (const item of items) {
+    const match = /^(reason|files):\s*([^\r\n]*)$/.exec(item);
+    if (!match) invalid(task, "testBudget", `expects a reason: or files: item, got ${JSON.stringify(item)}`);
+    if (fields.has(match[1])) invalid(task, "testBudget", `declares ${match[1]} twice`);
+    fields.set(match[1], match[2].trim());
+  }
+  const reason = fields.get("reason");
+  if (!reason) invalid(task, "testBudget", "requires a non-empty reason");
+  const files = pathSet(fields.get("files") ?? "");
+  if (!files.length) invalid(task, "testBudget", "requires at least one file");
+  return { reason, files };
+}
 
 // v2.5.8 T7: one declared pin item — "literal: <exact text> | glob: <search glob>" (split at the LAST
 // " | glob: " so the text may itself hold a bar) or "fixture: <path set>". A declaration missing the
@@ -611,10 +628,14 @@ export function compileNative(file: string, options: { strict?: boolean } = {}):
       if (!FIELDS.has(name)) invalid(draft.id, field[1], "is unknown");
       const value = field[2].trim();
       draft.itemOpen = false;
-      if (name === "acceptance" || name === "gates" || name === "pins" || name === "outofscope") {
+      if (name === "acceptance" || name === "gates" || name === "pins" || name === "outofscope" || name === "testbudget") {
         if (value) invalid(draft.id, field[1], "must be a nested list");
         draft.list = name;
         if (name === "gates") draft.hasGates = true;
+        if (name === "testbudget") {
+          if (draft.testBudgetRaw) invalid(draft.id, "testBudget", "is declared twice");
+          draft.testBudgetRaw = [];
+        }
         draft.continuationField = null;
       } else {
         if (name === "goal" && !value) invalid(draft.id, field[1], "must not be empty");
@@ -761,7 +782,7 @@ export function compileNative(file: string, options: { strict?: boolean } = {}):
 
   // A fixture pin's path set is split only — never annotation-stripped: "fixtures/output (old)" is a
   // filename, and csv() would silently retarget the declared obligation to "fixtures/output".
-  const pinPaths = (value: string) => splitTop(value).map((item) => item.trim()).filter(Boolean);
+  const pathSet = (value: string) => splitTop(value).map((item) => item.trim()).filter(Boolean);
 
   // v2.6.4 T9 (E): refused BEFORE the hosting probe below, which expands every brace group — so it
   // would certify `tests/{native}.test.ts` as a test home while the scope gate never matches it.
@@ -889,13 +910,14 @@ export function compileNative(file: string, options: { strict?: boolean } = {}):
       complexity,
       deps: csv(fields.deps),
       files: csv(fields.files),
+      ...(draft.testBudgetRaw ? { testBudget: parseTestBudget(draft.id, draft.testBudgetRaw, pathSet) } : {}),
       context: csv(fields.context),
       acceptance: draft.acceptance,
       ...(fields.humangate === "true" ? { humanGate: true } : {}),
       ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
       ...(routingHints ? { routingHints } : {}),
       ...(draft.hasGates ? { gates: draft.gates } : {}),
-      ...(draft.pinsRaw.length ? { pins: draft.pinsRaw.map((raw, i) => parsePin(draft.id, raw, i, pinPaths)) } : {}),
+      ...(draft.pinsRaw.length ? { pins: draft.pinsRaw.map((raw, i) => parsePin(draft.id, raw, i, pathSet)) } : {}),
       // OBS-1126: an absent list emits no key — a sealed graph's bytes must not move for tasks that
       // never declared a bound.
       ...(draft.outOfScope.length ? { outOfScope: draft.outOfScope } : {}),
@@ -1008,6 +1030,9 @@ acceptance is required on every task (a nested list of observable outcomes).
                  (auto-inferred from the title if omitted)
     deps:        comma-separated task ids this depends on, or "none"
     files:       comma-separated repo paths this task may touch
+    testBudget:  optional nested list naming the tests this task budgets for
+                 - reason: <why these tests need the budget>
+                 - files: <comma-separated repo-relative file paths>
     context:     comma-separated paths the task should read for background
     complexity:  integer 1 to 10 (default 5)
     humanGate:   true | false — pauses for a human review before merging this task

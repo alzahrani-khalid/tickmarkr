@@ -390,7 +390,7 @@ describe("reviewer floor — max(author tier, task floor, review.floor, prior re
     const unrelated = await reviewGate(mkTask(), repo, base, cheap.author, [cheap.channel, midC], [seatC],
       structuredClone(DEFAULT_CONFIG), undefined, undefined, undefined, ["fake-b:fake-b-1"]);
     expect(unrelated.pass).toBe(true);
-    expect(unrelated.meta).toMatchObject({ reviewer: "fake-c:fake-c-1", reviewerFloor: "cheap", reviewerFloorCause: "author-tier" });
+    expect(unrelated.meta).toMatchObject({ reviewer: "fake-c:fake-c-1", reviewerFloor: "mid", reviewerFloorCause: "task-floor" });
     // a prior reviewer's DISPATCHED tier is historical evidence, read independently of the current pool:
     // round 1's frontier seat has left the pool, yet the mid seat still cannot follow it
     const gone = await reviewGate(mkTask(), repo, base, cheap.author, [cheap.channel, midC], [seatC],
@@ -398,7 +398,7 @@ describe("reviewer floor — max(author tier, task floor, review.floor, prior re
     expect(gone.pass).toBe(false);
     expect(gone.meta).toMatchObject({ noEligibleReviewer: true, reviewerFloor: "frontier", reviewerFloorCause: "prior-reviewer" });
     // a recorded tier is taken as recorded; a prior seat whose tier nothing establishes holds frontier (fail closed)
-    expect(gateReviewerFloor(mkTask(), DEFAULT_CONFIG, cheap.author, [cheap.channel, midC], [{ reviewer: "previous:mid", tier: "mid" }])).toEqual({ floor: "mid", cause: "prior-reviewer" });
+    expect(gateReviewerFloor(mkTask(), DEFAULT_CONFIG, cheap.author, [cheap.channel, midC], [{ reviewer: "previous:mid", tier: "mid" }])).toEqual({ floor: "mid", cause: "task-floor" });
     expect(gateReviewerFloor(mkTask(), DEFAULT_CONFIG, cheap.author, [cheap.channel, midC], ["previous:unknown"])).toEqual({ floor: "frontier", cause: "prior-reviewer" });
     expect(gateReviewerFloor(mkTask(), DEFAULT_CONFIG, cheap.author, [cheap.channel, midC], [{ reviewer: "previous:garbage", tier: "fronteir" }])).toEqual({ floor: "frontier", cause: "prior-reviewer" });
 
@@ -474,7 +474,7 @@ describe("reviewer floor — max(author tier, task floor, review.floor, prior re
     expect(replacement.calls).toBe(1);
     expect(review.meta).toMatchObject({
       reviewRetry: { flaked: "fake-b:fake-b-1", retried: "fake-c:fake-c-1", exclusion: "adapter" },
-      reviewerFloor: "mid", reviewerFloorCause: "prior-reviewer",
+      reviewerFloor: "mid", reviewerFloorCause: "task-floor",
     });
   });
 });

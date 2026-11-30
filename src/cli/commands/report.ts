@@ -7,6 +7,7 @@ import { dim, rule, title } from "../../brand.js";
 import { loadConfig } from "../../config/config.js";
 import { hostStarvedRerunNote, type BaselineCommand } from "../../gates/baseline.js";
 import { modelProvider } from "../../gates/review.js";
+import { testCostLines } from "../../gates/test-cost.js";
 import { buildProofBundle, gateDeclined } from "../../report/bundle.js";
 import { compareRuns } from "../../report/compare.js";
 import { estimateCosts, type ChannelCost } from "../../report/cost.js";
@@ -20,11 +21,12 @@ import {
 } from "../../report/operator-record.js";
 import { cellsOf, cellSummary } from "../../route/profile.js";
 import {
-  effectiveEvents, fatalRunEndCause, foldOwedChecks, Journal, loadRoutingProfile, OWED_DISCHARGE_EVENT, type JournalEvent, type OwedFold, type TelemetryRow,
+  effectiveEvents, fatalRunEndCause, foldOwedChecks, Journal, loadRoutingProfile, OWED_DISCHARGE_EVENT, removedTasks, TASK_REMOVED_EVENT,
+  type JournalEvent, type OwedFold, type TelemetryRow,
 } from "../../run/journal.js";
 import {
   baselineProvenanceOf, fingerprintsOf, forgivenFingerprints, forgivenGateRow, formatBaselineProvenance, formatFingerprints,
-  formatForgiven, formatTipProof, runEndTipProof,
+  formatForgiven, formatTipProof, runEndTipProof, type TipProof,
 } from "../../run/daemon.js";
 import { normalizeGateOutcome } from "../../run/outcome.js";
 import { formatSpan, WALL_PRIORITY, WALL_PRIORITY_TEXT, wallBudget, wallBudgetFacts } from "../../run/wall-budget.js";
@@ -224,7 +226,7 @@ const SUMMARY_STATE: Record<string, string> = { done: "task-done", failed: "task
  * buckets name, and each effective lifecycle row after it moves its task on — so a summary naming a
  * park or failure the task rows never wrote still counts, and a later approval or merge clears it.
  */
-const waitingOnYou = (events: readonly JournalEvent[]): { parked: number; failed: number } => {
+const lifecycleStates = (events: readonly JournalEvent[]): Map<string, string> => {
   const last = new Map<string, string>();
   for (const e of effectiveEvents(events)) {
     if (e.event === "run-end") {
@@ -233,14 +235,21 @@ const waitingOnYou = (events: readonly JournalEvent[]): { parked: number; failed
       }
     } else if (e.taskId && ["task-dispatch", "task-done", "task-failed", "task-human", "task-approved", "merge"].includes(e.event)) last.set(e.taskId, e.event);
   }
-  const states = [...last.values()];
-  return { parked: states.filter((s) => s === "task-human").length, failed: states.filter((s) => s === "task-failed").length };
+  for (const id of removedTasks(events)) last.delete(id);
+  return last;
 };
 
-export const needsYouText = (events: readonly JournalEvent[], owed: OwedFold): string => {
-  const { parked, failed } = waitingOnYou(events);
+type TaskCounts = Record<"done" | "human" | "failed", number | typeof EM>;
+type WaitingCounts = Pick<TaskCounts, "human" | "failed">;
+
+const waitingOnYou = (events: readonly JournalEvent[]): WaitingCounts => {
+  const states = [...lifecycleStates(events).values()];
+  return { human: states.filter((s) => s === "task-human").length, failed: states.filter((s) => s === "task-failed").length };
+};
+
+export const needsYouText = (events: readonly JournalEvent[], owed: OwedFold, { human, failed } = waitingOnYou(events)): string => {
   const why = owed.known ? "" : ` · unknown: ${owed.unknown[0]?.reason ?? "owed checks unreadable"}`;
-  return `needs you: ${outstandingText(owed)} · ${parked} parked · ${failed} failed${why}`;
+  return `needs you: ${outstandingText(owed)} · ${human} parked · ${failed} failed${why}`;
 };
 
 /** The wall window alone, for the one-line form: the same partition, never task-time. */
@@ -262,13 +271,13 @@ const timeLead = (events: readonly JournalEvent[]): string => {
  * The three lead lines. `finished` is the surface's own done tally and tip reading (plus any
  * comparability or supersession note); the rest is folded here from the journal and the current fold.
  */
-export function leadLines(events: readonly JournalEvent[], owed: OwedFold, finished: { tally: string; tip: string; notes?: string[] }): [string, string, string] {
+export function leadLines(events: readonly JournalEvent[], owed: OwedFold, finished: { tally: string; tip: string; notes?: string[] }, waiting?: WaitingCounts): [string, string, string] {
   // A fatal run-end leads with its crash: no tally after it may read as a finished run.
   const crash = fatalRunEndCause(events);
   return [
     `finished ${[...(crash ? [`run crashed — ${crash}`] : []), finished.tally, finished.tip, firstPassText(endToEndFirstPass(events)), ...(finished.notes ?? [])].join(" · ")}`,
     timeLead(events),
-    needsYouText(events, owed),
+    needsYouText(events, owed, waiting),
   ];
 }
 
@@ -337,13 +346,16 @@ const leg2Discharge = (leg2: JournalEvent, validated: ReturnType<typeof validate
 
 const RUN_END_BUCKETS = ["done", "failed", "human", "blocked", "pending"] as const;
 
-/** The record's done tally: tasks closed done in the journal or its newest run-end, over every task it names. */
-const recordTally = (events: readonly JournalEvent[]): string => {
+/** Both reports tally against the journal's in-scope tasks. Plain text counts historical completions. */
+const recordTally = (events: readonly JournalEvent[], removed = removedTasks(events), reportedDone?: TaskCounts["done"]): string => {
   const runEnd = [...events].reverse().find((e) => e.event === "run-end");
   const bucket = (key: string): string[] => Array.isArray(runEnd?.data[key]) ? (runEnd!.data[key] as unknown[]).map(String) : [];
-  const done = new Set([...bucket("done"), ...events.flatMap((e) => e.taskId && (e.event === "task-done" || e.event === "merge") ? [e.taskId] : [])]);
-  const all = new Set([...done, ...RUN_END_BUCKETS.flatMap(bucket), ...events.flatMap((e) => e.taskId && e.event.startsWith("task-") ? [e.taskId] : [])]);
-  return `${done.size}/${all.size} done`;
+  const all = new Set([...RUN_END_BUCKETS.flatMap(bucket), ...events.flatMap((e) =>
+    e.taskId && (e.event.startsWith("task-") || e.event === "merge") ? [e.taskId] : [])]);
+  for (const id of removed) all.delete(id);
+  const done = reportedDone ?? new Set([...bucket("done"), ...events.flatMap((e) =>
+    e.taskId && (e.event === "task-done" || e.event === "merge") ? [e.taskId] : [])].filter(id => !removed.has(id))).size;
+  return `${done}/${all.size} done`;
 };
 
 const taskIds = (events: JournalEvent[]): string[] => {
@@ -356,6 +368,8 @@ const taskIds = (events: JournalEvent[]): string[] => {
   }
   return out;
 };
+
+const CHECKOUT_EVENTS = new Set(["worktree-setup", "worktree-recreation", "worker-launch"]);
 
 const outcomeFor = (events: JournalEvent[], taskId: string, runEnd?: JournalEvent): string => {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -374,14 +388,6 @@ const outcomeFor = (events: JournalEvent[], taskId: string, runEnd?: JournalEven
   return "not recorded";
 };
 
-/**
- * Whether the run verified itself — the half of tip-verify-before-green the record used to omit
- * entirely (a v1.87 report read four tasks done over a tip verify that had failed, and the close
- * had to say so by hand). The state is READ from the cockpit's derivation, never re-derived here:
- * `deriveRunCockpitData` folds the latest verification cycle in derive.ts `tipVerificationPassed`
- * and surfaces it as the `tip-verify` status item, in three states — pass, fail, and absent — so a
- * second implementation cannot drift from the surface the operator watches live.
- */
 type Verification = "passed" | "cached" | "mixed" | "failed" | "absent";
 
 const tipStatusItem = (runId: string, events: JournalEvent[]) => {
@@ -397,37 +403,132 @@ const tipStatusItem = (runId: string, events: JournalEvent[]) => {
   }
 };
 
-/**
- * The events the cockpit's verdict speaks for: a verification cycle ends at the `run-end` that
- * closes it (derive.ts tipVerificationPassed slices to `lastRunEnd + 1`), so verify events a later
- * resume appended belong to a cycle nothing has closed. Both readings below take THIS one slice, so
- * the record can never name a cache that belongs to a cycle the state never judged.
- */
-const closedCycle = (events: JournalEvent[]): JournalEvent[] => {
-  for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].event === "run-end") return events.slice(0, i + 1);
-  }
-  return events;
+const lastRunEndAt = (events: readonly JournalEvent[]): number => {
+  for (let i = events.length - 1; i >= 0; i--) if (events[i].event === "run-end") return i;
+  return -1;
 };
 
+/** The latest closed journal prefix used by the plain cockpit reading and task forgiveness. */
+const closedCycle = (events: JournalEvent[]): JournalEvent[] => {
+  const end = lastRunEndAt(events);
+  return end < 0 ? events : events.slice(0, end + 1);
+};
+
+const VERIFY_ROWS = new Set(["tip-verify-start", "tip-verify", "tip-verify-failed", "tip-verify-cancelled", "tip-verify-cached"]);
+
+interface CompletedCycle {
+  proof: TipProof;
+  rows: JournalEvent[];
+  engagement: number;
+  closedAt: string;
+  resumed: boolean;
+}
+
+/** A structured close owns its proof, even when the gate rows alone would tell a different story. */
+function completedProof(rows: JournalEvent[], close: JournalEvent): TipProof | undefined {
+  if (!rows.length || rows.some(e => e.event === "tip-verify-cancelled")) return;
+  const start = rows[0].event === "tip-verify-start" ? rows[0] : undefined;
+  const verdicts = rows.filter(e => e.event === "tip-verify-failed" || (e.event === "tip-verify" && typeof e.data.pass === "boolean"));
+  if (!start && !verdicts.length) return;
+  const rowTip = (start ?? verdicts.at(-1))?.data.tip;
+  const tip = typeof rowTip === "string" ? rowTip : undefined;
+
+  const recorded = close.data.tipProof as Partial<TipProof> | null | undefined;
+  if (recorded !== undefined) {
+    const kind = recorded?.kind;
+    if (kind !== "fresh" && kind !== "reused" && kind !== "failed") return;
+    const gates = recorded?.gates;
+    if (gates !== undefined && !(Array.isArray(gates) && gates.every(g => typeof g?.gate === "string"
+      && (g.kind === "fresh" || g.kind === "reused")))) return;
+    return { kind, tip: typeof recorded?.tip === "string" ? recorded.tip : tip, gates };
+  }
+
+  // Older closes recorded only tipVerify. Corroborate it within this cycle, including startless journals.
+  const verdict = close.data.tipVerify;
+  if (verdict !== "passed" && verdict !== "failed") return;
+  if (start) {
+    const proof = runEndTipProof(rows);
+    if (proof.kind === "incomplete") return;
+    return verdict === "failed" ? { kind: "failed", tip } : proof;
+  }
+  const failed = verdict === "failed" || verdicts.some(e => e.event === "tip-verify-failed" || e.data.pass === false);
+  return { kind: failed ? "failed" : "fresh", tip };
+}
+
+/** Starts supersede starts. A resume abandons an open candidate, and only a completed close replaces the selection. */
+function lastCompletedCycle(events: JournalEvent[]): CompletedCycle | undefined {
+  let found: CompletedCycle | undefined;
+  let engagement = 0;
+  let rows: JournalEvent[] = [];
+  for (const e of events) {
+    if (e.event === "run-start" || e.event === "run-resume") {
+      engagement++;
+      rows = [];
+      if (found && e.event === "run-resume") found.resumed = true;
+    } else if (e.event === "run-end") {
+      const proof = completedProof(rows, e);
+      if (proof && engagement) found = { rows, proof, engagement, closedAt: e.ts, resumed: false };
+      rows = [];
+    } else if (VERIFY_ROWS.has(e.event)) {
+      if (e.event === "tip-verify-start") rows = [];
+      rows.push(e);
+    }
+  }
+  return found;
+}
+
+const COUNT_LIFECYCLE = new Set([
+  "merge", "task-done", "task-human", "task-failed", "task-blocked",
+  "task-approved", "task-dispatch", "repair-dispatch", "resume-restore", "run-resume",
+]);
+
+/** A current close owns its counts. On resume its lists seed the last effective state per task. */
+const markdownCounts = (events: JournalEvent[], endAt: number, removed: ReadonlySet<string>): TaskCounts => {
+  const end = events[endAt];
+  if (end && !events.slice(endAt + 1).some(e => e.event === "run-resume")) {
+    const count = (bucket: keyof TaskCounts) => {
+      const ids = end.data[bucket];
+      return Array.isArray(ids) ? ids.filter(id => !removed.has(String(id))).length : EM;
+    };
+    return { done: count("done"), failed: count("failed"), human: count("human") };
+  }
+
+  const latest = new Map<string, string>();
+  for (const [bucket, state] of Object.entries(SUMMARY_STATE)) {
+    const ids = end?.data[bucket];
+    if (Array.isArray(ids)) for (const id of ids) latest.set(String(id), state);
+  }
+  // Validate approvals against the entire journal, including park bindings before the seed.
+  const effective = effectiveEvents(events);
+  for (let i = lastRunEndAt(effective) + 1; i < effective.length; i++) {
+    const row = effective[i];
+    if (row.taskId && COUNT_LIFECYCLE.has(row.event)) latest.set(row.taskId, row.event);
+  }
+  for (const id of removed) latest.delete(id);
+  const counts = { done: 0, failed: 0, human: 0 };
+  for (const state of latest.values()) {
+    if (state === "merge" || state === "task-done") counts.done++;
+    else if (state === "task-failed") counts.failed++;
+    else if (state === "task-human") counts.human++;
+  }
+  return counts;
+};
+
+const passingVerification = (proof: TipProof): Verification => {
+  if (proof.kind === "reused") return proof.gates?.some(g => g.kind === "fresh") ? "mixed" : "cached";
+  return "passed";
+};
+
+/** The plain report retains the cockpit's verdict at the latest run-end. */
 const verificationOf = (runId: string, events: JournalEvent[]): Verification => {
   const cycle = closedCycle(events);
   const tip = tipStatusItem(runId, cycle);
   if (tip?.state === "fail") return "failed";
   if (tip?.state !== "pass") return "absent";
-  // Queue 35 (D-2134 R6): the same per-gate proof names both the lead and verification line.
-  const proof = runEndTipProof(cycle);
-  if (proof.gates?.length) {
-    if (proof.gates.every(({ kind }) => kind === "reused")) return "cached";
-    if (proof.gates.some(({ kind }) => kind === "reused")) return "mixed";
-  }
-  return "passed";
+  return passingVerification(runEndTipProof(cycle));
 };
 
-// Absent is a state to render, never a zero to invent — and no reading here calls a run green.
-// NOTE: every reading below is byte-pinned by tests/fixtures/brand-surfaces/report-md.md — the
-// golden freezes the WHOLE markdown record, so changing a reading (or the line that renders it)
-// means regenerating that fixture in the same commit.
+// Legacy wording for closes without per-gate details.
 const VERIFICATION_READING: Record<Verification, string> = {
   passed: "passed — tickmarkr verified this run's integration tip",
   cached: "cached — carried forward from an earlier verified tip, not re-run for this one",
@@ -436,19 +537,28 @@ const VERIFICATION_READING: Record<Verification, string> = {
   absent: "absent — no tip verification recorded: neither passed nor failed",
 };
 
-function forgivenLines(events: JournalEvent[]): string[] {
-  const forgiven = forgivenFingerprints(closedCycle(events));
+function forgivenLines(events: JournalEvent[], cycle: CompletedCycle | undefined): string[] {
+  const tasks = forgivenFingerprints(closedCycle(events).filter(e => e.event === "gate-result"));
+  const forgiven = [...tasks, ...forgivenFingerprints(cycle?.rows ?? [])];
   return forgiven.length ? ["- **forgiven vs baseline:**", ...forgiven.map((f) => `  - ${formatForgiven(f)}`)] : [];
 }
 
-function verificationReading(runId: string, events: JournalEvent[]): string {
-  const state = verificationOf(runId, events);
-  const proof = runEndTipProof(closedCycle(events));
-  if ((state === "passed" || state === "cached" || state === "mixed") && proof.gates?.length) {
-    // Queue 35 (D-2134 R6): mixed describes the lead's provenance; per-gate details retain it here.
-    return `${state === "mixed" ? "passed" : state} — ${formatTipProof(proof)}`;
+function verificationReading(cycle: CompletedCycle | undefined, integration: string | undefined): { lead: string; detail: string } {
+  if (!cycle) return { lead: "tip verify absent", detail: VERIFICATION_READING.absent };
+  const { proof } = cycle;
+  const state = proof.kind === "failed" ? "failed" : passingVerification(proof);
+  const gateDetails = state !== "failed" && proof.gates?.length;
+  let detail = gateDetails ? `${state === "mixed" ? "passed" : state} — ${formatTipProof(proof)}` : VERIFICATION_READING[state];
+  let lead = `tip verify ${state}`;
+  // Keep the compact current reading for legacy run-start rows. A stale proof always names its close.
+  if (integration || cycle.resumed) {
+    const tip = proof.tip ? `tip ${proof.tip.slice(0, 12)}` : "tip unrecorded";
+    const when = `engagement ${cycle.engagement} at ${cycle.closedAt}${cycle.resumed ? ", not re-run since" : ""}`;
+    lead += ` (${tip}, ${when})`;
+    if (!gateDetails) detail += ` — ${tip}`;
+    detail += ` — ${when}`;
   }
-  return VERIFICATION_READING[state];
+  return { lead, detail };
 }
 
 // OBS-1123: a battery row that carried baseline reds names them apart from any red it introduced, so a
@@ -464,13 +574,15 @@ const fingerprintClauses = (data: Record<string, unknown>): string => {
 // VIS-07 / REC-01: derived only from the run journal, telemetry, and local configuration.
 export function renderMarkdownRecord(runId: string, events: JournalEvent[], prices: ChannelCost[] = [], rows: TelemetryRow[] = [], suite?: BaselineCommand, cwd?: string): string {
   const runStart = events.find((e) => e.event === "run-start");
-  const runEnd = [...events].reverse().find((e) => e.event === "run-end");
+  const endAt = lastRunEndAt(events);
+  const runEnd = events[endAt];
+  const removed = removedTasks(events);
   const baseRef = typeof runStart?.data.baseRef === "string" ? runStart.data.baseRef : EM;
   const branch = typeof runEnd?.data.branch === "string" ? runEnd.data.branch : EM;
-  const count = (key: string) => {
-    const v = runEnd?.data[key];
-    return Array.isArray(v) ? String(v.length) : EM;
-  };
+  const integration = typeof runStart?.data.branch === "string" ? runStart.data.branch : undefined;
+  const counts = markdownCounts(events, endAt, removed);
+  const cycle = lastCompletedCycle(events);
+  const verification = verificationReading(cycle, integration);
   const gateFailures = new Map<string, number>();
   for (const event of events) {
     if (event.event !== "gate-result" || event.data.pass !== false || typeof event.data.gate !== "string") continue;
@@ -488,7 +600,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
   const owed = currentOwed(events, cwd);
   const validated = validatedDischarges(events, cwd);
   const lines = [
-    ...leadLines(events, owed, { tally: recordTally(events), tip: `tip verify ${verificationOf(runId, events)}` }).map((line) => `- ${line}`),
+    ...leadLines(events, owed, { tally: recordTally(events, removed, counts.done), tip: verification.lead }, counts).map((line) => `- ${line}`),
     "",
     `# tickmarkr engagement`,
     "",
@@ -497,12 +609,11 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
     ...(sup.supersedes ? [`- **supersedes:** ${sup.supersedes}`] : []),
     `- **base ref:** ${baseRef}`,
     `- **branch:** ${branch}`,
-    `- **done:** ${count("done")}`,
-    `- **failed:** ${count("failed")}`,
-    `- **human:** ${count("human")}`,
-    `- **verification:** ${verificationReading(runId, events)}`,
-    // OBS-1123: the same fold the run-end record states, over the same closed cycle as verification.
-    ...forgivenLines(events),
+    `- **done:** ${counts.done}`,
+    `- **failed:** ${counts.failed}`,
+    `- **human:** ${counts.human}`,
+    `- **verification:** ${verification.detail}`,
+    ...forgivenLines(events, cycle),
     "",
     "## Usage & efficiency",
     "",
@@ -545,8 +656,12 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
       .map((e) => typeof e.data.provenance === "string" ? e.data.provenance : "")
       .filter(Boolean);
 
-    lines.push(`## ${taskId}`, "");
-    lines.push(`- **opinion:** ${outcomeFor(events, taskId, runEnd)}`);
+    if (removed.has(taskId)) {
+      const removal = [...events].reverse().find(e => e.taskId === taskId && e.event === TASK_REMOVED_EVENT);
+      lines.push(`## ${taskId} — removed — ${firstLine(removal?.data.cause)}`, "");
+    } else {
+      lines.push(`## ${taskId}`, "", `- **opinion:** ${outcomeFor(events, taskId, runEnd)}`);
+    }
     lines.push(`- **attempts:** ${dispatches.length || EM}`);
     lines.push(`- **channels tried:** ${channels.length ? channels.join(", ") : EM}`);
     lines.push(`- **routing:** ${provenance.length ? provenance.join(" | ") : EM}`);
@@ -603,9 +718,12 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
         lines.push(`  - ${action} — ${firstLine(c.data.notes)}`);
       }
     } else lines.push(`  - ${EM}`);
-    const mergedBranch = typeof merge?.data.branch === "string" ? merge.data.branch : EM;
+    const mergedBranch = typeof merge?.data.branch === "string" ? merge.data.branch : undefined;
     const mergedCommit = typeof merge?.data.commit === "string" ? merge.data.commit : EM;
-    lines.push(`- **consolidation branch:** ${mergedBranch}`);
+    lines.push(`- **consolidation branch:** ${integration ?? mergedBranch ?? EM}`);
+    if (integration && (mergedBranch || events.some(e => e.taskId === taskId && CHECKOUT_EVENTS.has(e.event)))) {
+      lines.push(`- **task branch:** ${mergedBranch ?? `${integration}--${taskId}`}`);
+    }
     lines.push(`- **consolidation commit:** ${mergedCommit}`);
     lines.push("");
   }
@@ -691,6 +809,7 @@ function textReport(runId: string, events: JournalEvent[], rows: TelemetryRow[],
     "wall budget — exposed wall, disjoint:",
     ...wallFacts(events).map(([label, fact]) => `  ${label.padEnd(14)} ${fact}`),
     `  ${"suite".padEnd(14)} ${suiteTelemetry(suite)}`,
+    ...(() => { const cost = testCostLines(events); return cost.length ? ["", ...cost] : []; })(),
     "",
     "spend — tokens (measured where observed):",
     ...tokenLines,
@@ -775,7 +894,9 @@ export async function report(argv: string[], cwd = process.cwd()): Promise<strin
     ? out.replace(new RegExp(`^(?:[^\\n]*\\n){${at}}(?:  [^\\n]*\\n)*`, "u"), (lead) => `${lead}${bundleNote.trimEnd()}\n`)
     : out;
   if (values.md) {
-    return afterLead(renderMarkdownRecord(runId, events, estimateCosts(rows, cfg.cost), rows, suite, cwd), 4) + comparison;
+    const cost = testCostLines(events);
+    return afterLead(renderMarkdownRecord(runId, events, estimateCosts(rows, cfg.cost), rows, suite, cwd), 4)
+      + (cost.length ? `\n## Test cost\n\n${cost.slice(1).map((l) => `- ${l.trim()}`).join("\n")}\n` : "") + comparison;
   }
   return fitColumns(afterLead(stylizeReport(textReport(runId, events, rows, cwd, suite))) + comparison);
 }

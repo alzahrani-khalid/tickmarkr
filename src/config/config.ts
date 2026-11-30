@@ -488,6 +488,8 @@ export const TickmarkrConfigSchema = z.object({
     tipTest: z.string(),
     lint: z.string(),
     diffCap: z.number().int().positive(),
+    // Queue row 575: globs naming recorded JSON fixtures; only the closed data fixture class rule admits a path.
+    dataFixtures: z.array(z.string().min(1)),
     // OBS-1140: per-run gate-evidence byte quota; the oldest artifacts are evicted (and tombstoned)
     // past it. Zero retains zero artifact bytes. Evidence retention never changes a gate's pass bit.
     evidenceQuotaBytes: z.number().int().nonnegative(),
@@ -1082,6 +1084,7 @@ export function configTemplate(overlay?: InitConfigOverlay): string {
 #   allowDeviations: []    # globs an operator permits out-of-scope edits into, e.g. ["package-lock.json"]
 # gates:                  # override auto-detected commands; per-shape participation may only skip LLM gates
 #   diffCap: 60000         # fail closed before an LLM gate; split the task or raise this positive integer
+#   dataFixtures: []       # run-start globs for new parsed .json in dedicated test fixture directories, charged to the capture cap. A tool pointed at a fixture by explicit path is the declarer's choice. Declare narrower globs.
 #   test: npm test
 #   byShape:
 #     docs: { acceptance: false, review: false }  # baseline, evidence, and scope are mandatory

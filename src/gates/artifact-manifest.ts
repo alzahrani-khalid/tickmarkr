@@ -4,6 +4,13 @@
  * registered producer and repeats that producer's current provenance exactly.
  */
 
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import picomatch from "picomatch";
+import { shq } from "../adapters/types.js";
+import { literalParens } from "../graph/files-glob.js";
+import { shGit } from "../run/git.js";
 import { diffSidePath, gitHeaderPaths, quoteGitPath, unquoteGitPath } from "./git-paths.js";
 
 export type CaptureProducerProvenance = {
@@ -263,10 +270,16 @@ export function classifyArtifactPath(
 // Queue rows 128/129: patch text is split into lines at "\n" only. Under the m flag JS `^` and `$` also break at
 // U+2028/U+2029 (and `.` never matches them), so an added line holding one could forge a header line; these patterns
 // anchor on "\n" instead, and a name written back into the text is quoted (quoteGitPath) so it cannot end a line.
-const SET_ASIDE_RECEIPT = /(?<=^|\n)set aside: regenerable capture ([^\r\n]+?) — \d+ bytes withheld\b/;
+const SET_ASIDE_RECEIPT = /(?<=^|\n)set aside: regenerable capture ("(?:[^"\\\r\n]|\\.)*"|[^\r\n]+?) — \d+ bytes withheld\b/;
+// R199: consume a complete JSON string before looking for the byte count and declaring glob.
+const DATA_FIXTURE_RECEIPT = /(?<=^|\n)set aside: data fixture ("(?:[^"\\\r\n]|\\.)*") — \d+ bytes withheld \(declared by gates\.dataFixtures /;
 
 /** The path named by a citable capture receipt, or null when there is none. */
 export function setAsideReceiptPath(section: string): string | null {
+  const fixture = DATA_FIXTURE_RECEIPT.exec(section)?.[1];
+  if (fixture !== undefined) {
+    try { return JSON.parse(fixture) as string; } catch { return null; }
+  }
   const path = SET_ASIDE_RECEIPT.exec(section)?.[1];
   return path === undefined ? null : unquoteGitPath(path);
 }
@@ -357,6 +370,8 @@ export type ArtifactDiffSection = {
   readonly paths: readonly string[];
   readonly kind: "capture" | "logic";
   readonly reason: string;
+  /** Queue row 575: the gates.dataFixtures glob that declared a data fixture section. */
+  readonly dataFixtureGlob?: string;
   readonly producer?: string;
   readonly provenance?: CaptureProducerProvenance;
   /** UTF-8 bytes left for a reviewer to read, including any receipt. */
@@ -392,19 +407,12 @@ function sameCaptureProducer(
 export function measureArtifactDiff(
   diff: string,
   manifest: unknown = CAPTURE_ARTIFACT_MANIFEST,
+  // The caller has projected these object-proven additions out of the Git patch.
+  dataFixtures: ReadonlyMap<string, DataFixtureAdmission> = new Map(),
 ): ArtifactDiffMeasurement {
-  if (!diff.includes("diff --git ")) {
-    return {
-      rendered: diff,
-      logicBytes: Buffer.byteLength(diff, "utf8"),
-      captureBytes: 0,
-      sections: [],
-    };
-  }
-
-  const rawSections = diff.split(DIFF_SECTIONS);
+  const rawSections = diff.includes("diff --git ") ? diff.split(DIFF_SECTIONS) : [];
   const kindOnly = kindOnlyPaths(rawSections);
-  const rendered: string[] = [];
+  const rendered: string[] = rawSections.length ? [] : [diff];
   const measurements: ArtifactDiffSection[] = [];
 
   for (const section of rawSections) {
@@ -414,7 +422,6 @@ export function measureArtifactDiff(
     const validCapture = sameCaptureProducer(classifications);
     const producer = validCapture ? classifications[0] : undefined;
     const isKindOnly = paths.some((path) => kindOnly.has(path));
-
     if (!parsed || !validCapture || !producer || isKindOnly) {
       rendered.push(section);
       measurements.push({
@@ -447,12 +454,162 @@ export function measureArtifactDiff(
     });
   }
 
+  for (const [path, { bytes, glob }] of dataFixtures) {
+    const receipt = `set aside: data fixture ${receiptString(path)} — ${bytes} bytes withheld (declared by gates.dataFixtures ${receiptString(glob)})`;
+    const compact = `diff --git ${quoteGitPath(`a/${path}`)} ${quoteGitPath(`b/${path}`)}\nnew file mode 100644\n${receipt}\n`;
+    rendered.push(compact);
+    measurements.push({
+      paths: [path], kind: "capture", reason: "data-fixture", dataFixtureGlob: glob,
+      logicBytes: Buffer.byteLength(compact, "utf8"), captureBytes: bytes,
+    });
+  }
+
   return {
     rendered: rendered.join(""),
-    logicBytes: measurements.reduce((sum, row) => sum + row.logicBytes, 0),
+    logicBytes: measurements.reduce((sum, row) => sum + row.logicBytes, rawSections.length ? 0 : Buffer.byteLength(diff, "utf8")),
     captureBytes: measurements.reduce((sum, row) => sum + row.captureBytes, 0),
     sections: measurements,
   };
+}
+
+/** Queue row 575 / R199: an addition admitted by Git object facts. */
+export type DataFixtureAdmission = { readonly glob: string; readonly bytes: number };
+
+const receiptString = (value: string): string =>
+  JSON.stringify(value).replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
+
+const TEST_ROOTS = new Set(["tests", "test", "__tests__"]);
+const FIXTURE_DIRS = new Set(["fixtures", "__fixtures__"]);
+const CONFIG_JSON = /^(?:package(?:-lock)?|(?:ts|js)config(?:\..*)?|\.eslintrc.*|\.babelrc.*|.*\.config|.*rc)\.json$/s;
+
+/** The path half of the closed DATA FIXTURE rule in the spec and R199. */
+function isDataFixturePath(path: string): boolean {
+  if (!path.endsWith(".json") || isProtectedEvidence(path) || REGENERABLE_CAPTURE_PATHS.includes(path)) return false;
+  const parts = path.split("/");
+  if (parts.some((part) => !part || part !== part.trim() || part === "." || part === "..")) return false;
+
+  let testRoot = -1;
+  let fixtureDir = -1;
+  for (const [index, part] of parts.slice(0, -1).entries()) {
+    if (TEST_ROOTS.has(part)) testRoot = index;
+    // A nested test suite can have its own dedicated fixture directory.
+    if (testRoot > fixtureDir && FIXTURE_DIRS.has(part)) fixtureDir = index;
+  }
+  return fixtureDir !== -1
+    && !parts.slice(fixtureDir + 1).some((part) => part.startsWith("."))
+    && !CONFIG_JSON.test(parts.at(-1)!);
+}
+
+const TREE_HEADER = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40}|[0-9a-f]{64})$/;
+type TreeEntry = { mode: string; type: string; oid: string };
+
+/** Latin-1 is a byte-preserving map key. Decode UTF-8 only when testing a head path for admission. */
+async function readFixtureTree(worktree: string, commit: string): Promise<Map<string, TreeEntry> | null> {
+  // Include tree entries too: replacing a directory with a file at the same path is not a new path.
+  const result = await shGit("git --no-replace-objects ls-tree -r -z --full-tree -t " + shq(commit), worktree, undefined, {}, { bytes: true });
+  if (result.code !== 0 || result.timedOut || !result.stdoutBytes) return null;
+  const tree = new Map<string, TreeEntry>();
+  const raw = result.stdoutBytes;
+  for (let start = 0; start < raw.length;) {
+    const end = raw.indexOf(0, start);
+    if (end === -1) return null;
+    const tab = raw.indexOf(9, start);
+    if (tab === -1 || tab >= end - 1) return null;
+    const header = TREE_HEADER.exec(raw.toString("latin1", start, tab));
+    if (!header) return null;
+    tree.set(raw.toString("latin1", tab + 1, end), { mode: header[1]!, type: header[2]!, oid: header[3]! });
+    start = end + 1;
+  }
+  return tree;
+}
+
+/** Read each distinct blob once. The batch headers and byte framing bind the parsed JSON to its object size. */
+async function jsonBlobSizes(worktree: string, ids: readonly string[]): Promise<Map<string, number>> {
+  const parsed = new Map<string, number>();
+  if (!ids.length) return parsed;
+  // The own-Git runner closes stdin by default. Redirect a private file of verified object ids into each batch.
+  const dir = mkdtempSync(join(tmpdir(), "tickmarkr-fixture-objects-"));
+  try {
+    const input = join(dir, "ids");
+    writeFileSync(input, ids.join("\n") + "\n", { mode: 0o600 });
+    const sizes = await shGit("git --no-replace-objects cat-file --batch-check < " + shq(input), worktree);
+    if (sizes.code !== 0 || sizes.timedOut) return parsed;
+    const lines = sizes.stdout.split("\n");
+    if (lines.pop() !== "" || lines.length !== ids.length) return parsed;
+    const blobs = await shGit("git --no-replace-objects cat-file --batch < " + shq(input), worktree, undefined, {}, { bytes: true });
+    if (blobs.code !== 0 || blobs.timedOut || !blobs.stdoutBytes) return parsed;
+    const raw = blobs.stdoutBytes;
+    let offset = 0;
+    for (const [index, oid] of ids.entries()) {
+      const header = lines[index]!;
+      const newline = raw.indexOf(10, offset);
+      if (newline < 0 || raw.toString("latin1", offset, newline) !== header) return new Map();
+      offset = newline + 1;
+      if (header === oid + " missing") continue;
+      const prefix = oid + " blob ";
+      const digits = header.slice(prefix.length);
+      const bytes = Number(digits);
+      if (!header.startsWith(prefix) || !/^\d+$/.test(digits) || !Number.isSafeInteger(bytes)
+        || bytes >= raw.length - offset || raw[offset + bytes] !== 10) return new Map();
+      try {
+        JSON.parse(raw.toString("utf8", offset, offset + bytes));
+        parsed.set(oid, bytes);
+      } catch { /* invalid JSON remains logic */ }
+      offset += bytes + 1;
+    }
+    return offset === raw.length ? parsed : new Map();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * R199: classify once over the whole TASK BASE and gated head trees, by pinned sha.
+ * The reviewed tree only supplies additional blob identities that make a closure's addition logic.
+ * An identical blob at any prior path is a move or reuse. An edited move has a new blob.
+ */
+export async function resolveDataFixtures(
+  worktree: string, taskBase: string, head: string, globs: readonly string[], reviewed?: string,
+): Promise<Map<string, DataFixtureAdmission>> {
+  const admitted = new Map<string, DataFixtureAdmission>();
+  if (!globs.length) return admitted;
+  const commits = [...new Set(reviewed ? [taskBase, head, reviewed] : [taskBase, head])];
+  const trees = new Map(await Promise.all(commits.map(async (commit) =>
+    [commit, await readFixtureTree(worktree, commit)] as const)));
+  const baseTree = trees.get(taskBase);
+  const headTree = trees.get(head);
+  const reviewedTree = reviewed ? trees.get(reviewed) : undefined;
+  if (!baseTree || !headTree || (reviewed && !reviewedTree)) return admitted;
+
+  const priorBlobs = new Set<string>();
+  for (const tree of [baseTree, reviewedTree]) {
+    if (!tree) continue;
+    for (const entry of tree.values()) {
+      if (entry.type === "blob") priorBlobs.add(entry.oid);
+    }
+  }
+
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  // A Git path can contain an interior line separator. Dotall lets the globstar's regex
+  // cross it while keeping the same literal parens and dotfile matching as files[].
+  const declarations = globs.map((glob) => ({ glob, matches: picomatch(literalParens(glob), { dot: true, flags: "s" }) }));
+  const candidates = new Map<string, { oid: string; glob: string }>();
+  for (const [rawPath, entry] of headTree) {
+    if (entry.mode !== "100644" || entry.type !== "blob" || baseTree.has(rawPath) || priorBlobs.has(entry.oid)) continue;
+    let path: string;
+    try { path = decoder.decode(Buffer.from(rawPath, "latin1")); }
+    catch { continue; }
+    if (!isDataFixturePath(path)) continue;
+    const declaration = declarations.find(({ matches }) => matches(path));
+    if (declaration) candidates.set(path, { oid: entry.oid, glob: declaration.glob });
+  }
+
+  const blobSizes = await jsonBlobSizes(worktree, [...new Set([...candidates.values()].map(({ oid }) => oid))]);
+  for (const [path, { oid, glob }] of candidates) {
+    const bytes = blobSizes.get(oid);
+    if (bytes !== undefined) admitted.set(path, { bytes, glob });
+  }
+  return admitted;
 }
 
 /** The original API now delegates to the provenance-backed measurement. */

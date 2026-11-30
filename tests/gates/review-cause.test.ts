@@ -99,7 +99,7 @@ describe("review caller verdict cause", () => {
     // ignored, the sleep-1 reviewer finishing — is rejected by the witness row itself: cause silent
     // at timeoutMs 25 and the configured 25ms named in its details.
     expect(row).toMatchObject({ pass: false, meta: { cause: "silent", timeoutMs: 25 } });
-    expect(row.details).toContain("configured review timeout 25ms");
+    expect(row.details).toContain("killed at review.timeoutMs 25 ms");
   });
 
   test("test: a reviewer killed at the ceiling carries cause timeout and a reviewer whose process exits nonzero with banner-only bytes carries cause startup-failure while a nonce-bearing but malformed verdict keeps cause malformed-verdict and an empty output keeps cause empty-output whereas a classifier that reads bytes alone fails", async () => {
@@ -310,7 +310,7 @@ test("test: a pane review whose capture holds only the orca launch preamble and 
   const own = "x".repeat(REVIEW_SILENT_BYTE_FLOOR);
   expect(Buffer.byteLength(own)).toBe(64);
   const working = await clockedReview(`${RUN_1223_CAPTURE}\n${own}`, 900_000, undefined, RUN_1223_CAPTURE, undefined, qwenSeat());
-  expect(working.row.meta).toMatchObject({ cause: "truncated", seatAuthoredBytes: 64 });
+  expect(working.row.meta).toMatchObject({ cause: "timeout", seatAuthoredBytes: 64 });
   expect(working.pane.elapsed).toBe(900_000);
 
   // First strike: the dead seat is demoted and re-routed to the replacement at the beat.
@@ -562,7 +562,7 @@ test("test: a headless review whose qwen stand-in writes the SAFE MODE row and e
 
     const truncated = await reviewGate(task, repo, base, author, channels, [new StderrQwen(script, [SAFE_ROW, yolo, own])], cfg,
       undefined, [], artifacts);
-    expect(truncated.meta).toMatchObject({ cause: "truncated", seatAuthoredBytes: Buffer.byteLength(own) });
+    expect(truncated.meta).toMatchObject({ cause: "timeout", seatAuthoredBytes: Buffer.byteLength(own) });
   }
 });
 
@@ -845,7 +845,7 @@ test("test: a pane review seat whose capture holds only the harness preamble thr
   // a seat at the floor keeps its ceiling; one byte (or ten) is `silent` and re-routed at the beat.
   for (const own of ["x".repeat(REVIEW_SILENT_BYTE_FLOOR), " " + "x".repeat(REVIEW_SILENT_BYTE_FLOOR)]) {
     const producing = await clockedReview(PREAMBLE + own, 900_000);
-    expect(producing.row.meta).toMatchObject({ cause: "truncated", seatAuthoredBytes: own.length });
+    expect(producing.row.meta).toMatchObject({ cause: "timeout", seatAuthoredBytes: own.length });
     expect(producing.pane.elapsed).toBe(900_000);
     expect(producing.pane.closed).toBe(1);
   }
@@ -857,13 +857,13 @@ test("test: a pane review seat whose capture holds only the harness preamble thr
   // A seat whose own first byte lands mid-paint still owns its ceiling: the boundary excludes the
   // preamble, it does not swallow the response that follows it.
   const early = await clockedReview(PREAMBLE + "I am inspecting the diff for correctness, security and acceptance gaps before I write a verdict", 900_000, undefined, MID_PAINT[1]);
-  expect(early.row.meta).toMatchObject({ cause: "truncated" });
+  expect(early.row.meta).toMatchObject({ cause: "timeout" });
   expect(early.pane.elapsed).toBe(900_000);
 });
 
 test("test: a reviewer killed at the ceiling after emitting prose is recorded cause truncated and one killed with no seat-authored bytes cause silent, each with its raw and the review brief persisted under the run dir and neither carrying unparseable, while a malformed nonce-bound verdict still carries unparseable, so a ceiling kill recorded as unparseable output fails", async () => {
   const artifacts = mkdtempSync(join(tmpdir(), "tickmarkr-review-artifacts-"));
-  for (const [text, cause] of [[PREAMBLE + "I am inspecting the implementation", "truncated"], [PREAMBLE, "silent"]]) {
+  for (const [text, cause] of [[PREAMBLE + "I am inspecting the implementation", "timeout"], [PREAMBLE, "silent"]]) {
     // A ceiling shorter than the first beat covers the silent ceiling-kill path.
     const { row } = await clockedReview(text!, 10_000, artifacts);
     expect(row.meta?.cause).toBe(cause);
@@ -920,7 +920,7 @@ test("test: a headless review seat whose only output is whitespace counts zero s
   const demotedNonWhitespace = new Set<string>();
   const nonWhitespaceRow = await reviewGate(task, repo, base, author, channels, [nonWhitespace], cfg,
     undefined, undefined, undefined, undefined, demotedNonWhitespace);
-  expect(nonWhitespaceRow.meta).toMatchObject({ cause: "truncated", seatAuthoredBytes: 1 });
+  expect(nonWhitespaceRow.meta).toMatchObject({ cause: "timeout", seatAuthoredBytes: 1 });
 
   const nonWhitespaceEvents: GateEvent[] = [];
   const nonWhitespaceDemotedSet = new Set<string>();

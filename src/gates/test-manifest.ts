@@ -8,10 +8,11 @@ import { performance } from "node:perf_hooks";
 import { verificationPhase, withVerificationJob } from "../run/verification-job.js";
 import { type FailureWindow, interruptedReason, LISTING_INVOCATION_SUFFIX } from "../run/recovery.js";
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
+import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { shq } from "../adapters/types.js";
 import { beginGateEvidence, redactGateOutput, type GateEvidenceOptions, type BaselineFileDuration } from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
-import { FORK_CAP_ENV, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, resolvedCapacity, verificationProtocol } from "../run/git.js";
+import { FORK_CAP_ENV, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, resolvedCapacity, verificationProtocol, type PhaseCapacityStamp } from "../run/git.js";
 
 // Outside the shared dependency symlink and ignored by the shipped repository.
 export const VITEST_CACHE_ENV = "TICKMARKR_VITEST_CACHE_DIR";
@@ -120,6 +121,8 @@ export interface TestReportCompletion {
   /** Bounded (4096 bytes) runner evidence per failed test — diff, actual/expected or stack head.
    * Never part of the failure's identity: `failures` alone feeds details and fingerprints. */
   evidence?: FailureEvidence[];
+  /** One slot per failed test, in execution report order. Older reporters omitted this field. */
+  failureHeads?: Array<FailureHead | null>;
 }
 
 export interface FailureEvidence { test: string; text: string; truncated?: true; unavailable?: true }
@@ -191,6 +194,32 @@ export function readTestReport(path: string): TestReport | undefined {
   }
 }
 
+/** A baseline replacement requires complete execution even when the invocation was red. */
+export function provesBaselineRerun(report: TestReport | undefined, nonce: string | undefined, files: readonly string[], exitCode: number): report is TestReport {
+  const certificate = report?.certificate;
+  if (!report || report.nonce !== nonce || !certificate || certificate.exitCode !== exitCode
+    || (exitCode !== 0 && exitCode !== 1)
+    || (certificate.errors !== undefined && certificate.errors !== 0)
+    || (certificate.diagnostics !== undefined && (!Array.isArray(certificate.diagnostics) || certificate.diagnostics.length > 0))
+    || report.duplicateCompletions?.length) return false;
+
+  const expected = new Set(files);
+  const exact = (actual: string[]) => actual.length === expected.size
+    && new Set(actual).size === expected.size && actual.every(file => expected.has(file));
+  if (!expected.size || !exact(report.requested) || !exact(Object.keys(report.started)) || !exact(Object.keys(report.completed))) return false;
+
+  let failed = false;
+  for (const file of files) {
+    const { status, tests } = report.completed[file]!;
+    const scheduling = report.scheduling?.[file];
+    if (scheduling && scheduling.pool !== "forks") return false;
+    if (status === "skipped" || !tests || ![tests.passed, tests.failed, tests.skipped].every(n => Number.isSafeInteger(n) && n >= 0)
+      || tests.passed + tests.failed === 0 || (status === "passed" && tests.failed !== 0)) return false;
+    failed ||= status === "failed";
+  }
+  return failed === (exitCode !== 0);
+}
+
 export type ManifestVerdictKind = "pass" | "infra" | "work" | "fail-closed";
 
 export interface ManifestVerdict {
@@ -200,13 +229,14 @@ export interface ManifestVerdict {
   meta: Record<string, unknown>;
 }
 
-/**
- * The independent validator: given the manifest THIS invocation was asked to prove, its bound nonce
- * and the independently observed process exit code, decide the
- * verdict from the report alone. `killedFile` short-circuits every report-shaped check — a job this
- * module killed for a per-file hang never reaches its report.
- */
-export function verifyManifestReport(opts: {
+function failedTestVerdict(completions: TestReportCompletion[], details: string, meta: Record<string, unknown>): ManifestVerdict {
+  const fault = hostFaultMajority(completions);
+  return fault
+    ? { kind: "infra", pass: false, details, meta: { ...meta, classification: "infra", infra: true, kind: "host-fault", ...fault } }
+    : { kind: "work", pass: false, details, meta: { ...meta, classification: "regression" } };
+}
+
+interface ManifestReportInput {
   manifest: readonly string[];
   nonce: string;
   exitCode: number | undefined;
@@ -216,7 +246,15 @@ export function verifyManifestReport(opts: {
   /** Active elapsed time (detected suspend subtracted) versus raw wall service at the kill. */
   hangActiveMs?: number;
   hangWallMs?: number;
-}): ManifestVerdict {
+}
+
+/**
+ * The independent validator: given the manifest THIS invocation was asked to prove, its bound nonce
+ * and the independently observed process exit code, decide the
+ * verdict from the report alone. `killedFile` short-circuits every report-shaped check — a job this
+ * module killed for a per-file hang never reaches its report.
+ */
+export function verifyManifestReport(opts: ManifestReportInput): ManifestVerdict {
   const { manifest, nonce, exitCode, report, killedFile, hangBudgetMs, hangActiveMs, hangWallMs } = opts;
 
   if (killedFile !== undefined) {
@@ -298,9 +336,9 @@ export function verifyManifestReport(opts: {
   const failures = failedCompletions.flatMap(([, c]) => c.failures?.length ? c.failures : ["<unnamed failure>"]);
   // Parsed defensively: a malformed entry is dropped, never a verdict change — evidence is diagnostics only.
   const failureEvidence = failedCompletions.flatMap(([, c]) => Array.isArray(c.evidence) ? c.evidence.filter(isFailureEvidence) : []);
-  if (failures.length) return { kind: "work", pass: false,
-    details: `test report names failing fingerprint(s):\n${failures.join("\n")}`,
-    meta: { classification: "regression", failingTests: failures, failingFiles, processExit: exitCode, failureEvidence } };
+  if (failures.length) return failedTestVerdict(failedCompletions.map(([, c]) => c),
+    `test report names failing fingerprint(s):\n${failures.join("\n")}`,
+    { failingTests: failures, failingFiles, processExit: exitCode, failureEvidence });
 
   if (exitCode === undefined) {
     return {
@@ -377,6 +415,35 @@ export function verifyManifestReport(opts: {
       + (skippedModules.length ? `, ${skippedModules.length} skipped whole (${skippedModules.join(", ")})` : ""),
     meta: { manifestFiles: manifest.length, executedModules, skippedModules },
   };
+}
+
+/** A stranded first pass has already been verified. Count each invocation's own failed bodies
+ * once, even when a clean retry also produces a certificate over the combined manifest. */
+export function verifyContinuedManifestReport(
+  first: { manifest: readonly string[]; report: TestReport; verdict: ManifestVerdict },
+  retry: ManifestReportInput,
+): ManifestVerdict {
+  let verdict = verifyManifestReport(retry);
+  const retryFailures = verdict.meta.failingTests ? Object.values(retry.report!.completed) : [];
+  // An all-skipped retry may contribute lifecycle accounting, but only the combined manifest
+  // can establish executed success. Never rewrite either invocation's persisted certificate.
+  if (verdict.pass || verdict.meta.noExecutedModules) {
+    const report = retry.report!;
+    if (report.certificate?.errors !== 0 || !Array.isArray(report.certificate.diagnostics) || report.certificate.diagnostics.length)
+      verdict = { kind: "fail-closed", pass: false, details: "single fork retry has unknown or nonempty runner diagnostics", meta: { classification: "infra", infra: true } };
+    else verdict = verifyManifestReport({ ...retry, manifest: first.manifest, report: {
+      ...report, requested: [...first.manifest], started: { ...first.report.started, ...report.started },
+      completed: { ...first.report.completed, ...report.completed },
+    } });
+  }
+  const firstMeta = first.verdict.meta;
+  if (!firstMeta.failingTests) return verdict;
+  return failedTestVerdict([...Object.values(first.report.completed), ...retryFailures].filter(c => c.status === "failed"),
+    `${first.verdict.details}\ncontinuation: ${verdict.details}`,
+    { processExit: firstMeta.processExit, continuation: verdict.meta,
+      failingTests: [...new Set([...(firstMeta.failingTests as string[]), ...((verdict.meta.failingTests as string[] | undefined) ?? [])])],
+      failingFiles: [...new Set([...(firstMeta.failingFiles as string[]), ...((verdict.meta.failingFiles as string[] | undefined) ?? [])])],
+      failureEvidence: [...(firstMeta.failureEvidence as FailureEvidence[]), ...((verdict.meta.failureEvidence as FailureEvidence[] | undefined) ?? [])] });
 }
 
 /** How much longer than its baseline measurement one file may legitimately run before it is a hang. */
@@ -493,6 +560,7 @@ export const runWithInterruptionSink = <T>(sink: (interruption: HostInterruption
   interruptionSink.run(sink, run);
 
 export interface ManifestRunResult {
+  capacityStamp?: PhaseCapacityStamp;
   evidenceReceipt: GateEvidenceReceipt;
   evidenceReceipts: GateEvidenceReceipt[];
   exitCode: number | undefined;
@@ -522,6 +590,7 @@ export function runManifestedTest(
     reportPath: string;
     env?: NodeJS.ProcessEnv;
     listing?: boolean;
+    phase?: PhaseCapacityStamp["phase"];
     baselineDurations?: readonly BaselineFileDuration[] | null;
     longestFile?: BaselineFileDuration | null;
     pollMs?: number;
@@ -595,6 +664,7 @@ export function runManifestedTest(
     const evidenceReceipt = evidence.finish(result.stdout, result.stderr);
     return {
       evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt],
+      ...(opts.phase ? { capacityStamp: { phase: opts.phase, nonce: opts.nonce, capacity: pid === undefined ? undefined : result.capacity } } : {}),
       exitCode: result.signalExit ? undefined : result.code,
       stdout: result.stdout, stderr: result.stderr,
       report: readTestReport(opts.reportPath), killedFile, hangBudgetMs, hangActiveMs, hangWallMs, interruptions, pid,
@@ -609,6 +679,7 @@ export function runManifestedTest(
 }
 
 export interface ManifestGateOutcome {
+  phaseCapacities: PhaseCapacityStamp[];
   evidenceReceipt?: GateEvidenceReceipt;
   evidenceReceipts?: GateEvidenceReceipt[];
   pass: boolean;
@@ -676,10 +747,17 @@ export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir
  * runner cannot list (a null compares nothing — it never manufactures a deficit). The suite is not
  * run here; the capture already ran it once. */
 export async function manifestFileCount(cmd: string, cwd: string): Promise<number | null> {
+  return (await captureTestManifest(cmd, cwd))?.length ?? null;
+}
+
+export async function captureTestManifest(cmd: string, cwd: string, opts?: { env: NodeJS.ProcessEnv; remainingMs: number }): Promise<string[] | null> {
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-test-manifest-"));
   try {
-    const { files } = await discoverTestManifest(cmd, cwd, { dir, nonce: randomBytes(16).toString("hex"), env: manifestEnvironment(cwd).env });
-    return files.length;
+    const { files } = await discoverTestManifest(cmd, cwd, {
+      dir, nonce: randomBytes(16).toString("hex"), env: opts?.env ?? manifestEnvironment(cwd).env,
+      ...(opts ? { overallCeilingMs: Math.min(opts.remainingMs, DEFAULT_FILE_HANG_BUDGET_MS) } : {}),
+    });
+    return files;
   } catch { return null; }
   finally { rmSync(dir, { recursive: true, force: true }); } // OBS-1155: the listing directory is the capture's alone, listed or not
 }
@@ -769,6 +847,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
   const dir = opts.artifactDir ?? mkdtempSync(join(tmpdir(), "tickmarkr-test-report-"));
   let nonce = randomBytes(16).toString("hex");
   let reportPath = join(dir, `test-manifest-report-${nonce}.json`);
+  const phaseCapacities: PhaseCapacityStamp[] = [];
   try {
     return await withVerificationJob(cmd, cwd, reportPath, opts.evidence, async () => {
       const reporterPath = join(dir, `test-reporter-${nonce}.mjs`);
@@ -797,12 +876,14 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
         spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
         let invoked = await verificationPhase("first-pass", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
+          phase: "first-pass",
           evidence: { ...opts.evidence, artifactDir: opts.evidence?.artifactDir ?? dir }, manifest: files, nonce, reportPath, env,
           baselineDurations: opts.baselineDurations?.map((d) => ({ ...d, file: toManifestPath(d.file, cwd) })),
           longestFile: opts.longestFile,
           overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS,
           pollMs: 20,
         }));
+        if (invoked.capacityStamp) phaseCapacities.push(invoked.capacityStamp);
         let verdict = verifyManifestReport({ manifest: files, nonce, exitCode: invoked.exitCode,
           report: invoked.report, killedFile: invoked.killedFile, hangBudgetMs: invoked.hangBudgetMs,
           hangActiveMs: invoked.hangActiveMs, hangWallMs: invoked.hangWallMs });
@@ -812,7 +893,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         const stranded = opts.allowStrandedRecovery === false ? undefined : strandedSingleForkFiles(files, nonce, invoked);
         if (stranded) {
           const first = invoked.report!;
-          if (verdict.kind === "work") retainedFirstVerdict = verdict;
+          if (verdict.meta.failingTests) retainedFirstVerdict = verdict;
           const retryNonce = randomBytes(16).toString("hex");
           recovery = { firstNonce: nonce, firstReportPath: reportPath, retryNonce, files: stranded };
           nonce = retryNonce;
@@ -827,33 +908,18 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
             firstNonce: recovery.firstNonce, listingCommand: listed.listing, verification }, null, 2) + "\n");
           spawnedCommand = `${retryCommand}${listed.separator} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
           invoked = await verificationPhase("continuation", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
+            phase: "continuation",
             evidence: { ...opts.evidence, artifactDir: opts.evidence?.artifactDir ?? dir }, manifest: stranded, nonce, reportPath, env,
             baselineDurations: opts.baselineDurations?.map(d => ({ ...d, file: toManifestPath(d.file, cwd) })),
             longestFile: opts.longestFile, overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS, pollMs: 20,
           }), recovery.firstNonce);
+          if (invoked.capacityStamp) phaseCapacities.push(invoked.capacityStamp);
           evidenceReceipts.push(...invoked.evidenceReceipts);
           interruptions.push(...invoked.interruptions);
           failureWindows.push(...measuredFailureWindows(invoked.report, nonce));
-          verdict = verifyManifestReport({ manifest: stranded, nonce, exitCode: invoked.exitCode,
+          verdict = verifyContinuedManifestReport({ manifest: files, report: first, verdict }, { manifest: stranded, nonce, exitCode: invoked.exitCode,
             report: invoked.report, killedFile: invoked.killedFile, hangBudgetMs: invoked.hangBudgetMs,
-          hangActiveMs: invoked.hangActiveMs, hangWallMs: invoked.hangWallMs });
-          // An all-skipped retry may contribute lifecycle accounting, but only the combined manifest
-          // can establish executed success. Never rewrite either invocation's persisted certificate.
-          if (verdict.pass || verdict.meta.noExecutedModules) {
-            const retry = invoked.report!;
-            if (retry.certificate?.errors !== 0 || !Array.isArray(retry.certificate.diagnostics) || retry.certificate.diagnostics.length)
-              verdict = { kind: "fail-closed", pass: false, details: "single fork retry has unknown or nonempty runner diagnostics", meta: { classification: "infra", infra: true } };
-            else verdict = verifyManifestReport({ manifest: files, nonce, exitCode: invoked.exitCode, report: {
-              ...retry, requested: files, started: { ...first.started, ...retry.started }, completed: { ...first.completed, ...retry.completed },
-            } });
-          }
-          const firstFailures = verifyManifestReport({ manifest: files, nonce: recovery.firstNonce, exitCode: 1, report: first });
-          if (firstFailures.kind === "work") verdict = { ...firstFailures,
-            details: `${firstFailures.details}\ncontinuation: ${verdict.details}`,
-            meta: { ...firstFailures.meta, continuation: verdict.meta,
-              failingTests: [...new Set([...(firstFailures.meta.failingTests as string[]), ...((verdict.meta.failingTests as string[] | undefined) ?? [])])],
-              failingFiles: [...new Set([...(firstFailures.meta.failingFiles as string[]), ...((verdict.meta.failingFiles as string[] | undefined) ?? [])])],
-              failureEvidence: [...(firstFailures.meta.failureEvidence as FailureEvidence[]), ...((verdict.meta.failureEvidence as FailureEvidence[] | undefined) ?? [])] } };
+            hangActiveMs: invoked.hangActiveMs, hangWallMs: invoked.hangWallMs });
           verdict.details = `single fork retry ${nonce} after worker RPC timeout in ${recovery.firstNonce}: ${verdict.details}`;
         }
         // Preserve the validator's verdict and classification; runner evidence only explains it.
@@ -878,7 +944,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         const interrupted = interruptions.length
           ? `\nhost interruptions: ${interruptions.map(i => `${i.kind} ${Math.round(i.wallMs)}ms wall / ${Math.round(i.monoMs)}ms monotonic, ${Math.round(i.subtractedMs)}ms subtracted`).join("; ")}`
           : "";
-        return withInterruptionVerdict({ evidenceReceipt, evidenceReceipts, pass: verdict.pass, kind: verdict.kind,
+        return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts, pass: verdict.pass, kind: verdict.kind,
           details: verdict.details + interrupted + diagnostics,
           classification: verdict.meta.classification as "infra" | "regression" | undefined,
           meta: { ...verdict.meta, nonce, manifest: files, manifestPath, listingCommand: invocation.listing, verification,
@@ -889,7 +955,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
       } catch (error) {
         const evidenceReceipt = (error as { evidenceReceipt?: GateEvidenceReceipt })?.evidenceReceipt;
         if (evidenceReceipt) evidenceReceipts.push(...((error as { evidenceReceipts?: GateEvidenceReceipt[] }).evidenceReceipts ?? [evidenceReceipt]));
-        return withInterruptionVerdict({ evidenceReceipt, evidenceReceipts, pass: false, kind: retainedFirstVerdict ? "work" : "infra", classification: retainedFirstVerdict ? "regression" : "infra", exitCode: -1, reportPath,
+        return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts, pass: false, kind: retainedFirstVerdict?.kind ?? "infra", classification: retainedFirstVerdict?.kind === "work" ? "regression" : "infra", exitCode: -1, reportPath,
           details: (retainedFirstVerdict ? `${retainedFirstVerdict.details}\n` : "") + (recovery ? `single fork retry ${recovery.retryNonce} after ${recovery.firstNonce}: ` : "") + (error instanceof Error ? error.message : String(error)),
           meta: { ...(retainedFirstVerdict?.meta ?? { classification: "infra", infra: true }), ...(retainedFirstVerdict ? { firstPass: retainedFirstVerdict.meta } : {}), manifestDiscoveryFailed: true, spawnedCommand, verification,
             ...(recovery ? { recovery, retryable: false } : {}), ...(manifestPath ? { manifestPath } : {}),
@@ -898,7 +964,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
     });
   } catch (error) {
     const job = error as { verificationJobPath?: string; verificationJob?: unknown };
-    return { pass: false, kind: "infra", classification: "infra", exitCode: -1, reportPath,
+    return { phaseCapacities, pass: false, kind: "infra", classification: "infra", exitCode: -1, reportPath,
       details: error instanceof Error ? error.message : String(error),
       meta: { infra: true, classification: "infra", retryable: false,
         verificationJobPath: job.verificationJobPath, verificationJob: job.verificationJob } };

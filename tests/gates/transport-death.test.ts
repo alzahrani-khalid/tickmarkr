@@ -143,7 +143,7 @@ describe("row 417: transport death detection", () => {
     expect(dead.row.meta).toMatchObject({ noVerdict: true, cause: "transport" });
     expect(dead.ms).toBeLessThan(10_000);
     expect(dead.transportLines).toBe(3);
-    expect(dead.row.details).not.toContain("killed at configured review timeout");
+    expect(dead.row.details).not.toContain("killed at review.timeoutMs");
 
     // …1173, headless: the counted shape `2/5` to `5/5`, then the process exits.
     const old = await review(new ShellSeat(`${drip(OLD_SHAPE, 0.4)}; exit 1`), 20_000);
@@ -163,13 +163,13 @@ describe("row 417: transport death detection", () => {
   test("a reconnect that succeeds in one check and a pane stream whose earlier model lines left the snapshot are never failed fast", async () => {
     // Three transport lines then model lines, all in the one write a single check reads: never killed, base timeout.
     const succeeds = await review(new ShellSeat(`${emit([...times(4, WAITING), ...MODEL])}; sleep 30`), 1_500);
-    expect(succeeds.row.meta).toMatchObject({ cause: "truncated" });
+    expect(succeeds.row.meta).toMatchObject({ cause: "timeout" });
     expect(succeeds.ms).toBeGreaterThanOrEqual(1_500);
 
     const seatA = new PaneSeat();
     const paneA = new StreamPane(seatA, (read) => [...HARNESS, ...times(read === 0 ? 0 : 4, WAITING), ...(read === 0 ? [] : MODEL)]);
     const paneSucceeds = await review(seatA, 600, paneVia(paneA));
-    expect(paneSucceeds.row.meta).toMatchObject({ cause: "truncated" });
+    expect(paneSucceeds.row.meta).toMatchObject({ cause: "timeout" });
     expect(paneSucceeds.ms).toBeGreaterThanOrEqual(600);
 
     // Model lines read at the first check, then 450 noise rows push them out of the 400-row snapshot, then three
@@ -177,7 +177,7 @@ describe("row 417: transport death detection", () => {
     const seatB = new PaneSeat();
     const paneB = new StreamPane(seatB, (read) => read === 0 ? MODEL : [...MODEL, ...times(450, ""), ...times(3, WAITING)]);
     const forgotten = await review(seatB, 600, paneVia(paneB));
-    expect(forgotten.row.meta).toMatchObject({ cause: "truncated" });
+    expect(forgotten.row.meta).toMatchObject({ cause: "timeout" });
     expect(forgotten.ms).toBeGreaterThanOrEqual(600);
     expect(paneB.reads).toBeGreaterThan(4);
 
@@ -190,7 +190,7 @@ describe("row 417: transport death detection", () => {
   test("a reconnect only stream of one or two lines that exits or times out records the transport cause on both paths", async () => {
     const exitsOne = await review(new ShellSeat(`${emit([WAITING])}; exit 1`), 20_000);
     expect(exitsOne.row.meta).toMatchObject({ cause: "transport" });
-    expect(exitsOne.row.details).not.toContain("killed at configured review timeout");
+    expect(exitsOne.row.details).not.toContain("killed at review.timeoutMs");
     const timesOutTwo = await review(new ShellSeat(`${emit(times(2, WAITING))}; sleep 30`), 800);
     expect(timesOutTwo.row.meta).toMatchObject({ cause: "transport" });
     expect(timesOutTwo.ms).toBeGreaterThanOrEqual(800);
@@ -218,11 +218,11 @@ describe("row 417: transport death detection", () => {
     expect(paneSilent.row.meta).toMatchObject({ cause: "silent" });
 
     const slow = await review(new ShellSeat(`${drip(times(20, "still reading the diff"), 0.1)}; sleep 30`), 1_200);
-    expect(slow.row.meta).toMatchObject({ cause: "truncated" });
+    expect(slow.row.meta).toMatchObject({ cause: "timeout" });
     expect(slow.ms).toBeGreaterThanOrEqual(1_200);
     // Transport lines, one model line, then a slow stream: the model line ends reconnect-only for good.
     const recovered = await review(new ShellSeat(`${emit(times(2, WAITING))}; sleep 0.2; ${emit([MODEL[0]!])}; ${drip(times(4, WAITING), 0.1)}; sleep 30`), 1_200);
-    expect(recovered.row.meta).toMatchObject({ cause: "truncated" });
+    expect(recovered.row.meta).toMatchObject({ cause: "timeout" });
     expect(recovered.ms).toBeGreaterThanOrEqual(1_200);
 
     // Judge: the …2493 shape on the configured judge seat fails fast, then GATE-09's failover passes as at the base.
@@ -264,13 +264,13 @@ describe("row 417: transport death over the accumulated seat log and the echoed 
       const seatA = new PaneSeat();
       const paneA = new StreamPane(seatA, (read) => [...HARNESS, ...(read === 0 ? [] : [...times(3, WAITING), last])], true, "");
       const sameCheck = await review(seatA, 600, paneVia(paneA));
-      expect(sameCheck.row.meta).toMatchObject({ cause: "truncated" });
+      expect(sameCheck.row.meta).toMatchObject({ cause: "timeout" });
       expect(sameCheck.ms).toBeGreaterThanOrEqual(600);
       // Earlier check: that row alone, then three reconnect rows after it.
       const seatB = new PaneSeat();
       const paneB = new StreamPane(seatB, (read) => [...HARNESS, last, ...times(Math.min(read, 3), WAITING)], true, "");
       const earlier = await review(seatB, 600, paneVia(paneB));
-      expect(earlier.row.meta).toMatchObject({ cause: "truncated" });
+      expect(earlier.row.meta).toMatchObject({ cause: "timeout" });
       expect(earlier.ms).toBeGreaterThanOrEqual(600);
     }
     // Unterminated snapshots still fail a reconnect-only stream fast.
@@ -281,7 +281,7 @@ describe("row 417: transport death over the accumulated seat log and the echoed 
     expect(paneC.reads).toBe(4);
     // Headless: an unfinished pipe write after three reconnect rows holds the kill; complete, it is a MODEL line.
     const unfinished = await review(new ShellSeat(`${emit(times(3, WAITING))}; printf 'ERROR' >&2; sleep 30`), 1_200);
-    expect(unfinished.row.meta).toMatchObject({ cause: "truncated" });
+    expect(unfinished.row.meta).toMatchObject({ cause: "timeout" });
     expect(unfinished.ms).toBeGreaterThanOrEqual(1_200);
   }, 120_000);
 
@@ -296,19 +296,19 @@ describe("row 417: transport death over the accumulated seat log and the echoed 
     }, false);
     const fenced = await review(seatA, 600, paneVia(paneA));
     expect(briefHasFence).toBe(true);
-    expect(fenced.row.meta).toMatchObject({ cause: "truncated" });
+    expect(fenced.row.meta).toMatchObject({ cause: "timeout" });
     expect(fenced.ms).toBeGreaterThanOrEqual(600);
     const fencedHeadless = await review(new ShellSeat(`${emit(fence)}; sleep 30`, false), 1_200);
-    expect(fencedHeadless.row.meta).toMatchObject({ cause: "truncated" });
+    expect(fencedHeadless.row.meta).toMatchObject({ cause: "timeout" });
 
     // No echo; the seat prints the brief's own heading row, then three reconnect rows.
     const seatB = new PaneSeat();
     const paneB = new StreamPane(seatB, (read) => [...HARNESS, briefHead(seatB), ...times(Math.min(read, 3), WAITING)], false);
     const heading = await review(seatB, 600, paneVia(paneB));
-    expect(heading.row.meta).toMatchObject({ cause: "truncated" });
+    expect(heading.row.meta).toMatchObject({ cause: "timeout" });
     expect(heading.ms).toBeGreaterThanOrEqual(600);
     const headingHeadless = await review(new ShellSeat(`head -n 1 $PROMPT >&2; ${emit(times(3, WAITING))}; sleep 30`, false), 1_200);
-    expect(headingHeadless.row.meta).toMatchObject({ cause: "truncated" });
+    expect(headingHeadless.row.meta).toMatchObject({ cause: "timeout" });
 
     // The brief holds a literal reconnect row; with no echo the seat's one reconnect row and exit are transport.
     const seatC = new PaneSeat();
@@ -413,7 +413,7 @@ describe("row 417: the reading is a pure function of the whole seat log", () => 
     expect(headless.ms).toBeLessThan(10_000);
     // The banner text is NOISE only as the adapter's declaration: an adapter that declares none reads it as MODEL.
     const undeclared = await review(new ShellSeat(`${emit([BANNER])}; ${emit(times(3, WAITING))}; sleep 30`), 1_200);
-    expect(undeclared.row.meta).toMatchObject({ cause: "truncated" });
+    expect(undeclared.row.meta).toMatchObject({ cause: "timeout" });
   }, 120_000);
 });
 
@@ -435,11 +435,11 @@ describe("row 417: a first seat row shaped like pane preamble is the seat's own"
       const seat = new PaneSeat();
       const pane = new StreamPane(seat, (read) => [first, ...times(Math.min(read, 3), WAITING)], false);
       const viaPane = await review(seat, 600, paneVia(pane));
-      expect(viaPane.row.meta).toMatchObject({ cause: "truncated" });
+      expect(viaPane.row.meta).toMatchObject({ cause: "timeout" });
       expect(viaPane.ms).toBeGreaterThanOrEqual(600);
 
       const live = await review(new BareSeat(`${emit([first])}; ${drip(times(3, WAITING), 0.1)}; sleep 30`), 1_200);
-      expect(live.row.meta).toMatchObject({ cause: "truncated" });
+      expect(live.row.meta).toMatchObject({ cause: "timeout" });
       expect(live.ms).toBeGreaterThanOrEqual(1_200);
       const exits = await review(new BareSeat(`${emit([first, WAITING])}; exit 1`), 20_000);
       expect(exits.row.meta?.cause).not.toBe("transport");
@@ -483,12 +483,12 @@ describe("row 417: amendment A reading of the brief and the codex header", () =>
       return [...CODEX_HEADER, first!.slice(0, -3), ...rest, ...HARNESS, ...times(Math.min(read, 3), WAITING)];
     }, false);
     const cut = await review(seat, 600, paneVia(pane));
-    expect(cut.row.meta).toMatchObject({ cause: "truncated" });
+    expect(cut.row.meta).toMatchObject({ cause: "timeout" });
     expect(cut.ms).toBeGreaterThanOrEqual(600);
 
     const rewrap = `${emit(CODEX_HEADER)}; awk 'NR==1{print substr($0,1,10); print substr($0,11); next}{print}' $PROMPT >&2; ${emit(HARNESS)}`;
     const rewrapped = await review(new ShellSeat(`${rewrap}; ${drip(times(3, WAITING), 0.1)}; sleep 30`, false), 1_200);
-    expect(rewrapped.row.meta).toMatchObject({ cause: "truncated" });
+    expect(rewrapped.row.meta).toMatchObject({ cause: "timeout" });
     expect(rewrapped.ms).toBeGreaterThanOrEqual(1_200);
   }, 120_000);
 
@@ -497,11 +497,11 @@ describe("row 417: amendment A reading of the brief and the codex header", () =>
     const seat = new PaneSeat();
     const pane = new StreamPane(seat, (read) => [...header, ...briefRows(seat), ...HARNESS, ...times(Math.min(read, 3), WAITING)], false);
     const viaPane = await review(seat, 600, paneVia(pane));
-    expect(viaPane.row.meta).toMatchObject({ cause: "truncated" });
+    expect(viaPane.row.meta).toMatchObject({ cause: "timeout" });
     expect(viaPane.ms).toBeGreaterThanOrEqual(600);
 
     const live = await review(new ShellSeat(`${drip(times(3, WAITING), 0.1)}; sleep 30`, true, header), 1_200);
-    expect(live.row.meta).toMatchObject({ cause: "truncated" });
+    expect(live.row.meta).toMatchObject({ cause: "timeout" });
     expect(live.ms).toBeGreaterThanOrEqual(1_200);
     const exits = await review(new ShellSeat(`${emit([WAITING])}; exit 1`, true, header), 20_000);
     expect(exits.row.meta?.cause).not.toBe("transport");

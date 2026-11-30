@@ -2,10 +2,10 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { distFingerprint, version } from "../../src/cli/commands/version.js";
 import { dispatch, USAGE } from "../../src/cli/index.js";
-import { spawnCli, assertCliSuccess, prepareBuiltCli, ENTRY } from "../helpers/built-cli.js";
+import { spawnCli, assertCliSuccess, disposeBuiltCli, prepareBuiltCli } from "../helpers/built-cli.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const PKG_PATH = join(ROOT, "package.json");
@@ -16,17 +16,20 @@ const RELEASING_PATH = join(ROOT, "RELEASING.md");
 const CHANGELOG_PATH = join(ROOT, "CHANGELOG.md");
 
 // A fresh worktree has no dist/, and `ignore-scripts=true` npm config skips the pretest build, so
-// build on demand when this file runs outside the full suite. The decision — missing OR stale, not
+// build on demand when ROOT dist is missing or stale. The decision — missing OR stale, not
 // merely missing — lives in the shared helper, so it cannot be repaired here while the other
 // spawning file keeps grading against yesterday's binary.
-// OBS-96-safe: this file is inside the serialized dist-coupled fork, so nothing races the emit.
+// OBS-96-safe (v2.29.0 T2): this file pools; a stale ROOT dist yields a private entry built into a tree
+// this file owns, so no build ever writes the ROOT dist another file reads.
+let entry = "";
 beforeAll(() => {
-  prepareBuiltCli();
+  entry = prepareBuiltCli();
 }, 300_000);
+afterAll(disposeBuiltCli);
 
 describe("tickmarkr version", () => {
   beforeEach(() => {
-    process.env.TICKMARKR_BUILT_CLI_ENTRY = ENTRY;
+    process.env.TICKMARKR_BUILT_CLI_ENTRY = entry;
   });
   test("version() returns exactly the package.json version string", async () => {
     expect(await version()).toBe(PKG_VERSION);

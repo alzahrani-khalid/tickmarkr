@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { shq } from "../../src/adapters/types.js";
@@ -51,16 +51,29 @@ function fake(repo: string, app: FakeApp = windowApp(), anchorLabels: Record<str
   fakes.push(f);
   return f;
 }
-/** Real time until `warp`: then each sleep advances the clock by its full request in ~1 ms (acknowledgement windows). */
-function clock(): { warp: boolean; now: () => number; sleep: (ms: number) => Promise<void> } {
+/** Acknowledgement waits can warp every sleep. A claim wait can advance the clock at its next poll. */
+function clock() {
   let skew = 0;
-  const c = { warp: false, now: () => Date.now() + skew, sleep: async (ms: number) => { if (c.warp) { skew += ms; ms = 1; } await sleep(ms); } };
+  const c = {
+    warp: false,
+    advanceOnNextSleepMs: 0,
+    now: () => Date.now() + skew,
+    sleep: async (ms: number) => {
+      if (c.warp || c.advanceOnNextSleepMs > 0) {
+        skew += Math.max(ms, c.advanceOnNextSleepMs);
+        c.advanceOnNextSleepMs = 0;
+        ms = 1;
+      }
+      await sleep(ms);
+    },
+  };
   return c;
 }
+/** Eligible calls use the in-process fake. The witness passes `{ hcExecutor: undefined }`. */
 function driver(f: FakeHerdrApp, rows: Row[], over: HerdrAppDriverOpts = {}): { d: HerdrAppDriver; time: ReturnType<typeof clock> } {
   const time = clock();
   const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH, HC_TERMINAL_ID: ANCHOR, HC_TERMINAL_SOCKET: f.read().socket },
-    pollMs: 25, placementMs: 15_000, runId: RUN, time, ...over });
+    pollMs: 25, placementMs: 15_000, runId: RUN, time, hcExecutor: f.executor(), ...over });
   d.journalWith((event, _taskId, data) => { rows.push({ event, data: data ?? {} }); });
   return { d, time };
 }
@@ -410,7 +423,8 @@ describe("HerdrAppDriver — one board beside the anchor (contract B)", () => {
 
   it("failed board setup satisfies the closed receipt-bound cleanup table while unknown receipts never authorize unrelated cleanup", async () => {
     const hcRefusal = '{"error":{"kind":"refused","message":"refused"}}\n';
-    type Case = { rules?: FakeRule[]; command?: string; setup?: (repo: string) => void; over?: HerdrAppDriverOpts; refusal: RegExp;
+    const claimWindowMs = 1_500;
+    type Case = { rules?: FakeRule[]; command?: string; setup?: (repo: string) => void; over?: HerdrAppDriverOpts; expireClaim?: true; refusal: RegExp;
       outcome: "untouched" | "taken back" | "unconfirmed"; unlabelled?: true; kept?: true; race?: (s: ReturnType<FakeHerdrApp["read"]>, repo: string) => void;
       release?: true };
     const cases: Record<string, Case> = {
@@ -439,7 +453,8 @@ describe("HerdrAppDriver — one board beside the anchor (contract B)", () => {
       "keep refused": { rules: [{ match: ["keep"], stderr: hcRefusal, exit: 1 }], refusal: /board setup failed .*split t1 taken back/, outcome: "taken back" },
       "reservation refused": { setup: (r) => { mkdirSync(join(r, ".tickmarkr"), { recursive: true }); writeFileSync(join(r, ".tickmarkr", "supervision"), "not a directory\n"); },
         refusal: /board setup failed .*split t1 taken back/, outcome: "taken back" },
-      "observer never claims": { command: "exec sleep 30", over: { placementMs: 1_500 }, refusal: /no observer claimed the board.*split t1 taken back/, outcome: "taken back" },
+      "observer never claims": { command: "exec sleep 30", over: { placementMs: claimWindowMs }, expireClaim: true,
+        refusal: /no observer claimed the board.*split t1 taken back/, outcome: "taken back" },
       "observer exits unclaimed": { command: "exit 0", refusal: /t1 finished before its observer claimed the board.*split t1 taken back/, outcome: "taken back" },
       // Claimed presence is re-proven after the final asynchronous verification: an observer releasing it during that
       // verification, its terminal still live, leaves an unclaimed board — taken back, never cached or returned.
@@ -488,12 +503,16 @@ describe("HerdrAppDriver — one board beside the anchor (contract B)", () => {
       if (c.rules) f.rule(...c.rules);
       const rows: Row[] = [];
       const o = observer(f.dir);
-      const { d } = driver(f, rows, c.over);
+      const { d, time } = driver(f, rows, c.over);
+      // The first claim poll crosses the window on the fixture clock. The driver still has to
+      // read the live, unclaimed board again and decide that the deadline expired.
+      if (c.expireClaim) time.advanceOnNextSleepMs = claimWindowMs;
       let settled = false;
       const placed = d.narrator(repo, c.command ?? o.command, RUN).finally(() => { settled = true; });
       const race = c.race ? raceClaim(f, repo, c.race, () => settled) : c.release ? releaseDuringVerify(f, repo, () => settled) : undefined;
       await expect(placed, mode).rejects.toThrow(c.refusal);
       await race;
+      if (c.expireClaim) expect(time.advanceOnNextSleepMs, mode).toBe(0);
       expect(splits(f), mode).toHaveLength(1); // never a second split
       expect(existsSync(o.tok), mode).toBe(false); // no observer started tokenless
       expect(f.read().terminals.t9, mode).toBeDefined();
@@ -660,6 +679,7 @@ describe("HerdrAppDriver — one board beside the anchor (contract B)", () => {
       const { d, time } = driver(f, rows);
       const { slot, u } = await place(d, repo, f.dir);
       const armId = readWatchBoard(repo, RUN)!.armId!;
+      const placedCalls = f.calls().length;
       f.clearCalls();
       if (mode === "acknowledged") {
         // Stop requested, the matching acknowledgement and the UI's own presence removal awaited, identity re-verified,
@@ -670,6 +690,8 @@ describe("HerdrAppDriver — one board beside the anchor (contract B)", () => {
         expect(destroyed(f).map((a) => [a[0], a[1]])).toEqual([["kill", "t1"], ["rm", "t1"]]);
         expect(f.read().terminals.t1).toBeUndefined();
         expect(tabOf(f, "t1")).toBeUndefined();
+        expect(f.inProcessCalls).toBeGreaterThan(0);
+        expect(f.inProcessCalls).toBeLessThan(placedCalls + f.calls().length); // the split and live-PID calls delegate
         expect(rows).toEqual([]);
         continue;
       }
@@ -889,4 +911,59 @@ describe("HerdrAppDriver — one board beside the anchor (contract B)", () => {
       }
     }
   }, 180_000);
+
+  // SCOPE-2290 A7: this witness spawns the fake binaries for every call.
+  it("the herdr-app-board real-process witness drives the fake hc binary and reds on a planted wrong layout", async () => {
+    const repo = makeRepo({ "a.txt": "a" });
+    const f = fake(repo);
+    const rows: Row[] = [];
+    const { d } = driver(f, rows, { hcExecutor: undefined });
+    const { slot } = await place(d, repo, f.dir);
+    const beside = (g: FakeHerdrApp): void => {
+      expect(tabOf(g, "t1")).toMatchObject({ id: "tbORCH", terminals: [ANCHOR, "t1"] });
+      expect(tabOf(g, "t101")).toMatchObject({ id: "tbOPER", terminals: ["t101"] });
+    };
+    expect(slot).toMatchObject({ id: "t1", name: WATCH });
+    beside(f);
+    expect(splits(f)).toHaveLength(1);
+    expect(f.calls().filter((c) => c.tool === "hc").length).toBeGreaterThan(0);
+    expect(f.inProcessCalls).toBe(0); // every call above was a spawned fake binary
+    // Defect control: the board planted into the focused operator tab reds the witness's check …
+    f.update((s) => { const [oper, orch] = s.app!.spaces[0]!.tabs; orch!.terminals = [ANCHOR]; oper!.terminals = ["t101", "t1"]; });
+    expect(() => beside(f)).toThrow();
+    // … and a planted layout without the anchor's pane row refuses the real-process placement: no split anywhere.
+    const g = fake(repo, { window: true, nextTab: 0, spaces: [{ id: "spA", name: "t", tabs: [{ id: "tbOPER", name: "1", terminals: ["t101"] }] }] });
+    await expect(driver(g, [], { hcExecutor: undefined }).d.narrator(repo, "true", RUN)).rejects.toThrow(/anchor t100 has 0 pane row\(s\)/);
+    expect(splits(g)).toEqual([]);
+    expect(g.inProcessCalls).toBe(0);
+  }, 60_000);
+
+  // v2.29.0 T4 (SCOPE-2290 A5): the file's one real-clock witness with a planted control; every other acknowledgement
+  // window here runs on the warped fixture clock, and the placement waits keep their test-sized placementMs.
+  it("the herdr-app-board real-clock witness waits its real fixture clock and reds when its verdict is planted one window early", async () => {
+    // The normal close's acknowledgement window — stopWatchBoard's production 5 s default, the smallest this path allows —
+    // on the unwarped fixture clock: the live UI never acknowledges, so the production loop's deadline decides the refusal.
+    const WINDOW = 5_000;
+    const repo = makeRepo({ "a.txt": "a" });
+    const f = fake(repo);
+    const rows: Row[] = [];
+    const { d, time } = driver(f, rows);
+    expect(time.warp).toBe(false);
+    const { slot, u } = await place(d, repo, f.dir);
+    f.clearCalls();
+    const error = await d.close(slot).then(() => undefined, (e: unknown) => e);
+    // The window opens after the stop request is written (its mtime floored to the clock's ms): a lower bound.
+    const verdict = { error, elapsed: Date.now() - Math.floor(statSync(stopFile(repo, u.token)).mtimeMs) };
+    const check = (v: typeof verdict): void => {
+      expect(String(v.error)).toMatch(/watch cleanup unacknowledged/);
+      expect(v.elapsed).toBeGreaterThanOrEqual(WINDOW);
+    };
+    check(verdict);
+    expect(destroyed(f)).toEqual([]);
+    expect(f.read().terminals.t1).toBeDefined();
+    expect(events(rows, "herdr-app-cleanup-unconfirmed").map((e) => e.data.address)).toEqual(["t1"]);
+    // Planted control: the earliest refusal the window allows, planted one window early (at the stop request), reds; it is
+    // dated from the window, not from the observed elapsed time, so a slow real refusal cannot mask it.
+    expect(() => check({ ...verdict, elapsed: WINDOW - WINDOW })).toThrow();
+  }, 60_000);
 });

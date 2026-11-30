@@ -70,9 +70,10 @@ function assertLocal(record: any, repo: string, base = join(repo, ".vitest-cache
   // OBS-634 add: the CI guard isolates sync-heavy; locally its members pool into `suite`
   const syncHeavy = process.env.TICKMARKR_CI_LEAN_REPORTERS === "1" ? ["sync-heavy"] : [];
   expect(record.projects.map((p: any) => p.name)).toEqual(["suite", ...syncHeavy, "keys-ledger", "built-cli", "signal-reaper"]);
+  // v2.29.0 T2 (SCOPE-2290 A3): only signal-reaper and the lean guard's sync-heavy project stay single-fork
   for (const p of record.projects) {
     expect(p.dir === base || p.dir.startsWith(base + "/"), p.dir).toBe(true);
-    expect(p.single).toBe(p.name !== "suite");
+    expect(p.single, p.name).toBe(p.name === "signal-reaper" || p.name === "sync-heavy");
   }
 }
 

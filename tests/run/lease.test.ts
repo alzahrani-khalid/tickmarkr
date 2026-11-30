@@ -153,13 +153,14 @@ test("test: two leased commands started together run one at a time with the seco
   const starts: string[] = [];
   const children = new Map<number, EventEmitter>();
   let nextPid = 800000;
-  setSpawnForTests(((_binary: string, argv: string[]) => {
+  setSpawnForTests(((binary: string, argv: string[]) => {
     const child = new EventEmitter() as EventEmitter & { pid: number; stdout: PassThrough; stderr: PassThrough; kill: () => boolean };
     child.pid = ++nextPid; child.stdout = new PassThrough(); child.stderr = new PassThrough();
     child.kill = () => { child.emit("exit", null); child.emit("close", null); return true; };
     children.set(child.pid, child);
-    if (isRunnerCommand(argv[1]!)) starts.push(argv[1]!);
-    else queueMicrotask(() => { child.stdout.write(argv[1]!.includes("rev-parse") ? "a".repeat(40) + "\n" : ""); child.emit("close", 0); });
+    const command = binary === "git" ? ["git", ...argv].join(" ") : argv[1]!;
+    if (isRunnerCommand(command)) starts.push(command);
+    else queueMicrotask(() => { child.stdout.write(command.includes("rev-parse") ? "a".repeat(40) + "\n" : ""); child.emit("close", 0); });
     return child;
   }) as Parameters<typeof setSpawnForTests>[0]);
   const kill = vi.spyOn(process, "kill").mockImplementation((pid) => {

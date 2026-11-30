@@ -29,7 +29,7 @@ import { type DeadPreference, deadPreferences } from "../../route/seat-resolver.
 import { CATALOG_REFRESH_TIMEOUT_MS, LIVEBENCH_TABLE_DATE, formatCatalogRefreshLegs, readCachedCatalog, type CatalogFetcher, type CatalogReadResult } from "../../adapters/catalog-remote.js";
 import { sh, type ShResult } from "../../run/git.js";
 import { auditNamedTestOracles, listVitestTests, type VitestListResult } from "../../gates/acceptance.js";
-import { readReviewNoVerdictHistory, reviewNoVerdictRows } from "../../run/journal.js";
+import { readReviewDurationHistory, readReviewNoVerdictHistory, reviewDurationRows, reviewNoVerdictRows } from "../../run/journal.js";
 import { checkModelDiscovery } from "../../adapters/model-discovery-check.js";
 import { askArtificialAnalysisKey, recordKeyPromptSkip, refreshCatalogWithAskedKey, type AskKeyOptions, type AskKeyResult } from "../ask-keys.js";
 import { LAUNCHSERVICES_PORT_ADVISORY, probeLaunchServicesPorts, recordLaunchServices } from "../../run/launchservices-check.js";
@@ -1253,6 +1253,14 @@ export function packageManagerFinding(
   };
 }
 
+type SelfShadowProbe = {
+  resolve: (bin: string, cwd: string) => { resolved?: string; all: string[] };
+  versionOf: (path: string) => string | undefined;
+};
+let selfShadowProbeForTests: SelfShadowProbe | undefined;
+export function setSelfShadowProbeForTests(probe: SelfShadowProbe): void { selfShadowProbeForTests = probe; }
+export function resetSelfShadowProbeForTests(): void { selfShadowProbeForTests = undefined; }
+
 /**
  * Q142s: tickmarkr guarded every binary except its own. Exhibit (operator machine,
  * 2026-08-12): an orphaned npm-prefix root at ~/.local held tickmarkr AND tkr at
@@ -1264,8 +1272,8 @@ export function packageManagerFinding(
 export function selfShadowFinding(
   ownVersion: string,
   cwd = process.cwd(),
-  resolve: (bin: string, cwd: string) => { resolved?: string; all: string[] } = resolveShellBinary,
-  versionOf: (path: string) => string | undefined = (p) => {
+  resolve: SelfShadowProbe["resolve"] = resolveShellBinary,
+  versionOf: SelfShadowProbe["versionOf"] = (p) => {
     const r = spawnSync(p, ["version"], { encoding: "utf8", timeout: 5_000, shell: false });
     return r.status === 0 ? r.stdout.trim().split("\n")[0] : undefined;
   },
@@ -1714,6 +1722,12 @@ export async function doctor(
     rows.push(legend("review no-verdict history:"));
     for (const row of noVerdictRows) rows.push(alignedStatusRow(row.verdict, row.channel, row.value));
   }
+  // Row 491 (b): each review seat's observed time; an unreadable journal renders unknown, never zero.
+  const durationRows = reviewDurationRows(readReviewDurationHistory(cwd));
+  if (durationRows.length) {
+    rows.push(legend("review times:"));
+    for (const row of durationRows) rows.push(alignedStatusRow(row.verdict, row.channel, row.value));
+  }
   if (existsSync(graphPath(cwd))) {
     try {
       const graph = loadGraph(cwd);
@@ -1786,7 +1800,7 @@ export async function doctor(
     rows.push(alignedStatusRow("warn", `gates.${f.gate}`, f.detail));
   }
   // Q142s: tickmarkr's own binary gets the shadow check every adapter binary already had.
-  const shadowRow = selfShadowFinding(await version(), cwd);
+  const shadowRow = selfShadowFinding(await version(), cwd, selfShadowProbeForTests?.resolve, selfShadowProbeForTests?.versionOf);
   if (shadowRow) rows.push(alignedStatusRow(shadowRow.verdict, "tickmarkr-binary", shadowRow.detail));
   // v1.22 T5: workspace-trust pre-flight — per installed adapter: trusted | seeded | action-required | n/a.
   // action-required names the exact one-time command (or dialog) the operator must run once.

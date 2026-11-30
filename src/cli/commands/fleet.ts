@@ -51,7 +51,7 @@ import { carriedAuthorVendors, deadPreferences, isIndependentJudge, resolveSeats
 import { gateReviewerFloor } from "../../gates/review.js";
 import { deadPoolEntries, deadPoolEntryLine, denyPreferCollisionLine, denyPreferCollisions, disallowedBy, entryMatchesChannel, exclusionCollector, observedSeat } from "../../route/preference.js";
 import { resolveRunMode, type ResolvedRunMode } from "../../run/daemon.js";
-import { loadRoutingProfile, readReviewNoVerdictHistory, reviewNoVerdictRows } from "../../run/journal.js";
+import { loadRoutingProfile, readReviewDurationHistory, readReviewNoVerdictHistory, reviewDurationRows, reviewNoVerdictRows } from "../../run/journal.js";
 // type-only: the Ink module must never load on the print path (nor before the TTY/FORCE_COLOR fixture)
 import type {
   FleetEditorResult,
@@ -208,6 +208,11 @@ function formatFleetSteering(cfg: ResolvedRunMode["cfg"]): string {
   if (cfg.review.prefer?.length) blocks.push(`review:\n  prefer: ${JSON.stringify(cfg.review.prefer)}`);
   if (cfg.consult.prefer?.length) blocks.push(`consult:\n  prefer: ${JSON.stringify(cfg.consult.prefer)}`);
   return blocks.length ? `${blocks.join("\n")}\n` : "";
+}
+
+// Row 491 (b): doctor's review-time rows as comment lines after the steering, so the YAML body stays parseable.
+function formatReviewTimes(cwd: string): string {
+  return reviewDurationRows(readReviewDurationHistory(cwd)).map((row) => `# review times: ${row.channel} — ${row.value}\n`).join("");
 }
 
 // v1.51 T4: one gloss per routing mode on the fleet mode screen — mirrors the preset compiler.
@@ -498,7 +503,7 @@ export async function fleet(
     const nl = body.indexOf("\n");
     // Steering comes from the same resolved config snapshot the editor consumes below,
     // not from another parse of either raw overlay.
-    const printed = `${body.slice(0, nl)}\n# mode: ${rm.mode.mode} (${rm.source})${refreshReason ? `\n# ${refreshReason}` : ""}${body.slice(nl)}${formatFleetSteering(rm.cfg)}`;
+    const printed = `${body.slice(0, nl)}\n# mode: ${rm.mode.mode} (${rm.source})${refreshReason ? `\n# ${refreshReason}` : ""}${body.slice(nl)}${formatFleetSteering(rm.cfg)}${formatReviewTimes(cwd)}`;
     if (!why) return printed;
     const assembled = await assembleFleetEditor(cwd, adapters, io, { globalDir, catalog });
     if ("unavailable" in assembled) return { out: `${printed}\n${assembled.unavailable}`, code: 1 };

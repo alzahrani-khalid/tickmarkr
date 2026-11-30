@@ -26,3 +26,6 @@ routing lints:
   ! opencode: no detection data — run tickmarkr doctor
   ! pi: no detection data — run tickmarkr doctor
   ! qwen: no model-list surface — seeds stamped 2026-07-09; verify manually
+  ! T1: repairs by anthropic, openai, cursor, mixed leave 0 lawful reviewers (none)
+  ! T1: repairs by anthropic, openai, cursor, mixed, zhipu leave 0 lawful reviewers (none)
+  ! T1: repairs by anthropic, openai, cursor, zhipu leave 0 lawful reviewers (none)

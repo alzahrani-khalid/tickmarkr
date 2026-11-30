@@ -1,8 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
@@ -14,7 +14,20 @@ export const T = (id: string, over: Record<string, unknown> = {}) => ({
   id, title: id, goal: id, shape: "implement", complexity: 3, acceptance: ["done"], ...over,
 });
 
-const testTempDirs = new Set<string>();
+const TEMPS = Symbol.for("tickmarkr.test-temp-dirs");
+type RepoSeed = { dir: string; key: string; systemConfig: string | null };
+interface TestTemps {
+  dirs: Set<string>;
+  root?: string;
+  liveTmpDir?: string;
+  inheritedTmpDir?: string;
+  inheritedBase?: string;
+  initialGitInputs?: string;
+  seed?: RepoSeed | null;
+}
+const worker = globalThis as { [TEMPS]?: TestTemps };
+// The setup hook and a later import after vi.resetModules must own the same temporaries and seed.
+const temps = (worker[TEMPS] ??= { dirs: new Set() });
 
 /**
  * OBS-1155: tests/setup.ts relocates TMPDIR into one recorded directory per test file so every
@@ -23,47 +36,47 @@ const testTempDirs = new Set<string>();
  * from here instead of nesting under a live or stale relocation, which keeps every path short.
  */
 export const TEST_BASE_TMPDIR_ENV = "TICKMARKR_TEST_BASE_TMPDIR";
-let liveTmpDir: string | undefined;
-/** The TMPDIR and marker this file inherited, each restored exactly (absent stays absent): a nested
- * runner's next file must still read the OUTER base, never nest under the outer's relocated TMPDIR. */
-let inheritedTmpDir: string | undefined;
-let inheritedBase: string | undefined;
 
 /**
  * OBS-1054: every temp directory this runner creates lives under ONE namespace root keyed by this
  * process's pid plus a nonce, so two parallel runners of the same suite file never share a flat
  * prefix — a sweep of one runner's root cannot touch another runner's fixture repository.
  */
-export const TEST_TEMP_ROOT = join(process.env[TEST_BASE_TMPDIR_ENV] ?? tmpdir(), "tkr", `${process.pid}-${randomBytes(4).toString("hex")}`);
+export const TEST_TEMP_ROOT = (temps.root ??= join(process.env[TEST_BASE_TMPDIR_ENV] ?? tmpdir(), "tkr", `${process.pid}-${randomBytes(4).toString("hex")}`));
 
 /**
  * The temp-directory seam for tests. Create test-owned temp directories through this helper
  * so tests/setup.ts can reap them at suite teardown; production source has no cleanup role.
  */
 export function makeTestTempDir(prefix: string): string {
-  mkdirSync(TEST_TEMP_ROOT, { recursive: true });
-  const dir = mkdtempSync(join(TEST_TEMP_ROOT, prefix));
-  testTempDirs.add(dir);
+  const root = (temps.root ??= TEST_TEMP_ROOT);
+  mkdirSync(root, { recursive: true });
+  const dir = mkdtempSync(join(root, prefix));
+  temps.dirs.add(dir);
   return dir;
 }
 
 /** Points TMPDIR at a fresh recorded directory. The leaf is short (`t-XXXXXX` under a `tkr/<pid>-<nonce>`
  * root) so tsx's `<TMPDIR>/tsx-<uid>/<pid>.pipe` stays under macOS's 104-byte sun_path. */
 export function relocateTestTmpDir(): void {
-  inheritedTmpDir = process.env.TMPDIR;
-  inheritedBase = process.env[TEST_BASE_TMPDIR_ENV];
+  temps.inheritedTmpDir = process.env.TMPDIR;
+  temps.inheritedBase = process.env[TEST_BASE_TMPDIR_ENV];
   // The marker is always an absolute effective base: a nested runner must never resolve a relative root.
-  process.env[TEST_BASE_TMPDIR_ENV] ??= inheritedTmpDir || tmpdir();
-  liveTmpDir = makeTestTempDir("t-");
-  process.env.TMPDIR = liveTmpDir;
+  process.env[TEST_BASE_TMPDIR_ENV] ??= temps.inheritedTmpDir || tmpdir();
+  temps.liveTmpDir = makeTestTempDir("t-");
+  process.env.TMPDIR = temps.liveTmpDir;
+  captureRepoSeedInputs();
 }
 
 /** Restores the inherited TMPDIR and marker, then reaps the relocated directory with everything else recorded. */
 export function restoreTestTmpDir(): void {
-  if (inheritedBase === undefined) delete process.env[TEST_BASE_TMPDIR_ENV]; else process.env[TEST_BASE_TMPDIR_ENV] = inheritedBase;
-  if (inheritedTmpDir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = inheritedTmpDir;
-  liveTmpDir = undefined;
+  if (temps.inheritedBase === undefined) delete process.env[TEST_BASE_TMPDIR_ENV]; else process.env[TEST_BASE_TMPDIR_ENV] = temps.inheritedBase;
+  if (temps.inheritedTmpDir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = temps.inheritedTmpDir;
+  temps.liveTmpDir = undefined;
   reapTestTempDirs();
+  temps.root = undefined;
+  temps.initialGitInputs = undefined;
+  temps.seed = undefined;
 }
 
 /** OBS-1155: a child vitest run, launched by tests/config/tmpdir.test.ts, records where its temporaries land.
@@ -108,17 +121,17 @@ export async function readChildReport<T = unknown>(file: string, deadlineMs = CH
 /** Removes exactly the directories this runner recorded — never a prefix sweep, never the root's other
  * children, and never the live TMPDIR (mid-file callers would strand every later temporary). */
 export function reapTestTempDirs(): void {
-  for (const dir of testTempDirs) {
-    if (dir === liveTmpDir) continue;
+  for (const dir of temps.dirs) {
+    if (dir === temps.liveTmpDir) continue;
     rmSync(dir, { recursive: true, force: true });
-    testTempDirs.delete(dir);
+    temps.dirs.delete(dir);
   }
-  try { rmdirSync(TEST_TEMP_ROOT); } catch { /* not empty (unrecorded siblings) or never created — leave it */ }
+  try { rmdirSync(temps.root ?? TEST_TEMP_ROOT); } catch { /* not empty (unrecorded siblings) or never created — leave it */ }
 }
 
 // one fixture for every daemon suite: graph + config overlay + scripted fake adapter
 export function setupRepo(tasks: unknown[], script: object, extraCfg = ""): { repo: string; fake: FakeAdapter; scriptPath: string } {
-  const repo = makeRepo({ "base.txt": "base\n" });
+  const repo = makeRepo();
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks }));
   // fake adapter is judge+reviewer+consult too
   writeFileSync(
@@ -138,7 +151,12 @@ export function setupRepo(tasks: unknown[], script: object, extraCfg = ""): { re
  * vanished under it, and the gate reports "authoring" on whichever suite lost the race. Fixtures never
  * need maintenance; switch it off at init so no background git process ever runs inside one.
  */
+let fixtureGitCalls = 0;
+/** How many git commands the fixture builders have run in this file (the seed's are counted once). */
+export const fixtureGitCommandCount = (): number => fixtureGitCalls;
+
 function fixtureGit(dir: string, args: string[]): void {
+  fixtureGitCalls++;
   try {
     execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe" });
   } catch (cause) {
@@ -153,7 +171,103 @@ export function quietGitInit(dir: string, branch = "main"): void {
   fixtureGit(dir, ["config", "maintenance.auto", "false"]);
 }
 
-export function makeRepo(files: Record<string, string>): string {
+/** setupRepo's files: the one input makeRepo answers from a per-file seed. */
+const DEFAULT_FILES: Record<string, string> = { "base.txt": "base\n" };
+const CONFIG_REFERENCE = /^(include\.|includeif\.|init\.templatedir$|core\.(hookspath|excludesfile|attributesfile)$)/i;
+
+// Keep symlink resolution in the filesystem's order, including a '..' after a symlink.
+const from = (cwd: string, path: string) => isAbsolute(path) ? path : `${cwd}/${path}`;
+
+function gitExecutable(cwd: string): string[] | undefined {
+  for (const dir of (process.env.PATH ?? "/usr/bin:/bin").split(delimiter)) {
+    const candidate = `${dir ? from(cwd, dir) : cwd}/git`;
+    try { accessSync(candidate, constants.X_OK); } catch (error) {
+      if (["ENOENT", "ENOTDIR", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+      throw error;
+    }
+    const path = realpathSync.native(candidate);
+    const stat = statSync(path, { bigint: true });
+    if (stat.isFile()) return [path, stat.dev.toString(), stat.ino.toString(), stat.size.toString(), stat.mtimeNs.toString()];
+  }
+}
+
+function configBytes(cwd: string, path: string | null): string | null {
+  if (!path) return null;
+  const file = from(cwd, path);
+  const stat = statSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile() && realpathSync.native(file) !== "/dev/null") throw new Error("Git input is not a regular file");
+  return readFileSync(file).toString("base64");
+}
+
+function gitInputs(cwd: string): string | undefined {
+  try {
+    const executable = gitExecutable(cwd);
+    if (!executable) return undefined;
+    const { HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL } = process.env;
+    const global = GIT_CONFIG_GLOBAL ?? (HOME === undefined ? null : `${HOME}/.gitconfig`);
+    const xdg = XDG_CONFIG_HOME || (HOME === undefined ? null : `${HOME}/.config`);
+    const paths = [global, ...["config", "ignore", "attributes"].map(file => xdg && `${xdg}/git/${file}`)];
+    const env = Object.keys(process.env).sort().map(key => [key, process.env[key]]);
+    return JSON.stringify([env, executable, paths.map(path => configBytes(cwd, path))]);
+  } catch { return undefined; } // an input we cannot read cannot establish equality
+}
+
+/** File setup pins its inputs before the first call. The fixture tests pin them after installing their test-owned Git environment. */
+export function captureRepoSeedInputs(): void {
+  if (temps.liveTmpDir) temps.initialGitInputs = gitInputs(temps.liveTmpDir);
+}
+
+function seedConfig(cwd: string): { systemConfig: string | null } | undefined {
+  const env = { ...process.env };
+  // GIT_CONFIG redirects only the config subcommand. Inspect what init/add/commit actually read.
+  delete env.GIT_CONFIG;
+  const options = { cwd, env, encoding: "utf8" } as const;
+  let systemConfig: string | null = null;
+  if (env.GIT_CONFIG_NOSYSTEM !== "1") {
+    const report = spawnSync("git", ["var", "GIT_CONFIG_SYSTEM"], options);
+    if (report.status === 0) systemConfig = report.stdout.replace(/\n$/, "");
+    else if (report.status !== 1 || report.stdout || report.stderr) return undefined;
+  }
+  const config = spawnSync("git", ["config", "--null", "--list", "--no-includes"], options);
+  if (config.status !== 0 || config.stdout.split("\0").some(row => CONFIG_REFERENCE.test(row.split("\n", 1)[0]!))) return undefined;
+  return { systemConfig };
+}
+
+function seedKey(cwd: string, inputs: string, systemConfig: string | null): string | undefined {
+  try { return JSON.stringify([inputs, configBytes(cwd, systemConfig)]); } catch { return undefined; }
+}
+
+/**
+ * SCOPE-2290 A8: omitted files can use a private copy of this file's seed. The startup snapshot keeps an override
+ * before the first call from becoming the baseline. Once seeded, the full key includes Git's system file as well.
+ */
+export function makeRepo(files?: Record<string, string>): string {
+  if (files !== undefined) return freshRepo(files);
+  const cwd = temps.liveTmpDir;
+  if (!cwd || temps.seed === null) return freshRepo(DEFAULT_FILES);
+  const inputs = gitInputs(cwd);
+  if (inputs === undefined) return freshRepo(DEFAULT_FILES);
+
+  if (temps.seed === undefined) {
+    if (inputs !== temps.initialGitInputs) return freshRepo(DEFAULT_FILES);
+    const config = seedConfig(cwd);
+    const key = config && seedKey(cwd, inputs, config.systemConfig);
+    if (!config || key === undefined) {
+      temps.seed = null;
+      return freshRepo(DEFAULT_FILES);
+    }
+    temps.seed = { dir: freshRepo(DEFAULT_FILES), key, systemConfig: config.systemConfig };
+  } else if (seedKey(cwd, inputs, temps.seed.systemConfig) !== temps.seed.key || !existsSync(temps.seed.dir)) {
+    return freshRepo(DEFAULT_FILES);
+  }
+
+  const dir = makeTestTempDir("tickmarkr-repo-");
+  cpSync(temps.seed.dir, dir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+  return dir;
+}
+
+function freshRepo(files: Record<string, string>): string {
   const dir = makeTestTempDir("tickmarkr-repo-");
   quietGitInit(dir);
   fixtureGit(dir, ["config", "user.email", "tickmarkr@test.local"]);

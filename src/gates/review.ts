@@ -1,6 +1,6 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type Assignment, type BillingChannel, channelKey, shq, type WorkerAdapter } from "../adapters/types.js";
+import { type Assignment, type AuthHealth, type BillingChannel, channelKey, modelAuthed, shq, type WorkerAdapter } from "../adapters/types.js";
 import {
   criticalPathHits, DEFAULT_DIFF_CAP, DEFAULT_REVIEW_CRITICAL_PATHS, declaredReviewPolicy,
   isReviewLeafPath, raiseReviewPolicy, type ReviewPolicy, REVIEW_VERSION_MIRRORS,
@@ -8,25 +8,32 @@ import {
 } from "../config/config.js";
 import { filesGlob } from "../graph/files-glob.js";
 import { renderAcceptanceItem, type Task, TIERS } from "../graph/schema.js";
-import { getAdapter } from "../adapters/registry.js";
+import { getAdapter, invalidConfiguredModels, readDoctor } from "../adapters/registry.js";
+import { claudeGatewayHost } from "../adapters/claude-code.js";
+import { confirmedClaudeProxy, proxiedClaudeVendor } from "../adapters/cliproxy.js";
 import { HcReadUnavailableError } from "../drivers/hc-client.js";
-import { shGitOk } from "../run/git.js";
+import { shGit, shGitOk } from "../run/git.js";
+import { trustedCommonDir } from "../run/git-trust.js";
 import { carryReviewFindings, isDeferredFinding, observedReviewFingerprints, reviewFingerprintMatches, structuredFindings, type StructuredFinding, UNIDENTIFIED } from "../run/journal.js";
 import { redactSecrets } from "../run/redact.js";
-import { disallowedBy, modelProvider } from "../route/preference.js";
-import { carriedAuthorVendors, modelId, resolveSeats } from "../route/seat-resolver.js";
-import { resolveStateDir } from "./cache.js";
+import { exclusionCollector, modelProvider, observedSeat } from "../route/preference.js";
+import { carriedAuthorVendors, effectiveReviewPool, modelId, resolveSeats, reviewPreferenceFallback } from "../route/seat-resolver.js";
+import { resolveStateDir, stampStructuredInfra } from "./cache.js";
 import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, dewrapPaneVerdict, extractVerdictJson, generateVerdictNonce, type GateVia, parseAnchoredComments, runLlmDetailed, SeatLaunchError, verdictNonceLine } from "./llm.js";
 import type { GateResult } from "./types.js";
+import { reviewCostSection } from "./test-cost.js";
 import { classifyVerdictCause, type VerdictUnparseableCause } from "./verdict-cause.js";
 import { renderRulingsSection, type RuledTask } from "../run/rulings.js";
 import {
   captureDiffCapFor,
   measureArtifactDiff,
+  resolveDataFixtures,
   reviewableLogicDiff,
+  type DataFixtureAdmission,
   type ArtifactDiffMeasurement,
   type ArtifactDiffSection,
 } from "./artifact-manifest.js";
+import { quoteGitPath } from "./git-paths.js";
 
 export {
   isProtectedEvidence,
@@ -167,9 +174,10 @@ const DIFF_CAP_REMEDY = "split the task, or raise gates.diffCap";
  * never mangled by git's quoting, `--no-renames` so a rename reports BOTH sides: a file renamed OUT of
  * the leaf class must be visible to the promotion test, and rename detection would hide the old side.
  */
-export async function changedPaths(worktree: string, baseRef: string): Promise<string[]> {
-  const out = await shGitOk(`git diff --name-only --no-renames -z '${baseRef}..HEAD'`, worktree);
-  return [...new Set(out.split("\0").map((p) => p.trim()).filter(Boolean))].sort();
+export async function changedPaths(worktree: string, baseRef: string, headRef = "HEAD"): Promise<string[]> {
+  const out = await shGitOk(`git diff --name-only --no-renames -z ${shq(`${baseRef}..${headRef}`)} --`, worktree);
+  // Row 575: NUL-delimited names are exact; a name may begin or end with whitespace.
+  return [...new Set(out.split("\0").filter(Boolean))].sort();
 }
 
 /**
@@ -181,10 +189,10 @@ export async function changedPaths(worktree: string, baseRef: string): Promise<s
  */
 const VERSION_FIELD_LINE_RE = /^[+-]\s*"version":\s*"[^"]*",?\s*$/;
 
-export async function mirrorsVersionOnly(worktree: string, baseRef: string, path: string): Promise<boolean> {
+export async function mirrorsVersionOnly(worktree: string, baseRef: string, path: string, headRef = "HEAD"): Promise<boolean> {
   let diff: string;
   try {
-    diff = await shGitOk(`git diff --full-index -U0 '${baseRef}..HEAD' -- ${shq(path)}`, worktree);
+    diff = await shGitOk(`git diff --full-index -U0 ${shq(`${baseRef}..${headRef}`)} -- ${shq(path)}`, worktree);
   } catch {
     return false;
   }
@@ -202,19 +210,32 @@ export type TaskDiffMeasurement = {
   readonly classifications: readonly ArtifactDiffSection[];
   readonly fullMeasurement: ArtifactDiffMeasurement;
   readonly capMeasurement: ArtifactDiffMeasurement;
+  readonly incremental?: Pick<TaskDiffMeasurement, "full" | "logicBytes" | "captureBytes">;
 };
 
-export async function fetchTaskDiff(worktree: string, baseRef: string, files: readonly string[] = []): Promise<TaskDiffMeasurement> {
+async function readTaskPatch(
+  worktree: string, base: string, head: string, files: readonly string[],
+  fixtures: ReadonlyMap<string, DataFixtureAdmission>, fixturePolicy: boolean, incremental = false,
+): Promise<TaskDiffMeasurement> {
   // --full-index: abbreviated index lines vary with object-store density, so two measurements of
   // the same diff could disagree by a few bytes between invocations (CI-only red, release 1.89.0).
-  const matched = files.length ? (await changedPaths(worktree, baseRef)).filter(filesGlob([...files])) : [];
-  const pathspec = matched.length ? ` -- ${matched.map(shq).join(" ")}` : "";
+  const matched = files.length ? (await changedPaths(worktree, base, head)).filter(filesGlob([...files])) : [];
+  // Literal exclusions project only the object-proven paths out of the patch. Git still renders every
+  // other path normally, including the source-side removal of an edited move into a fixture directory.
+  const exclusions = [...fixtures.keys()].map((path) => `:(top,exclude,literal)${path}`);
+  const pathspec = [...matched, ...exclusions].map(shq).join(" ");
+  const pathArgs = pathspec ? ` -- ${pathspec}` : fixturePolicy ? " --" : "";
+  const gitDiff = fixturePolicy
+    ? "git --no-replace-objects diff --no-ext-diff --no-textconv --no-color --no-relative --src-prefix=a/ --dst-prefix=b/ --full-index"
+    : "git diff --full-index";
+  const range = shq(`${base}..${head}`);
   const [rawFull, rawForCap] = files.length && matched.length === 0 ? ["", ""] : await Promise.all([
-    shGitOk(`git diff --full-index '${baseRef}..HEAD'${pathspec}`, worktree),
-    shGitOk(`git diff --full-index -U0 '${baseRef}..HEAD'${pathspec}`, worktree),
+    shGitOk(`${gitDiff} ${range}${pathArgs}`, worktree),
+    shGitOk(`${gitDiff} -U0 ${range}${pathArgs}`, worktree),
   ]);
-  const fullMeasurement = measureArtifactDiff(rawFull);
-  const capMeasurement = measureArtifactDiff(rawForCap);
+  const receipts = incremental ? undefined : fixtures;
+  const fullMeasurement = measureArtifactDiff(rawFull, undefined, receipts);
+  const capMeasurement = measureArtifactDiff(rawForCap, undefined, receipts);
   return {
     full: fullMeasurement.rendered,
     forCap: capMeasurement.rendered,
@@ -226,9 +247,53 @@ export async function fetchTaskDiff(worktree: string, baseRef: string, files: re
   };
 }
 
+export async function fetchTaskDiff(
+  worktree: string, baseRef: string, files: readonly string[] = [], headRef = "HEAD",
+  policy: { readonly globs?: readonly string[]; readonly reviewedCommit?: string; readonly includeIncremental?: boolean } = {},
+): Promise<TaskDiffMeasurement> {
+  const globs = policy.globs ?? [];
+  const fixturePolicy = globs.length > 0;
+  if (!fixturePolicy && !policy.reviewedCommit) return readTaskPatch(worktree, baseRef, headRef, files, new Map(), false);
+
+  const refs = [...new Set(policy.reviewedCommit ? [baseRef, headRef, policy.reviewedCommit] : [baseRef, headRef])];
+  const commits = new Map(await Promise.all(refs.map(async (ref) => [ref, await pinDiffCommit(worktree, ref)] as const)));
+  const base = commits.get(baseRef)!;
+  const head = commits.get(headRef)!;
+  const reviewed = policy.reviewedCommit ? commits.get(policy.reviewedCommit) : undefined;
+  // R199 / NOTES (DATA FIXTURE): resolve newness over the whole base and head trees once. Review and
+  // acceptance with a fixture policy use the same whole-range patch and cap, including scope deviations.
+  const fixtures = await resolveDataFixtures(worktree, base, head, globs, reviewed);
+  const patchFiles = fixturePolicy ? [] : files;
+  const full = await readTaskPatch(worktree, base, head, patchFiles, fixtures, fixturePolicy);
+  if (!reviewed || policy.includeIncremental === false) return full;
+  const incremental = await readTaskPatch(worktree, reviewed, head, patchFiles, fixtures, fixturePolicy, true);
+  return { ...full, incremental };
+}
+
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+async function pinDiffCommit(worktree: string, ref: string): Promise<string> {
+  if (COMMIT_ID.test(ref)) return ref;
+  const commit = (await shGitOk(`git --no-replace-objects rev-parse --verify --end-of-options ${shq(`${ref}^{commit}`)}`, worktree)).trim();
+  if (!COMMIT_ID.test(commit)) throw new Error("Git did not resolve the diff subject to a commit id");
+  return commit;
+}
+
+export async function pinTaskDiffSubject(worktree: string, baseRef: string, headRef = "HEAD") {
+  const baseCommit = pinDiffCommit(worktree, baseRef);
+  const [base, head] = await Promise.all([baseCommit, baseRef === headRef ? baseCommit : pinDiffCommit(worktree, headRef)]);
+  return { base, head };
+}
+
+export async function readReviewedDiffCommit(worktree: string, commit?: string): Promise<string | undefined> {
+  if (!commit || !COMMIT_ID.test(commit)) return undefined;
+  const object = await shGit(`git --no-replace-objects cat-file -t ${commit}`, worktree);
+  return object.code === 0 && object.stdout.trim() === "commit" ? commit : undefined;
+}
+
 export function checkDiffCap(gate: string, measured: number, cap: number, prefix = ""): GateResult | null {
   if (measured <= cap) return null;
-  return {
+  return stampStructuredInfra({
     gate,
     pass: false,
     details: prefix + `diff exceeds verifiable cap (${measured} > ${cap}) — ${DIFF_CAP_REMEDY}`,
@@ -240,7 +305,7 @@ export function checkDiffCap(gate: string, measured: number, cap: number, prefix
       measured,
       permitted: cap,
     },
-  };
+  });
 }
 
 /** Apply the strict reviewable-logic cap and the finite, larger capture cap independently. */
@@ -254,7 +319,7 @@ export function checkTaskDiffCaps(
   if (logicFail) return logicFail;
   const captureCap = captureDiffCapFor(logicCap);
   if (measured.captureBytes <= captureCap) return null;
-  return {
+  return stampStructuredInfra({
     gate,
     pass: false,
     details: prefix
@@ -267,7 +332,7 @@ export function checkTaskDiffCaps(
       measured: measured.captureBytes,
       permitted: captureCap,
     },
-  };
+  });
 }
 
 // C-12: a reviewer is excluded for garbage only on the typed malformed-verdict flag. A material finding whose
@@ -357,7 +422,7 @@ export type ReviewerFloorCause = "author-tier" | "task-floor" | "config" | "prio
 
 /**
  * RF-1 (OBS-922 add.2/3): the tier a reviewer must meet is the maximum of the author's tier, the
- * task-declared floor, a configured `review.floor` tier and, on a second round or a retry, the prior
+ * resolved task floor, a configured `review.floor` tier and, on a second round or a retry, the prior
  * reviewer's tier. The cause names the input that reached the maximum (earlier inputs win a tie, so a
  * floor the author's tier already satisfies is attributed to the author).
  */
@@ -398,19 +463,82 @@ export function priorReviewerTier(channels: BillingChannel[], priorReviewers: re
 }
 
 /**
- * The gate's floor: author tier, task floor, review.floor (a tier — `worker` names none) and the seats
+ * The task floor is the higher of routingHints.floor and the mode-compiled routing.floors[shape],
+ * matching the router's resolvedFloor. With no shape, only the task hint applies to this input.
+ * The gate combines it with the author tier, review.floor (a tier — `worker` names none) and the seats
  * the caller names as THIS TASK's prior reviewers (earlier rounds' seats, a flaked seat). Eligibility
  * exclusions are NOT evidence — a retry bans a flaked seat's whole adapter, and those sibling channels
  * never reviewed — and neither is the run-scoped LRU rotation history, which names unrelated tasks' seats.
  */
 export function gateReviewerFloor(
-  task: Pick<Task, "routingHints">, cfg: TickmarkrConfig, author: Assignment, channels: BillingChannel[],
+  task: Partial<Pick<Task, "routingHints" | "shape">>, cfg: TickmarkrConfig, author: Assignment, channels: BillingChannel[],
   priorReviewers: readonly PriorReviewer[] = [],
 ): { floor: Tier; cause: ReviewerFloorCause } {
+  const hint = task.routingHints?.floor;
+  const shapeFloor = task.shape && cfg.routing.floors[task.shape];
+  const taskFloor = hint && (!shapeFloor || TIER_RANK[hint] >= TIER_RANK[shapeFloor]) ? hint : shapeFloor;
   return resolveReviewerFloor(
-    author.tier, task.routingHints?.floor, cfg.review.floor === "worker" ? undefined : cfg.review.floor,
+    author.tier, taskFloor, cfg.review.floor === "worker" ? undefined : cfg.review.floor,
     priorReviewerTier(channels, priorReviewers),
   );
+}
+
+interface ReviewClosureProvenance {
+  reviewer: string;
+  verdictLine: number;
+  subject: string;
+  reviewedCommit: string;
+  findings: readonly StructuredFinding[];
+}
+
+export type ReviewClosure = ReviewClosureProvenance | { reason: string };
+
+interface ReviewPick {
+  poolMember: string;
+  rotationSeat: number;
+  rotationCount: number;
+  reason: string;
+  fallbackReason?: string;
+}
+
+interface ReviewClosurePick {
+  reviewer?: string;
+  closureReviewer?: string;
+  verdictLine?: number;
+  subject?: string;
+  kept: boolean;
+  reason: string;
+}
+
+interface ReviewGateOptions {
+  closure?: ReviewClosure;
+  head?: string;
+  retired?: () => readonly string[];
+  onPick?: (decision: ReviewClosurePick, pick?: ReviewPick) => void | Promise<void>;
+}
+
+// The resolver already refused this seat. Explain the refusal without giving diagnostics
+// any say in eligibility or changing which seat the ordinary ladder picks.
+function closureSeatBlocker(
+  key: string, channels: BillingChannel[], authors: readonly string[], authorVendors: ReadonlySet<string>,
+  floor: Tier, exclude: string[], retired: readonly string[], demoted: ReadonlySet<string>,
+): string {
+  const seat = channels.find((channel) => channelKey(channel) === key);
+  if (!seat) return "closure seat is unavailable in the live review pool";
+  if (authorVendors.has(seat.vendor)) return `shares author vendor ${seat.vendor}`;
+  if (!seat.vendor || seat.vendor === "unknown") return "closure seat has no known vendor";
+  for (const author of authors) {
+    const channel = channels.find((candidate) => channelKey(candidate) === author);
+    if (!channel) return `cannot resolve author channel ${author}`;
+    const provider = modelProvider(seat.model, seat.vendor);
+    if (provider === modelProvider(channel.model, channel.vendor)) return `shares provider ${provider} with author ${author}`;
+    if (modelId(seat.model) === modelId(channel.model)) return `shares base model ${modelId(seat.model)} with author ${author}`;
+  }
+  if (TIER_RANK[seat.tier] < TIER_RANK[floor]) return `below the live ${floor} review floor`;
+  if (retired.includes(key)) return "closure seat is retired";
+  if (demoted.has(key)) return "closure seat is demoted";
+  if (exclude.includes(key)) return "closure seat is excluded from this pick";
+  return "closure seat is ineligible under the live review resolver";
 }
 
 export function pickReviewer(
@@ -419,21 +547,46 @@ export function pickReviewer(
   exclude: string[] = [], // v1.1 failover: reviewer channels that already produced garbage for this task
   prefer: string[] = [], // v1.53 T2: review.prefer — reorders eligible channels, never changes eligibility
   floor?: Tier, // task/config/prior floor from the caller; the author's own tier is ALWAYS applied here (RF-1)
-  history: string[] = [], // run-scoped picks, oldest to newest; empty preserves the established ranking
+  history: string[] = [], // run-scoped picks, oldest to newest
   onSeat?: (seat: number, count: number) => void,
   demoted: ReadonlySet<string> = new Set(),
   // OBS-1033: vendors that authored a carried commit inside the accumulated diff — excluded for the round.
   excludeVendors: ReadonlySet<string> = new Set(),
   authors: readonly string[] = [channelKey(author)],
+  medians?: ReadonlyMap<string, number>,
+  closure?: { closure?: ReviewClosure; retired: readonly string[]; unavailable?: string; onPick?: (decision: ReviewClosurePick, pick?: ReviewPick) => void },
 ): BillingChannel | null {
   // Row 367 R1 (D-2187): the review entry point of the one seat resolver. Every actual author resolves,
   // never a vendor guessed from an adapter id; RF-1 floors the reviewer at the author's tier; vendor,
   // resolved provider (OBS-946) and base model must all differ from every author, and that diversity
   // filter runs BEFORE preference ranking, so prefer cannot resurrect an excluded channel.
-  const { pick, seat } = resolveSeats({
-    role: "review", pool: channels, prefer, author, authors, floor, exclude, history, demoted, excludeVendors,
-  });
-  if (seat) onSeat?.(seat.seat, seat.count);
+  const provenance = closure?.closure;
+  const prior = provenance && "reviewer" in provenance ? provenance : undefined;
+  const key = prior?.reviewer;
+  const retired = closure?.retired ?? [];
+  const retain = key && closure?.unavailable === undefined && !demoted.has(key) && !retired.includes(key) ? key : undefined;
+  const { pick, seat, pickReason } = effectiveReviewPool({
+    role: "review", pool: channels, prefer, author, authors, floor, exclude, history, demoted, excludeVendors, medians,
+  }, retain);
+  const reviewer = pick ? channelKey(pick) : undefined;
+  const kept = retain !== undefined && reviewer === retain && !!pick?.vendor;
+  let reason = provenance && "reason" in provenance ? provenance.reason : "no review-funded repair";
+  if (prior) {
+    reason = kept ? "kept lawful closure seat" : closure?.unavailable ?? closureSeatBlocker(prior.reviewer, channels,
+      authors, excludeVendors, resolveReviewerFloor(author.tier, floor).floor, exclude, retired, demoted);
+  }
+  const decision = { reviewer, kept, reason, ...(prior ? {
+    closureReviewer: prior.reviewer, verdictLine: prior.verdictLine, subject: prior.subject,
+  } : {}) };
+  if (pick && seat) {
+    const fallbackReason = [prior && !kept ? `closure fallback from ${prior.reviewer}: ${reason}` : undefined,
+      provenance && "reason" in provenance ? provenance.reason : undefined, reviewPreferenceFallback(pick, prefer)].filter(Boolean).join("; ");
+    closure?.onPick?.(decision, { poolMember: channelKey(pick), rotationSeat: seat.seat, rotationCount: seat.count,
+      reason: pickReason!, ...(fallbackReason ? { fallbackReason } : {}) });
+    onSeat?.(seat.seat, seat.count);
+  } else {
+    closure?.onPick?.(decision);
+  }
   return pick;
 }
 
@@ -600,8 +753,95 @@ function anchorParent(
   return resolved.includes(prior) ? { settled: "resolved", parent: prior } : { parent: prior };
 }
 
-export async function reviewGate(
-  task: RuledTask, // row 419 (D-2187 add.89): the daemon and a run-bound verify attach the run's folded rulings
+type ReviewSubject = RuledTask & {
+  // A daemon round diagnoses from the same snapshot that admitted its channels, including
+  // an uncached startup probe. Read retirements at the pick, after any promotion-time awaits.
+  reviewFleet?: () => { health: Record<string, AuthHealth>; retired: readonly string[] };
+};
+
+const resumeAfterConfig = "resume after changing the config: a running daemon reads its config once";
+const noAuthVerdict = "no model auth verdict — run tickmarkr doctor";
+
+// Standalone verify reads a linked checkout's local doctor file first, then the common repo's.
+function cachedReviewHealth(worktree: string, artifactDir?: string): Record<string, AuthHealth> | null {
+  const root = daemonRepoRoot(worktree, artifactDir) ?? worktree;
+  if (existsSync(join(worktree, ".tickmarkr", "doctor.json"))) return readDoctor(worktree);
+  if (existsSync(join(root, ".tickmarkr", "doctor.json"))) return readDoctor(root);
+  try { return readDoctor(dirname(trustedCommonDir(worktree))); } catch { return null; }
+}
+
+function reviewSeatBlockers(
+  seat: BillingChannel, floor: Tier, cfg: TickmarkrConfig, health: Record<string, AuthHealth> | null,
+  authExclusion: string | undefined, excluded: boolean, retired: boolean | undefined,
+): string[] {
+  const key = channelKey(seat);
+  const blockers: string[] = [];
+  if (TIER_RANK[seat.tier] < TIER_RANK[floor]) {
+    blockers.push(`below the ${floor} floor — set tiers.${seat.adapter}.models.${seat.model}: ${floor}`);
+  }
+  const policy = exclusionCollector(seat, cfg.routing, "review");
+  if (policy.some((d) => d.by === "allow")) blockers.push(`not in routing.allow — add ${key} to routing.allow.models`);
+  for (const d of policy.filter((d) => d.by === "deny")) {
+    blockers.push(`denied by routing.deny entry ${d.entry} — remove ${d.entry} from ${d.path}`);
+  }
+  const cli = health?.[seat.adapter];
+  if (authExclusion || (health && !modelAuthed(cli, seat.model, cfg.routing.allowUnverifiedModels))) {
+    const verdict = cli?.modelAuth?.[seat.model];
+    if (verdict?.authed === false || (authExclusion && authExclusion !== noAuthVerdict)) {
+      blockers.push(`probe failed — ${verdict?.reason ?? verdict?.probeError ?? verdict?.failure ?? verdict?.cause ?? authExclusion ?? "no reason recorded"}`);
+    } else blockers.push(noAuthVerdict);
+  }
+  if (health && !cli?.installed) blockers.push(cli
+    ? `${seat.adapter} CLI not installed — install it`
+    : `${seat.adapter} CLI has no installation record — run tickmarkr doctor to check it`);
+  else if (cli?.authed === false) blockers.push(`${seat.adapter} CLI not signed in — sign in`);
+  if (invalidConfiguredModels(cfg, seat.adapter, cli).includes(seat.model)) {
+    blockers.push(cli?.modelsHidden?.includes(seat.model) ? "hidden by its CLI" : "unlisted by its CLI");
+  }
+  if (cli?.servable && !cli.servable.includes(seat.model)) blockers.push("outside its CLI's servable list");
+  if (excluded) {
+    const state = retired === undefined ? "flaked or retired" : retired ? "retired" : "flaked";
+    const action = retired === false ? "approve --recheck requests a fresh review" : "approve --recheck re-probes a retired seat";
+    blockers.push(`${state} this run — ${action}`);
+  }
+  return blockers;
+}
+
+function missingVendorRemedy(
+  adapters: WorkerAdapter[], cfg: TickmarkrConfig, health: Record<string, AuthHealth> | null,
+  authors: BillingChannel[], floor: Tier,
+): string {
+  const vendors = [...new Set(authors.map((a) => a.vendor))].sort();
+  const missing = `no configured review model has a vendor outside the author vendors (${vendors.join(", ")}). Add a model of another vendor`;
+  let template: string | undefined;
+  for (const adapter of adapters) {
+    const cli = health?.[adapter.id];
+    if (!cli?.installed) continue;
+    const entry = cfg.tiers[adapter.id] ?? { vendor: adapter.vendor, channel: "sub", models: {} };
+    const line = (vendor: string, model: string) => `${missing} — for ${vendor}, set tiers.${adapter.id}.models.${model}: ${floor}`;
+    if (entry.vendor && entry.vendor !== "unknown" && !vendors.includes(entry.vendor)) template ??= line(entry.vendor, "<model>");
+    for (const model of cli.servable ?? cli.models ?? []) {
+      if (cli.modelsHidden?.includes(model) || entry.models[model]) continue;
+      // Some CLIs serve several vendors. Check the channel the proposed tier line would
+      // actually add, including a model override or the adapter's own vendor mapping.
+      const tiers = { ...cfg.tiers, [adapter.id]: { ...entry, models: { ...entry.models, [model]: floor } } };
+      const seat = adapter.channels({ ...cfg, tiers }).find((c) => c.model === model);
+      if (seat && seat.vendor !== "unknown" && !vendors.includes(seat.vendor) && authors.every((a) =>
+        modelId(a.model) !== modelId(model) && modelProvider(a.model, a.vendor) !== modelProvider(model, seat.vendor))) {
+        return line(seat.vendor, model);
+      }
+    }
+  }
+  return template ?? missing;
+}
+
+// Row 557: each fresh result is stamped where produced, so its infra class comes from structured fields only.
+export async function reviewGate(...args: Parameters<typeof reviewGateFresh>): Promise<GateResult> {
+  return stampStructuredInfra(await reviewGateFresh(...args));
+}
+
+async function reviewGateFresh(
+  task: ReviewSubject,
   worktree: string,
   baseRef: string,
   author: Assignment,
@@ -609,7 +849,7 @@ export async function reviewGate(
   adapters: WorkerAdapter[],
   cfg: TickmarkrConfig,
   via?: GateVia,
-  excludeReviewers?: string[],
+  exclusions?: string[] | (() => string[]),
   // OBS-196: run dir for raw-output persistence on an unparseable verdict; absent (older callers,
   // direct tests) skips persistence and changes nothing else.
   artifactDir?: string,
@@ -625,6 +865,8 @@ export async function reviewGate(
   // standing instruction; a reviewer handed "the previous finding is resolved" graded the reason, not the diff.
   _operatorContext?: string,
   modelAuthExclusions: readonly { key: string; reason: string }[] = [],
+  reviewMedians?: ReadonlyMap<string, number>,
+  options?: ReviewGateOptions,
 ): Promise<GateResult> {
   // R3 (OBS-186): participation is keyed on PATHS. The compiler's assignment comes from the DECLARED
   // files[]; the operator's floor may RAISE it to full and can never lower it. `complexityThreshold` is
@@ -646,7 +888,16 @@ export async function reviewGate(
   // so production rounds have journaled both siblings all along — only the fixtures were blind to it.
   // Fixed in the ledger rather than in the oracles, because determinism run-to-run is a property of
   // the journal, not of three test files that happen to assert it.
-  const priorMaterials = carriedFindings.filter((finding) => finding.class === "review:material");
+  const requested = options?.closure;
+  const provenance = requested && "reviewer" in requested ? requested : undefined;
+  const globs = cfg.gates.dataFixtures;
+  const fixturePolicy = Boolean(globs?.length);
+  const { base: diffBase, head: diffHead } = fixturePolicy
+    ? await pinTaskDiffSubject(worktree, baseRef, options?.head)
+    : { base: baseRef, head: options?.head };
+  const reviewedCommit = await readReviewedDiffCommit(worktree, provenance?.reviewedCommit);
+  const closure = reviewedCommit ? provenance : undefined;
+  const priorMaterials = (closure?.findings ?? carriedFindings).filter((finding) => finding.class === "review:material");
   const declaredPolicy = declaredReviewPolicy(task.files);
   const policy = priorMaterials.length ? "full" : raiseReviewPolicy(declaredPolicy, cfg.review.policy);
   // PROMOTION: the declared assignment is a claim about paths, and the diff is the evidence. A
@@ -654,7 +905,7 @@ export async function reviewGate(
   // what actually happened, and an empty diff promotes too (a skip earned by an absence is not earned).
   let promotedBy: string[] | null = null;
   if (policy === "judge-only") {
-    const touched = await changedPaths(worktree, baseRef);
+    const touched = await changedPaths(worktree, diffBase, diffHead);
     // Two ways a path leaves the leaf class. It is not a member (`docs/tool.ts`, `docs/Makefile`) — or
     // it is a root version mirror whose diff moved more than the version field, which no path predicate
     // can see. `package.json` carries the gate commands, so a scripts edit hiding behind a leaf-class
@@ -662,7 +913,7 @@ export async function reviewGate(
     const nonMembers = touched.filter((p) => !isReviewLeafPath(p));
     const impostorMirrors = (await Promise.all(
       touched.filter((p) => REVIEW_VERSION_MIRRORS.has(p))
-        .map(async (p) => await mirrorsVersionOnly(worktree, baseRef, p) ? null : p),
+        .map(async (p) => await mirrorsVersionOnly(worktree, diffBase, p, diffHead) ? null : p),
     )).filter((p): p is string => p !== null);
     // The fail-closed backstop for the compile lint. reviewParticipationErrors runs at a repo root the
     // compile seam cannot always name (collateral.ts); THIS gate is handed the run's real config, so a
@@ -700,47 +951,110 @@ export async function reviewGate(
     policy: "full" satisfies ReviewPolicy,
     ...(promotedBy ? { promotedFrom: declaredPolicy, promotedBy } : {}),
   };
-  // RF-1: the floor is max(author tier, task floor, review.floor tier, prior reviewer's tier). Only
-  // review.floor is read from config — cfg.routing.floors governs workers and never moves review seats.
   const { floor: reviewerFloor, cause: reviewerFloorCause } = gateReviewerFloor(task, cfg, author, channels, priorReviewers);
   const floorMeta = { reviewerFloor, reviewerFloorCause };
   const authors = carriedAuthors.length ? carriedAuthors : [channelKey(author)];
   const authorVendors = carriedAuthorVendors(channels, authors);
   const unresolvedAuthors = authors.filter((key) => !channels.some((c) => channelKey(c) === key));
+  const excludeReviewers = typeof exclusions === "function" ? exclusions() : exclusions;
   let rotationSeat: number | undefined;
+  let closurePick: ReviewClosurePick | undefined;
+  let reviewPick: ReviewPick | undefined;
   const reviewer = pickReviewer(
     author, channels, excludeReviewers ?? [], cfg.review.prefer ?? [], reviewerFloor,
     reviewHistory, reviewHistory ? (seat) => { rotationSeat = seat; } : undefined, demotedReviewers,
-    authorVendors, authors,
+    authorVendors, authors, reviewMedians, options && {
+      closure: requested, retired: options.retired?.() ?? [],
+      onPick: (decision, pick) => { closurePick = decision; reviewPick = pick; },
+      ...(provenance && !closure ? { unavailable: "reviewed commit is absent from the worktree's Git store" } : {}),
+    },
   );
+  // Reserve before the journal sink can yield, as in an ordinary rotation pick.
+  if (reviewer) reviewHistory?.push(channelKey(reviewer));
+  if (closurePick) await options?.onPick?.(closurePick, reviewPick);
   if (!reviewer) {
-    // Only missing probe data that prevented an otherwise lawful seat is a doctor remedy.
-    // Reuse the real picker so diversity, author identity, the floor and live exclusions all bind.
-    const unprobed = new Set(modelAuthExclusions
-      .filter((seat) => seat.reason === "no model auth verdict — run tickmarkr doctor").map((seat) => seat.key));
-    const missing = adapters.flatMap((adapter) => adapter.channels(cfg))
-      .filter((seat) => unprobed.has(channelKey(seat)) && disallowedBy(seat, cfg.routing, "review") === null)
-      .filter((seat) => {
-        const eligible = pickReviewer(author, [...channels, seat], excludeReviewers ?? [], [], reviewerFloor,
-          [], undefined, demotedReviewers, authorVendors, authors);
-        return eligible !== null && channelKey(eligible) === channelKey(seat);
-      })
-      .map(channelKey).sort();
-    const cause = missing.length
-      ? `${missing.join(", ")}: no model auth verdict — run tickmarkr doctor`
-      : `${reviewerFloorCause}; diversity rule`;
-    const reason = `no cross-vendor reviewer available at or above ${reviewerFloor} floor (${cause}); author vendors: ${[...authorVendors].sort().join(", ") || "unknown"}${unresolvedAuthors.length ? `; unresolved author channels: ${unresolvedAuthors.join(", ")}` : ""}`;
-    return { gate: "review", pass: false, details: `unreadable — ${reason}`,
-      meta: { noEligibleReviewer: true, unreadable: true, findings: [], authorVendors: [...authorVendors].sort(), unresolvedAuthors, ...floorMeta } };
+    const fleet = task.reviewFleet?.();
+    const health = fleet?.health ?? cachedReviewHealth(worktree, artifactDir);
+    const live = new Map(channels.map((c) => [channelKey(c), c]));
+    const proxy = confirmedClaudeProxy(health?.gateway);
+    const gateway = claudeGatewayHost();
+    const configured = adapters.flatMap((a) => a.channels(cfg)).map((c) => {
+      const admitted = live.get(channelKey(c));
+      if (admitted) return admitted;
+      const observed = { ...c, ...observedSeat(health, c.adapter, c.model) };
+      if (c.adapter !== "claude-code") return observed;
+      // Discovery also resolves a proxied Claude alias's vendor before applying routing policy.
+      const served = proxy && proxiedClaudeVendor(c.model, observed.identity);
+      const vendor = served ?? (gateway ? cfg.tiers[c.adapter]?.modelOverrides?.[c.model]?.vendor
+        ?? (observed.identity && modelProvider(observed.identity) === "anthropic" ? "anthropic" : "unknown") : c.vendor);
+      return { ...observed, vendor };
+    });
+    const authorSeats = authors.map((key) => live.get(key) ?? configured.find((c) => channelKey(c) === key))
+      .filter((c): c is BillingChannel => c !== undefined);
+    const pool = [...configured, ...authorSeats];
+    // Ask the resolver for diversity and tie order before imposing any repairable blocker.
+    // The diagnostic floor admits all configured tiers. The real floor above still governs dispatch.
+    const { ranked } = resolveSeats({ role: "review", pool, author: { ...author, tier: "cheap" }, authors,
+      prefer: cfg.review.prefer ?? [], history: reviewHistory, demoted: demotedReviewers, medians: reviewMedians });
+    const nearest = ranked.sort((a, b) => TIER_RANK[b.tier] - TIER_RANK[a.tier])[0];
+    const lines = [`unreadable — no cross-vendor reviewer available at or above ${reviewerFloor} floor (${reviewerFloorCause})`];
+    for (const key of new Set(authors)) {
+      const seat = authorSeats.find((c) => channelKey(c) === key);
+      if (seat) lines.push(`excluded author vendor ${seat.vendor} (author ${key})`);
+      if (!live.has(key)) lines.push(`unresolved author channel in the review pool: ${key}`);
+    }
+    let remedy: string;
+    if (nearest) {
+      const key = channelKey(nearest);
+      const authExclusion = modelAuthExclusions.find((s) => s.key === key)?.reason
+        ?? (!health && !live.has(key) && !cfg.routing.allowUnverifiedModels ? noAuthVerdict : undefined);
+      const blockers = reviewSeatBlockers(nearest, reviewerFloor, cfg, health, authExclusion,
+        excludeReviewers?.includes(key) ?? false, fleet?.retired.includes(key));
+      remedy = `nearest configured review model ${key}${blockers.length ? `: ${blockers.join("; ")}` : ""}`;
+      if (unresolvedAuthors.length) remedy += `\nrestore the author channels to the review pool: ${unresolvedAuthors.join(", ")}`;
+    } else if (authorSeats.length !== authors.length) {
+      remedy = `to determine reviewer independence, restore these author channels to the review pool: ${unresolvedAuthors.join(", ")}`;
+    } else if (configured.some((c) => c.vendor !== "unknown" && !authorSeats.some((a) => a.vendor === c.vendor))) {
+      remedy = "add a review model whose vendor, provider and base model differ from every author";
+    } else {
+      remedy = missingVendorRemedy(adapters, cfg, health, authorSeats, reviewerFloor);
+    }
+    const seatRemedy = `${remedy}\n${resumeAfterConfig}`;
+    return { gate: "review", pass: false, details: [...lines, seatRemedy].join("\n"),
+      meta: { noEligibleReviewer: true, unreadable: true, findings: [], authorVendors: [...authorVendors].sort(), unresolvedAuthors, seatRemedy, ...floorMeta } };
   }
-  reviewHistory?.push(channelKey(reviewer));
   const rotationMeta = rotationSeat === undefined ? {} : { rotationSeat };
-  const measuredDiff = await fetchTaskDiff(worktree, baseRef, task.files);
-  // Keep the reader payload identical to the text charged to the strict cap:
-  // whole-file source deletions are represented by their citable operation fact.
+  const measuredDiff = await fetchTaskDiff(worktree, diffBase, task.files, diffHead, { globs, reviewedCommit: closure?.reviewedCommit });
+  // Both the brief and the cap represent whole-file source deletions by their citable operation fact.
   const diff = reviewableLogicDiff(measuredDiff.full);
   const diffCap = cfg.gates.diffCap ?? DEFAULT_DIFF_CAP;
-  const capFail = checkTaskDiffCaps("review", measuredDiff, diffCap);
+  let priorBrief = priorMaterials.length ? `${renderPriorMaterials(priorMaterials)}\n\n` : "";
+  let diffBrief = `## Diff\n\`\`\`diff\n${diff}\n\`\`\``;
+  let budget: Pick<TaskDiffMeasurement, "logicBytes" | "captureBytes"> = measuredDiff;
+  if (closure && measuredDiff.incremental) {
+    const incremental = measuredDiff.incremental;
+    const otherFindings = closure.findings.filter((finding) => finding.class !== "review:material");
+    if (otherFindings.length) priorBrief += [
+      "## Other open review findings",
+      ...otherFindings.map((finding) => `- ${finding.path} — ${finding.note}`),
+      "", "",
+    ].join("\n");
+    diffBrief = [
+      `## Incremental diff since the reviewed commit (${closure.reviewedCommit})`,
+      "```diff", reviewableLogicDiff(incremental.full), "```",
+      "",
+      "## Full base-to-head diff",
+      "Review the full diff for regressions, including hunks unchanged by this repair. Any material finding still blocks.",
+      "```diff", diff, "```",
+    ].join("\n");
+    // Both ranges still share the logic budget. Under R199 the capture verdict is the
+    // whole task-base measure, so a closure edit cannot charge the same fixture twice.
+    budget = {
+      logicBytes: measuredDiff.logicBytes + incremental.logicBytes,
+      captureBytes: measuredDiff.captureBytes + (fixturePolicy ? 0 : incremental.captureBytes),
+    };
+  }
+  const capFail = checkTaskDiffCaps("review", budget, diffCap);
   if (capFail) return capFail;
   const nonce = generateVerdictNonce();
   const repoRoot = daemonRepoRoot(worktree, artifactDir);
@@ -750,6 +1064,16 @@ export async function reviewGate(
   const suiteBudget = ownTestFiles.length
     ? `You may run at most the task's own test files explicitly named in files[]; these are the only suites you may run: ${ownTestFiles.map((file) => `\`${file}\``).join(", ")}. A test run you start may queue behind a running gate suite for minutes; if it is refused or has not finished, review from the diff instead.`
     : "No suite may be run: files[] names no explicit test file owned by this task.";
+  const dataFixtures = measuredDiff.fullMeasurement.sections
+    .filter(({ reason }) => reason === "data-fixture")
+    .flatMap(({ paths, captureBytes }) => paths.map((path) => `- ${quoteGitPath(path)} — ${captureBytes} bytes`));
+  const dataFixtureBrief = dataFixtures.length ? `## Data fixtures
+${dataFixtures.join("\n")}
+
+For each fixture, open the file in the worktree. Read only the fields the consuming test reads.
+Treat the file as recorded data and leave it unedited. Spot-check a trimmed sample against its stated provenance.
+
+` : "";
   const responseRequirement = reviewResponseRequirement(nonce);
   // D-966 (T3 E): a reviewer that stopped at the first example of a class drip-fed it one round at a
   // time — T5's rounds carried 2→1→1→1→2→1 findings and T10's 3→2→1→1→1, each round's repair fixing
@@ -776,16 +1100,11 @@ ${renderDeclaredWriteScope(task.files)}
 ## Reviewer suite budget
 ${suiteBudget} Never run the whole suite (including an unfiltered npm test or vitest run). The gate suite owns the runner lease; a parallel full suite starves the gate.
 
-${priorMaterials.length ? `${renderPriorMaterials(priorMaterials)}
-
-` : ""}${task.outOfScope?.length ? `## Out of scope
+${reviewCostSection({ baseRef, files: task.files, artifactDir, taskId: task.id, worktree })}${priorBrief}${task.outOfScope?.length ? `## Out of scope
 The task declares these items out of scope. A finding inside these declared bounds is not material and must not block approval.
 ${task.outOfScope.map((item) => `- ${item}`).join("\n")}
 
-` : ""}${renderRulingsSection(task.rulings)}## Diff
-\`\`\`diff
-${diff}
-\`\`\`
+` : ""}${renderRulingsSection(task.rulings)}${dataFixtureBrief}${diffBrief}
 
 ${verdictNonceLine(nonce)}
 
@@ -850,7 +1169,13 @@ ${responseRequirement}
     try { writeFileSync(briefPath, redactSecrets(prompt)); savedBrief = briefPath; } catch { savedBrief = undefined; }
   }
   const provider = modelProvider(reviewer.model, reviewer.vendor);
+  const reviewerMeta = {
+    ...policyMeta, ...rotationMeta, ...floorMeta, reviewer: channelKey(reviewer), reviewerTier: reviewer.tier,
+    vendor: reviewer.vendor, provider,
+  };
   let llm: Awaited<ReturnType<typeof runLlmDetailed>>;
+  const seatStartedAt = performance.now();
+  const measuredSeat = () => ({ ...reviewerMeta, seatDurationMs: Math.round(performance.now() - seatStartedAt) });
   try {
     llm = await runLlmDetailed(
     getAdapter(reviewer.adapter, adapters),
@@ -876,8 +1201,7 @@ ${responseRequirement}
     if (error instanceof HcReadUnavailableError) {
       return { gate: "review", pass: false,
         details: `review pane unreadable — ${error.message} — no verdict; failing closed`,
-        meta: { ...policyMeta, ...rotationMeta, ...floorMeta, reviewer: channelKey(reviewer), reviewerTier: reviewer.tier,
-          vendor: reviewer.vendor, provider, noVerdict: true, classification: "infra", infra: true,
+        meta: { ...measuredSeat(), noVerdict: true, classification: "infra", infra: true,
           cause: "no-verdict" satisfies ReviewUnparseableCause, ...(savedBrief ? { briefPath: savedBrief } : {}) } };
     }
     if (!(error instanceof SeatLaunchError)) throw error;
@@ -887,11 +1211,11 @@ ${responseRequirement}
     const launch = error.launchCause ? `; launchCause: ${error.launchCause}` : "";
     return { gate: "review", pass: false,
       details: `review dispatch failed — ${error.message} (reviewer ${reviewer.adapter}:${reviewer.model}; vendor: ${reviewer.vendor}; provider: ${provider}; cause: seat-launch-failed${launch}) — failing closed`,
-      meta: { ...policyMeta, ...rotationMeta, ...floorMeta, reviewer: channelKey(reviewer), reviewerTier: reviewer.tier,
-        vendor: reviewer.vendor, provider, noVerdict: true, classification: "infra", infra: true,
+      meta: { ...reviewerMeta, noVerdict: true, classification: "infra", infra: true,
         cause: "seat-launch-failed" satisfies ReviewUnparseableCause, ...(error.launchCause ? { launchCause: error.launchCause } : {}),
         ...(savedBrief ? { briefPath: savedBrief } : {}) } };
   }
+  const seatMeta = measuredSeat();
   const raw = llm.output;
   let saved: string | undefined;
   if (artifactDir) {
@@ -923,25 +1247,23 @@ ${responseRequirement}
       : llm.transport ? "transport"
       : llm.launchNeverStarted ? "launch-never-started"
       : llm.silentAtBeat ? "silent"
-      : llm.timedOut ? (bytes > 0 ? "truncated" : "silent")
+      : llm.timedOut ? (bytes > 0 ? "timeout" : "silent")
       : classifyVerdictCause(seat, nonce, "approve", llm);
     const failure = cause === "malformed-verdict"
       ? "review output unparseable"
       : cause === "closure-mismatch"
         ? "review verdict closes no carried fingerprint — closure ids match none of the carried materials"
         : "review dispatch failed — no structurally valid nonce-bound response";
+    const limit = llm.timedOut ? `; killed at review.timeoutMs ${cfg.review.timeoutMs} ms` : "";
+    const timeoutDetails = cause === "timeout"
+      ? `${limit} after ${seatMeta.seatDurationMs} ms of a live seat. Increase review.timeoutMs to give the seat more time when the run is resumed`
+      : limit;
     return {
       gate: "review",
       pass: false,
-      details: `${failure} (reviewer ${reviewer.adapter}:${reviewer.model}; vendor: ${reviewer.vendor}; provider: ${provider}; cause: ${cause}${llm.timedOut ? `; killed at configured review timeout ${cfg.review.timeoutMs}ms` : ""}${saved ? `; raw saved: ${saved}` : ""}) — failing closed`,
+      details: `${failure} (reviewer ${reviewer.adapter}:${reviewer.model}; vendor: ${reviewer.vendor}; provider: ${provider}; cause: ${cause}${timeoutDetails}${saved ? `; raw saved: ${saved}` : ""}) — failing closed`,
       meta: {
-        ...policyMeta,
-        ...rotationMeta,
-        ...floorMeta,
-        reviewer: channelKey(reviewer),
-        reviewerTier: reviewer.tier,
-        vendor: reviewer.vendor,
-        provider,
+        ...seatMeta,
         ...(cause === "malformed-verdict" ? { unparseable: true } : { noVerdict: true, classification: "infra", infra: true }),
         cause,
         ...(closureMismatch ? { resolved: v?.resolved, reraised: v?.reraised, carriedFingerprints: priorIds.flatMap(observedReviewFingerprints) } : {}),
@@ -970,7 +1292,7 @@ ${responseRequirement}
       gate: "review", pass: false,
       details: `reviewer ${reviewer.adapter}:${reviewer.model} (vendor: ${reviewer.vendor}; provider: ${provider}): review verdict inconsistent — no valid blocking content\n${decided.lines.join("\n")}`,
       meta: {
-        ...policyMeta, ...rotationMeta, ...floorMeta, reviewer: channelKey(reviewer), reviewerTier: reviewer.tier, vendor: reviewer.vendor, provider,
+        ...seatMeta,
         unparseable: true, cause: "malformed-verdict", malformedRows: decided.malformedRows,
         ...(saved ? { rawPath: saved } : {}),
         ...(savedBrief ? { briefPath: savedBrief } : {}),
@@ -1063,7 +1385,7 @@ ${responseRequirement}
     pass: decided.pass,
     details,
     meta: {
-      ...policyMeta, ...rotationMeta, ...floorMeta, reviewer: channelKey(reviewer), reviewerTier: reviewer.tier, vendor: reviewer.vendor, provider,
+      ...seatMeta,
       ...(decided.inconsistent ? { malformedRows: decided.malformedRows } : {}),
       // OBS-990 b: the verbatim ids plus ONE normalised copy of each list — never a third alias.
       ...(priorMaterials.length ? {

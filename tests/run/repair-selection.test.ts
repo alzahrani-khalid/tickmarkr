@@ -95,8 +95,9 @@ class DriverAs extends SubprocessDriver {
 // A prior attempt left two attributed full-suite reds on its subject: an ordinary full run and the
 // replacement that followed a green screen. The operator releases the park and the daemon resumes.
 // v2.6.7 T1: a diagnostic only runs beside a semantic gate; `testOnly` drops acceptance (test-only verification).
-async function repairRun(driverId: string, recordedConfig: Record<string, unknown>, attributed: boolean, testOnly = false) {
-  const runId = `run-repair-${driverId}-${attributed ? "a" : "u"}-${recordedConfig.gates ? "off" : "on"}${testOnly ? "-t" : ""}`;
+// `edited`: the one path the red attempt and the repair change (a test file keeps the covering set inside the failing files).
+async function repairRun(driverId: string, recordedConfig: Record<string, unknown>, attributed: boolean, testOnly = false, edited = "src/a.ts") {
+  const runId = `run-repair-${driverId}-${attributed ? "a" : "u"}-${recordedConfig.gates ? "off" : "on"}${testOnly ? "-t" : ""}${edited === "src/a.ts" ? "" : "-inside"}`;
   const dir = makeTestTempDir("tkr-repair-selection-");
   const log = join(dir, "argv.log");
   const runner = join(dir, "tests.sh");
@@ -104,7 +105,7 @@ async function repairRun(driverId: string, recordedConfig: Record<string, unknow
   const command = `bash ${shq(runner)}`;
   const gates = ["build", "test", "lint", "evidence", "scope", ...(testOnly ? [] : ["acceptance"])];
   const { repo, fake } = setupRepo([T("T1", { files: ["**"], gates })], {
-    tasks: { T1: [{ shell: `echo "export const value = 2;" > src/a.ts && ${COMMIT} repaired`, result: { ok: true, summary: "repaired" } }] },
+    tasks: { T1: [{ shell: `echo "export const value = 2;" > ${shq(edited)} && ${COMMIT} repaired`, result: { ok: true, summary: "repaired" } }] },
   }, `gates: { test: ${JSON.stringify(command)} }\n`);
   for (const [file, body] of Object.entries({ "src/a.ts": "export const value = 0;\n", "tests/a.test.ts": 'import { value } from "../src/a.js";\n',
     "tests/ordinary.test.ts": "// failed only in an ordinary full suite\n", "tests/replacement.test.ts": "// failed only in a replacement full suite\n" })) {
@@ -115,7 +116,7 @@ async function repairRun(driverId: string, recordedConfig: Record<string, unknow
   const baseRef = await gitHead(repo);
   const branch = `tickmarkr/${runId}`;
   const wt = await new SubprocessDriver().worktree(repo, `${branch}--T1`, baseRef);
-  writeFileSync(join(wt, "src/a.ts"), "export const value = 1;\n");
+  writeFileSync(join(wt, edited), "export const value = 1;\n");
   await shGitOk("git add -A && git commit --no-gpg-sign -m red", wt);
   const commit = await gitHead(wt);
   const commands = { test: command };
@@ -147,16 +148,27 @@ async function repairRun(driverId: string, recordedConfig: Record<string, unknow
 
 const union = "tests/a.test.ts tests/ordinary.test.ts tests/replacement.test.ts";
 
-test("runDaemon selects the attributed ordinary or replacement full-red failing-file union by default on subprocess Orca Herdr versus full execution for explicit off or untrusted provenance, so omission of a failing file or absent-policy driver refusal fails", async () => {
+const failing = "tests/ordinary.test.ts tests/replacement.test.ts";
+
+test("through the daemon two attributed failing files rerun alone ahead of the added diff-affected test as two selected rows in order while a covering set inside them yields one run in one row", async () => {
+  const requiredFiles = ["tests/ordinary.test.ts", "tests/replacement.test.ts"];
   for (const driverId of ["subprocess", "orca", "herdr"]) {
     // No executionPolicy anywhere: the default alone selects, and no driver refuses the run.
     const { summary, executions, screens } = await repairRun(driverId, {}, true);
     expect({ driverId, done: summary.done }).toEqual({ driverId, done: ["T1"] });
-    // screen = diff-affected test ∪ both full-red failing files; then the complete merge candidate and the tip.
-    expect({ driverId, executions }).toEqual({ driverId, executions: [`[${union}]`, "[]", "[]"] });
-    expect(screens.map((e) => e.data.selectionDecision)).toEqual([expect.objectContaining({ scope: "selected",
-      reason: "diagnostic-admitted", requiredFiles: ["tests/ordinary.test.ts", "tests/replacement.test.ts"] })]);
+    // Row 561: both full-red failing files alone, then those plus the diff-affected test; then the merge candidate and the tip.
+    expect({ driverId, executions }).toEqual({ driverId, executions: [`[${failing}]`, `[${union}]`, "[]", "[]"] });
+    expect(screens.map((e) => [e.data.selectedTests, e.data.selectionDecision])).toEqual([
+      [requiredFiles, expect.objectContaining({ scope: "selected", reason: "known-failing-rerun", requiredFiles })],
+      [union.split(" "), expect.objectContaining({ scope: "selected", reason: "diagnostic-admitted", requiredFiles })],
+    ]);
   }
+  // The diff reaches only a failing file: the covering set adds nothing, so one rerun in one row.
+  const inside = await repairRun("subprocess", {}, true, false, "tests/ordinary.test.ts");
+  expect(inside.summary.done).toEqual(["T1"]);
+  expect(inside.executions).toEqual([`[${failing}]`, "[]", "[]"]);
+  expect(inside.screens.map((e) => [e.data.selectedTests, e.data.selectionDecision])).toEqual([
+    [requiredFiles, expect.objectContaining({ scope: "selected", reason: "known-failing-rerun", requiredFiles })]]);
   const off = await repairRun("orca", { gates: { repairSelection: false } }, true);
   expect(off.summary.done).toEqual(["T1"]);
   expect(off.executions).toEqual(["[]", "[]"]);

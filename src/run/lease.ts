@@ -112,11 +112,15 @@ export interface RepositoryLeaseHolder {
 /** Queue row 120: a live process keeping a dead or released holder's lease, as the wait names it: pid, executable and
  * cwd. Its arguments and environment are never printed or read (`ps -o comm=`, the census's cwd-only probe). */
 export interface LeaseBlocker { pid: number; executable: string; cwd?: string }
+export const REPOSITORY_LEASE_ORPHAN_BOUND_MS = 600_000;
+export const REPOSITORY_LEASE_WAIT_REPEAT_MS = 60_000;
 export interface RepositoryLeaseOptions {
   pollMs?: number;
   signal?: AbortSignal;
-  /** Called once per distinct holder the waiter is queued behind, and again whenever the set of processes keeping a
-   * dead holder's lease changes; `blockers` names that set (queue row 120). */
+  /** How long a dead or released holder's protected processes may keep this waiter queued. */
+  orphanBoundMs?: number;
+  waitRepeatMs?: number;
+  /** Called at first sight, on a change of holder or blockers, and at each repeat interval while waiting. */
   onWait?: (holder: RepositoryLeaseHolder, blockers?: readonly LeaseBlocker[]) => void;
   /** The token a descendant inherited; defaults to REPOSITORY_LEASE_TOKEN_ENV. */
   inherited?: string;
@@ -320,9 +324,10 @@ export const reclaimDead = async (path: string, identity: string, pollMs = 10): 
 
 const inspectAndReserve = async (path: string, mine: RepositoryLeaseHolder): Promise<{ acquired: boolean; holder?: RepositoryLeaseHolder; blocking?: number[] }> => {
   let occupant = readOccupant(path);
-  const dead = occupant?.holder !== undefined && !holderAlive(occupant.holder);
-  // A dead holder's protected tree is what keeps the lease; the waiter is told which processes those are (queue row 120).
-  const blocking = dead && occupant!.holder!.protectOrphans ? await protectedProcesses(occupant!.holder!) : [];
+  const holder = occupant?.holder;
+  const dead = holder !== undefined && !holderAlive(holder);
+  // Queue row 573: only protected processes keeping a dead or released holder's lease arm the waiter's bound.
+  const blocking = dead && holder.protectOrphans ? await protectedProcesses(holder) : [];
   if (occupant && (!occupant.holder || (dead && !blocking.length))) {
     reclaimDeadLocked(path, occupant.identity);
     occupant = readOccupant(path);
@@ -355,6 +360,14 @@ export function describeLeaseWait(holder: RepositoryLeaseHolder, blockers?: read
   if (!blockers?.length) return held;
   const named = blockers.map((b) => `pid ${b.pid} ${b.executable}${b.cwd ? ` (cwd ${b.cwd})` : ""}`).join("; ");
   return `${held}, which has exited or released it; ${blockers.length} process(es) it started still run and keep the lease until they exit: ${named}`;
+}
+
+/** Queue row 573 (D-2187 add.670): this waiter timed out while protected processes still held the lease. */
+export class LeaseOrphanTimeout extends Error {
+  constructor(public readonly holder: RepositoryLeaseHolder, public readonly blockers: readonly LeaseBlocker[], boundMs: number) {
+    super(`runner lease orphan wait reached its ${boundMs} ms bound: ${describeLeaseWait(holder, blockers)}`);
+    this.name = "LeaseOrphanTimeout";
+  }
 }
 
 // A durable capability is also a crash owner: census checks the exact generation's inherited
@@ -449,6 +462,8 @@ async function repositoryLease<T>(cwd: string, run: () => Promise<T>, opts: Repo
     });
   }
   const pollMs = opts.pollMs ?? 1_000;
+  const orphanBoundMs = opts.orphanBoundMs ?? REPOSITORY_LEASE_ORPHAN_BOUND_MS;
+  const waitRepeatMs = opts.waitRepeatMs ?? REPOSITORY_LEASE_WAIT_REPEAT_MS;
   const mine: RepositoryLeaseHolder = { pid: process.pid, cwd, at: Date.now(), token: randomUUID(),
     ...(opts.protectOrphans !== false ? { protectOrphans: true, roots: [], identity: ownerIdentity() } : {}) };
   const queue = repositoryQueues.get(path) ?? new Set<symbol>();
@@ -456,29 +471,53 @@ async function repositoryLease<T>(cwd: string, run: () => Promise<T>, opts: Repo
   const ticket = Symbol("repository job");
   queue.add(ticket);
   let waitingOn: string | undefined;
+  let nextWaitReport = Infinity;
+  let orphanDeadline: number | undefined;
   const waitOn = async (holder: RepositoryLeaseHolder | undefined, blocking: readonly number[] = []) => {
-    const key = holder && `${holder.token}\0${[...blocking].sort((a, b) => a - b).join(",")}`;
-    if (holder && key !== waitingOn) {
-      waitingOn = key;
-      opts.onWait?.(holder, blocking.length ? await describeLeaseBlockers(blocking) : undefined);
+    const now = performance.now();
+    // Only inspectAndReserve's dead/released-owner census supplies blockers (also shared with queued followers).
+    // Changes to those blockers affect reporting, never the deadline of a continuous orphan wait.
+    if (holder && blocking.length) orphanDeadline ??= now + orphanBoundMs;
+    else orphanDeadline = undefined;
+    if (!holder) {
+      waitingOn = undefined;
+      nextWaitReport = Infinity;
+      return pollMs;
     }
+    if (orphanDeadline !== undefined && now >= orphanDeadline) {
+      const blockers = await describeLeaseBlockers(blocking);
+      opts.signal?.throwIfAborted();
+      throw new LeaseOrphanTimeout(holder, blockers, orphanBoundMs);
+    }
+    if (opts.onWait) {
+      const key = `${holder.token}\0${[...blocking].sort((a, b) => a - b).join(",")}`;
+      if (key !== waitingOn || now >= nextWaitReport) {
+        const blockers = blocking.length ? await describeLeaseBlockers(blocking) : undefined;
+        opts.onWait(holder, blockers);
+        waitingOn = key;
+        nextWaitReport = performance.now() + waitRepeatMs;
+      }
+    }
+    const wakeAt = Math.min(nextWaitReport, orphanDeadline ?? Infinity);
+    return Math.max(0, Math.min(pollMs, wakeAt - performance.now()));
   };
   let mutated = false; // row 406: has this acquisition mutated the filesystem yet
   try {
     for (;;) {
       opts.signal?.throwIfAborted();
+      let delay: number;
       if (queue.values().next().value === ticket) {
         const attempt = await withMutationLock(path, pollMs, opts.signal, () => inspectAndReserve(path, mine),
           { first: !mutated, mutated: () => { mutated = true; } });
         if (attempt.acquired) { repositoryBlocking.delete(path); break; }
         if (attempt.holder) repositoryBlocking.set(path, { token: attempt.holder.token, blocking: attempt.blocking ?? [] });
-        await waitOn(attempt.holder, attempt.blocking);
+        delay = await waitOn(attempt.holder, attempt.blocking);
       } else {
         const holder = readHolder(path);
         const seen = repositoryBlocking.get(path);
-        await waitOn(holder, holder && seen?.token === holder.token ? seen.blocking : []);
+        delay = await waitOn(holder, holder && seen?.token === holder.token ? seen.blocking : []);
       }
-      await new Promise(wake => setTimeout(wake, pollMs));
+      await new Promise(wake => setTimeout(wake, delay));
     }
     const exported = process.env[REPOSITORY_LEASE_TOKEN_ENV];
     if (!opts.isolated) process.env[REPOSITORY_LEASE_TOKEN_ENV] = mine.token;

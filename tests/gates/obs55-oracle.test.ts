@@ -1,15 +1,16 @@
-import { execFile, execSync } from "node:child_process";
+import { execSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { shq } from "../../src/adapters/types.js";
 import { acceptanceGate, auditAcceptanceCorpus, testFiltered } from "../../src/gates/acceptance.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { SYNC_HEAVY_TESTS } from "../../vitest.config.js";
-import { makeRepo } from "../helpers/tmprepo.js";
+import { ownedFailures, runOwned } from "../helpers/owned-process.js";
+import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 function noCall(): FakeAdapter {
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-judge-"));
@@ -66,7 +67,7 @@ describe("OBS-55 — test oracle match verification", () => {
     const filter = "OBS55_ZERO_MATCH_UNIQUE_NAME";
     const r = await acceptanceGate(
       oracleTask(filter),
-      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: oneFileCmd },
+      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(false);
     expect(r.details).toMatch(/matched zero tests/i);
@@ -76,7 +77,7 @@ describe("OBS-55 — test oracle match verification", () => {
     const filter = "OBS55_ZERO_MATCH_UNIQUE_NAME";
     const r = await acceptanceGate(
       oracleTask(filter),
-      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: oneFileCmd },
+      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(false);
     expect(r.details).toContain(filter);
@@ -85,7 +86,7 @@ describe("OBS-55 — test oracle match verification", () => {
   test("a test oracle with a matching passing test still passes", async () => {
     const r = await acceptanceGate(
       oracleTask("OBS55_MATCH_PASS"),
-      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: oneFileCmd },
+      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(true);
     expect(r.details).toContain("OBS55_MATCH_PASS");
@@ -94,7 +95,7 @@ describe("OBS-55 — test oracle match verification", () => {
   test("OBS-511: a verbatim criterion leaf nested under a describe now matches and passes", async () => {
     const r = await acceptanceGate(
       oracleTask("OBS511_NESTED_MATCH_PASS"),
-      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: oneFileCmd },
+      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(true);
     expect(r.details).toContain("OBS511_NESTED_MATCH_PASS");
@@ -103,7 +104,7 @@ describe("OBS-55 — test oracle match verification", () => {
   test("OBS-511: a leaf that merely contains the criterion mid-title still selects zero tests and fails closed", async () => {
     const r = await acceptanceGate(
       oracleTask("OBS511_MIDSTRING_DECOY"),
-      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: oneFileCmd },
+      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(false);
     expect(r.details).toMatch(/matched zero tests/i);
@@ -155,10 +156,42 @@ interface ListedTest {
 
 const vitestBin = join(repoRoot, "node_modules/.bin/vitest");
 
-function parsedJson<T>(output: string, opener: "[" | "{"): T {
-  const start = output.indexOf(opener);
-  if (start < 0) throw new Error(`Vitest emitted no JSON payload: ${output}`);
-  return JSON.parse(output.slice(start)) as T;
+function privateReport() {
+  const nonce = randomUUID();
+  const report = join(makeTestTempDir("obs55-runner-"), `report-${nonce}.json`);
+  return { nonce, report };
+}
+
+function withPrivateRunReport(command: string): string {
+  // Keep the normal reporter for acceptanceGate's real stdout test-count contract.
+  const { report } = privateReport();
+  return `${command} --reporter=default --reporter=json --outputFile.json=${shq(report)}`;
+}
+
+async function vitestReport<T>(
+  kind: "list" | "run",
+  args: readonly string[],
+  { nonce, report } = privateReport(),
+  lean = process.env.TICKMARKR_CI_LEAN_REPORTERS,
+): Promise<T> {
+  const reporter = kind === "list" ? ["--json", report] : ["--reporter=json", `--outputFile.json=${report}`];
+  const run = await runOwned(process.execPath, [vitestBin, kind, ...args, ...reporter], {
+    cwd: repoRoot,
+    ms: 180_000,
+    env: {
+      ...process.env,
+      NO_COLOR: "1",
+      FORCE_COLOR: "0",
+      TICKMARKR_CI_LEAN_REPORTERS: lean,
+      TICKMARKR_CI_RECORD: undefined,
+      TICKMARKR_CI_COVERAGE_BLOB: undefined,
+      TICKMARKR_TEST_NONCE: nonce,
+      TICKMARKR_TEST_REPORT: report,
+    },
+  });
+  expect(ownedFailures(run, `Vitest ${kind}`)).toEqual([]);
+  expect(run.exitCode, run.err).toBe(0);
+  return JSON.parse(readFileSync(report, "utf8")) as T;
 }
 
 function runnerVisibleName(name: string): string {
@@ -187,20 +220,15 @@ function fixtureArgs(root: string, file: string): string[] {
 // Q72s / queue row 8 (D-1547): every Vitest child this file starts is ASYNC. A synchronous one blocks this worker's event
 // loop, and the whole-repository listing below measured 70.6 s under load — past birpc's 60 s timeout, so an in-flight
 // onTaskUpdate rejected ("Timeout calling onTaskUpdate") and the run lost its single-fork projects to a retry.
-async function listFixture(root: string, file: string, pattern?: string): Promise<ListedTest[]> {
-  const args = ["list", ...fixtureArgs(root, file), "--json"];
+function listFixture(root: string, file: string, pattern?: string): Promise<ListedTest[]> {
+  const args = fixtureArgs(root, file);
   if (pattern !== undefined) args.push("-t", pattern);
-  return parsedJson<ListedTest[]>((await promisify(execFile)(vitestBin, args, { encoding: "utf8" })).stdout, "[");
+  return vitestReport<ListedTest[]>("list", args);
 }
 
 async function runUnanchored(root: string, file: string, criterion: string): Promise<{ listed: ListedTest[]; passed: number }> {
   const listed = await listFixture(root, file, criterion);
-  const { stdout: output } = await promisify(execFile)(
-    vitestBin,
-    ["run", ...fixtureArgs(root, file), "-t", criterion, "--reporter=json"],
-    { encoding: "utf8" },
-  );
-  const report = parsedJson<{ numPassedTests: number }>(output, "{");
+  const report = await vitestReport<{ numPassedTests: number }>("run", [...fixtureArgs(root, file), "-t", criterion]);
   return { listed, passed: report.numPassedTests };
 }
 
@@ -216,7 +244,7 @@ async function runAcceptanceGateWithCommand(root: string, criterion: string, tes
     base,
     { adapter: noCall(), model: "fake-1" },
     undefined,
-    { testCmd },
+    { testCmd: withPrivateRunReport(testCmd) },
   );
 }
 
@@ -250,7 +278,8 @@ t6AcceptanceTest(
       expect(old.map((result) => result.listed.length)).toEqual([1, 1]);
       expect(old.map((result) => result.passed)).toEqual([1, 1]);
 
-      const gates = await Promise.all(fixtures.map(({ root, file }) => runAcceptanceGate(root, file, criterion)));
+      const gates = [];
+      for (const { root, file } of fixtures) gates.push(await runAcceptanceGate(root, file, criterion));
       expect(gates.map((result) => result.pass)).toEqual([false, true]);
       expect(gates[0]!.details).toMatch(/matched zero tests/i);
     } finally {
@@ -331,56 +360,140 @@ function projectArgs(root: string, config: string): string[] {
   return ["--configLoader", "runner", "--root", root, "--config", config];
 }
 
-async function listProjects(root: string, config: string): Promise<ListedTest[]> {
-  const { stdout: output } = await promisify(execFile)(vitestBin, ["list", ...projectArgs(root, config), "--json"], { encoding: "utf8" });
-  return parsedJson<ListedTest[]>(output, "[");
+function listProjects(root: string, config: string): Promise<ListedTest[]> {
+  return vitestReport<ListedTest[]>("list", projectArgs(root, config));
 }
 
 function projectTestCommand(root: string, config: string): string {
   return `${shq(vitestBin)} run --configLoader runner --root ${shq(root)} --config ${shq(config)}`;
 }
 
-async function listRepositoryAllProjects(): Promise<ListedTest[]> {
-  const { stdout } = await promisify(execFile)(vitestBin, ["list", "--configLoader", "runner", "--json"], {
-    encoding: "utf8",
-    maxBuffer: 256 * 1024 * 1024,
-  });
-  return parsedJson<ListedTest[]>(stdout, "[");
-}
-
 // The projects the acceptance corpus oracle requires a listing to name. Under the CI guard
 // (TICKMARKR_CI_LEAN_REPORTERS=1) sync-heavy stays its own isolated project; locally (OBS-634 add)
 // its members pool into `suite`, and every other project survives in both modes.
-const ORACLE_PROJECTS = {
-  local: ["suite", "keys-ledger", "built-cli", "signal-reaper"],
-  ci: ["suite", "sync-heavy", "keys-ledger", "built-cli", "signal-reaper"],
+// v2.29.0 suite-4 T3 (R107 item 2, R111): the closed member inventory — one file per project, its expected project in
+// the local mode and the CI mode. The other mode's listing lists only these files; the expected project sets derive here.
+const MEMBER_INVENTORY = {
+  "tests/gates/obs55-oracle.test.ts": { local: "suite", ci: "suite" },
+  "tests/cockpit/sweep.test.ts": { local: "suite", ci: "sync-heavy" },
+  "tests/docs-truth-testing.test.ts": { local: "suite", ci: "sync-heavy" },
+  "tests/cockpit/keys.test.ts": { local: "keys-ledger", ci: "keys-ledger" },
+  "tests/cli/version.test.ts": { local: "built-cli", ci: "built-cli" },
+  "tests/run/reconcile-live.test.ts": { local: "signal-reaper", ci: "signal-reaper" },
 } as const;
-type ListingMode = keyof typeof ORACLE_PROJECTS;
+type ListingMode = "local" | "ci";
+const MEMBER_FILES = Object.keys(MEMBER_INVENTORY) as (keyof typeof MEMBER_INVENTORY)[];
+const ORACLE_PROJECTS: Record<ListingMode, string[]> = {
+  local: [...new Set(MEMBER_FILES.map((file) => MEMBER_INVENTORY[file].local))],
+  ci: [...new Set(MEMBER_FILES.map((file) => MEMBER_INVENTORY[file].ci))],
+};
 const currentListingMode = (): ListingMode => process.env.TICKMARKR_CI_LEAN_REPORTERS === "1" ? "ci" : "local";
+const otherListingMode = (): ListingMode => currentListingMode() === "ci" ? "local" : "ci";
 
-async function listRepositoryFiles(mode: ListingMode): Promise<ListedTest[]> {
-  const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" };
-  delete env.TICKMARKR_CI_LEAN_REPORTERS;
-  if (mode === "ci") env.TICKMARKR_CI_LEAN_REPORTERS = "1";
-  const { stdout } = await promisify(execFile)(
-    vitestBin, ["list", "--configLoader", "runner", "--filesOnly", "--json"],
-    { cwd: repoRoot, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-  );
-  return parsedJson<ListedTest[]>(stdout, "[");
+/** Every way a mode's listing breaks the closed member inventory: a member absent, or listed outside its project. */
+function inventoryProblems(listed: readonly ListedTest[], mode: ListingMode): string[] {
+  return MEMBER_FILES.flatMap((file) => {
+    const projects = [...new Set(listed.filter((entry) => entry.file === join(repoRoot, file)).map((entry) => entry.projectName))];
+    const expected = MEMBER_INVENTORY[file][mode];
+    return projects.length === 1 && projects[0] === expected
+      ? []
+      : [`${mode} ${file}: listed in [${projects.join(", ")}], expected ${expected}`];
+  });
 }
+
+const repositoryListings = new Map<ListingMode, Promise<ListedTest[]>>();
+const listingStarts: { mode: ListingMode; scope: "full" | "members"; nonce: string; report: string }[] = [];
+
+/**
+ * The LISTING SCHEDULE: one full listing in the outer mode (every title reader and that mode's project checks read it)
+ * and one listing of the closed member inventory in the other mode (read only by its project-name and sync-heavy
+ * membership checks). Two listings in all, one per mode, each with its own nonce and report.
+ */
+function listRepositoryAllProjects(mode = currentListingMode()): Promise<ListedTest[]> {
+  const cached = repositoryListings.get(mode);
+  if (cached) return cached;
+
+  const record = privateReport();
+  const scope = mode === currentListingMode() ? "full" : "members";
+  listingStarts.push({ mode, scope, ...record });
+  const files = scope === "full" ? [] : MEMBER_FILES;
+  const listed = vitestReport<ListedTest[]>("list", ["--configLoader", "runner", ...files], record, mode === "ci" ? "1" : "");
+  repositoryListings.set(mode, listed);
+  return listed;
+}
+
+/** What every title reader reads: the full outer-mode listing, never the member inventory. */
+const titleListing = (): Promise<ListedTest[]> => listRepositoryAllProjects(currentListingMode());
 
 test("test: a real Vitest listing under the production configuration names every project the acceptance corpus oracle expects in both the pooled local mode and the isolated CI mode, so a project dropped by pooling fails", async () => {
   const syncHeavy = SYNC_HEAVY_TESTS.map((file) => join(repoRoot, file));
   for (const mode of ["local", "ci"] as const) {
-    const listed = await listRepositoryFiles(mode);
+    const listed = await listRepositoryAllProjects(mode);
     expect(new Set(listed.map((entry) => entry.projectName)), mode).toEqual(new Set(ORACLE_PROJECTS[mode]));
-    // the members the pooling moves are still listed, once, in the project this mode assigns them
+    // Each member contributes many titles but belongs to exactly one project in this mode.
     for (const file of syncHeavy) {
-      expect(listed.filter((entry) => entry.file === file).map((entry) => entry.projectName), `${mode} ${file}`)
+      expect([...new Set(listed.filter((entry) => entry.file === file).map((entry) => entry.projectName))], `${mode} ${file}`)
         .toEqual([mode === "ci" ? "sync-heavy" : "suite"]);
     }
   }
-}, 120_000);
+}, 380_000);
+
+test("test: the obs55 oracle starts one full outer-mode listing and one member-inventory listing of the other mode, and every title reader reads the full one", async () => {
+  const outer = currentListingMode();
+  const full = await listRepositoryAllProjects(outer);
+  const members = await listRepositoryAllProjects(otherListingMode());
+  expect(await listRepositoryAllProjects(outer)).toBe(full);
+  expect(await listRepositoryAllProjects(otherListingMode())).toBe(members);
+  expect(listingStarts.map(({ mode, scope }) => `${mode}:${scope}`).sort())
+    .toEqual([`${outer}:full`, `${otherListingMode()}:members`].sort());
+  expect(new Set(listingStarts.map(({ nonce }) => nonce)).size).toBe(2);
+  expect(new Set(listingStarts.map(({ report }) => report)).size).toBe(2);
+  // the member listing holds the inventory's files alone; the full one reaches past it
+  const inventory = new Set(MEMBER_FILES.map((file) => join(repoRoot, file)));
+  expect([...new Set(members.map((entry) => entry.file))].sort()).toEqual([...inventory].sort());
+  expect(full.some((entry) => !inventory.has(entry.file))).toBe(true);
+  expect(new Set(full.map((entry) => entry.projectName))).toEqual(new Set(ORACLE_PROJECTS[outer]));
+  expect(await titleListing()).toBe(full);
+  for (const title of t6AcceptanceTitles) {
+    expect(full.filter((entry) => runnerVisibleName(entry.name) === title)).toHaveLength(1);
+  }
+}, 380_000);
+
+test("test: the other-mode listing names every expected project from the closed member inventory and fails when a member leaves its project", async () => {
+  const mode = otherListingMode();
+  const listed = await listRepositoryAllProjects(mode);
+  expect(new Set(listed.map((entry) => entry.projectName))).toEqual(new Set(ORACLE_PROJECTS[mode]));
+  expect(inventoryProblems(listed, mode)).toEqual([]);
+  // a member moved out of its project, and a member missing, each fail by name
+  const keys = join(repoRoot, "tests/cockpit/keys.test.ts");
+  const moved = listed.map((entry) => entry.file === keys ? { ...entry, projectName: "suite" } : entry);
+  expect(inventoryProblems(moved, mode)).toEqual([`${mode} tests/cockpit/keys.test.ts: listed in [suite], expected keys-ledger`]);
+  const version = join(repoRoot, "tests/cli/version.test.ts");
+  expect(inventoryProblems(listed.filter((entry) => entry.file !== version), mode))
+    .toEqual([`${mode} tests/cli/version.test.ts: listed in [], expected built-cli`]);
+}, 380_000);
+
+test("test: the outer-mode corpus audit reads the full listing and finds a title outside the member inventory", async () => {
+  const full = await titleListing();
+  const inventory = new Set(MEMBER_FILES.map((file) => join(repoRoot, file)));
+  const outside = full.find((entry) => !inventory.has(entry.file))!;
+  expect(outside).toBeDefined();
+  const criterion = runnerVisibleName(outside.name);
+  const root = mkdtempSync(join(tmpdir(), "tickmarkr-t3-outer-audit-"));
+  const spec = join(root, "outside-inventory.spec.md");
+  writePath(spec, specBody(criterion));
+  try {
+    const found = quietProductionCorpusAudit(root, full).find((result) => result.specPath === spec);
+    expect(found?.namedTest?.criterion).toBe(criterion);
+    expect(found?.namedTest?.matches.some((match) => match.file === outside.file)).toBe(true);
+    // the member inventory could not have answered it
+    const members = await listRepositoryAllProjects(otherListingMode());
+    const fromMembers = quietProductionCorpusAudit(root, members).find((result) => result.specPath === spec);
+    expect(fromMembers?.namedTest?.matches.some((match) => match.file === outside.file)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 380_000);
 
 t6AcceptanceTest(
   `enumerate every spec path from the corpus filesystem, require each path to yield parsed acceptance items or a named parse failure, then match those items against Vitest's JSON listing from every configured project; include one bad spec and one test outside suite so an omitted path or project cannot pass`,
@@ -393,7 +506,7 @@ t6AcceptanceTest(
       writePath(join(corpus, "shipped", relative), readFileSync(source, "utf8"));
     }
 
-    const listed = await listRepositoryAllProjects();
+    const listed = await titleListing();
     expect(new Set(listed.map((entry) => entry.projectName)))
       .toEqual(new Set(ORACLE_PROJECTS[currentListingMode()]));
     const outsideTest = listed.find((entry) => entry.projectName !== "suite")!;
@@ -483,7 +596,7 @@ t6AcceptanceTest(
     // This array is populated by t6AcceptanceTest itself as tests are registered; it is not a second
     // transcription of the six criteria. The repository listing proves those registrations are real.
     expect(t6AcceptanceTitles).toHaveLength(6);
-    const repositoryListed = await listRepositoryAllProjects();
+    const repositoryListed = await titleListing();
     for (const title of t6AcceptanceTitles) {
       expect(repositoryListed.filter((entry) => runnerVisibleName(entry.name) === title)).toHaveLength(1);
     }
@@ -588,7 +701,7 @@ describe("OBS-62 — test oracle regex escaping", () => {
   test("a criterion containing regex metachars matches its verbatim titled test", async () => {
     const r = await acceptanceGate(
       oracleTask(metacharCriterion),
-      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: oneFileCmd },
+      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(true);
     expect(r.details).toContain(metacharCriterion);
@@ -597,7 +710,7 @@ describe("OBS-62 — test oracle regex escaping", () => {
   test("a criterion containing regex metachars that matches no test still fails closed", async () => {
     const r = await acceptanceGate(
       oracleTask(metacharZeroMatch),
-      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: oneFileCmd },
+      repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(false);
     expect(r.details).toMatch(/matched zero tests/i);

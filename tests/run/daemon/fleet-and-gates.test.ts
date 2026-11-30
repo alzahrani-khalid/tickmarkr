@@ -5,6 +5,7 @@ import { describe, expect, test, vi } from "vitest";
 import { shq } from "../../../src/adapters/types.js";
 import { approve } from "../../../src/cli/commands/approve.js";
 import { renderMarkdownRecord } from "../../../src/cli/commands/report.js";
+import { status } from "../../../src/cli/commands/status.js";
 import { SubprocessDriver } from "../../../src/drivers/subprocess.js";
 import { formatOwnedName } from "../../../src/drivers/types.js";
 import * as baselineModule from "../../../src/gates/baseline.js";
@@ -1098,7 +1099,7 @@ describe("VT-2 tip test vs task test seam", () => {
     const taskGateFail = jNoTip.find((e) => e.event === "gate-result" && e.taskId === "T1" && e.data.gate === "test");
     expect(taskGateFail).toBeDefined();
     expect(taskGateFail!.data.pass).toBe(false);
-  });
+  }, 110_000); // 10,387 ms with isolated coverage at load 13.3 (row 508).
 
   test("removing tipTest before resuming fails tip verify against recorded tipTest rather than substituting task command", async () => {
     const script = {
@@ -1134,7 +1135,7 @@ describe("VT-2 tip test vs task test seam", () => {
     expect(lastTipFail).toBeDefined();
     expect(lastTipFail.data.gate).toBe("test");
     expect(lastTipFail.data.details).toContain("was not named in run-start row");
-  });
+  }, 40_000); // 3,401 ms with isolated coverage at load 13.3 (row 508).
 });
 
 
@@ -1218,7 +1219,7 @@ describe("SB-2 concurrent baseline capture", () => {
     // The suite window may admit capture after dispatch; only completion must wait for dispatch.
     expect(order.indexOf("capture-running")).toBeLessThan(order.indexOf("capture-complete"));
     expect(order.indexOf("task-dispatch")).toBeLessThan(order.indexOf("capture-complete"));
-  }, 30_000);
+  }, 50_000); // 4,714 ms with isolated coverage at load 10.1 (row 508).
 
   test("test: a task whose worker finishes before the capture completes waits at its first gate with a baseline-wait row and runs no gate command before the capture ends, while a task reaching its gates after the capture journals no wait, so a battery that runs against an absent baseline fails", async () => {
     const { order, events } = await concurrentBaselineFixture("baseline-wait");
@@ -1226,7 +1227,7 @@ describe("SB-2 concurrent baseline capture", () => {
     expect(order.indexOf("baseline-wait")).toBeLessThan(order.indexOf("capture-complete"));
     expect(events.filter((e) => e.event === "baseline-wait").map((e) => e.taskId)).toEqual(["T1"]);
     expect(RAIL_ROWS["baseline-wait"]?.label).toBe("baseline wait");
-  }, 30_000);
+  }, 50_000); // 4,150 ms with isolated coverage at load 10.1 (row 508).
 
   test("test: a capture killed at its ceiling while a worker runs records its infra entry before that task's first gate reads it and a later red under it is not forgiven, so a concurrent capture whose partial entry forgives a red fails", async () => {
     const runId = "run-baseline-killed";
@@ -1278,7 +1279,34 @@ describe("SB-2 concurrent baseline capture", () => {
     } finally {
       vi.restoreAllMocks();
     }
-  }, 30_000);
+  }, 50_000); // 4,228 ms with isolated coverage at load 10.1 (row 508).
+});
+
+test("the daemon journals a degraded baseline capture before a vacuous oracle warning and status prints the capture's figures", async () => {
+  const runId = "run-baseline-degraded";
+  const command = "sleep 0.05";
+  const { repo, fake } = setupRepo(
+    [T("T1", { humanGate: true, acceptance: [{ oracle: "command", command: "true" }] })],
+    { tasks: {} },
+    `gates: { build: ${JSON.stringify(command)} }\n`,
+  );
+  const prior = await gitModule.runWithForkBudget(1, () => captureBaseline(repo, { build: command }));
+  const priorRun = Journal.create(repo, "run-baseline-reference");
+  writeFileSync(join(priorRun.dir, "baseline.json"), JSON.stringify({
+    commands: { build: { ...prior.commands.build, durationMs: 1 } },
+  }));
+
+  await runDaemon(repo, { adapters: [fake], runId, concurrency: 1, approvalWindowMs: 0 });
+  const journal = Journal.open(repo, runId);
+  const captured = JSON.parse(readFileSync(join(journal.dir, "baseline.json"), "utf8"));
+  const warnings = journal.read().filter(row => row.event === "baseline-warning").map(row => row.data);
+  expect(warnings).toEqual([
+    expect.objectContaining({ kind: "degraded-capture", commands: ["build"], durationMs: captured.commands.build.durationMs,
+      referenceMs: 1, rerunFiles: 0, droppedFiles: 0, firstPassStrandedFiles: null }),
+    expect.objectContaining({ kind: "vacuous-oracle" }),
+  ]);
+  const lines = (await status([runId], repo)).split("\n").filter(line => line.includes("baseline degraded:"));
+  expect(lines).toEqual([expect.stringMatching(/^  baseline degraded: build took .+ · reference 0\.1s · rerun 0 · dropped 0 · stranded unknown$/u)]);
 });
 
 // OBS-1187: a declared map pool closes every re-dispatch seam, not only the first route.
@@ -1352,7 +1380,7 @@ describe("OBS-1187 runtime routing stays inside the task pool", () => {
         if (scenario === "resume") expect(rows.find((e) => e.event === "resume-restore")?.data.assignment, trace).toMatchObject({ model: "fake-2" });
       }
     }
-  }, 300_000);
+  }, 560_000); // 55,247 ms with isolated coverage at load 7.3–10.2 (row 508 reference).
 });
 
 // W (D-718): the pool-member restore reads the router's one exclusion meaning. fake-3 is offered first

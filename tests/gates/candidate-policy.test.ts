@@ -205,7 +205,7 @@ async function candidate(o: CandidateOptions) {
     "the published acceptance row").then(() => writeFileSync(published, String(Date.now()))) : undefined;
   release?.catch(() => {}); // awaited, and rethrown by name, after the run
   const driver = o.driver?.(rows);
-  const summary = await runDaemon(repo, { adapters, runId: o.runId, resume: true, ...(driver ? { driver } : {}) });
+  const summary = await runDaemon(repo, { adapters, runId: o.runId, resume: true, reviewMedians: false, ...(driver ? { driver } : {}) });
   await release;
   if (driver?.expired.length) throw driver.expired[0];
   if (existsSync(`${published}.expired`)) throw new BarrierExpired("barrier: acceptance never published before the held review verdict");
@@ -266,8 +266,8 @@ describe("v2.6.7 T1 candidate policy (production daemon, fake adapters, zero tok
       expect(c.log.filter((line) => !isOracle(line))).toEqual([""]);
     }
 
-    // Attributed behavioral test-red repair at each admission boundary: the diagnostic (required failing
-    // file plus the tests reaching the diff) precedes semantics, then the one full job.
+    // Attributed behavioral test-red repair at each admission boundary: the known failing file's rerun
+    // (row 561; the tests reaching the diff add none) precedes semantics, then the one full job.
     for (const [runId, durations, costRatio, estimatedMs] of [
       ["run-order-admit-ratio", { "tests/a.test.ts": 15, "tests/b.test.ts": 5, "tests/hidden.test.ts": 80 }, 0.15, 15],
       ["run-order-admit-estimate", { "tests/a.test.ts": 60_000, "tests/b.test.ts": 40_000, "tests/hidden.test.ts": 300_000 }, 0.15, 60_000],
@@ -279,16 +279,13 @@ describe("v2.6.7 T1 candidate policy (production daemon, fake adapters, zero tok
       expect(c.log).toEqual(["tests/a.test.ts", ""]);
       expect(testRows(c.rounds[0]!)).toEqual([
         expect.objectContaining({ pass: true, selectedTests: ["tests/a.test.ts"],
-          selectionDecision: expect.objectContaining({ scope: "selected", reason: "diagnostic-admitted", costRatio, estimatedMs }) }),
+          selectionDecision: expect.objectContaining({ scope: "selected", reason: "known-failing-rerun", costRatio, estimatedMs }) }),
         expect.objectContaining({ pass: true, fullSuite: true }),
       ]);
     }
 
-    // Above either bound, unknown timing, or admissible timing measured under a different capacity: the
-    // diagnostic is skipped — semantics precede the one full job. Queue row 102 (D-1626): the daemon keeps the
-    // above-bound half of each boundary pair, one unknown-cost candidate whose NaN reaches the gate as null
-    // through baseline.json, and the capacity plumbing. 0 ms, negative and absent timing and a malformed
-    // capacity are pinned on diagnosticAdmission and through runGates in tests/gates/repair-selection.test.ts.
+    // The covering price would refuse each of these. Here the changed test is itself the
+    // known failing file, so its rerun precedes semantics and the full job.
     const admissible = { "tests/a.test.ts": 10, "tests/b.test.ts": 5, "tests/hidden.test.ts": 85 };
     for (const [runId, durations, reason, capacity] of [
       ["run-order-ratio", { "tests/a.test.ts": 16, "tests/b.test.ts": 4, "tests/hidden.test.ts": 80 }, "diagnostic-cost-ratio"],
@@ -299,9 +296,12 @@ describe("v2.6.7 T1 candidate policy (production daemon, fake adapters, zero tok
     ] as const) {
       const c = await candidate({ runId, seed: [ATTRIBUTED_RED], ...(durations ? { durations } : {}), ...(capacity ? { capacity } : {}) });
       expect(c.summary.done).toEqual(["T1"]);
-      expect(c.rounds[0]!.starts).toEqual([...CHEAP, ...SEMANTICS, "test"]);
-      expect(c.log).toEqual([""]);
-      expect(testRows(c.rounds[0]!)).toEqual([expect.objectContaining({ pass: true, selectionDecision: expect.objectContaining({ scope: "full", reason }) })]);
+      expect(c.rounds[0]!.starts).toEqual([...CHEAP, "test", ...SEMANTICS, "test"]);
+      expect(c.log).toEqual(["tests/a.test.ts", ""]);
+      expect(testRows(c.rounds[0]!)).toMatchObject([
+        { pass: true, selectedTests: ["tests/a.test.ts"], selectionDecision: { scope: "selected", knownFailing: { admitted: true, price: { reason } } } },
+        { pass: true, fullSuite: true },
+      ]);
     }
 
     // A diagnostic behavioral red ends the round before semantics; the repaired candidate then proceeds.
@@ -481,31 +481,32 @@ describe("v2.6.7 T1 candidate policy (production daemon, fake adapters, zero tok
       const first = c.rounds[0]!;
       expect(testRows(first)).toEqual([
         expect.objectContaining({ pass: true, selectedTests: ["tests/a.test.ts"],
-          selectionDecision: expect.objectContaining({ scope: "selected", reason: "diagnostic-admitted" }) }),
+          selectionDecision: expect.objectContaining({ scope: "selected", reason: "known-failing-rerun" }) }),
         expect.objectContaining({ pass: false, fullSuite: true }),
       ]);
       expect(merged(beforeSecondRound(c.events))).toBe(false);
     }
-    // A covered src/a.ts beside a changed source no test reaches: the WHOLE attribution is unsupported, so no
-    // diagnostic screens around it; semantics precede the one full job.
+    // A changed source no test reaches refuses the covering leg; the required file survives.
     {
       const c = await candidate({ runId: "run-select-unreachable", seed: [ATTRIBUTED_RED], durations,
         works: ["echo 'export const c = 1;' > src/c.ts && "] });
       expect(c.summary.done).toEqual(["T1"]);
-      expect(c.rounds[0]!.starts).toEqual([...CHEAP, ...SEMANTICS, "test"]);
-      expect(c.log).toEqual([""]);
-      expect(testRows(c.rounds[0]!)).toEqual([expect.objectContaining({ pass: true,
-        selectionDecision: expect.objectContaining({ scope: "full", reason: "unsupported-attribution" }) })]);
-      expect(testRows(c.rounds[0]!)[0]!.selectedTests).toBeUndefined();
+      expect(c.rounds[0]!.starts).toEqual([...CHEAP, "test", ...SEMANTICS, "test"]);
+      expect(c.log).toEqual(["tests/a.test.ts", ""]);
+      expect(testRows(c.rounds[0]!)).toMatchObject([
+        { pass: true, selectedTests: ["tests/a.test.ts"], selectionDecision: { scope: "selected", covering: { reason: "unsupported-attribution" } } },
+        { pass: true, fullSuite: true },
+      ]);
     }
     // 3001 analyzable paths: the selector falls back, and the record names the cap — not the caller's reason.
     {
       const c = await candidate({ runId: "run-select-3001", seed: [ATTRIBUTED_RED], durations, pad: { analyzable: 2996, planning: 0 } });
       expect(c.summary.done).toEqual(["T1"]);
-      expect(c.log).toEqual([""]);
-      expect(testRows(c.rounds[0]!)).toEqual([expect.objectContaining({ pass: true,
-        selectionDecision: expect.objectContaining({ scope: "full", reason: "analyzable-path-cap" }) })]);
-      expect(testRows(c.rounds[0]!)[0]!.selectedTests).toBeUndefined();
+      expect(c.log).toEqual(["tests/a.test.ts", ""]);
+      expect(testRows(c.rounds[0]!)).toMatchObject([
+        { pass: true, selectedTests: ["tests/a.test.ts"], selectionDecision: { scope: "selected", covering: { reason: "analyzable-path-cap" } } },
+        { pass: true, fullSuite: true },
+      ]);
     }
   });
 });

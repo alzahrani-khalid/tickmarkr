@@ -879,8 +879,41 @@ const runRelease = async (args: readonly string[]): Promise<number> => {
 
 const MODES: Record<string, (args: readonly string[]) => Promise<number>> = {
   floors: runFloors, durations: runDurations, contract: runContract, assert: runAssert, parity: runParity,
-  verdict: runVerdict, proof: runProof, release: runRelease,
+  verdict: runVerdict, proof: runProof, release: runRelease, census: runCensusCommand, promise: runPromiseCommand,
 };
+
+async function runPromiseCommand(args: readonly string[]): Promise<number> {
+  const [runDir, taskId, flag, before] = args;
+  if (args.length !== 4 || !runDir || !taskId || flag !== "--before" || !before) {
+    console.error("usage: promise <runDir> <taskId> --before <baseline or report>");
+    return 2;
+  }
+  const { gradePromise, renderPromise } = await import("./promise.js");
+  const record = gradePromise(runDir, taskId, before);
+  await emit(renderPromise(record));
+  return record.grade === "pass" ? 0 : record.grade === "over" ? 1 : 2;
+}
+
+async function runCensusCommand(args: readonly string[]): Promise<number> {
+  const [action, path, ...rest] = args;
+  try {
+    if (action === "run" && path && !path.startsWith("-")) {
+      const { runCensus } = await import("./census.js");
+      const { record, status } = runCensus(path, rest);
+      await emit([jsonLine(record)]);
+      return status;
+    }
+    if (action === "top" && path && (rest.length === 0 || (rest.length === 2 && rest[0] === "--limit"))) {
+      const { renderCensusTop } = await import("./census.js");
+      await emit(renderCensusTop(readJson(readFileSync(resolve(path), "utf8")), rest.length ? Number(rest[1]) : 20));
+      return 0;
+    }
+    throw new Error("usage: census run <directory> [<test-file>...] | census top <record> [--limit <n>]");
+  } catch (error) {
+    console.error(`census: ${message(error)}`);
+    return 2;
+  }
+}
 
 const [mode, ...args] = process.argv.slice(2);
 if (mode === undefined || !(mode in MODES)) {

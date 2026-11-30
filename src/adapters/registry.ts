@@ -872,6 +872,13 @@ export function rolePools(
   ) as Record<PreferenceRole, BillingChannel[]>;
 }
 
+/** Gate contexts retain this array across awaits. Publish the new discovery to those draws too. */
+export function refreshReviewPool(
+  pool: BillingChannel[], cfg: TickmarkrConfig, adapters: WorkerAdapter[], health: Record<string, AuthHealth>,
+): void {
+  pool.splice(0, pool.length, ...discoverChannels(cfg, adapters, health, "review"));
+}
+
 // HYG-07(a): the channels discoverChannels silently dropped because their model isn't in the adapter's
 // served list (the HYG-05 filter above). Computed from the SAME inputs as the drop (a.channels(cfg), not
 // channelsFromConfig — FakeAdapter overrides channels()), so attribution can never drift from behavior.

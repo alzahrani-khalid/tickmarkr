@@ -24,8 +24,9 @@ const cap = (key: string): string => CAPTURES[key].stdout ?? CAPTURES[key].outpu
 const capJson = (key: string): Record<string, unknown> => JSON.parse(cap(key)) as Record<string, unknown>;
 
 function fake(init: Partial<FakeState> = {}): FakeHerdrApp { return new FakeHerdrApp(makeTestTempDir("hcapp-"), init); }
+/** Eligible hc calls use the in-process fake (SCOPE-2290 A7). The witness passes `{ hcExecutor: undefined }`. */
 function driver(f: FakeHerdrApp, over: HerdrAppDriverOpts = {}): HerdrAppDriver {
-  return new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000, ...over });
+  return new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000, hcExecutor: f.executor(), ...over });
 }
 const readOf = (key: string): FakeTerm["screen"] => {
   const r = capJson(key) as { text: string; complete: boolean; how: string; why?: string };
@@ -86,14 +87,18 @@ describe("HerdrAppDriver — hc JSON client (contract J)", () => {
     }
     await Promise.all(FAMILIES.map(async (fam) => {
       const f = fake();
-      const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000, outputCap: 64 * 1024 });
+      const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000, sleep: async () => {}, executor: f.executor() });
+      // Timeout, signal and output-cap cells keep a spawned fake binary: an in-process call cannot be killed.
+      const real = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000, outputCap: 64 * 1024, sleep: async () => {} });
       const quick = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 700, placementTimeoutMs: 700 });
-      const once = (r: Omit<FakeRule, "match" | "once" | "tool">, repeat = false): void => { f.clearRules(); f.rule({ tool: fam.tool, match: [], once: !repeat, ...r }); };
+      const answer = (r: Omit<FakeRule, "match" | "once" | "tool">, once = true): void => { f.clearRules(); f.rule({ tool: fam.tool, match: [], once, ...r }); };
+      const admittedFamily = ["ls", "read", "send"].includes(fam.family);
       // Base case first: every captured valid body for the family succeeds.
       for (const key of fam.valid) {
-        once({ output: cap(key), ...(CAPTURES[key].stderr ? { stderr: CAPTURES[key].stderr } : {}) }); // stderr beside exit 0 is diagnostic only
+        answer({ output: cap(key), ...(CAPTURES[key].stderr ? { stderr: CAPTURES[key].stderr } : {}) }); // stderr beside exit 0 is diagnostic only
         await expect(fam.call(client, addressIn(cap(key))), `${fam.family} ${key}`).resolves.toBeTruthy();
       }
+      expect(f.inProcessCalls, fam.family).toBe(admittedFamily ? fam.valid.length : 0);
       const base = cap(fam.valid[0]);
       const at = addressIn(base);
       const o = JSON.parse(base) as Record<string, unknown>;
@@ -108,15 +113,19 @@ describe("HerdrAppDriver — hc JSON client (contract J)", () => {
         ["error body on exit 0", { output: JSON.stringify({ error: { kind: "refused", message: "no" } }) }, client],
         ["plausible success body on a nonzero exit", { output: base, exit: 1 }, client],
         ["timeout", { output: base, sleepMs: 5_000 }, quick],
-        ["signal", { output: base, signal: "SIGTERM" }, client],
-        ["output cap", { output: base + " ".repeat(70 * 1024) }, client],
+        ["signal", { output: base, signal: "SIGTERM" }, real],
+        ["output cap", { output: base + " ".repeat(70 * 1024) }, real],
       ];
       for (const [row, rule, c] of rows) {
-        // Row 360; D-2184 add.19: read's FORMAT failures must persist across its bounded re-reads.
-        once(rule, fam.family === "read");
+        // A refusal cell supplies the same fault across every permitted observation.
+        answer(rule, false);
+        const served = f.inProcessCalls;
+        const logged = f.calls().length;
         const err = await fam.call(c, at).then(() => undefined, (e: unknown) => e);
         expect(err, `${fam.family}: ${row}`).toBeInstanceOf(HcError);
         expect((err as HcError).message, `${fam.family}: ${row}`).toContain(`${fam.family} response family failed`);
+        expect(f.inProcessCalls - served, `${fam.family}: ${row}`)
+          .toBe(admittedFamily && c === client && rule.exit === undefined ? f.calls().length - logged : 0);
         if (row === "timeout") expect((err as HcError).diagnostics.timedOut).toBe(true);
         if (row === "signal") expect((err as HcError).diagnostics.signal).toBe("SIGTERM");
         if (row === "output cap") expect((err as HcError).reason).toContain("cap");
@@ -128,7 +137,7 @@ describe("HerdrAppDriver — hc JSON client (contract J)", () => {
     // Error family: hc's structured stderr names the refusal; herdr-app's window-unreachable plain stderr is a NAMED
     // cosmetic failure, never a core-health success.
     const f = fake();
-    const client = new HcClient({ hcBin: f.hc, appBin: f.app, timeoutMs: 10_000 });
+    const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000, executor: f.executor() });
     const failWith = async (rule: FakeRule, call: () => Promise<unknown>, kind: string): Promise<void> => {
       f.clearRules(); f.rule({ once: true, ...rule });
       const err = await call().then(() => undefined, (e: unknown) => e);
@@ -144,13 +153,14 @@ describe("HerdrAppDriver — hc JSON client (contract J)", () => {
     await expect(client.get("t1")).rejects.toThrow(/not the pinned t1/);
     f.rule({ match: [], once: true, output: cap("CLEAN-real-split-rm") });
     await expect(client.rm("t1")).rejects.toThrow(/not the targeted t1/);
+    expect(f.inProcessCalls).toBe(0); // explicit exits and pinned get/rm delegate
     // A missing binary is an explicit failure, not an empty success.
     await expect(new HcClient({ hcBin: join(f.dir, "absent-hc") }).status()).rejects.toThrow(/could not be invoked/);
   }, 120_000);
 
-  it("row 360: malformed, empty and shape-failed read responses are reread at the same address while refusals and other families are never replayed", async () => {
+  it("row 360: malformed, empty and shape-failed pane reads are reread at the same address while refusals and mutations are never replayed", async () => {
     const f = fake();
-    const client = new HcClient({ hcBin: f.hc, appBin: f.app, timeoutMs: 10_000, now: () => 0 });
+    const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000, now: () => 0, executor: f.executor() });
     for (const output of ['{"complete":true,"how":"history","text":"cut', "", "null", "[]", "{}",
       '{"complete":"true","how":"history","text":"wrong type"}']) {
       for (const lines of [0, 1000]) {
@@ -164,7 +174,7 @@ describe("HerdrAppDriver — hc JSON client (contract J)", () => {
     f.rule({ match: ["read"], output: cap("Q3-direct-read"), exit: 1 });
     await expect(client.read("t1", 1000)).rejects.toBeInstanceOf(HcError);
     expect(f.hcCalls("read")).toHaveLength(1);
-    for (const fam of FAMILIES.filter((fam) => fam.family !== "read")) {
+    for (const fam of FAMILIES.filter((fam) => ["run", "send", "keys", "wait", "rm", "pane-split", "tab-rename"].includes(fam.family))) {
       f.clearRules(); f.clearCalls();
       f.rule({ tool: fam.tool, match: [], output: "{" });
       await expect(fam.call(client, "t1")).rejects.toBeInstanceOf(HcError);
@@ -175,8 +185,8 @@ describe("HerdrAppDriver — hc JSON client (contract J)", () => {
   it("row 360: persistent unreadable reads stop after three attempts or the original injected deadline without accepting or fabricating pane text", async () => {
     for (const [bound, consumedMs] of [[undefined, 0], [undefined, 6_000], [5_000, 3_000]] as const) {
       const f = fake();
-      const client = new HcClient({ hcBin: f.hc, appBin: f.app, timeoutMs: 10_000,
-        now: () => f.hcCalls("read").length * consumedMs });
+      const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000,
+        now: () => f.hcCalls("read").length * consumedMs, executor: f.executor() });
       f.rule({ match: ["read"], output: '{"text":"cut' });
       const error = await client.read("t1", 1000, bound).catch((error: unknown) => error);
       expect(error).toBeInstanceOf(HcReadUnavailableError);
@@ -184,7 +194,7 @@ describe("HerdrAppDriver — hc JSON client (contract J)", () => {
       expect(f.hcCalls("read")).toHaveLength(consumedMs === 0 ? 3 : 2);
     }
     const expired = fake();
-    const noBudget = new HcClient({ hcBin: expired.hc, now: () => 0 });
+    const noBudget = new HcClient({ hcBin: expired.hc, now: () => 0, executor: expired.executor() });
     await expect(noBudget.read("t1", 1000, 0)).rejects.toBeInstanceOf(HcReadUnavailableError);
     expect(expired.calls()).toEqual([]);
     // A read that used the remaining recovery budget without answering is still a transport loss.
@@ -207,7 +217,7 @@ describe("HerdrAppDriver — terminal addresses (queue row 340; D-2180)", () => 
 
     // The client accepts every later local address and refuses anything else, in the run receipt it parses.
     const f = fake();
-    const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000 });
+    const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000, executor: f.executor() });
     const receipt = (address: string): string => JSON.stringify({ address, agent: "bash", cwd: "/", state: "live", turn: 0 }) + "\n";
     for (const address of ["t1b", "t1z", "t20", "t100"]) {
       f.clearRules(); f.rule({ tool: "hc", match: ["run"], once: true, output: receipt(address) });
@@ -217,6 +227,7 @@ describe("HerdrAppDriver — terminal addresses (queue row 340; D-2180)", () => 
       f.clearRules(); f.rule({ tool: "hc", match: ["run"], once: true, output: receipt(address) });
       await expect(client.run(["--bg", "--", "true"]), JSON.stringify(address)).rejects.toThrow(/is not a local terminal address/);
     }
+    expect(f.inProcessCalls).toBe(0); // run receipts cross the process boundary
 
     // The live failure: a core that has handed out nineteen terminals gives the next worker t1b. Creation, reads and
     // owned teardown all bind it (2.20.0's first live run failed that worker as "creation unconfirmed").
@@ -239,7 +250,7 @@ describe("HerdrAppDriver — stitched reads (queue row 340; D-2180)", () => {
     // by scrolling it. The live answer carried a worker's prompt and a home path, so this body follows that schema.
     const body = JSON.stringify({ complete: true, how: "stitched", text: "line one\nline two\n" }) + "\n";
     const f = fake();
-    const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000 });
+    const client = new HcClient({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, timeoutMs: 10_000, executor: f.executor() });
     f.rule({ tool: "hc", match: ["read"], once: true, output: body });
     await expect(client.read("t1", 30)).resolves.toEqual({ complete: true, how: "stitched", text: "line one\nline two\n" });
     // Row 360; D-2184 add.19: persist the invalid form through the bounded read recovery.
@@ -278,6 +289,29 @@ describe("fake Herdr app hygiene (queue row 340; D-2180)", () => {
   });
 });
 
+// SCOPE-2290 A7: this witness spawns the fake binary for every call.
+describe("HerdrAppDriver — real-process witness (SCOPE-2290 A7)", () => {
+  it("the herdr-app real-process witness creates and closes an owned terminal through the fake hc binary and reds on a planted foreign owner", async () => {
+    const repo = makeRepo({ "a.txt": "a" });
+    const f = fake();
+    const d = driver(f, { hcExecutor: undefined });
+    const a = await bound(f, d, repo, { state: "live" }, "T1-worker-fake-a0-witness");
+    f.clearCalls();
+    await d.close(a.slot);
+    expect([...f.hcCalls("kill"), ...f.hcCalls("rm")]).toEqual([["kill", a.address, "--json"], ["rm", a.address, "--json"]]);
+    expect(f.term(a.address)).toBeUndefined();
+    expect(f.inProcessCalls).toBe(0); // every call above was a spawned fake binary
+    // Defect control: a planted foreign owner reds the same real-process close, and nothing is killed.
+    const b = await bound(f, d, repo, { state: "live" }, "T2-worker-fake-a0-witness");
+    f.update((s) => { s.terminals[b.address].labels[OWNER_LABEL] = "tickmarkr:worker:T2:0:run-foreign"; });
+    f.clearCalls();
+    await expect(d.close(b.slot)).rejects.toThrow(/owner label differs/);
+    expect([...f.hcCalls("kill"), ...f.hcCalls("rm")]).toEqual([]);
+    expect(f.calls().length).toBeGreaterThan(0);
+    expect(f.inProcessCalls).toBe(0);
+  }, 60_000);
+});
+
 describe("HerdrAppDriver — creation, ownership and core-side environment (contract E/L-create)", () => {
   it("first-run creation satisfies the core-environment and canonical legacy-owner table while client-only exports and parented task-tab duplicates are rejected", async () => {
     const repo = makeRepo({ "a.txt": "a" });
@@ -301,7 +335,9 @@ describe("HerdrAppDriver — creation, ownership and core-side environment (cont
 
     // The terminal's environment is the CORE's plus hc's fresh pair/scope: client-only FOO never arrives, the
     // inherited launcher scope is not the terminal's, the fork cap and carried value cross only as explicit exports.
+    const served = f.inProcessCalls;
     const childEnv = Object.fromEntries((await d.read(slot, 200)).split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+    expect(f.inProcessCalls - served).toBe(1); // the read is eligible even with the client's fixture exports
     expect(childEnv.FOO).toBeUndefined();
     expect(childEnv.HC_SCOPE).toBe("scope-own-t1");
     expect(childEnv.CORE_AUTH).toBe("core-token");
@@ -441,9 +477,10 @@ describe("HerdrAppDriver — agent status (contract L-observe)", () => {
     expect(await d.status(slot)).toBe("unknown");
     f.setTerm(address, { reported: true, status: { state: "thinking" } });
     expect(await d.status(slot)).toBe("unknown");
-    // A malformed envelope is an explicit unreadable failure.
-    f.rule({ match: ["get", address], once: true, output: JSON.stringify({ ...capJson("Q3-status-get"), address, status: 5 }) });
-    await expect(d.status(slot)).rejects.toThrow(HcError);
+    // A persistently malformed envelope is an explicit unreadable failure.
+    f.rule({ match: ["get", address], output: JSON.stringify({ ...capJson("Q3-status-get"), address, status: 5 }) });
+    await expect(d.status(slot)).rejects.toThrow(HcReadUnavailableError);
+    f.clearRules();
 
     // Wakeups for another settled state, a message, a timeout or an exit never invent the requested state.
     f.setTerm(address, { reported: true, status: { state: "working", app: "pi" } });
@@ -617,7 +654,7 @@ describe("HerdrAppDriver — teardown, notify and worktree (contract L-close)", 
 
     // Protected: unreadable list, foreign owner/repo/checkout, changed core — failure reported, nothing killed.
     const protectedCases: [string, (address: string) => void, RegExp | typeof HcError][] = [
-      ["unreadable list", () => f.rule({ match: ["ls"], once: true, output: '{"terminals":[' }), HcError],
+      ["unreadable list", () => f.rule({ match: ["ls"], output: '{"terminals":[' }), HcReadUnavailableError],
       ["foreign owner", (x) => f.update((s) => { s.terminals[x].labels[OWNER_LABEL] = "tickmarkr:worker:T1:0:run-foreign"; }), /owner label differs/],
       ["foreign repo", (x) => f.update((s) => { s.terminals[x].labels[REPO_LABEL] = "/elsewhere/.git"; }), /repo label differs/],
       ["wrong checkout", (x) => f.update((s) => { s.terminals[x].cwd = "/elsewhere"; }), /checkout differs/],
@@ -704,7 +741,8 @@ describe("HerdrAppDriver — teardown, notify and worktree (contract L-close)", 
         { match: ["ls"], once: true, output: listing(1, [{ address: "t907", cwd, state: "live" }]) }],
         /creation unconfirmed(?![\s\S]*owned orphan)/, /creation unconfirmed(?![\s\S]*owned orphan)/, "t907"],
       ["refused receipt", () => [{ match: ["run"], once: true, stderr: refused, exit: 1 }], /creation unconfirmed/, /creation unconfirmed/, null],
-      ["malformed confirmation get", (sl) => [receipt("t902", { labels: ours(sl) }), { match: ["get", "t902"], once: true, output: '{"address":' }],
+      ["malformed confirmation get", (sl) => [receipt("t902", { labels: ours(sl) }),
+        ...Array.from({ length: 3 }, () => ({ match: ["get", "t902"], once: true, output: '{"address":' }))],
         /t902 creation unconfirmed/, null, "t902"],
       ["unreadable get at confirmation and close", (sl) => [receipt("t903", { labels: ours(sl) }), { match: ["get", "t903"], output: '{"address":' }],
         /t903 creation unconfirmed/, HcError, "t903"],

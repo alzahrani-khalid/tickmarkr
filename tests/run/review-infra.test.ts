@@ -26,10 +26,12 @@ class Author extends FakeAdapter {
   }
 }
 
+const quotedFinding = 'T1.txt:1 — the worker swallows the error "infrastructure blocked execution"';
+
 class Seat extends FakeAdapter {
   calls: string[] = [];
   override harnessBannerRows = ["SEAT HARNESS"] as const;
-  constructor(path: string, public override id: string, private mode: "silent" | "truncated" | "good", private tier: BillingChannel["tier"] = "frontier") {
+  constructor(path: string, public override id: string, private mode: "no-verdict" | "silent" | "truncated" | "good" | "red", private tier: BillingChannel["tier"] = "frontier") {
     super(path);
     this.vendor = id;
   }
@@ -43,13 +45,15 @@ class Seat extends FakeAdapter {
   override headlessCommand(file: string): string {
     const prompt = readFileSync(file, "utf8");
     this.calls.push(/## Task ([^:]+):/.exec(prompt)?.[1] ?? "unknown");
+    if (this.mode === "no-verdict") return "printf 'Review ended before a verdict\\n'";
     if (this.mode === "silent") return "printf 'SEAT HARNESS'; sleep 2";
     // The ceiling below is a BUDGET for the slowest runner (a single coverage-instrumented CI fork spawns
     // this shell in well over 100 ms — 2.5.1's first public CI killed the good seat as "silent" at 100 ms);
     // the truncated seat must still overrun it.
     if (this.mode === "truncated") return "printf 'Inspecting implementation'; sleep 2";
     const nonce = /VERDICT_NONCE:\s*([0-9a-f]+)/i.exec(prompt)![1];
-    return `printf '%s' ${shq(JSON.stringify({ nonce, approve: true, findings: [] }))}`;
+    const findings = this.mode === "red" ? [{ severity: "material", note: quotedFinding }] : [];
+    return `printf '%s' ${shq(JSON.stringify({ nonce, approve: findings.length === 0, findings }))}`;
   }
 }
 
@@ -59,13 +63,53 @@ review: { required: true, prefer: [seat-a, seat-b, seat-c], timeoutMs: 1000 }
 const work = (id: string) => ({ shell: `echo work > ${id}.txt && ${COMMIT} work`, result: { ok: true, summary: "work" } });
 
 describe("review infrastructure recovery", () => {
+  test("through the daemon a delivered review red whose material finding quotes infrastructure blocked execution parks gate-fail and funds a repair", async () => {
+    const { repo, scriptPath } = setupRepo([T("T1", { files: ["T1.txt"], acceptance: [{ oracle: "command", command: "true" }] })],
+      { tasks: { T1: [work("T1"), { shell: "true", result: { ok: true, summary: "no change" } }] } }, `${config}visibility: { llm: pane }\n`);
+    const runId = "run-review-quoted-infra";
+    const seat = new Seat(scriptPath, "seat-a", "red");
+    const result = await runDaemon(repo, { adapters: [new Author(scriptPath), seat], runId, approvalWindowMs: 1 });
+    expect(result.human).toEqual(["T1"]);
+    const rows = Journal.open(repo, runId).read().filter((row) => row.taskId === "T1");
+    const reviewRows = rows.filter((row) => row.event === "gate-result" && row.data.gate === "review");
+    expect(reviewRows[0]?.data).toMatchObject({ pass: false, findings: [expect.objectContaining({ note: quotedFinding })] });
+    expect(rows.find((row) => row.event === "task-human")?.data).toMatchObject({ kind: "gate-fail", reason: expect.stringContaining("review round cap") });
+    expect(reviewRows).toHaveLength(2);
+    for (const row of reviewRows) {
+      expect(row.data).toMatchObject({ pass: false, infraStructured: true, findings: [expect.objectContaining({ note: quotedFinding })] });
+      expect(row.data.infra).toBeUndefined();
+    }
+    expect(reviewRows[1]?.data.replayedFromAttempt).toBe(0);
+    expect(seat.calls).toEqual(["T1"]);
+    expect(rows.find((row) => row.event === "repair-attempt")?.data).toMatchObject({
+      gates: ["review"], findings: expect.stringContaining(quotedFinding),
+      reviewClosure: expect.objectContaining({ reviewer: "seat-a:seat-a" }),
+    });
+  }, 60_000);
+
+  test("the review gate row of a timed out seat carries its cause and its run time into the journal", async () => {
+    const { repo, scriptPath } = setupRepo([T("T1", { acceptance: [{ oracle: "command", command: "true" }] })],
+      { tasks: { T1: [work("T1")] } }, config);
+    const runId = "run-review-timeout";
+    const seat = new Seat(scriptPath, "seat-b", "truncated");
+    await runDaemon(repo, { adapters: [new Author(scriptPath), seat], runId });
+    const rows = Journal.open(repo, runId).read();
+    const review = rows.find((row) => row.event === "gate-result" && row.taskId === "T1" && row.data.gate === "review");
+    expect(review?.data).toMatchObject({ reviewer: "seat-b:seat-b", cause: "timeout", timeoutMs: 1000, noVerdict: true });
+    const duration = review!.data.seatDurationMs;
+    expect(duration).toBeGreaterThan(0);
+    expect(review!.data.details).toContain(`killed at review.timeoutMs 1000 ms after ${duration} ms of a live seat`);
+    expect(rows.find((row) => row.event === "review-no-verdict")?.data.seatDurationMs).toBe(duration);
+  }, 60_000);
+
   test("test: a round whose review and its in-gate re-route both return no verdict beside a red judge re-runs the review alone on the next eligible seat and parks infra only when no seat remains, carrying the judge's findings and journaling no escalation, consult or repair-attempt row, so a run whose no-verdict review journals escalation step consult fails", async () => {
     const { repo, scriptPath } = setupRepo([T("T1")], {
       tasks: { T1: [work("T1")] },
       judge: { pass: false, criteria: [{ criterion: "done", met: false, reason: "src/work.ts:1 missing required behavior" }] },
-    }, config);
+    }, `${config}visibility: { llm: pane }\n`);
     const author = new Author(scriptPath);
-    const seats = ["seat-a", "seat-b", "seat-c"].map((id) => new Seat(scriptPath, id, "silent"));
+    // Clean exits with no verdict exercise recovery without waiting through three review ceilings.
+    const seats = ["seat-a", "seat-b", "seat-c"].map((id) => new Seat(scriptPath, id, "no-verdict"));
     const result = await runDaemon(repo, { adapters: [author, ...seats], runId: "run-review-infra" });
     expect(result.human).toEqual(["T1"]);
     expect(seats.map((seat) => seat.calls)).toEqual([["T1"], ["T1"], ["T1"]]);
@@ -108,7 +152,7 @@ describe("review infrastructure recovery", () => {
     const silent = new Seat(scriptPath, "seat-a", "silent");
     const truncated = new Seat(scriptPath, "seat-b", "truncated");
     const good = new Seat(scriptPath, "seat-c", "good");
-    const result = await runDaemon(repo, { adapters: [author, silent, truncated, good], runId: "run-review-demotion" });
+    const result = await runDaemon(repo, { adapters: [author, silent, truncated, good], runId: "run-review-demotion", reviewMedians: false });
     expect(result.done).toEqual(["T1", "T2"]);
     expect(silent.calls).toEqual(["T1"]);
     expect(truncated.calls).toEqual(["T1", "T2"]);
@@ -118,10 +162,10 @@ describe("review infrastructure recovery", () => {
     // Leg-2 (OBS-1052, R24): the two-strike law is live — the truncated seat's second no-verdict, on T2, demotes it.
     expect(demotions).toHaveLength(2);
     expect(demotions[0]).toMatchObject({ taskId: "T1", data: { reviewer: "seat-a:seat-a", cause: "silent", seatAuthoredBytes: 0 } });
-    expect(demotions[1]).toMatchObject({ taskId: "T2", data: { reviewer: "seat-b:seat-b", cause: "truncated", causes: ["truncated", "truncated"] } });
+    expect(demotions[1]).toMatchObject({ taskId: "T2", data: { reviewer: "seat-b:seat-b", cause: "timeout", causes: ["timeout", "timeout"] } });
     expect(rows.indexOf(demotions[0]!)).toBeLessThan(rows.findIndex((row) => row.event === "review-retry"));
     expect(rows.filter((row) => row.event === "review-no-verdict" && row.data.reviewer === "seat-b:seat-b")
-      .map((row) => row.data.cause)).toEqual(["truncated", "truncated"]);
+      .map((row) => row.data.cause)).toEqual(["timeout", "timeout"]);
   });
 
   // Leg-2 T4 M2 (RF-1): a frontier seat's no-verdict is journaled as `review-no-verdict` (with its dispatch

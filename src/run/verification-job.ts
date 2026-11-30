@@ -3,9 +3,14 @@ import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import type { ShellReceipt } from "./protocol.js";
 import type { GateEvidenceOptions } from "../gates/baseline.js";
+import type { ManifestGateOutcome } from "../gates/test-manifest.js";
 import { shGit } from "./git.js";
 import { executionSignal } from "./execution-budget.js";
-import { hasRepositoryLeaseOwnership, readHolder, REPOSITORY_LEASE_TOKEN_ENV, reentrantHolder, repositoryLeasePath, reapRepositoryChildren, withCommandLease, withFreshCommandLease, withRepositoryLease, type LeaseBlocker, type RepositoryLeaseHolder } from "./lease.js";
+import {
+  hasRepositoryLeaseOwnership, LeaseOrphanTimeout, readHolder, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_TOKEN_ENV,
+  REPOSITORY_LEASE_WAIT_REPEAT_MS, reentrantHolder, repositoryLeasePath, reapRepositoryChildren, withCommandLease,
+  withFreshCommandLease, withRepositoryLease, type LeaseBlocker, type RepositoryLeaseHolder,
+} from "./lease.js";
 
 // closed job table: command admission precedes repository admission; the standalone wrapper
 // acquires that same scheduler reservation before its outer repository reservation. Both hold until the first pass and at most
@@ -94,10 +99,18 @@ export async function verificationPhase<T>(phase: VerificationPhase["phase"], no
 // executionSignal() checks the budget and can throw during cleanup; the initial signal is retained.
 const signals = new AsyncLocalStorage<AbortSignal | undefined>();
 const executionSignalSafely = () => signals.getStore();
+
+export function leaseOrphanFailure(error: LeaseOrphanTimeout) {
+  return {
+    pass: false as const, details: `Infrastructure prevented the suite from starting. ${error.message}`,
+    meta: { classification: "infra", infra: true, retryable: false, blockers: error.blockers },
+  };
+}
+
 export async function withVerificationJob<T extends { pass: boolean; meta: Record<string, unknown>; reportPath?: string }>(
   command: string, cwd: string, reportPath: string, evidence: GateEvidenceOptions | undefined,
   run: () => Promise<T>,
-): Promise<T> {
+): Promise<T | (ManifestGateOutcome & { pass: false })> {
   const signal = executionSignal();
   let commit = evidence?.subjectCommit ?? null;
   if (!commit) {
@@ -148,6 +161,7 @@ export async function withVerificationJob<T extends { pass: boolean; meta: Recor
         }
       }));
     }, { isolated: true, protectOrphans: true, independent: !!jobs.getStore(), signal, pollMs: 20,
+      orphanBoundMs: REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: REPOSITORY_LEASE_WAIT_REPEAT_MS,
       onWait: (holder, blockers) => { report.waitingOn = { ...holder, ...(blockers ? { blockers } : {}) }; job.persist(); },
       onAdmission: holder => { owner = holder; report.repositoryAdmittedAt = clock(); report.reservation = { ...holder }; job.persist(); },
       onRelease: () => { report.reapedAt ??= clock(); report.repositoryReleasedAt = clock(); job.persist(); } }));
@@ -162,6 +176,14 @@ export async function withVerificationJob<T extends { pass: boolean; meta: Recor
   } catch (error) {
     if (report.repositoryReleasedAt !== undefined) report.releasedAt = clock();
     report.state = signal?.aborted ? "cancelled" : "failed";
+    if (error instanceof LeaseOrphanTimeout && report.repositoryAdmittedAt === undefined) {
+      report.waitingOn = { ...error.holder, blockers: error.blockers };
+      const failure = leaseOrphanFailure(error);
+      return {
+        ...failure, kind: "infra", classification: "infra", phaseCapacities: [], exitCode: -1, reportPath,
+        meta: { ...failure.meta, verificationJobPath: path, verificationJob: report },
+      };
+    }
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), { verificationJobPath: path, verificationJob: report });
   } finally { job.persist(); }
 }

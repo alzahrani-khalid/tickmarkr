@@ -98,6 +98,27 @@
               "type": "string"
             }
           },
+          "testBudget": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "files": {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              }
+            },
+            "required": [
+              "reason",
+              "files"
+            ]
+          },
           "context": {
             "default": [],
             "type": "array",

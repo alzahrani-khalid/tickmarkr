@@ -1,5 +1,6 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, chmodSync, constants, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { ADDRESS_RE, HC_OUTPUT_CAP, type HcBounds, type HcExecutor, type HcRaw } from "../../src/drivers/hc-client.js";
 
 // Queue row 340; D-2180 — executable stand-ins for `hc` (herdr-core 0.1.17) and `herdr-app` (0.1.12). Both are real
 // files invoked by explicit absolute path (never PATH, never a login shell). One JSON state file backs both; every
@@ -267,7 +268,55 @@ switch (cmd) {
 }
 `;
 
+// The SAME script the executables run, compiled once and run in this process with a stand-in `process` (SCOPE-2290 A7).
+const IN_PROCESS = new Function("TOOL", "STATE", "LOG", "hcAddress", "require", "process", `"use strict";\n(() => {${SCRIPT}})();`) as
+  (tool: string, state: string, log: string, address: typeof hcAddress, req: (m: string) => unknown, proc: unknown) => void;
+const program = (tool: string, state: string, log: string): string =>
+  `#!${process.execPath}\n"use strict";\nconst TOOL = ${JSON.stringify(tool)}, STATE = ${JSON.stringify(state)}, LOG = ${JSON.stringify(log)};\nconst hcAddress = ${hcAddress.toString()};\n(() => {${SCRIPT}})();\n`;
+// The script's rule matcher: argv contains the rule's tokens in order.
+const matches = (argv: string[], m: string[]): boolean => { let i = 0; for (const a of argv) if (i < m.length && a === m[i]) i++; return i === m.length; };
+
+// The migrated fixtures use explicit client envs. The unlisted startup environment belongs to the spawned Node.
+const FIXTURE_ENV = new Set([
+  "PATH", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SESSION", "HC_SOCKET", "TKR_SMOKE_CLIENT_ONLY",
+  "FOO", "HC_SCOPE", "VITEST_MAX_FORKS",
+]);
+const printable = (s: unknown): s is string =>
+  typeof s === "string" && s.length > 0 && s.length <= 16 * 1024 && !/[^\x20-\x7e]/.test(s);
+function admitsCall(args: string[], { env, timeoutMs, outputCap }: HcBounds): boolean {
+  if (outputCap !== HC_OUTPUT_CAP || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs >= 2 ** 31) return false;
+  const [cmd, target, flag, value, json] = args;
+  if (args.length < 3 || args.length > 5 || !args.every(printable)) return false;
+  const list = cmd === "ls" && args.length === 3 && target === "--all" && flag === "--json";
+  const read = cmd === "read" && args.length === 5 && ADDRESS_RE.test(target) && flag === "--lines" &&
+    /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value)) && json === "--json";
+  const send = cmd === "send" && args.length === 4 && ADDRESS_RE.test(target) && !flag.startsWith("-") && value === "--json";
+  if (!(list || read || send)) return false;
+  for (const key in env) {
+    if (!FIXTURE_ENV.has(key) || !Object.hasOwn(env, key) || (env[key] !== undefined && !printable(env[key]))) return false;
+  }
+  return true;
+}
+
+// Only fixture state edits and bounded textual replies may accompany an admitted command.
+const RULE_FIELDS = new Set(["tool", "match", "output", "stderr", "once", "mutate", "remove", "coreId", "pass", "clear", "app"]);
+const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+const text = (v: unknown): boolean => v === undefined || (typeof v === "string" && !/[\uD800-\uDFFF]/u.test(v));
+function admitsRule(rule: FakeRule): boolean {
+  return (rule.tool === undefined || rule.tool === "hc") && Object.keys(rule).every((key) => RULE_FIELDS.has(key))
+    && text(rule.output) && text(rule.stderr) && text(rule.coreId)
+    && (rule.once === undefined || typeof rule.once === "boolean")
+    && (rule.pass === undefined || typeof rule.pass === "boolean")
+    && (rule.mutate === undefined || (record(rule.mutate) && Object.entries(rule.mutate)
+      .every(([address, patch]) => ADDRESS_RE.test(address) && record(patch))))
+    && (rule.remove === undefined || (Array.isArray(rule.remove) && rule.remove.every((a) => typeof a === "string" && ADDRESS_RE.test(a))))
+    && (rule.clear === undefined || (Array.isArray(rule.clear) && rule.clear.every((a) => typeof a === "string" && ADDRESS_RE.test(a))))
+    && (rule.app === undefined || record(rule.app));
+}
+
 export class FakeHerdrApp {
+  /** Calls the in-process executor answered itself (a real-process witness asserts this stays 0). */
+  inProcessCalls = 0;
   readonly hc: string;
   readonly app: string;
   readonly statePath: string;
@@ -287,7 +336,7 @@ export class FakeHerdrApp {
     });
     for (const [file, tool] of [[this.hc, "hc"], [this.app, "herdr-app"]] as const) {
       // The whole body runs inside a function so a handled case can `return`.
-      writeFileSync(file, `#!${process.execPath}\n"use strict";\nconst TOOL = ${JSON.stringify(tool)}, STATE = ${JSON.stringify(this.statePath)}, LOG = ${JSON.stringify(this.logPath)};\nconst hcAddress = ${hcAddress.toString()};\n(() => {${SCRIPT}})();\n`);
+      writeFileSync(file, program(tool, this.statePath, this.logPath));
       chmodSync(file, 0o755);
     }
   }
@@ -307,6 +356,87 @@ export class FakeHerdrApp {
     }
     try { const s = this.read(); fn(s); this.write(s); } finally { rmdirSync(lock); }
   }
+  /**
+   * R94a admits only bounded hc list/read/send calls with ordinary fixture rules. Check the executable, state
+   * and matching rule under the fixture lock. Stage the script's reply and writes so a decline reaches the binary
+   * with the original state, rule and call log. File targets, signals and pipe caps belong to the binary.
+   */
+  executor(): HcExecutor {
+    return (bin, args, bounds) => {
+      if (bin !== this.hc || !admitsCall(args, bounds)) return undefined;
+      const lock = this.statePath + ".lock";
+      try { mkdirSync(lock); } catch { return undefined; } // held elsewhere (or unusable): the binary waits, killably
+      try {
+        const tmp = `${this.statePath}.tmp${process.pid}`;
+        const input = this.inProcessInput(bin, args, tmp);
+        if (input === undefined) return undefined;
+        const staged = this.stage(args, input, lock, tmp);
+        if (!staged) return undefined;
+        const { raw, logged, saved } = staged;
+        if (Buffer.byteLength(raw.stdout) > bounds.outputCap || Buffer.byteLength(raw.stderr) > bounds.outputCap) return undefined;
+        appendFileSync(this.logPath, logged);
+        if (saved !== undefined) {
+          writeFileSync(tmp, saved, { flag: "wx" });
+          renameSync(tmp, this.statePath);
+        }
+        this.inProcessCalls++;
+        return new Promise((r) => setImmediate(() => r(raw)));
+      } finally { rmdirSync(lock); }
+    };
+  }
+
+  private inProcessInput(bin: string, args: string[], tmp: string): string | undefined {
+    try {
+      accessSync(bin, constants.X_OK);
+      if (!statSync(bin).isFile() || readFileSync(bin, "utf8") !== program("hc", this.statePath, this.logPath)) return undefined;
+      for (const path of [this.statePath, this.logPath]) {
+        if (!lstatSync(path).isFile()) return undefined;
+        accessSync(path, constants.R_OK | constants.W_OK);
+      }
+      if (lstatSync(tmp, { throwIfNoEntry: false })) return undefined;
+      // Bound the staging work. The size of the projected JSON reply is checked separately before commit.
+      const maxStateBytes = HC_OUTPUT_CAP / 4;
+      if (statSync(this.statePath).size >= maxStateBytes) return undefined;
+      const input = readFileSync(this.statePath, "utf8");
+      if (Buffer.byteLength(input) >= maxStateBytes) return undefined;
+      const state = JSON.parse(input) as FakeState;
+      if (!record(state.terminals) || Object.values(state.terminals).some((t) => !record(t) || (t.spawned && t.state === "live"))) return undefined;
+      const rule = state.rules.find((r) => {
+        if ((r.tool || "hc") !== "hc") return false;
+        if (!Array.isArray(r.match) || !r.match.every(printable)) throw new Error("unrecognised fake hc matcher");
+        return matches(args, r.match);
+      });
+      return rule && !admitsRule(rule) ? undefined : input;
+    } catch { return undefined; } // the binary owns unusable fixtures and their diagnostics
+  }
+
+  /** Stage the script's state and log using an in-memory filesystem restricted to fixture files. */
+  private stage(args: string[], input: string, lock: string, tmp: string): { raw: HcRaw; logged: string; saved?: string } | undefined {
+    let stdout = "", stderr = "", logged = "", code = 0, saved: string | undefined, pending: string | undefined;
+    const only = (actual: string, expected: string): void => {
+      if (actual !== expected) throw new Error(`unexpected path in admitted fake hc call: ${actual}`);
+    };
+    const files = {
+      mkdirSync: (path: string) => only(path, lock),
+      rmdirSync: (path: string) => only(path, lock),
+      appendFileSync: (path: string, content: string) => { only(path, this.logPath); logged += content; },
+      readFileSync: (path: string) => { only(path, this.statePath); return saved ?? input; },
+      writeFileSync: (path: string, content: string) => { only(path, tmp); pending = content; },
+      renameSync: (from: string, to: string) => { only(from, tmp); only(to, this.statePath); saved = pending; },
+    };
+    const proc = {
+      argv: [process.execPath, this.hc, ...args], pid: process.pid,
+      get exitCode() { return code; },
+      set exitCode(v: number) { code = v; },
+      stdout: { write: (chunk: string) => { stdout += chunk; } },
+      stderr: { write: (chunk: string) => { stderr += chunk; } },
+      on: () => undefined, // the executor releases the lock
+    };
+    try { IN_PROCESS("hc", this.statePath, this.logPath, hcAddress, (m) => m === "fs" ? files : {}, proc); }
+    catch { return undefined; } // the native script owns its uncaught errors and any writes that precede them
+    return { raw: { stdout, stderr, exit: code, signal: null, timedOut: false, capped: false }, logged, saved };
+  }
+
   term(address: string): FakeTerm { return this.read().terminals[address]; }
   setTerm(address: string, patch: Partial<FakeTerm>): void { this.update((s) => { Object.assign(s.terminals[address], patch); }); }
   rule(...rules: FakeRule[]): void { this.update((s) => { s.rules.push(...rules); }); }

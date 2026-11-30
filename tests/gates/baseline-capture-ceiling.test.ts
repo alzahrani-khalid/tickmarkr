@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { CAPTURE_CEILING_MS, CAPTURE_HARD_MAX_MS, captureBaseline, captureCeilingMs } from "../../src/gates/baseline.js";
+import { CAPTURE_CEILING_MS, CAPTURE_HARD_MAX_MS, captureBaseline, captureCeilingMs, freshFailures } from "../../src/gates/baseline.js";
+import { diagnosticAdmission } from "../../src/gates/run-gates.js";
 import * as git from "../../src/run/git.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
@@ -67,4 +68,50 @@ test("test: a persisted prior that is null, not an object or not a finite number
   expect(armed).toEqual(invalid.map(() => 30 * minute));
   // Only the field the gate helper reads is validated: a real ceiling takes precedence.
   expect(captureCeilingMs({ ceilingMs: 90 * minute, durationMs: "invalid but unused" })).toBe(90 * minute);
+});
+
+test("a baseline capture killed at its ceiling keeps the parent runner's completed file durations with its capacity, marked partial, never a nested runner's", async () => {
+  const repo = makeRepo({ "vitest.mjs": `
+    import { execFileSync } from 'node:child_process';
+    import { resolve } from 'node:path';
+    const modules = [['a.test.ts', 'one', 15], ['a.test.ts', 'two', 20], ['red.test.ts', 'two', 7], ['pending.test.ts', 'one', 600]]
+      .map(([file, project, duration]) => ({ moduleId: resolve(file), project: { name: project },
+        diagnostic: () => ({ duration }), state: () => file === 'red.test.ts' ? 'failed' : 'passed',
+        children: { allTests: () => [] } }));
+    if (process.argv.includes('list')) console.log(JSON.stringify(modules.map(m => ({ file: m.moduleId }))));
+    else {
+      const path = process.argv.find(a => a.startsWith('--reporter=') && a.endsWith('.mjs')).slice(11);
+      const reporter = new (await import(path)).default();
+      reporter.onTestRunStart(modules);
+      for (const module of modules) {
+        reporter.onTestModuleStart(module);
+        if (module !== modules.at(-1)) reporter.onTestModuleEnd(module);
+      }
+      execFileSync(process.execPath, ['-e', 'console.log(" ✓ |two| nested.test.ts (1 test) 999999ms")'], { stdio: 'inherit' });
+      console.log('FAIL red.test.ts > cannot forgive a partial capture');
+      setInterval(() => {}, 1000);
+    }` });
+  const shell = git.sh;
+  vi.spyOn(git, "sh").mockImplementation(async (cmd, cwd, armed, options) => {
+    expect(armed).toBe(CAPTURE_CEILING_MS);
+    const result = await shell(cmd, cwd, 3000, options); // real group kill at a fixture-sized ceiling
+    expect(result.stdout).toContain("nested.test.ts (1 test) 999999ms");
+    return result;
+  });
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const baseline = await captureBaseline(repo, { test: "node vitest.mjs run" });
+  const entry = baseline.commands.test!;
+  expect(entry).toMatchObject({ infra: true, invalidCause: "ceiling-kill", partial: true, capacity: git.resolvedCapacity(),
+    fingerprints: [], fileDurationSumMs: 42, fileOutcomes: true });
+  expect(entry.exitCode).toBeUndefined();
+  const failure = "FAIL red.test.ts > cannot forgive a partial capture";
+  expect(freshFailures(entry, failure)).toMatchObject({ baselineRed: false, forgiven: [], failing: [failure] });
+  expect(entry.fileDurations).toEqual([
+    { file: "a.test.ts", project: "one", durationMs: 15 },
+    { file: "a.test.ts", project: "two", durationMs: 20 },
+    { file: "red.test.ts", project: "two", durationMs: 7, failed: true },
+  ]);
+  expect(diagnosticAdmission(baseline, ["a.test.ts"])).toMatchObject({
+    admitted: true, estimatedMs: 35, denominatorBasis: "elapsed-at-kill", costRatio: 35 / entry.durationMs!,
+  });
 });

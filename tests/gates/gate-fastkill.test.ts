@@ -202,7 +202,7 @@ describe("v2.0 calibrated gate inactivity policy", () => {
     expect(driver.slots).toHaveLength(1);
     expect(timedReview).toMatchObject({
       pass: false,
-      meta: { cause: "truncated", noVerdict: true, classification: "infra", infra: true },
+      meta: { cause: "timeout", noVerdict: true, classification: "infra", infra: true },
     });
 
     // A responder exiting without a nonce-bound verdict is also infrastructure.
@@ -361,7 +361,7 @@ describe("v2.0 calibrated gate inactivity policy", () => {
 
     expect(driver.slots).toHaveLength(2);
     expect(events.find((event) => event.phase === "note" && event.name === "review-no-verdict"))
-      .toMatchObject({ payload: { cause: "truncated", infra: true, noVerdict: true } });
+      .toMatchObject({ payload: { cause: "timeout", infra: true, noVerdict: true } });
     const review = results.find((result) => result.gate === "review");
     expect(review).toMatchObject({ gate: "review", pass: true });
     expect(review!.meta?.reviewRetry).toEqual({

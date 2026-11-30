@@ -2,6 +2,49 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.29.0 — a run survives its own halts, removals, cap trips and host faults; repairs rerun what failed first; the suite is cheaper to run
+
+**v2.29.0** also carries 2.28.0, which was never published. It ships the merged tasks of nine spec runs, every one of which
+passed build, lint, evidence and scope, its acceptance criteria and a review by a model from another vendor before it
+merged. The last run, run-20261128-220132-0000000000010248 (slice C, run integrity), merged all 23 of its tasks; its tip
+verify passed and it owes nothing.
+
+- **A run survives its own interruptions** (rows 572, 581, 584, 586, 573). A deliberate halt never charges a dispatch that
+  launched no worker. `resume --graph-changed` can remove a task: by a closed table, before any row is written; a removed
+  task loses every pending decision and old token, and `status`, `wait` and `report` name it once and count it in no
+  bucket. A diff-cap park names the gate that tripped it, `approve` refuses at command time what it already knows, and a
+  red class outside the funding table parks with a disposition that names it. A host fault (a dead driver runtime, a
+  test red that is mostly one host fault) parks infrastructure instead of failing the task, and a lease held by a dead
+  owner's orphan fails its waiter within a fixed bound.
+- **A red is never forgiven or reused on weak evidence** (rows 570, 587, 486, 508). A red baseline capture reruns its
+  failed and unreported files once, serially, and forgives only what survives; an inconclusive capture forgives
+  nothing, and a degraded capture is journaled with its figures and shown by `status`. A test red measured under host
+  load or ended by a kill is never stored as a reusable verdict, and a repair funded by an operator decision measures
+  its unchanged tree once more. A red outside the task, on wall-clock bounds only, or at extreme load is re-run alone
+  before anything is charged.
+- **Repairs rerun what failed first** (rows 561, 566, 560). A repair reruns its known failing files first, whatever
+  their cost, before the covering screen; the screen prices a file the task added instead of refusing it. A test gate
+  records the fork cap it ran at, a task's test budget is a native field with a reason, and the test gate reports each
+  suspect file's cost change (report-only).
+- **Reviews keep a lawful, timely seat** (rows 488, 491, 512, 513, 557, 562, 565, 575). A reviewer is never below the
+  task's floor; a review killed at its limit says so and names the key that gives it room; each seat's review time is
+  recorded, shown by `fleet` and `doctor`, and the fastest lawful reviewer is preferred; a seatless review park says
+  what would seat one. A review repair round returns to the seat that raised the findings, every pick journals its
+  reason, an exact-commit green acceptance and review are reused when only the test gate re-runs, a delivered review
+  red is never classed infrastructure by words in its findings, and the review brief names each data fixture with its
+  size.
+- **Startup and host reads are checked, not believed** (rows 460, 571, 576). An empty or cut-short host-CLI read is read
+  again before it is believed; a startup banner counts only in its closed per-adapter form, and a banner-matched startup
+  failure is a finite, uncharged failover for that task alone. A diff-cap recheck adopts the cap the config holds now.
+- **The report tells the truth about a resumed run** (row 595): it names the integration branch, counts a resumed run
+  from its journal and never prints a stale tip verdict as current.
+- **The test suite costs less and asserts behaviour, not host speed** (rows 478, 493, 495, 508, 524, 542, 567; scope-2290
+  A1-A9). Slow tests are measured and carry ten times their time; tickmarkr's own git skips needless re-probes and runs
+  as a direct argv where a closed grammar proves it equal to bash; the suite starts its longest files first, shares a
+  Node compile cache, and an opt-in census records each file's cost.
+- **Carried to later releases:** row 517 (verify's review seats in a disposable copy) and rows 559 and 489 (C), with
+  slices G2, G1, D, E and F of the 2.29.0 plan.
+
 ## v2.27.0 — work goes out by complexity, and the fleet says what a save writes
 
 **v2.27.0** ships two runs. run-20261115-180142-0000000000005858 merged all 16 tasks of its spec; its tip verify passed.

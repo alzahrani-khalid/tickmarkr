@@ -251,16 +251,30 @@ order table decides when any test-gate payload starts; all callers and fixtures 
   before any test payload; both must pass, and each completion is journaled when it arrives. A
   decisive semantic red ends the round with zero diagnostic or full test-gate payloads (a required
   acceptance oracle still executes); otherwise ONE full verification job follows, with no screen.
-- **Attributed behavioral test-red repair** (`src/run/repair-selection.ts`): one optional
-  diagnostic — every required failing file plus the tests the import scan reaches from the diff —
-  admitted only on comparable harness timing with ratio <= 0.15 AND estimated cost <= 60000 ms
-  (`diagnosticAdmission`; admission evidence, not a kill ceiling). Its behavioral red ends the
-  round before semantics; an infrastructure red is no verdict and never green; otherwise
-  semantics precede the full job.
-- **Selection disabled, unsupported (renames, deletions, unreachable changes, a missing required
-  file), over the 3000 analyzable-path cap (counted after planning and other non-analyzable paths
-  are filtered), or unknown/over-bound timing:** no diagnostic — semantics, then the full job. The
-  recorded `selectionDecision` names the reason that actually decided scope.
+- **Attributed behavioral test-red repair** (`src/run/repair-selection.ts`; row 561): leg one
+  (`known-failing-rerun`) reruns exactly the surviving required failing files whatever their cost,
+  ratio, estimate or capacity — their price is recorded, never a bound. Leg two
+  (`diagnostic-admitted`) runs one manifest of the failing files plus the tests the import scan
+  reaches from the diff, only when that covering set adds a file and is admitted on comparable
+  harness timing with ratio <= 0.15 AND estimated cost <= 60000 ms (`diagnosticAdmission`;
+  admission evidence, not a kill ceiling). Vitest preflight compares the runner's listing with
+  the planned files and refuses a mismatch (`selected-manifest-mismatch`).
+  Each leg that launches a test payload journals one execution row. An exact cache hit journals
+  a reuse row with the original receipt and contributes no files to this round's selection.
+  A behavioral red ends the round before semantics. An inconclusive leg skips subsequent selected
+  legs and lets semantics and the full job decide the round. Every returned round projects one
+  test result with the last launched leg's files, including after a semantic red, owed proof or a
+  dirty-tree refusal. The full job supplies
+  its own manifest and receipts, which survive a refusal that withdraws its result.
+- **No screen at all — selection disabled, a missing required file, an unsupported test command,
+  test-only verification, an explicit full recheck, or a full green that already answers:**
+  semantics, then the full job.
+- **Leg two dropped, leg one still first — a covering scan that rejects the diff (renames,
+  deletions, unreachable changes), the 3000 analyzable-path cap (counted after planning and other
+  non-analyzable paths are filtered), no covering file beyond the failing ones, or unknown,
+  mismatched or over-bound covering timing:** the surviving known failing files still rerun alone
+  before semantics; only when none survives is there no screen. The recorded `selectionDecision`
+  names the reason that actually decided scope.
 - **Recoverable seatless or no-verdict review:** acceptance finishes and publishes independently;
   the full job still runs in-round absent a decisive red; the review stays unsatisfied until the
   daemon's review-only recovery (`runReviewRecovery`) supplies a verdict. A judge that then cannot

@@ -11,7 +11,10 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { parseCLI, type TestProject } from "vitest/node";
-import { describeLeaseWait, LeaseWriteDenied, readHolder, REPOSITORY_LEASE_TOKEN_ENV, repositoryLeasePath, withRepositoryLease } from "../src/run/lease.js";
+import {
+  describeLeaseWait, LeaseOrphanTimeout, LeaseWriteDenied, readHolder, REPOSITORY_LEASE_ORPHAN_BOUND_MS,
+  REPOSITORY_LEASE_TOKEN_ENV, REPOSITORY_LEASE_WAIT_REPEAT_MS, repositoryLeasePath, withRepositoryLease,
+} from "../src/run/lease.js";
 
 /** `vitest list` (manifest discovery) collects and never executes a test body: it takes no lease, so a
  * listing issued while its own parent holds the lease can never block on it. The command is read the way
@@ -132,6 +135,7 @@ export default async function vitestLease(project: TestProject): Promise<(() => 
       return new Promise<void>((resolve) => { release = resolve; });
     }, {
       ...(seatWait ? { signal: seatWait.signal } : {}),
+      orphanBoundMs: REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: REPOSITORY_LEASE_WAIT_REPEAT_MS,
       onWait: (holder, blockers) => {
         console.error(`tickmarkr: vitest waits for this repository's runner lease ${describeLeaseWait(holder, blockers)}`);
         startWait?.();
@@ -140,6 +144,10 @@ export default async function vitestLease(project: TestProject): Promise<(() => 
     });
     try { await Promise.race([holding, done]); }
     catch (error) {
+      if (error instanceof LeaseOrphanTimeout) {
+        console.error(`tickmarkr: infrastructure prevented vitest from starting. ${error.message}`);
+        throw error;
+      }
       // Queue row 406; D-2187 add.99 (7) and add.100: a fail-open on a lock is never general behaviour. Only a judge or
       // review seat, whose sandbox leaves git metadata read-only, runs unleased, and only when the lease's OWN write was
       // denied as typed by src/run/lease.ts; a read, a census, another errno or any other caller stays fatal.

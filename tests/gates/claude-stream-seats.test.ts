@@ -212,9 +212,9 @@ test("test: through the gates' production adapter proxies, a working claude revi
     const pane = new ClockPane("working");
     const { round, events } = await clocked(ctx, pane);
     expect(round.results.find((r) => r.gate === "review")).toMatchObject({ pass: true });
-    expect(events.find((e) => e.name === "review-no-verdict")?.payload).toMatchObject({ cause: "truncated",
+    expect(events.find((e) => e.name === "review-no-verdict")?.payload).toMatchObject({ cause: "timeout",
       seatAuthoredBytes: Buffer.byteLength(own), noVerdict: true });
-    expect(ctx.reviewNoVerdicts!.get("claude-code:sonnet")).toEqual(Array(strike).fill("truncated"));
+    expect(ctx.reviewNoVerdicts!.get("claude-code:sonnet")).toEqual(Array(strike).fill("timeout"));
     expect(ctx.demotedReviewers!.has("claude-code:sonnet")).toBe(strike === 2);
     expect(pane.elapsed).toBe(900_000);
     expect(pane.closed).toBe(1); // killed even though keep was requested

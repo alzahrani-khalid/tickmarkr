@@ -1,9 +1,18 @@
 import { VITEST_CACHE_ENV, worktreeVitestCache } from "./src/gates/test-manifest.js";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
-import { configDefaults, coverageConfigDefaults, defineConfig } from "vitest/config";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
+import { join, resolve } from "node:path";
+import { configDefaults, coverageConfigDefaults, defineConfig, type Plugin } from "vitest/config";
+import type { SerializedError } from "vitest/node";
 import LptSequencer from "./scripts/ci/shard.js";
 import { DEFAULT_FORK_CAP } from "./src/run/git.js";
+
+// Queue row 574 (D-2187 add.622, add.626): export before Vitest forks so workers and their Node
+// children share the versioned cache across working directories. Node handles cache creation and misses.
+// A nonempty value of either override leaves both inherited values alone.
+if (!process.env.NODE_COMPILE_CACHE && !process.env.NODE_DISABLE_COMPILE_CACHE) {
+  process.env.NODE_COMPILE_CACHE = resolve("node_modules", ".cache", "node-compile-cache", process.version);
+}
 
 /** The Herdr app's addressing pair plus the inherited scope token, removed before collection forks (queue row 340). */
 export const COLLECTION_HC_MARKERS = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"] as const;
@@ -40,29 +49,88 @@ const titlePreload = new URL("./dist/run/title-preload.cjs", import.meta.url).pa
 if (process.platform === "darwin" && existsSync(titlePreload) && !(process.env.NODE_OPTIONS ?? "").includes(titlePreload))
   process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, `--require ${JSON.stringify(titlePreload)}`].filter(Boolean).join(" ");
 
-// OBS-96 fix (v1.60 T9): the repro rig's captured crash telemetry (scripts/repro-obs96.mjs
-// REPRO_RECORD.sampleCrashStderr) identifies the contended resource as the ROOT dist tree:
-// tests/cli/bin.test.ts:37 runs a full `npm run build` MID-SUITE (tsc emits truncate-then-write)
-// while parallel forks in cli.test.ts/version.test.ts spawn `node dist/cli/index.js` — a reader
-// that imports a module inside the rewrite window loads an empty/partial file (captured:
-// dist/route/router.js) and exits 1 with no stdout, the exact fresh-clone first-run signature.
-// These files are the suite's ONLY mid-suite dist writers + readers (closure is red-pinned by
-// the OBS-96 guard test in cli.test.ts), so they run in one single fork, sequentially, after the
-// parallel fan-out (vitest per-project poolOptions.forks.singleFork) — dist access is mutually
-// exclusive by construction. Everything else keeps full parallelism: NOT a fork cap (the v1.60
-// scope consult forbids caps chosen without evidence — this serializes exactly the evidenced set).
-// The `suite` project's include is `tests/**/*.test.ts`, so a dist-coupled file ANYWHERE under
-// tests/ — tests/e2e/ included — lands in a parallel fork unless it is listed here.
+// OBS-96 (v1.60 T9): the repro rig's captured crash telemetry (scripts/repro-obs96.mjs REPRO_RECORD.sampleCrashStderr)
+// identified the contended resource as the ROOT dist tree: bin.test.ts ran a full `npm run build` MID-SUITE (tsc emits
+// truncate-then-write) while forks in cli.test.ts/version.test.ts spawned `node dist/cli/index.js`, and a reader that
+// imported a module inside the rewrite window loaded an empty file and exited 1 with no stdout. Until v2.29.0 these
+// files ran in one single fork after the parallel fan-out. v2.29.0 T2 (SCOPE-2290 A3, R64 Q1) removes the writer
+// instead: no test writes ROOT dist (a missing or stale build goes to a private tree its own file owns,
+// tests/helpers/built-cli.ts), so the readers pool beside every other file. The run-level snapshot below checks
+// for root dist writes across all selected files. The `built-cli` project keeps its name and include for CI.
+// The `suite` project's include is `tests/**/*.test.ts`, so a reader of the built CLI ANYWHERE under tests/ —
+// tests/e2e/ included — is listed here.
 export const DIST_COUPLED_TESTS = [
-  "tests/cli/bin.test.ts", // writer: rebuilds + packs ROOT dist mid-suite
-  "tests/cli/cli.test.ts", // reader: spawns node dist/cli/index.js
-  "tests/cli/version.test.ts", // reader: spawns node dist/cli/index.js
-  // writer + reader (OBS-965): prepareBuiltCli() rebuilds ROOT dist when stale, then pty-spawns
-  // dist/cli/index.js. Its body is TICKMARKR_E2E-gated (skipped under `npm test`), but the file is
-  // still collected, and `npm run e2e` runs it for real — so it belongs in the serialized fork.
+  "tests/cli/bin.test.ts", // reader: builds a private entry, links each bin name to it and packs ROOT
+  "tests/cli/cli.test.ts", // reader: spawns the helper's entry (ROOT when current, else private)
+  "tests/cli/version.test.ts", // reader: as cli.test.ts
+  // reader (OBS-965): pty-spawns the helper's entry. Its body is TICKMARKR_E2E-gated (skipped under `npm test`),
+  // but the file is still collected, and `npm run e2e` runs it for real.
   "tests/e2e/deaf-board.e2e.test.ts",
 ];
 
+/** OBS-96: include write metadata so rebuilding identical bytes still fails the comparison. */
+export function snapshotRootDist(root: string): Map<string, string> {
+  const snapshot = new Map<string, string>();
+  const ancestors = new Set<string>();
+  const stamp = (entry: BigIntStats) =>
+    `${entry.dev}:${entry.ino}:${entry.mode}:${entry.mtimeNs}:${entry.ctimeNs}`;
+  const visit = (rel: string) => {
+    const path = join(root, rel);
+    const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!entry) return;
+    const link = entry.isSymbolicLink() ? readlinkSync(path) : undefined;
+    const target = link === undefined ? entry : statSync(path, { bigint: true, throwIfNoEntry: false });
+    const digest = target?.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : undefined;
+    snapshot.set(rel, JSON.stringify([stamp(entry), link, target && stamp(target), digest]));
+    if (!target?.isDirectory()) return;
+    const id = `${target.dev}:${target.ino}`;
+    if (ancestors.has(id)) return;
+    ancestors.add(id);
+    for (const name of readdirSync(path)) visit(join(rel, name));
+    ancestors.delete(id);
+  };
+  visit("dist");
+  return snapshot;
+}
+
+const rootDistGuard: Plugin = {
+  name: "tickmarkr-root-dist-guard",
+  configureVitest({ vitest, project }) {
+    if (project !== vitest.projects[0] || vitest.config.mergeReports) return;
+    const root = vitest.config.root;
+    let before: ReturnType<typeof snapshotRootDist> | undefined;
+    let failure: SerializedError | undefined;
+    // Vitest 3.2.7 has resolved --reporter by this hook, but has not instantiated the reporters yet.
+    // Register once for the run, including when the CLI picks a subset of projects or reporters.
+    vitest.config.reporters.unshift({
+      onTestRunStart() {
+        before = snapshotRootDist(root);
+        failure = undefined;
+      },
+      onTestRunEnd(_modules, errors) {
+        const baseline = before;
+        if (!baseline) return;
+        before = undefined;
+        const after = snapshotRootDist(root);
+        const changed = [...new Set([...baseline.keys(), ...after.keys()])]
+          .filter((path) => baseline.get(path) !== after.get(path)).sort();
+        if (changed.length === 0) return;
+        failure = { name: "Error", message: `OBS-96: root dist changed during Vitest: ${changed.join(", ")}`, type: "Unhandled Error" };
+        process.exitCode = 1;
+        vitest.state.catchError(failure, "Unhandled Error");
+        // Vitest dispatches the modern and legacy reporter hooks with separate error arrays.
+        // Attach the failure before the CI record and blob/default reporters read those arrays.
+        (errors as SerializedError[]).push(failure);
+      },
+      onFinished(_files, errors) {
+        if (failure) errors.push(failure);
+      },
+    });
+  },
+};
+
+// The one project that stays single-fork in every layout: its members drive a fake daemon world through group SIGKILLs
+// and a `sleep 30` child, so they run alone after the fan-out, where no foreign child process of another file exists.
 export const SIGNAL_REAPER_TESTS = ["tests/run/reconcile-live.test.ts"];
 
 // OBS-618: the fork budget tickmarkr already sets, that nothing on this side ever read.
@@ -103,12 +171,18 @@ export const SYNC_HEAVY_TIMEOUT_MS = 1_200_000; // generous by ruling: these mem
 export const SYNC_HEAVY_LEAF_CEILINGS: Record<string, number> = Object.fromEntries(
   SYNC_HEAVY_TESTS.map((file) => [file, SYNC_HEAVY_TIMEOUT_MS]),
 );
+// Queue row 508 (a) (D-2187 add.395, add.403): files whose measured leaf time outgrew the 20 s default get a ceiling of
+// at least ten times their slowest measurement; tests/hygiene/measured-ceilings.test.ts pins each row.
+export const MEASURED_LEAF_CEILINGS: Record<string, number> = {
+  "tests/gates/review-retry.test.ts": 180_000, // 17.8 s alone at load 120-150 (row 508), times ten
+};
 export const leanCiGuard = (): boolean => process.env.TICKMARKR_CI_LEAN_REPORTERS === "1";
 
 declare module "vitest" {
   interface ProvidedContext {
     // root-relative test file → testTimeout that tests/setup.ts applies before that file collects
     leafCeilings: Record<string, number>;
+    testCensus?: import("./scripts/ci/census.js").CensusContext;
   }
 }
 
@@ -130,6 +204,33 @@ const ciRecordValue = process.env[CI_RECORD_ENV];
 delete process.env[CI_RECORD_ENV];
 const ciRecordPath = ciRecordValue ? resolve(ciRecordValue) : undefined;
 
+// SCOPE-2290 A1: only the explicitly opted-in runner owns the directory. Its forks receive
+// the nonce via provide, and their children (including nested Vitest runs) inherit neither input.
+// Keep the claim synchronous: tsx loads this config as CommonJS in the package-less parity
+// fixtures, where even a conditional top-level await prevents the config from loading.
+function claimCensus(path: string): import("./scripts/ci/census.js").CensusContext {
+  const directory = resolve(path);
+  const nonce = randomUUID();
+  mkdirSync(directory, { recursive: true });
+  try {
+    // Exclusive creation is the claim. Keep it with the sidecars after the invocation exits.
+    writeFileSync(join(directory, "owner.json"), JSON.stringify({ pid: process.pid, nonce }), { flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(`census directory already owned: ${directory}`, { cause: error });
+    }
+    throw error;
+  }
+  return { directory, nonce };
+}
+
+const censusValue = process.env.TICKMARKR_TEST_CENSUS;
+delete process.env.TICKMARKR_TEST_CENSUS;
+const census = censusValue ? claimCensus(censusValue) : undefined;
+// Workspace projects reload this config after the variable is consumed. Carry the runner
+// on the inline project definitions from the owning load so every project uses the file hook.
+const censusRunner = census ? { runner: "./scripts/ci/census.ts" } : {};
+
 // v2.8.2 T7 (ANL-022 §7.4, from 2.7.8 T5): TICKMARKR_CI_COVERAGE_BLOB=<path> marks ONE shard of a coverage run, read
 // once and deleted like the record variable. It adds Vitest's blob reporter (the shard's results and coverage map go to
 // <path>) and clears the thresholds: a partial map checks no floor. The per-OS `vitest run --merge-reports=<dir>
@@ -142,18 +243,23 @@ const ciBlobPath = ciBlobValue ? resolve(ciBlobValue) : undefined;
 
 export const createVitestConfig = (forkCapValue: string | undefined, lean = leanCiGuard(), record = ciRecordPath, blob = ciBlobPath) => defineConfig({
   cacheDir: worktreeVitestCache(process.cwd(), process.env[VITEST_CACHE_ENV]),
+  plugins: [rootDistGuard],
   test: {
+    ...(census ? { provide: { testCensus: census } } : {}),
     setupFiles: ["tests/setup.ts"], // v1.51 T2: scrub leaked TICKMARKR_QUALITY/NO_EXPLORE (gate hermeticity)
     // OBS-880 suite (2) / OBS-1071: worker, reviewer and gate suites of this clone share one file lease
     // (scripts/vitest-lease.ts); `vitest list` and a repository-less cwd take none.
     globalSetup: [VITEST_LEASE_HOOK],
     testTimeout: 20000,
-    // v2.7.8 T2: `--shard` plans by LPT over scripts/ci/durations.json; file order stays BaseSequencer's
+    // v2.7.8 T2: `--shard` plans by LPT over scripts/ci/durations.json. SCOPE-2290 A8 (queue row 574): every run then starts
+    // its longest files first by that seeded table, an unlisted file at the lower median weight of the run's or shard's
+    // listed files, ties in BaseSequencer's order (BaseSequencer's alone with no table)
     sequence: { sequencer: LptSequencer },
     // The fork budget lives on the ROOT: vitest 3.2.7 builds one forks pool from the root config
     // (and VITEST_MAX_FORKS), so a project-level maxForks is never read — a bare local run fanned out
     // to ~cores-1 while `suite` claimed 6 (OBS-634 add, measured: 8 files, project cap 3, 8 live).
-    // singleFork projects still run one file at a time after the parallel fan-out.
+    // singleFork projects (signal-reaper; sync-heavy under the CI guard) still run one file at a time after the
+    // parallel fan-out: vitest 3.2.7 awaits every multiple-fork file first (v2.29.0 T2, SCOPE-2290 A3).
     poolOptions: { forks: { maxForks: resolveForkCap(forkCapValue) } },
     // GO-10 cycle-2 final candidate (threads reverted: 45 isolation-semantics fails at local
     // proof): the CI host (4 cores Linux, 3 macOS) answers worker birpc BETWEEN reporter/coverage rendering work,
@@ -177,23 +283,26 @@ export const createVitestConfig = (forkCapValue: string | undefined, lean = lean
         extends: true,
         cacheDir: worktreeVitestCache(process.cwd(), process.env[VITEST_CACHE_ENV]),
         test: {
+          ...censusRunner,
           name: "suite",
           include: ["tests/**/*.test.ts"],
-          // the only PARALLEL project; the sync-heavy members join it outside the CI guard
+          // no single-fork: ordinary files fan out under the root fork cap, with sync-heavy outside CI
           exclude: [
             ...configDefaults.exclude, ...DIST_COUPLED_TESTS, ...SIGNAL_REAPER_TESTS,
             ...(lean ? SYNC_HEAVY_TESTS : []), ...KEYS_LEDGER_TESTS,
           ],
-          provide: { leafCeilings: SYNC_HEAVY_LEAF_CEILINGS },
+          provide: { leafCeilings: { ...SYNC_HEAVY_LEAF_CEILINGS, ...MEASURED_LEAF_CEILINGS } },
         },
       },
       ...(lean ? [{
         extends: true,
         cacheDir: worktreeVitestCache(process.cwd(), process.env[VITEST_CACHE_ENV]),
         test: {
+          ...censusRunner,
           name: "sync-heavy",
           include: SYNC_HEAVY_TESTS,
           exclude: [...configDefaults.exclude, ...DIST_COUPLED_TESTS],
+          // single-fork: the isolation is from the CI host's birpc starvation (one fork, after the fan-out)
           poolOptions: { forks: { singleFork: true } },
           testTimeout: SYNC_HEAVY_TIMEOUT_MS,
         },
@@ -202,28 +311,37 @@ export const createVitestConfig = (forkCapValue: string | undefined, lean = lean
         extends: true,
         cacheDir: worktreeVitestCache(process.cwd(), process.env[VITEST_CACHE_ENV]),
         test: {
+          ...censusRunner,
           name: "keys-ledger",
           include: KEYS_LEDGER_TESTS,
           exclude: [...configDefaults.exclude, ...DIST_COUPLED_TESTS],
-          poolOptions: { forks: { singleFork: true } },
+          // no single-fork (v2.29.0 T2, SCOPE-2290 A3): it pools beside the fan-out. Its isolation is file-level:
+          // its own project, so it is scheduled exactly once, and the ledger's size-derived leaf ceiling is
+          // declared on its own tests (keys.test.ts BRANCH_LEDGER_LEAF_TIMEOUT_MS), so pooling keeps it.
         },
       },
       {
         extends: true,
         cacheDir: worktreeVitestCache(process.cwd(), process.env[VITEST_CACHE_ENV]),
         test: {
+          ...censusRunner,
           name: "built-cli",
           include: DIST_COUPLED_TESTS,
-          poolOptions: { forks: { singleFork: true } },
+          // no single-fork (v2.29.0 T2, SCOPE-2290 A3): files build into private outDirs and pool beside the fan-out.
+          // The run-level OBS-96 guard checks that the shared root dist stays unchanged.
         },
       },
       {
         extends: true,
         cacheDir: worktreeVitestCache(process.cwd(), process.env[VITEST_CACHE_ENV]),
         test: {
+          ...censusRunner,
           name: "signal-reaper",
           include: SIGNAL_REAPER_TESTS,
           exclude: [...configDefaults.exclude, ...DIST_COUPLED_TESTS],
+          // single-fork in every layout: the isolation is time. Vitest 3.2.7 runs it after every pooled file ends, so
+          // its fixtures never share the machine with a foreign child process; the engine's stranded single-fork
+          // recovery keeps this one member (vitest-serial.test.ts plants a foreign child to prove the observer).
           poolOptions: { forks: { singleFork: true } },
           // OBS-962 / OBS-98 class: these members wait until a fake daemon world reaches a state (real git
           // commits, gate commands, a `sleep 30` child, a group SIGKILL) and carry their own 60 s fire

@@ -57,9 +57,9 @@ describe("v1.89 T4 — the harness says which harness it is", () => {
     // The SHIPPED path, not an injected one: NEITHER command is handed a location here, so each falls to
     // its production default and reads the invoked name off argv[1] — the shape `tickmarkr plan` has when
     // a global bin symlink is on PATH. Nothing but real resolution can turn that name into the target.
-    // (Spawning the built CLI would widen the proof, but a new dist reader must join vitest.config.ts's
-    // DIST_COUPLED_TESTS set or it races bin.test.ts's mid-suite rebuild — OBS-96 — and that config file
-    // is outside this task's file scope. The argv seam drives the identical default.)
+    // (Spawning the built CLI would widen the proof, but a reader of the built CLI must join vitest.config.ts's
+    // DIST_COUPLED_TESTS set and take its entry from the shared built-CLI helper — OBS-96: since v2.29.0 T2 no test
+    // writes ROOT dist and a stale one yields a private entry. The argv seam drives the identical default.)
     const invoked = process.argv[1];
     let planOut: string;
     let compileOut: string;

@@ -1,6 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import * as lifecycle from "../../src/run/beat-lifecycle.js";
 import { alive, exited, psTable, runOwned, TeardownLedger, teardownTree, type Proc } from "./owned-process.js";
@@ -156,3 +159,52 @@ test("test: an owned teardown stops and kills a recorded descendant or the group
     await Promise.all([...standIns, root].map(reap));
   }
 }, 90_000);
+
+test("review probe: an armed observer throwing must not escape runOwned", async () => {
+  // Row 567: before the fix the throw escaped the stdout listener as an uncaught exception outside the result.
+  const run = await runOwned("bash", ["-c", "printf 'ARM\\n'; sleep 0.15"], {
+    armOn: /^ARM$/m, ms: 10_000, onArmed: () => { throw new Error("row 567 observer failed"); },
+  });
+  expect(run.out).toContain("ARM\n");
+  expect(run.why).toBe("settled");
+  expect(run.err).toContain("onArmed failed: row 567 observer failed");
+  expect(run.survivors).toEqual([]);
+}, 30_000);
+
+test("stdout first matching the arming pattern after a run settles is still collected but never schedules the exit guard timer", async () => {
+  // Row 567. The guard delay is unique, so only the exit-guard timer is counted: the tracker sleep and close drain have their own.
+  const GUARD_MS = 987_001;
+  const dir = mkdtempSync(join(tmpdir(), "row567-late-"));
+  const go = join(dir, "go");
+  const done = join(dir, "done");
+  const events: string[] = [];
+  const set = vi.spyOn(globalThis, "setTimeout");
+  const clear = vi.spyOn(globalThis, "clearTimeout");
+  let armed = 0;
+  try {
+    const run = await runOwned("bash", ["-c", `printf 'READY\\n'; while [ ! -e "$1" ]; do sleep 0.01; done; printf 'ARM\\n'; : > "$2"`, "late", go, done], {
+      ms: GUARD_MS, armOn: /^ARM$/m, armCeilingMs: 60_000, settleOn: /READY/, onArmed: () => { armed++; },
+      ps: async (o) => {
+        // runOwned reaches teardown discovery only after the settle decision and the timer clear.
+        if (o.phase === "teardown" && !events.includes("late stdout")) {
+          const ceiling = set.mock.results[set.mock.calls.findIndex(([, ms]) => ms === 60_000)]?.value;
+          events.push(ceiling !== undefined && clear.mock.calls.some(([t]) => t === ceiling) ? "teardown after settle and clear" : "teardown before clear");
+          writeFileSync(go, "go");
+          for (let n = 0; n < 2_000 && !existsSync(done); n++) await new Promise((resolve) => setTimeout(resolve, 5));
+          events.push(existsSync(done) ? "late stdout" : "late stdout never written");
+        }
+        return psTable(o);
+      },
+    });
+    expect(events).toEqual(["teardown after settle and clear", "late stdout"]);
+    expect(run.why).toBe("settled");
+    expect(run.out).toBe("READY\nARM\n");
+    expect(set.mock.calls.filter(([, ms]) => ms === GUARD_MS)).toEqual([]);
+    expect(armed).toBe(0);
+    expect(run.survivors).toEqual([]);
+  } finally {
+    set.mockRestore();
+    clear.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);

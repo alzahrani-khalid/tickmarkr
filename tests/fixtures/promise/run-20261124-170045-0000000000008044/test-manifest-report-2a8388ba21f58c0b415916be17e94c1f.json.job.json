@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "subject": {
+    "commit": "8dcbf510898a064224cb36c68bd691cbbea15665",
+    "runId": "run-20261124-170045-0000000000008044",
+    "taskId": "T6",
+    "attempt": 1
+  },
+  "state": "completed",
+  "repositoryAdmittedAt": 1795549961105,
+  "admittedAt": 1795549961105,
+  "phases": [
+    {
+      "phase": "discovery",
+      "nonce": "2a8388ba21f58c0b415916be17e94c1f-listing",
+      "reportPath": "listing-2a8388ba21f58c0b415916be17e94c1f.json",
+      "state": "completed",
+      "outcome": "completed",
+      "startedAt": 1795549961124,
+      "endedAt": 1795549961530
+    },
+    {
+      "phase": "first-pass",
+      "nonce": "2a8388ba21f58c0b415916be17e94c1f",
+      "reportPath": "test-manifest-report-2a8388ba21f58c0b415916be17e94c1f.json",
+      "state": "completed",
+      "outcome": "completed",
+      "startedAt": 1795549961551,
+      "endedAt": 1795552592240
+    }
+  ]
+}

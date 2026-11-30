@@ -1,6 +1,6 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, type PathLike } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync, type PathLike } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,11 +9,14 @@ import { beat } from "../../src/cli/commands/beat.js";
 import { dispatch } from "../../src/cli/index.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
 import { TeardownLedger } from "../helpers/owned-process.js";
+import { fakeProcessTable } from "../setup.js";
 import {
   BEAT_CLAIM_WAIT, BEAT_GENERATION_ENV, acquireBeatClaim, beatClaimPath, beatOwnerPath, defaultBeatDeps, readProcessIdentity, releaseBeatClaim, withLegacyClaim,
   type BeatLifecycleDeps, type IdentityHost, type ProcessIdentity,
 } from "../../src/run/beat-lifecycle.js";
-import { supervisionArmPath, supervisionBeatPath, supervisionStandDownPath, supervisionStatus, type SupervisionTier } from "../../src/run/supervision.js";
+import {
+  SUPERVISION_BEAT_MS, supervisionArmPath, supervisionBeatPath, supervisionStandDownPath, supervisionStatus, type SupervisionTier,
+} from "../../src/run/supervision.js";
 
 // v2.6.8 T5 closed beat residual tables, driven through dispatch -> registered beat -> beat-lifecycle with owned
 // fixture processes; failures are injected at the production boundaries (identity, kill, sleep, lsof binary).
@@ -61,7 +64,38 @@ vi.mock("node:fs", async (importOriginal) => {
 
 const ROOT = join(import.meta.dirname, "../..");
 const TSX = pathToFileURL(join(ROOT, "node_modules/tsx/dist/loader.mjs")).href;
-const CLI = [process.execPath, "--import", TSX, join(ROOT, "src/cli/index.ts")];
+const SEAMED_BEAT_MS = 2_000;
+const BEAT_POLL_MS = 20;
+
+// Use the CLI dependency to launch a real process through dispatch and beat with its own sleep.
+// Keep the wall-clock timestamps coherent across processes: first-beat read-back compares the
+// child's timestamp with the parent's startedAt. Only sleeps use the shorter durations.
+const clockCli = join(realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-clock-"))), "cli.mjs");
+writeFileSync(clockCli, `
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { dispatch } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/index.ts")).href)};
+import { beat } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/commands/beat.ts")).href)};
+import { defaultBeatDeps } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/run/beat-lifecycle.ts")).href)};
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const base = defaultBeatDeps();
+  const sleep = async (ms) => {
+    if (ms === ${SUPERVISION_BEAT_MS} && process.connected) {
+      const resume = once(process, "message");
+      process.send("first beat sleep");
+      await resume;
+      process.disconnect();
+      return;
+    }
+    await base.sleep(ms === ${SUPERVISION_BEAT_MS} ? ${SEAMED_BEAT_MS} : Math.min(ms, ${BEAT_POLL_MS}));
+  };
+  const [command, ...args] = process.argv.slice(2);
+  const { out, code } = await dispatch(command, args, { beat: (argv) => beat(argv, process.cwd(), { ...base, sleep }) });
+  if (out) (code === 1 ? console.error : console.log)(out);
+  process.exitCode = code;
+}
+`);
+const CLI = [process.execPath, "--import", TSX, clockCli];
 
 // ANL-022 §7.3a row 163: all five real-kill seams share this guard, including
 // forwarding seams. Record BEFORE refusing so a mistaken identity remains diagnosable.
@@ -106,6 +140,9 @@ const cleanupKill = guardedKill("cleanup");
 
 const processes = new TeardownLedger();
 const spawned = processes.children;
+// SCOPE-2290 A4: identity comes from a fake process table, not a blocking ps and lsof per read; the real reader keeps
+// its witness below ("the real-host witness ...") and the lsof rows, and every pid the table never spawned is read for real.
+const table = fakeProcessTable(readProcessIdentity);
 afterEach(() => processes.teardown(cleanupKill));
 
 const mkRepo = () => {
@@ -115,11 +152,17 @@ const mkRepo = () => {
   return repo;
 };
 const env = () => { const e = { ...process.env }; delete e[BEAT_GENERATION_ENV]; return e; };
-const deps = (over: Partial<BeatLifecycleDeps> = {}, host: IdentityHost = {}): BeatLifecycleDeps => ({
-  ...defaultBeatDeps(host), cli: CLI, env: env(), kill: guardedKill("default"),
-  spawn: (command, args, options) => { const child = spawn(command, args, options); processes.addChild(child); return child; },
-  ...over,
-});
+const deps = (over: Partial<BeatLifecycleDeps> = {}, host: IdentityHost = {}): BeatLifecycleDeps => {
+  const base = defaultBeatDeps(host);
+  const d: BeatLifecycleDeps = {
+    ...base, cli: CLI, env: env(), kill: guardedKill("default"), sleep: (ms) => base.sleep(Math.min(ms, BEAT_POLL_MS)),
+    spawn: (command, args, options) => { const child = spawn(command, args, options); processes.addChild(child); return table.add(child, command, args, options); },
+    // A named host (the lsof rows) is the real reader's own case: only the default host reads from the table.
+    ...(Object.keys(host).length ? {} : { identity: (pid: number) => table.identity(pid) }),
+    ...over,
+  };
+  return { ...d, kill: (pid, signal) => { table.signalled(pid); d.kill(pid, signal); } };
+};
 const run = (repo: string, argv: string[], d: BeatLifecycleDeps = deps()) => dispatch("beat", argv, { beat: (a) => beat(a, repo, d) });
 const put = (path: string, content: string) => { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, content); };
 // Row 382: ONE read, ENOENT reads as absent — an existence check first races the product's claim rename (TOCTOU).
@@ -127,7 +170,7 @@ const bytes = (path: string) => {
   try { return readFileSync(path, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 };
 const owner = (repo: string, tier: SupervisionTier) => JSON.parse(readFileSync(beatOwnerPath(repo, tier), "utf8")) as { pid: number; generation: string };
-const alive = (pid: number) => readProcessIdentity(pid) !== "DEAD";
+const alive = (pid: number) => table.identity(pid) !== "DEAD";
 /** Synchronise on a recorded filesystem/process event; the deadline is only a safety ceiling. */
 const until = async (event: () => boolean, ms = 20_000) => {
   const deadline = Date.now() + ms;
@@ -140,9 +183,19 @@ const killAndReap = async (child: ChildProcess) => {
   child.kill("SIGKILL");
   await until(() => child.exitCode !== null || child.signalCode !== null);
 };
+const firstBeatSleep = async (child: ChildProcess) => {
+  const [ready] = await once(child, "message", { signal: AbortSignal.timeout(20_000) });
+  expect(ready).toBe("first beat sleep");
+};
+const deadPid = () => {
+  const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+  return Number(gone.stdout);
+};
 /** Kill a pid and return only once the kernel confirms it (ESRCH or a zombie) — a process event, not a delay. */
-const killConfirmed = (pid: number) => spawnSync("/bin/sh", ["-c",
-  `kill -9 ${pid}; while kill -0 ${pid} 2>/dev/null && [ "$(ps -o stat= -p ${pid} | cut -c1)" != Z ]; do :; done`]);
+const killConfirmed = (pid: number) => {
+  spawnSync("/bin/sh", ["-c", `kill -9 ${pid}; while kill -0 ${pid} 2>/dev/null && [ "$(ps -o stat= -p ${pid} | cut -c1)" != Z ]; do :; done`]);
+  table.dead(pid); // confirmed by the kernel before Node can reap it: the table reads the zombie DEAD, as ps does
+};
 
 const protectedState = (repo: string) => [beatOwnerPath(repo, "overseer"), supervisionArmPath(repo, "overseer"),
   supervisionBeatPath(repo, "overseer"), supervisionStandDownPath(repo, "overseer")].map(bytes);
@@ -169,6 +222,8 @@ const TAKER = `
 import fs from "node:fs"; import { createHash } from "node:crypto"; import { syncBuiltinESMExports } from "node:module";
 const [root, repo, mode, step] = process.argv.slice(1);
 const l = await import(root + "/src/run/beat-lifecycle.ts");
+const base = l.defaultBeatDeps();
+const deps = { ...base, sleep: (ms) => base.sleep(Math.min(ms, ${BEAT_POLL_MS})) };
 const claim = l.beatClaimPath(repo, "overseer");
 const { renameSync, mkdirSync } = fs; const wait = Atomics.wait;
 const hold = () => { fs.writeFileSync(repo + "/paused." + process.pid, String(performance.timeOrigin)); for (;;) wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
@@ -186,9 +241,9 @@ fs.mkdirSync = (path, ...a) => {
 };
 Atomics.wait = (...a) => step === "acts" && a[3] === 10 ? hold() : wait(...a);
 syncBuiltinESMExports();
-if (mode === "write") await (await import(root + "/src/cli/commands/beat.ts")).beat(["overseer", "--seat", "s"], repo, l.defaultBeatDeps());
-else if (mode === "recover") l.acquireBeatClaim(repo, "overseer", "taker", l.defaultBeatDeps());
-else if (mode === "mistaken") l.acquireBeatClaim(repo, "overseer", "mistaken", { ...l.defaultBeatDeps(), identity: () => "DEAD" });
+if (mode === "write") await (await import(root + "/src/cli/commands/beat.ts")).beat(["overseer", "--seat", "s"], repo, deps);
+else if (mode === "recover") l.acquireBeatClaim(repo, "overseer", "taker", deps);
+else if (mode === "mistaken") l.acquireBeatClaim(repo, "overseer", "mistaken", { ...deps, identity: () => "DEAD" });
 else {
   l.acquireBeatClaim(repo, "overseer", "taker");
   const own = fs.readFileSync(claim, "utf8");
@@ -250,10 +305,10 @@ const launchFixture = (repo: string, detached: boolean): Partial<BeatLifecycleDe
 
 /** A real process this test owns that never beats, recorded as the tier's owned generation. */
 async function ownedFixture(repo: string, tier: SupervisionTier, seat: string) {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "gen-fixture"], { cwd: repo, detached: true, stdio: "ignore" });
-  processes.addChild(child);
-  await until(() => typeof readProcessIdentity(child.pid!) === "object");
-  const id = readProcessIdentity(child.pid!) as ProcessIdentity;
+  const args = ["-e", "setInterval(() => {}, 1000)", "gen-fixture"];
+  const child = deps().spawn(process.execPath, args, { cwd: repo, detached: true, stdio: "ignore" });
+  await until(() => typeof table.identity(child.pid!) === "object");
+  const id = table.identity(child.pid!) as ProcessIdentity;
   recordOwner(repo, tier, seat, child.pid!, id);
   return { child, pid: child.pid!, id };
 }
@@ -336,12 +391,70 @@ test("test: each of the five closed real-kill seams, routed through one guard, t
   }
 });
 
+// SCOPE-2290 A4: this file's ONE real-host witness. Every other identity read above comes from the fake process table;
+// here the lifecycle runs on the real reader (real ps plus the platform's own cwd read: /proc on Linux, lsof on
+// Darwin) against a live child, and the table must answer that same child with the real reader's argv, cwd and group.
+test("test: the real-host witness starts, reads and stops a live beat child through real ps and the platform's own cwd read, and the fake process table answers that child with the real reader's argv, cwd and process group", async () => {
+  const repo = mkRepo();
+  const real = deps({ identity: (pid) => readProcessIdentity(pid) });
+  expect(await run(repo, ["start", "overseer", "--seat", "witness"], real)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as witness") });
+  const recorded = JSON.parse(readFileSync(beatOwnerPath(repo, "overseer"), "utf8")) as ProcessIdentity & { pid: number };
+  const read = readProcessIdentity(recorded.pid);
+  expect(read).toMatchObject({ cwd: repo, pgid: recorded.pid, birth: recorded.birth, command: recorded.command });
+  expect(recorded.birth).toMatch(/^\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4}$/); // ps lstart, never the table's token
+  const platformCwd = process.platform === "linux" ? readlinkSync(`/proc/${recorded.pid}/cwd`)
+    : spawnSync("lsof", ["-a", "-p", String(recorded.pid), "-d", "cwd", "-Fn"], { encoding: "utf8" }).stdout.split("\n").find((line) => line.startsWith("n"))?.slice(1);
+  expect(platformCwd).toBe(repo);
+  const { birth: _real, ...seen } = read as ProcessIdentity;
+  const { birth: _faked, ...faked } = table.identity(recorded.pid) as ProcessIdentity;
+  expect(faked).toEqual(seen);
+  expect(await run(repo, ["status", "overseer", "--seat", "witness"], real)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED (witness)") });
+  expect(await run(repo, ["stop", "overseer", "--seat", "witness"], real)).toMatchObject({ code: 0, out: expect.stringContaining(`retired detached pid ${recorded.pid}`) });
+  expect(readProcessIdentity(recorded.pid)).toBe("DEAD");
+});
+
+// v2.29.0 T4 (SCOPE-2290 A5): the file's one real-clock witness; every other test runs on the seamed clock. A live
+// holder keeps the claim and the one-shot runs under the production sleep and BEAT_CLAIM_WAIT (its smallest real
+// window: 19 waits of 250 ms between 20 attempts); its BUSY verdict comes no earlier than that window.
+test("the beat-residuals real-clock witness waits its real window and reds when its verdict is planted one window early", async () => {
+  const repo = mkRepo();
+  const claim = beatClaimPath(repo, "overseer");
+  put(claim, JSON.stringify({ tier: "overseer", token: "tick", pid: process.pid }) + "\n");
+  const held = bytes(claim);
+  const window = (BEAT_CLAIM_WAIT.tries - 1) * BEAT_CLAIM_WAIT.intervalMs;
+  await new Promise((resolve) => setTimeout(resolve, 0)); // start on a fresh loop turn
+  const startedAt = Date.now();
+  const result = await run(repo, ["overseer", "--seat", "s"], deps({ sleep: defaultBeatDeps().sleep }));
+  const verdict = { result, elapsed: Date.now() - startedAt };
+  const check = (v: typeof verdict) => {
+    expect(v.result).toMatchObject({ code: 1, out: expect.stringContaining(`overseer BUSY — pid ${process.pid} holds`) });
+    expect(v.result.out).toContain(`still held after ${BEAT_CLAIM_WAIT.tries} attempts ${BEAT_CLAIM_WAIT.intervalMs} ms apart`);
+    expect(v.elapsed).toBeGreaterThanOrEqual(window);
+  };
+  check(verdict);
+  // Planted control: the earliest BUSY the window allows, planted one window early (at the first attempt), must red the
+  // same check; it is dated from the window, not from the observed elapsed time, so a slow real verdict cannot mask it.
+  expect(() => check({ ...verdict, elapsed: window - window })).toThrow();
+  expect(bytes(claim)).toBe(held);
+}, 60_000);
+
+test("the beat clock seam leaves an unrelated SUPERVISION_BEAT_MS timer at its full delay in a child that inherits it", () => {
+  const probe = `import(${JSON.stringify(pathToFileURL(clockCli).href)}).then(() => {
+  const timer = setTimeout(() => {}, ${SUPERVISION_BEAT_MS});
+  process.stdout.write(JSON.stringify({ delay: timer._idleTimeout, usesNodeTimer: setTimeout === require("node:timers").setTimeout }));
+  clearTimeout(timer);
+});`;
+  const child = spawnSync(process.execPath, ["--import", TSX, "-e", probe], { encoding: "utf8" });
+  expect(child.status, child.stderr).toBe(0);
+  expect(JSON.parse(child.stdout)).toEqual({ delay: SUPERVISION_BEAT_MS, usesNodeTimer: true });
+});
+
 test("test: production beat pre-signal readers treat Linux teardown argv as unknown versus a genuine foreign identity in the closed beat table", async () => {
   const repo = mkRepo();
   const { pid, id } = await ownedFixture(repo, "overseer", "s");
   const kills: Array<[number, string]> = [];
   const kill = realKillSeams.teardownIdentity((p, signal) => { kills.push([p, signal]); });
-  const seen = (shape: (real: ProcessIdentity) => ProcessIdentity) => deps({ kill, identity: (p) => p === pid ? shape(id) : readProcessIdentity(p) });
+  const seen = (shape: (real: ProcessIdentity) => ProcessIdentity) => deps({ kill, identity: (p) => p === pid ? shape(id) : table.identity(p) });
   const teardown = (real: ProcessIdentity) => ({ ...real, command: "[node]" });
   const ownerBytes = bytes(beatOwnerPath(repo, "overseer"));
   // Teardown argv beside the same birth, group and cwd: status, repeat-start and stop read UNKNOWN, never MISMATCH.
@@ -377,7 +490,7 @@ test("test: production beat pre-signal readers treat Linux teardown argv as unkn
     const result = await run(after, ["stop", "overseer", "--seat", "s"], deps({
       kill,
       identity: (p) => {
-        if (p !== fixture.pid || !existsSync(supervisionStandDownPath(after, "overseer")) || reads++ > 0) return readProcessIdentity(p);
+        if (p !== fixture.pid || !existsSync(supervisionStandDownPath(after, "overseer")) || reads++ > 0) return table.identity(p);
         if (dies) killConfirmed(p);
         return teardown(fixture.id);
       },
@@ -397,7 +510,7 @@ test("test: production beat pre-signal readers treat Linux teardown argv as unkn
   const barrier = await run(raced, ["stop", "overseer", "--seat", "s"], deps({
     kill,
     identity: (p) => {
-      if (p !== racedFixture.pid || !existsSync(supervisionStandDownPath(raced, "overseer"))) return readProcessIdentity(p);
+      if (p !== racedFixture.pid || !existsSync(supervisionStandDownPath(raced, "overseer"))) return table.identity(p);
       if (++afterStandDown === 1) return teardown(racedFixture.id);
       if (afterStandDown === 2) {
         queueMicrotask(() => {
@@ -405,7 +518,7 @@ test("test: production beat pre-signal readers treat Linux teardown argv as unkn
           put(beatOwnerPath(raced, "overseer"), replacement);
         });
       }
-      return readProcessIdentity(p);
+      return table.identity(p);
     },
   }));
   expect(barrier.code).toBe(1);
@@ -420,7 +533,7 @@ test("test: production beat pre-signal readers treat Linux teardown argv as unkn
   let first = true;
   const unproven = await run(initial, ["start", "overseer", "--seat", "s"], deps({
     kill, identity: (p) => {
-      const real = readProcessIdentity(p);
+      const real = table.identity(p);
       if (p === process.pid || !first || typeof real !== "object") return real;
       first = false;
       return teardown(real);
@@ -445,7 +558,7 @@ test("test: production beat pre-signal readers treat Linux teardown argv as unkn
         return child;
       },
       identity: (p) => {
-        const real = readProcessIdentity(p);
+        const real = table.identity(p);
         if (p !== child?.pid || ++reads !== 2 || typeof real !== "object") return real;
         if (dies) killConfirmed(p);
         return teardown(real);
@@ -462,11 +575,18 @@ test("test: production beat start prints the recorded-seat legacy exit and migra
   const repo = mkRepo();
   const recipe = "`tickmarkr beat overseer --seat legacy:seat --stand-down`";
   // A pre-lifecycle --loop writer this test owns independently of tickmarkr.
-  const legacy = spawn(CLI[0], [...CLI.slice(1), "beat", "overseer", "--seat", "legacy:seat", "--loop"], { cwd: repo, stdio: "ignore", env: env() });
-  processes.addChild(legacy);
-  await until(() => {
-    try { return JSON.parse(readFileSync(supervisionBeatPath(repo, "overseer"), "utf8")).pid === legacy.pid; } catch { return false; }
-  });
+  const startLegacyWriter = async (cwd: string) => {
+    const args = [...CLI.slice(1), "beat", "overseer", "--seat", "legacy:seat", "--loop"];
+    const options: SpawnOptions = { cwd, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"], env: env() };
+    const child = processes.addChild(spawn(CLI[0], args, options));
+    table.add(child, CLI[0], args, options);
+    // Publishing the beat precedes releasing its claim. Start attempts acquisition only once,
+    // so wait for the child's sleep boundary and hold it there while checking migration advice.
+    await firstBeatSleep(child);
+    expect(JSON.parse(readFileSync(supervisionBeatPath(cwd, "overseer"), "utf8")).pid).toBe(child.pid);
+    return child;
+  };
+  const legacy = await startLegacyWriter(repo);
   const kills: number[] = [];
   const watched = deps({ kill: realKillSeams.legacyMigration((p) => { kills.push(p); }) });
   const live = await run(repo, ["start", "overseer", "--seat", "new:seat"], watched);
@@ -498,16 +618,15 @@ test("test: production beat start prints the recorded-seat legacy exit and migra
   // printed --stand-down waits and refuses BUSY with its claim untouched — a live claim is never taken; killed there,
   // it leaves that claim behind, which the same printed step reclaims with the notice before standing the tier down.
   const stranded = mkRepo();
-  const writer = spawn(CLI[0], [...CLI.slice(1), "beat", "overseer", "--seat", "legacy:seat", "--loop"], { cwd: stranded, stdio: "ignore", env: env() });
-  processes.addChild(writer);
+  const writer = await startLegacyWriter(stranded);
   const recordedBy = (path: string) => { try { return JSON.parse(readFileSync(path, "utf8")).pid === writer.pid; } catch { return false; } };
-  await until(() => recordedBy(supervisionBeatPath(stranded, "overseer")));
   const advice = await run(stranded, ["start", "overseer", "--seat", "new:seat"], watched);
   expect(advice.out).toContain(`stop pid ${writer.pid} first`);
   expect(advice.out).toContain(recipe);
   const step = /`tickmarkr beat ([^`]+)`/.exec(advice.out)![1].split(" ");
   const strandedClaim = beatClaimPath(stranded, "overseer");
   expect(spawnSync("mkfifo", [beatOwnerPath(stranded, "overseer")]).status).toBe(0);
+  writer.send("beat again");
   await until(() => recordedBy(strandedClaim)); // its next tick took the claim and is blocked inside it
   const heldClaim = bytes(strandedClaim);
   const waited = await run(stranded, step, deps({ sleep: async () => {} }));
@@ -574,10 +693,6 @@ test("test: production beat start prints the recorded-seat legacy exit and migra
 }, 120_000);
 
 test("test: production beat start/stop/legacy writers reclaim the exact dead claim and recover a killed compliant recovery taker with notice versus a file-preserving status read or a live unreadable or compliant-contender-held claim", async () => {
-  const deadPid = () => {
-    const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
-    return Number(gone.stdout);
-  };
   const claimOf = (pid: unknown, token = "dead-token") => JSON.stringify({ tier: "overseer", token, pid, claimedAt: new Date().toISOString() }) + "\n";
   const repo = mkRepo();
   const corpse = deadPid();
@@ -631,8 +746,8 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
   const claimants = [["start", "overseer", "--seat", "s"], ["stop", "overseer", "--seat", "s"], ["overseer", "--seat", "s"],
     ["overseer", "--seat", "s", "--new-arm"], ["overseer", "--seat", "s", "--stand-down"]];
   const held = mkRepo();
-  const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-  processes.addChild(holder);
+  // Its detached group is its pid, so the fake process table needs no host group probe.
+  const holder = deps().spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   const fast = { sleep: async () => {} };
   const rows: Array<[string, BeatLifecycleDeps, string]> = [
     [claimOf(holder.pid, "live"), deps(fast), `pid ${holder.pid} holds`],
@@ -661,7 +776,7 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
       ...fast,
       identity: (p) => {
         if (p === corpsePid) put(beatClaimPath(replaced, "overseer"), replacement);
-        return readProcessIdentity(p);
+        return table.identity(p);
       },
     }));
     expect(result).toMatchObject({ code: 1, out: expect.stringContaining("BUSY") });
@@ -699,7 +814,7 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
       ...fast,
       identity: (p) => {
         if (p === corpsePid && rival === undefined) rival = acquireBeatClaim(rivals, "overseer", `rival-${n}`, deps());
-        return readProcessIdentity(p);
+        return table.identity(p);
       },
     }));
     expect(rival).toContain(`reclaimed the claim of dead pid ${corpsePid}`);
@@ -994,7 +1109,13 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
       move();
       if (fired || from !== resumedClaim || !to.includes(".reclaim")) return;
       fired = true;
-      deferred = run(resumed, ["stop", "overseer", "--seat", "s"], deps({ sleep: () => done }));
+      const clock = deps();
+      deferred = run(resumed, ["stop", "overseer", "--seat", "s"], {
+        ...clock,
+        // The claim waits for the recoverer. Later retirement polls must still yield so
+        // Node can deliver the child's exit event after SIGTERM.
+        sleep: async (ms) => { await done; await clock.sleep(ms); },
+      });
     };
     let recoverer: Awaited<ReturnType<typeof run>>;
     try { recoverer = await run(resumed, [verb, "overseer", "--seat", "s"]); } finally { fsHooks.rename = undefined; finished(); }
@@ -1035,7 +1156,7 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
   // launcher's claim (no release follows it, so its own final check decides).
   const launcherClaim = (form: string[]) => async (): Promise<[string, string[], Partial<BeatLifecycleDeps>]> => {
     const r = mkRepo();
-    recordOwner(r, "overseer", "s", process.pid, readProcessIdentity(process.pid) as ProcessIdentity);
+    recordOwner(r, "overseer", "s", process.pid, table.identity(process.pid) as ProcessIdentity);
     put(beatClaimPath(r, "overseer"), JSON.stringify({ tier: "overseer", token: "gen-fixture", pid: process.pid }) + "\n");
     return [r, ["overseer", "--seat", "s", ...form], { env: { ...env(), [BEAT_GENERATION_ENV]: "gen-fixture" } }];
   };
@@ -1159,7 +1280,7 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
     for (let k = 1; ; k++) {
       const [r, argv, over] = await fixture();
       const [ownerPath, armPath] = [beatOwnerPath(r, "overseer"), supervisionArmPath(r, "overseer")];
-      const id = readProcessIdentity(process.pid) as ProcessIdentity;
+      const id = table.identity(process.pid) as ProcessIdentity;
       const otherOwner = JSON.stringify({
         tier: "overseer", seat: "s", generation: "gen-replacement", armId: "arm-replacement", cwd: r, startedAt: new Date().toISOString(),
         armEpoch: new Date().toISOString(), pid: process.pid, birth: id.birth, command: id.command, pgid: id.pgid,
@@ -1195,7 +1316,7 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
       const r = mkRepo();
       const launcher = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
       processes.addChild(launcher);
-      recordOwner(r, "overseer", "s", process.pid, readProcessIdentity(process.pid) as ProcessIdentity);
+      recordOwner(r, "overseer", "s", process.pid, table.identity(process.pid) as ProcessIdentity);
       const claim = beatClaimPath(r, "overseer");
       put(claim, JSON.stringify({ tier: "overseer", token: "gen-fixture", pid: launcher.pid }) + "\n");
       let reads = 0;
@@ -1222,89 +1343,85 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
     }
     expect([name, raced > 0]).toEqual([name, true]);
   }
-  // Real processes: once its launcher is confirmed dead, recovery and stop stay BUSY while the launched writer lives —
-  // never stolen — and the writer itself reclaims the launch claim at its next settled tick, after which stop retires
-  // it — never stranded. A launch claim whose launcher is already dead and that names no publisher is never acted
-  // under: its writer refuses having published nothing, and recovery takes the claim.
-  const racing = mkRepo();
-  const racingClaim = beatClaimPath(racing, "overseer");
-  const launcher = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-  processes.addChild(launcher);
+}, 900_000);
+
+test("a launched writer keeps its dead launcher's claim BUSY through every stop retry, then releases it on the next tick whether its arm epoch was bound or unbound", async () => {
+  const spawnOwned = deps().spawn;
   const launchOwner = (r: string, generation: string) => put(beatOwnerPath(r, "overseer"), JSON.stringify({
     tier: "overseer", seat: "s", generation, armId: generation, cwd: r, startedAt: new Date().toISOString(),
   }) + "\n");
   const launched = (r: string, generation: string) => {
-    const child = spawn(CLI[0], [...CLI.slice(1), "beat", "overseer", "--seat", "s", "--loop", "--arm-id", generation],
-      { cwd: r, stdio: ["ignore", "pipe", "pipe"], env: { ...env(), [BEAT_GENERATION_ENV]: generation } });
-    processes.addChild(child);
+    const child = spawnOwned(CLI[0], [...CLI.slice(1), "beat", "overseer", "--seat", "s", "--loop", "--arm-id", generation], {
+      cwd: r, detached: true, stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...env(), [BEAT_GENERATION_ENV]: generation },
+    });
     let out = "";
     child.stdout!.on("data", (chunk) => { out += chunk; });
     child.stderr!.on("data", (chunk) => { out += chunk; });
     return { child, out: () => out };
   };
-  put(racingClaim, JSON.stringify({ tier: "overseer", token: "gen-racing", pid: launcher.pid }) + "\n");
-  launchOwner(racing, "gen-racing");
-  const { child: writer } = launched(racing, "gen-racing");
-  const beatOf = () => { try { return JSON.parse(readFileSync(supervisionBeatPath(racing, "overseer"), "utf8")) as { pid: number; beatAt: string; armEpoch: string }; } catch { return undefined; } };
-  await until(() => beatOf()?.pid === writer.pid);
-  const named = bytes(racingClaim)!;
-  expect(JSON.parse(named).publisher).toBe(writer.pid);
-  // What its launcher would have bound next: the writer's pid and identity, and its arm epoch.
-  const writerId = readProcessIdentity(writer.pid!) as ProcessIdentity;
-  put(beatOwnerPath(racing, "overseer"), JSON.stringify({
-    ...JSON.parse(bytes(beatOwnerPath(racing, "overseer"))!), pid: writer.pid, birth: writerId.birth, command: writerId.command, pgid: writerId.pgid, armEpoch: beatOf()!.armEpoch,
-  }) + "\n");
-  await killAndReap(launcher);
-  expect(() => acquireBeatClaim(racing, "overseer", "rival", deps())).toThrow(`with its launched writer pid ${writer.pid}`);
-  const racingKills: number[] = [];
-  const busyStop = await run(racing, ["stop", "overseer", "--seat", "s"], deps({ ...fast, kill: (p) => { racingKills.push(p); } }));
-  expect(busyStop).toMatchObject({ code: 1, out: expect.stringContaining(`BUSY — pid ${launcher.pid} holds`) });
-  expect(busyStop.out).not.toContain("reclaimed");
-  expect([bytes(racingClaim), racingKills, alive(writer.pid!)]).toEqual([named, [], true]);
-  const firstBeat = beatOf()!.beatAt;
-  await until(() => bytes(racingClaim) !== named && beatOf()!.beatAt !== firstBeat, 40_000); // its next settled tick
-  expect(beatOf()!.pid).toBe(writer.pid);
-  expect(await run(racing, ["stop", "overseer", "--seat", "s"])).toMatchObject({ code: 0, out: expect.stringContaining(`retired detached pid ${writer.pid}`) });
-  expect(alive(writer.pid!)).toBe(false);
+  for (const [generation, bound] of [["gen-racing", true], ["gen-unbound", false]] as const) {
+    const repo = mkRepo();
+    const claim = beatClaimPath(repo, "overseer");
+    const ownerPath = beatOwnerPath(repo, "overseer");
+    const launcher = spawnOwned(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: repo, detached: true, stdio: "ignore" });
+    put(claim, JSON.stringify({ tier: "overseer", token: generation, pid: launcher.pid }) + "\n");
+    launchOwner(repo, generation);
+    const { child, out } = launched(repo, generation);
+    const pid = child.pid!;
+    // Hold the next tick through pid publication, launcher exit, and all BUSY checks. A timer can
+    // wake before the pid is recorded (stranding the claim), or during stop's retries (letting stop take it).
+    await firstBeatSleep(child);
+    const beatOf = () => JSON.parse(readFileSync(supervisionBeatPath(repo, "overseer"), "utf8")) as { pid: number; beatAt: string; armEpoch: string };
+    const first = beatOf();
+    const named = bytes(claim)!;
+    expect([first.pid, JSON.parse(named).publisher]).toEqual([pid, pid]);
+    const { birth, command, pgid } = table.identity(pid) as ProcessIdentity;
+    put(ownerPath, JSON.stringify({
+      ...JSON.parse(bytes(ownerPath)!), pid, birth, command, pgid, ...(bound ? { armEpoch: first.armEpoch } : {}),
+    }) + "\n");
+    await killAndReap(launcher);
+    expect(() => acquireBeatClaim(repo, "overseer", "rival", deps())).toThrow(`with its launched writer pid ${pid}`);
+    const waits: number[] = [];
+    const kills: number[] = [];
+    const busyStop = await run(repo, ["stop", "overseer", "--seat", "s"], deps({
+      sleep: async (ms) => { waits.push(ms); await new Promise((resolve) => setImmediate(resolve)); },
+      kill: (p) => { kills.push(p); },
+    }));
+    expect(waits).toEqual(Array(BEAT_CLAIM_WAIT.tries - 1).fill(BEAT_CLAIM_WAIT.intervalMs));
+    expect(busyStop).toMatchObject({ code: 1, out: expect.stringContaining(`BUSY — pid ${launcher.pid} holds`) });
+    expect(busyStop.out).not.toContain("reclaimed");
+    expect([bytes(claim), kills, alive(pid), beatOf()]).toEqual([named, [], true, first]);
+    child.send("beat again");
+    if (bound) {
+      await until(() => bytes(claim) !== named && beatOf().beatAt !== first.beatAt);
+      expect(beatOf().pid).toBe(pid);
+      expect(await run(repo, ["stop", "overseer", "--seat", "s"])).toMatchObject({ code: 0, out: expect.stringContaining(`retired detached pid ${pid}`) });
+      expect(alive(pid)).toBe(false);
+    } else {
+      await once(child, "close");
+      expect([child.exitCode, existsSync(claim), beatOf()]).toEqual([1, false, first]);
+      expect(out()).toContain(`overseer released the launch claim of dead launcher pid ${launcher.pid}`);
+      expect(out()).toContain(`died before binding generation ${generation}'s arm epoch; this writer exits`);
+      const status = await run(repo, ["status", "overseer"]);
+      expect(status).toMatchObject({ code: 1, out: expect.stringContaining(`recorded pid ${pid} is gone — its launch was abandoned; run \`tickmarkr beat stop overseer --seat s\``) });
+      expect(await run(repo, /`tickmarkr beat ([^`]+)`/.exec(status.out)![1].split(" "), deps({ kill: (p) => { kills.push(p); } })))
+        .toMatchObject({ code: 0, out: expect.stringContaining(`generation ${generation}'s abandoned launch cleaned up, nothing signalled`) });
+      expect([kills, existsSync(ownerPath), supervisionStatus(repo, "overseer").state]).toEqual([[], false, "DISARMED"]);
+    }
+  }
   // Abandoned: the launcher already dead and the claim naming no publisher.
   const abandoned = mkRepo();
   const abandonedCorpse = deadPid();
   put(beatClaimPath(abandoned, "overseer"), JSON.stringify({ tier: "overseer", token: "gen-abandoned", pid: abandonedCorpse }) + "\n");
   launchOwner(abandoned, "gen-abandoned");
   const orphan = launched(abandoned, "gen-abandoned");
-  await until(() => orphan.child.exitCode !== null);
+  await once(orphan.child, "close");
   expect(orphan.child.exitCode).toBe(1);
   expect(orphan.out()).toContain("superseded — the launch claim for generation gen-abandoned is gone, names another writer, or its launcher is dead");
   expect([existsSync(supervisionArmPath(abandoned, "overseer")), existsSync(supervisionBeatPath(abandoned, "overseer"))]).toEqual([false, false]);
   expect(acquireBeatClaim(abandoned, "overseer", "rival", deps())).toContain(`reclaimed the claim of dead pid ${abandonedCorpse} (token gen-abandoned)`);
   releaseBeatClaim(abandoned, "overseer", "rival");
-  // Launcher killed after publishing its writer's pid but BEFORE binding the arm epoch: the live writer, once settled,
-  // releases the dead launcher's claim and exits — it never beats on unbound — so status names the abandoned launch
-  // with its recovery command, and that printed stop retires it (nothing signalled).
-  const unbound = mkRepo();
-  const unboundLauncher = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-  processes.addChild(unboundLauncher);
-  put(beatClaimPath(unbound, "overseer"), JSON.stringify({ tier: "overseer", token: "gen-unbound", pid: unboundLauncher.pid }) + "\n");
-  launchOwner(unbound, "gen-unbound");
-  const unboundWriter = launched(unbound, "gen-unbound");
-  const unboundPid = unboundWriter.child.pid!;
-  await until(() => { try { return JSON.parse(readFileSync(supervisionBeatPath(unbound, "overseer"), "utf8")).pid === unboundPid; } catch { return false; } });
-  const unboundId = readProcessIdentity(unboundPid) as ProcessIdentity;
-  put(beatOwnerPath(unbound, "overseer"), JSON.stringify({
-    ...JSON.parse(bytes(beatOwnerPath(unbound, "overseer"))!), pid: unboundPid, birth: unboundId.birth, command: unboundId.command, pgid: unboundId.pgid,
-  }) + "\n");
-  await killAndReap(unboundLauncher);
-  await until(() => unboundWriter.child.exitCode !== null, 40_000);
-  expect([unboundWriter.child.exitCode, existsSync(beatClaimPath(unbound, "overseer"))]).toEqual([1, false]);
-  expect(unboundWriter.out()).toContain(`overseer released the launch claim of dead launcher pid ${unboundLauncher.pid}`);
-  expect(unboundWriter.out()).toContain("died before binding generation gen-unbound's arm epoch; this writer exits");
-  const unboundStatus = await run(unbound, ["status", "overseer"]);
-  expect(unboundStatus).toMatchObject({ code: 1, out: expect.stringContaining(`recorded pid ${unboundPid} is gone — its launch was abandoned; run \`tickmarkr beat stop overseer --seat s\``) });
-  const unboundKills: number[] = [];
-  expect(await run(unbound, /`tickmarkr beat ([^`]+)`/.exec(unboundStatus.out)![1].split(" "), deps({ kill: (p) => { unboundKills.push(p); } })))
-    .toMatchObject({ code: 0, out: expect.stringContaining("generation gen-unbound's abandoned launch cleaned up, nothing signalled") });
-  expect([unboundKills, existsSync(beatOwnerPath(unbound, "overseer")), supervisionStatus(unbound, "overseer").state]).toEqual([[], false, "DISARMED"]);
-}, 900_000);
+}, 120_000);
 
 test("test: production beat admits twelve concurrent one-shots and stop after tick release versus BUSY at the twentieth held attempt", async () => {
   expect(BEAT_CLAIM_WAIT).toEqual({ tries: 20, intervalMs: 250 });
@@ -1383,7 +1500,7 @@ test("test: production beat admits twelve concurrent one-shots and stop after ti
   // The same refusal for a generation-bearing writer already holding its launch claim over a valid owner — the
   // shortcut that acts under that claim — while a valid policy on the same records does act.
   const launched = mkRepo();
-  recordOwner(launched, "overseer", "s", process.pid, readProcessIdentity(process.pid) as ProcessIdentity);
+  recordOwner(launched, "overseer", "s", process.pid, table.identity(process.pid) as ProcessIdentity);
   put(beatClaimPath(launched, "overseer"), JSON.stringify({ tier: "overseer", token: "gen-fixture", pid: process.pid }) + "\n");
   const records = () => [beatClaimPath(launched, "overseer"), beatOwnerPath(launched, "overseer"), supervisionArmPath(launched, "overseer"),
     supervisionBeatPath(launched, "overseer"), supervisionStandDownPath(launched, "overseer")].map(bytes);

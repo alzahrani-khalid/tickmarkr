@@ -235,8 +235,8 @@ test("test: every production repair brief states the operator's standing rulings
 
   expect(journal().read().filter((e) => e.event === "task-approved").map((e) => e.data.release))
     .toEqual([undefined, "review-upheld", "gate-satisfied"]);
-  // one under A alone, one each reviewing launches 2 and 3 before their full jobs, one after the waive released the red test
-  expect(reviewBriefs).toHaveLength(4);
+  // Each of the three launches gets a review brief. The test waiver reuses launch 3's green review.
+  expect(reviewBriefs).toHaveLength(3);
   for (const brief of reviewBriefs) {
     expect(brief).not.toContain("## Operator context");
     for (const ruling of [A, B]) expect(brief).not.toContain(ruling);

@@ -7,13 +7,12 @@ import { SEAT_MARKER_ENV } from "../../drivers/host-env.js";
 import { graphDefinitionHash, loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { decisionCommands, permittedDecisionVerbs } from "../../run/decision-verbs.js";
-import { effectiveEvents, engagementComparable, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, visibleControls, withPhysicalLine, type JournalEvent } from "../../run/journal.js";
+import { effectiveEvents, engagementComparable, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, visibleControls, withPhysicalLine, type JournalEvent } from "../../run/journal.js";
 import { runLockOwner } from "../../run/lock.js";
-import { readOperatorState } from "../../run/operator-state.js";
 import { commandHelp, hasHelpFlag } from "../help.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, recordProjection } from "./status.js";
+import { daemonLiveness, recordProjection, statusRunInputs } from "./status.js";
 import { StatusSnapshotSchema, type StatusSnapshot } from "./status-snapshot.js";
 
 export type WaitOpts = { now?: () => number; sleep?: (ms: number) => Promise<void>; env?: NodeJS.ProcessEnv };
@@ -83,11 +82,17 @@ export type Wake = { cause: Exclude<Cause, "timeout">; line: number };
 
 /** Classify the next unconsumed wake, including rows observed by the death-confirmation read.
  * Row order wins over kind; a newly recorded engagement gets its own liveness proof. */
-export function classifyWake(tail: JournalTail, cursor: WakeCursor): Wake | undefined {
-  const qualifying = () => tail.events.find(row => {
-    const line = physicalLine([row], 0);
-    return line > cursor.after! && line <= tail.completeLineCount && Object.hasOwn(causes, row.event);
-  });
+export function classifyWake(tail: JournalTail, cursor: WakeCursor, { skipRemovedTasks = false } = {}): Wake | undefined {
+  const qualifying = () => {
+    // Row 581: read removals over the complete rows in this observation before choosing a wake.
+    const removed = skipRemovedTasks ? removedTasks(tail.line === tail.completeLineCount ? tail.events
+      : tail.events.filter((row) => physicalLine([row], 0) <= tail.completeLineCount)) : undefined;
+    return tail.events.find(row => {
+      const line = physicalLine([row], 0);
+      return line > cursor.after! && line <= tail.completeLineCount && Object.hasOwn(causes, row.event)
+        && (row.event === "run-end" || !row.taskId || !removed?.has(row.taskId));
+    });
+  };
   const newestLifecycle = () => [...tail.events].reverse().find(row => physicalLine([row], 0) <= tail.completeLineCount
     && ["run-start", "run-resume", "run-end"].includes(row.event));
   const wake = (cause: Wake["cause"], line: number): Wake => {
@@ -120,30 +125,27 @@ export function classifyWake(tail: JournalTail, cursor: WakeCursor): Wake | unde
 
 /** Use the status authorities on the cursor's observation, without reopening or reparsing its journal. */
 function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: number): StatusSnapshot {
-  const graph = loadGraph(cwd);
-  const events = effectiveEvents(tail.events);
-  const daemon = daemonLiveness(events).state;
+  const loaded = loadGraph(cwd);
+  const history = effectiveEvents(tail.events);
+  const daemon = daemonLiveness(history).state;
   const source = join(cwd, stateDirName(cwd), "runs", runId, "journal.jsonl");
   const basis = createHash("sha256").update(tail.raw).digest("hex");
   const readable = tail.events.length === tail.raw.split("\n").filter(line => line.trim()).length;
-  const fold = currentOwed(events, cwd);
-  const operator = readOperatorState({
-    events: events.map((event, index) => {
-      const line = physicalLine(events, index);
-      return { event, source, line, id: `${source}#L${line}` };
-    }), graph, source, sequence: tail.line, observedAt, readable, daemonDead: daemon === "dead",
-    owed: { basis, fold }, basis,
-  });
-  const states = new Map(operator.tasks.map(task => [task.id, task]));
+  const fold = currentOwed(history, cwd);
   // Match readRunRecord's engagement inputs, including the newest rehash audit.
   // The exported status projection owns task states, phases and dependency blockers.
-  const comparable = engagementComparable(tail.events, graphDefinitionHash(graph)).comparable;
+  const comparable = engagementComparable(tail.events, graphDefinitionHash(loaded)).comparable;
   let rehashAt: number | undefined;
   if (comparable) for (let i = tail.events.length - 1; i >= 0; i--) {
     if (tail.events[i]!.event === "graph-rehash") { rehashAt = i; break; }
   }
-  const { summaries } = recordProjection({ runId, raw: tail.raw, events: tail.events, comparable,
-    ...(rehashAt === undefined ? {} : { rehashAt }) }, graph, () => daemon !== "dead");
+  const { graph, record, removed, operator: operatorFold } = statusRunInputs(loaded, { runId, raw: tail.raw, events: tail.events, comparable,
+    ...(rehashAt === undefined ? {} : { rehashAt }) }, source);
+  const events = record.events === tail.events ? history : effectiveEvents(record.events);
+  const operator = operatorFold.snapshot({ graph, definitionGraph: loaded, sequence: tail.line, observedAt, readable,
+    daemonDead: daemon === "dead", owed: { basis, fold }, basis });
+  const states = new Map(operator.tasks.map(task => [task.id, task]));
+  const { summaries } = recordProjection(record, graph, () => daemon !== "dead");
   const decisions = graph.tasks.flatMap(task => {
     const park = states.get(task.id)?.state === "human" ? newestPark(events, task.id) : undefined;
     return park ? [{ taskId: task.id, park, verbs: permittedDecisionVerbs(park), ...decisionCommands(runId, task.id, park) }] : [];
@@ -166,7 +168,7 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
   return StatusSnapshotSchema.parse({
     version: 1, runId, sequence: tail.line, observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: operator.lifecycle,
     verdict: {
-      green: operator.green, fatal: fatalRunEndCause(events) !== undefined, currentTip: operator.currentTip,
+      green: operator.green, fatal: fatalRunEndCause(history) !== undefined, currentTip: operator.currentTip,
       buckets: Object.fromEntries(Object.entries(operator.buckets).map(([key, ids]) => [key, ids ?? null])),
       outstanding: !readable ? { known: false, reason: "complete journal holds an invalid line" }
         : operator.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
@@ -194,6 +196,7 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
         now: { phase: summary.phase, since: summary.lastEvidenceAt, blocker: summary.blocker?.kind ?? null, nextAction: summary.blocker?.nextAction ?? null },
       };
     }),
+    ...(removed.length ? { removed } : {}),
   });
 }
 
@@ -245,7 +248,7 @@ export async function wait(argv: string[], cwd = process.cwd(), opts: WaitOpts =
     };
     const cursor: WakeCursor = { after };
     for (;;) {
-      const wake = classifyWake(tail, cursor);
+      const wake = classifyWake(tail, cursor, { skipRemovedTasks: true });
       if (wake) return finish(wake.cause, wake.line);
       if (now() >= deadline) return finish("timeout", tail.line);
       await (opts.sleep ?? sleep)(1000);
