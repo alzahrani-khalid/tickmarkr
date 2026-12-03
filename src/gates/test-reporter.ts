@@ -63,11 +63,6 @@ export default class TickmarkrReporter {
   onTestModuleEnd(module) {
     const file = this.file(module);
     const failed = module.state() === 'failed';
-    const durationMs = module.diagnostic?.()?.duration;
-    if (Number.isFinite(durationMs) && durationMs >= 0) {
-      const project = module.project?.name ?? '';
-      this.report.fileDurations[JSON.stringify([file, project])] = { file, project, durationMs, ...(failed ? { failed: true } : {}) };
-    }
     const failures = [];
     const evidence = [];
     const failureHeads = [];
@@ -91,6 +86,11 @@ export default class TickmarkrReporter {
     }
     if (failed && !failures.length) failures.push('FAIL ' + file);
     const status = failed ? 'failed' : tests.passed + tests.failed === 0 ? 'skipped' : 'passed';
+    const durationMs = module.diagnostic?.()?.duration;
+    if (Number.isFinite(durationMs) && durationMs >= 0) {
+      const project = module.project?.name ?? '';
+      this.report.fileDurations[JSON.stringify([file, project])] = { file, project, durationMs, status, ...(failed ? { failed: true } : {}) };
+    }
     if (file in this.report.completed) this.report.duplicateCompletions.push(file);
     this.report.completed[file] = { at: Date.now(), status, failures, tests, ...(evidence.length ? { evidence, failureHeads } : {}) };
     this.save();

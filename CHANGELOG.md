@@ -2,6 +2,13 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.30.0 — clearer test and resume evidence, with Rex supervision guidance
+
+- A resume at a different Vitest fork cap reports the mismatch and captures evidence at the current capacity before using it.
+- The test gate records when a rerun is admitted, and `tickmarkr status` shows why it was admitted while the result is pending. Per-module baseline status keeps skipped files out of the test-cost median.
+- The loop, auto and overseer skills document Rex block addressing, unfocused tab ownership, and bounded watcher wakes. Shared tab guidance applies across supported hosts.
+- The export excludes the private `.trail` directory. Repository checks also cover child-process census flags and use larger test-local deadlines for two Herdr fixtures that failed only in full-suite jobs.
+
 ## v2.29.0 — a run survives its own halts, removals, cap trips and host faults; repairs rerun what failed first; the suite is cheaper to run
 
 **v2.29.0** also carries 2.28.0, which was never published. It ships the merged tasks of nine spec runs, every one of which

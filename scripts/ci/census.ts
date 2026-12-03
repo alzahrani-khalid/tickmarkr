@@ -18,6 +18,7 @@ export interface CensusFile {
   wallSeconds: number;
   cpu: NodeJS.CpuUsage; // microseconds, as returned by process.cpuUsage()
   spawns: Record<string, { count: number; seconds: number }>;
+  sites?: CensusFile["spawns"];
 }
 export interface CensusSidecar extends CensusFile { nonce: string }
 export interface CensusRecord {
@@ -51,7 +52,7 @@ export function readCensusOwner(directory: string): CensusOwner | undefined {
 // Shared by setup and the runner across Vitest's file-level module resets within one fork.
 const CENSUS_FORK = Symbol.for("tickmarkr.test-census.fork");
 interface FileCapture {
-  settle(argv0: string, seconds: number): void;
+  settle(argv0: string, site: string, seconds: number): void;
   finish(): void;
 }
 interface CensusFork { installed?: true; current?: FileCapture }
@@ -74,11 +75,15 @@ export default WorkerRunner && class CensusRunner extends WorkerRunner {
   }
 }
 
+function isSpawnMap(value: unknown): boolean {
+  return isRecord(value) && Object.values(value).every((spawn) =>
+    isRecord(spawn) && positiveInteger(spawn.count) && nonnegative(spawn.seconds));
+}
+
 function isCensusFile(row: unknown): row is CensusFile {
   return isRecord(row) && typeof row.file === "string" && isCanonicalPath(row.file) && positiveInteger(row.pid)
     && nonnegative(row.wallSeconds) && isRecord(row.cpu) && nonnegative(row.cpu.user) && nonnegative(row.cpu.system)
-    && isRecord(row.spawns) && Object.values(row.spawns).every((spawn) =>
-      isRecord(spawn) && positiveInteger(spawn.count) && nonnegative(spawn.seconds));
+    && isSpawnMap(row.spawns) && (row.sites === undefined || isSpawnMap(row.sites));
 }
 
 /** Join completed snapshots belonging to the supplied owner, with no writes to the input directory. */
@@ -88,8 +93,8 @@ export function readCensusFiles({ directory, nonce }: CensusContext): CensusFile
     if (!entry.isFile() || entry.name === OWNER_FILE || !entry.name.endsWith(".json")) continue;
     const row = tryRead(join(directory, entry.name));
     if (!isRecord(row) || row.nonce !== nonce || !isCensusFile(row)) continue;
-    const { file, pid, wallSeconds, cpu, spawns } = row;
-    files.push({ file, pid, wallSeconds, cpu, spawns });
+    const { file, pid, wallSeconds, cpu, spawns, sites } = row;
+    files.push({ file, pid, wallSeconds, cpu, spawns, ...(sites === undefined ? {} : { sites }) });
   }
   return files.sort((a, b) => a.file.localeCompare(b.file) || a.pid - b.pid);
 }
@@ -137,11 +142,16 @@ export function renderCensusTop(record: unknown, limit: number): string[] {
   if (!isRecord(record) || record.schema !== CENSUS_SCHEMA || !Array.isArray(record.files) || !record.files.every(isCensusFile)) {
     throw new Error(`expected a ${CENSUS_SCHEMA} record with valid file rows`);
   }
-  const rows = [...record.files].sort((a, b) => b.wallSeconds - a.wallSeconds || a.file.localeCompare(b.file) || a.pid - b.pid);
-  return ["file\tpid\twall (s)\tcpu (s)\targv0 (count, child s)", ...rows.slice(0, limit).map((row) => {
+  const rows = [...record.files].sort((a, b) => b.wallSeconds - a.wallSeconds || a.file.localeCompare(b.file) || a.pid - b.pid)
+    .slice(0, limit);
+  const totals = ["file\tpid\twall (s)\tcpu (s)\targv0 (count, child s)", ...rows.map((row) => {
     const children = Object.entries(row.spawns).sort(([a], [b]) => a.localeCompare(b))
       .map(([argv0, { count, seconds }]) => `${JSON.stringify(argv0)} (${count}, ${seconds.toFixed(3)})`).join(", ");
     return [JSON.stringify(row.file), row.pid, row.wallSeconds.toFixed(3),
       ((row.cpu.user + row.cpu.system) / 1_000_000).toFixed(3), children || "-"].join("\t");
   })];
+  const sites = rows.flatMap((row) => Object.entries(row.sites ?? {}).sort(([a], [b]) => a.localeCompare(b))
+    .map(([site, { count, seconds }]) =>
+      [JSON.stringify(row.file), row.pid, JSON.stringify(site), count, seconds.toFixed(3)].join("\t")));
+  return sites.length ? [...totals, "", "file\tpid\tsite\tcount\tchild (s)", ...sites] : totals;
 }

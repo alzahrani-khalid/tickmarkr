@@ -565,6 +565,36 @@ const ECMA_48_CONTROL =
 const sanitizeTaskText = (text: string): string =>
   text.replace(ECMA_48_CONTROL, "").replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
 
+// Each open test phase holds its newest admission note, if one has arrived.
+const testRerunLines = (events: readonly JournalEvent[], daemon: DaemonLiveness): Map<string, string> => {
+  const open = new Map<string, JournalEvent | null>();
+  if (daemon.state === "dead") return new Map();
+  for (const row of events) {
+    const { event, taskId, data } = row;
+    if (["run-start", "run-resume", "run-end", "exit-cause"].includes(event)) {
+      open.clear();
+    } else if (taskId) {
+      if ((event === "gate-result" && data.gate === "test")
+        || ["task-done", "task-failed", "task-human", "task-dispatch"].includes(event)) {
+        open.delete(taskId);
+      } else if (event === "phase-start" && (data.gate === "test" || data.phase === "gate:test") && data.admitted !== true) {
+        open.set(taskId, null);
+      } else if (event === "test-rerun-admitted" && open.has(taskId)) {
+        open.set(taskId, row);
+      }
+    }
+  }
+  const lines = new Map<string, string>();
+  for (const [taskId, note] of open) {
+    if (!note) continue;
+    const { disposition, nonce } = note.data;
+    const reason = typeof disposition === "string" ? sanitizeTaskText(disposition) : "unknown";
+    const firstJob = typeof nonce === "string" ? sanitizeTaskText(nonce) : "";
+    lines.set(taskId, `    test rerun admitted: ${reason}, first job ${firstJob || "unknown"}`);
+  }
+  return lines;
+};
+
 export const shortGoal = (goal: string, max: number): string => {
   const clause = sanitizeTaskText(goal).split(/[,;.?!]/, 1)[0]!.trim();
   const cells = Math.max(0, Math.floor(max));
@@ -1232,8 +1262,9 @@ const summaryText = (summary: OperatorTaskSummary): string => sanitizeTaskText([
 ].join(" · "));
 
 /** The graph tasks this run's record actually speaks about — a row with no recorded fact is silence. */
-const recordedTasks = (graph: RunGraph, rows: Map<string, TaskRow>): Task[] =>
+const recordedTasks = (graph: RunGraph, rows: Map<string, TaskRow>, reruns?: ReadonlyMap<string, string>): Task[] =>
   graph.tasks.filter((task) => {
+    if (reruns?.has(task.id)) return true;
     const row = rows.get(task.id);
     return row !== undefined && (
       row.state !== undefined
@@ -1301,6 +1332,11 @@ const renderFrame = (
   // The header and every live-phase consumer share this exact process reading. Proved death retires
   // stale phase markers; unknown identity deliberately does not, preserving pre-identity journals.
   const daemon = daemonLiveness(events);
+  const reruns = testRerunLines(original?.events ?? [], daemon);
+  const rerunRows = (taskId: string): string[] => {
+    const line = reruns.get(taskId);
+    return line === undefined ? [] : [line];
+  };
   const comparable = record?.comparable ?? false;
   const rehashAt = record?.rehashAt;
   const assignments = new Map<string, string>();
@@ -1346,7 +1382,7 @@ const renderFrame = (
         : task.status,
     })),
   };
-  const renderedTasks = journalRowsOnly ? recordedTasks(g, taskRows) : g.tasks;
+  const renderedTasks = journalRowsOnly ? recordedTasks(g, taskRows, reruns) : g.tasks;
   const starved = new Set(blockedTasks(effective).map((t) => t.id));
   // Reverse dependencies share the effective task statuses with the projection.
   const dependents = new Map<string, string[]>();
@@ -1490,6 +1526,7 @@ const renderFrame = (
       return [
         `${prefix}${shortGoal(t.title, Math.max(MACHINE_TITLE_FLOOR, width - prefix.length - suffix.length))}${suffix}`,
         `    ${summaryText(summary)}`,
+        ...rerunRows(t.id),
         ...recoveryLinesForTask(t.id).map((line) => `    ${line}`),
       ];
     });
@@ -1627,6 +1664,8 @@ const renderFrame = (
     cell.livePhase?.phase === "worker"
     && workerSilenceMs(cell.livePhase, now, workerLiveness.get(cell.t.id)) >= 60_000;
   const tableRows = (): string[] => {
+    const rerunBoardRows = (taskId: string): string[] =>
+      rerunRows(taskId).flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "      " }));
     const idWidth = Math.min(8, Math.max(5, ...cells.map((cell) => cellWidth(cell.t.id))));
     const areaWidth = 16;
     const depsWidth = 14;
@@ -1665,6 +1704,7 @@ const renderFrame = (
           ...wrapCells(`    ${dim(machinery)}`, boardColumns, { continuationPrefix: "      " }),
           ...wrapCells(`    ${dim(noteFor(cell))}`, boardColumns, { continuationPrefix: "      " }).filter((line) => line.trim()),
           ...(evidence ? wrapCells(`    ${dim(evidence)}`, boardColumns, { continuationPrefix: "      " }) : []),
+          ...rerunBoardRows(cell.t.id),
           "",
         ];
       });
@@ -1706,7 +1746,8 @@ const renderFrame = (
         + dim(fitColumn(columns[5]![index] ?? "", channelWidth))
         + dim(fitColumn(columns[6]![index] ?? "", attemptWidth, 1))
         + dim(fitCells(columns[7]![index] ?? "", noteWidth))
-      ), ...(evidence ? wrapCells(`    ${dim(evidence)}`, boardColumns, { continuationPrefix: "      " }) : [])];
+      ), ...(evidence ? wrapCells(`    ${dim(evidence)}`, boardColumns, { continuationPrefix: "      " }) : []),
+      ...rerunBoardRows(cell.t.id)];
     });
     return [legend(headerRow), dim(ruleRow), ...rows];
   };

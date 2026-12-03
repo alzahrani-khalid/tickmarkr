@@ -14,7 +14,7 @@ import type { GateResult } from "./types.js";
 export const NEW_FILE_MS = 15_000;
 export const GROWN_MS = 15_000;
 export const MIN_SCALE_FILES = 5;
-export const UNMEASURED_REASONS = ["no baseline record", "no candidate record", "partial capture", "duplicate", "legacy record", "capacity mismatch"] as const;
+export const UNMEASURED_REASONS = ["no baseline record", "skipped baseline", "no candidate record", "partial capture", "duplicate", "legacy record", "capacity mismatch"] as const;
 export type UnmeasuredReason = typeof UNMEASURED_REASONS[number];
 
 export interface CandidateRecord { file: string; project: string; durationMs: number; failed?: true; status?: "passed" | "failed" | "skipped" }
@@ -112,15 +112,15 @@ export function classifyTestCost(input: {
           : !b && entry?.partial ? "partial capture"
             : !b && baseRecords.some((r) => r.project === undefined) ? "legacy record"
               : !b || b.failed || !isDuration(b.durationMs) ? "no baseline record"
-                : entry?.partial ? "partial capture"
-                  : !capacityOk ? "capacity mismatch" : undefined;
+                : b.status === "skipped" ? "skipped baseline"
+                  : entry?.partial ? "partial capture"
+                    : !capacityOk ? "capacity mismatch" : undefined;
       if (reason) { all.push({ file, project, basis: "pre-existing", verdict: "unmeasured", reason, ...(c ? { candidateMs: c.durationMs } : {}) }); continue; }
       const row: TestCostFile = { file, project, basis: "pre-existing", verdict: "rule-unmeasured", candidateMs: c!.durationMs, baselineMs: b!.durationMs };
       all.push(row);
       const candidate = milliseconds(c!.durationMs);
       const baseline = milliseconds(b!.durationMs);
       compared.push({ row, candidate, baseline });
-      // The baseline capture preserves failed, but has no per-module skipped status.
       if (c!.status === "passed" && !c!.failed && candidate.n > 0n && baseline.n > 0n) {
         ratios.push({ n: candidate.n * baseline.d, d: candidate.d * baseline.n });
       }

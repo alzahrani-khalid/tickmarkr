@@ -107,9 +107,9 @@ test("a baseline capture killed at its ceiling keeps the parent runner's complet
   const failure = "FAIL red.test.ts > cannot forgive a partial capture";
   expect(freshFailures(entry, failure)).toMatchObject({ baselineRed: false, forgiven: [], failing: [failure] });
   expect(entry.fileDurations).toEqual([
-    { file: "a.test.ts", project: "one", durationMs: 15 },
-    { file: "a.test.ts", project: "two", durationMs: 20 },
-    { file: "red.test.ts", project: "two", durationMs: 7, failed: true },
+    { file: "a.test.ts", project: "one", durationMs: 15, status: "skipped" },
+    { file: "a.test.ts", project: "two", durationMs: 20, status: "skipped" },
+    { file: "red.test.ts", project: "two", durationMs: 7, failed: true, status: "failed" },
   ]);
   expect(diagnosticAdmission(baseline, ["a.test.ts"])).toMatchObject({
     admitted: true, estimatedMs: 35, denominatorBasis: "elapsed-at-kill", costRatio: 35 / entry.durationMs!,

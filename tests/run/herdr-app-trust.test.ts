@@ -104,7 +104,7 @@ async function daemonBoundary(runId: string, first: string, afterDown?: AfterDow
 }
 
 // ── boundary 2: the interactive seed's startup wait ───────────────────────────────────────────────────────────────
-async function seedBoundary(first: string, afterDown?: string, opts: { downThrows?: boolean; readBackThrows?: boolean; io?: PaneIo; firstReadDelayMs?: number } & SubmitOpts = {}) {
+async function seedBoundary(first: string, afterDown?: string, opts: { downThrows?: boolean; readBackThrows?: boolean; io?: PaneIo; firstReadDelayMs?: number; taskTimeoutMinutes?: number } & SubmitOpts = {}) {
   let frame = "";
   let reads = 0;
   let downSent = false;
@@ -128,7 +128,7 @@ async function seedBoundary(first: string, afterDown?: string, opts: { downThrow
         await opts.io?.sendKey(s, key);
       },
     },
-    slot, adapter: seatOf(opts.dialog ?? CLAUDE_TRUST_DIALOG), assignment: ASSIGNMENT, promptFile: "/tmp/trust-seed.md", taskTimeoutMinutes: 0.02,
+    slot, adapter: seatOf(opts.dialog ?? CLAUDE_TRUST_DIALOG), assignment: ASSIGNMENT, promptFile: "/tmp/trust-seed.md", taskTimeoutMinutes: opts.taskTimeoutMinutes ?? 0.02,
     onTrustAnswered: (answer) => { answers.push(answer); },
   }).then(() => undefined, (e: unknown) => e);
   return { keys, answers, error, readsAfterDown };
@@ -559,7 +559,7 @@ describe("Claude trust answers verify the selected option (contract C; queue row
     expect(daemonRun.events.filter((e) => e.event === "trust-answer-refused"), "daemon").toHaveLength(1);
     expect(daemonRun.notified.some((m) => m.includes("trust dialog left unanswered")), "daemon").toBe(true);
     const seedClassic = classicHerdr(AFTER, true);
-    const seedRun = await seedBoundary(BEFORE, undefined, { io: seedClassic.io });
+    const seedRun = await seedBoundary(BEFORE, undefined, { io: seedClassic.io, taskTimeoutMinutes: 0.1 });
     expect(seedClassic.sent(), "seed").toEqual(["down"]);
     expect(seedRun.answers.map((a) => a.outcome), "seed").toEqual(["refused"]);
     expect(seedRun.error, "seed").toBeInstanceOf(SeedReadinessError);

@@ -6,7 +6,7 @@
 // Runtime entrypoints also delete QUALITY_ENV; this setup guard keeps direct route() unit tests hermetic.
 import { spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { existsSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { delimiter, join, relative, sep } from "node:path";
+import { basename, delimiter, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeEach, expect, inject, vi } from "vitest";
 import type { CensusContext, CensusSidecar } from "../scripts/ci/census.js";
@@ -32,11 +32,30 @@ async function startTestCensus(context: CensusContext, testPath: string): Promis
     const now = performance.now.bind(performance);
     const observed = new WeakSet<ChildProcess>();
 
-    function syncArgv0(method: Method, args: unknown[]): string {
-      const options = (method === "execSync" || (args[1] != null && !Array.isArray(args[1])) ? args[1] : args[2]) as SpawnOptions | undefined;
+    function syncArgv0(method: Method, args: unknown[], options: SpawnOptions | undefined): string {
       const shell = method === "execSync" && typeof options?.shell !== "string" ? true : options?.shell;
       return options?.argv0 ?? (typeof shell === "string" ? shell
         : shell ? (process.platform === "win32" ? process.env.comspec || "cmd.exe" : "/bin/sh") : args[0] as string);
+    }
+
+    // In declaration order, with true marking a flag that consumes the next element.
+    const psFlags = new Map<string, boolean>([
+      ["-A", false], ["-a", false], ["-e", false], ["-x", false],
+      ["-l", false], ["-j", false], ["-ww", false], ["-ax", false],
+      ["-o", true], ["-p", true], ["-eo", true], ["-axo", true],
+    ]);
+    function siteOf(argv0: string, args: readonly unknown[], start: number): string {
+      const kept = new Set<string>();
+      for (let i = start; i < args.length; i++) {
+        const token = args[i];
+        if (token === "--") break;
+        if (typeof token !== "string") return argv0;
+        const takesValue = psFlags.get(token);
+        if (takesValue === undefined || (takesValue && i + 1 === args.length)) return argv0;
+        kept.add(token);
+        if (takesValue) i++;
+      }
+      return [argv0, ...Array.from(psFlags.keys()).filter((flag) => kept.has(flag))].join(" ");
     }
 
     function wrap(original: Call, method: Method, returnsPromise = false): Call {
@@ -44,18 +63,27 @@ async function startTestCensus(context: CensusContext, testPath: string): Promis
       const wrapped = function (this: unknown, ...args: unknown[]): unknown {
         const capture = censusFork.current;
         if (!capture) return Reflect.apply(original, this, args);
+        const options = (method === "execSync" || (args[1] != null && !Array.isArray(args[1]))
+          ? args[1] : args[2]) as SpawnOptions | undefined;
+        const keepsFlags = method !== "exec" && method !== "execSync" && method !== "fork" && !options?.shell
+          && typeof args[0] === "string" && basename(args[0]) === "ps";
         const started = now();
-        const settle = (argv0: string) => capture.settle(argv0, (now() - started) / 1_000);
+        const settleSync = () => {
+          const argv0 = syncArgv0(method, args, options);
+          const seconds = (now() - started) / 1_000;
+          const site = keepsFlags && Array.isArray(args[1]) ? siteOf(argv0, args[1], 0) : argv0;
+          capture.settle(argv0, site, seconds);
+        };
         let result: unknown;
         try {
           result = Reflect.apply(original, this, args);
         } catch (error) {
           // A synchronous exec can throw after a real child exits (nonzero status or timeout).
-          if (sync && ((error as { pid?: number } | null)?.pid ?? 0) > 0) settle(syncArgv0(method, args));
+          if (sync && ((error as { pid?: number } | null)?.pid ?? 0) > 0) settleSync();
           throw error;
         }
         if (sync) {
-          if (method !== "spawnSync" || (result as { pid: number }).pid > 0) settle(syncArgv0(method, args));
+          if (method !== "spawnSync" || (result as { pid: number }).pid > 0) settleSync();
         } else {
           const child = returnsPromise ? (result as { child: ChildProcess }).child : result as ChildProcess;
           // Failed spawns have no pid. Listening for exit preserves the caller's error handling.
@@ -63,7 +91,10 @@ async function startTestCensus(context: CensusContext, testPath: string): Promis
           if (child instanceof childProcess.ChildProcess && child.pid && !observed.has(child)) {
             observed.add(child);
             const argv0 = child.spawnargs[0]!;
-            child.once("exit", () => settle(argv0));
+            const spawned = method === "spawn";
+            const source = spawned ? child.spawnargs : args[1];
+            const site = keepsFlags && Array.isArray(source) ? siteOf(argv0, source, spawned ? 1 : 0) : argv0;
+            child.once("exit", () => capture.settle(argv0, site, (now() - started) / 1_000));
           }
         }
         return result;
@@ -92,6 +123,7 @@ async function startTestCensus(context: CensusContext, testPath: string): Promis
   const started = now();
   const cpuStart = process.cpuUsage();
   const spawns: CensusSidecar["spawns"] = Object.create(null);
+  const sites: CensusSidecar["spawns"] = Object.create(null);
   let row: CensusSidecar | undefined;
   const write = () => {
     if (!row || !ownsDirectory()) return;
@@ -100,16 +132,17 @@ async function startTestCensus(context: CensusContext, testPath: string): Promis
     renameSync(temp, path);
   };
   censusFork.current = {
-    settle(argv0, seconds) {
-      const counter = (spawns[argv0] ??= { count: 0, seconds: 0 });
-      counter.count++;
-      counter.seconds += seconds;
+    settle(argv0, site, seconds) {
+      for (const counter of [spawns[argv0] ??= { count: 0, seconds: 0 }, sites[site] ??= { count: 0, seconds: 0 }]) {
+        counter.count++;
+        counter.seconds += seconds;
+      }
       // Late exits update the spawning file's closed snapshot without holding the next file open.
       if (row) write();
     },
     finish() {
       row = { nonce, file, pid: process.pid, wallSeconds: (now() - started) / 1_000,
-        cpu: process.cpuUsage(cpuStart), spawns };
+        cpu: process.cpuUsage(cpuStart), spawns, sites };
       write();
     },
   };

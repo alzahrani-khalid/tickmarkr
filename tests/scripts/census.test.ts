@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, test } from "vitest";
-import { readCensusFiles, readCensusOwner, type CensusRecord, type CensusSidecar } from "../../scripts/ci/census.js";
+import { readCensusFiles, readCensusOwner, renderCensusTop, type CensusRecord, type CensusSidecar } from "../../scripts/ci/census.js";
 import { ownedFailures, runOwned } from "../helpers/owned-process.js";
 import { makeTestTempDir, quietGitInit } from "../helpers/tmprepo.js";
 
@@ -103,6 +103,104 @@ test("three git calls", async () => {
   expect(row.spawns.git!.seconds).toBeGreaterThanOrEqual(0.36);
   expect(row.spawns.git!.seconds).toBeLessThanOrEqual(row.wallSeconds);
   expect(record.wallSeconds).toBeGreaterThan(row.wallSeconds);
+});
+
+async function censusPs(body: string) {
+  const file = "tests/ps.test.ts";
+  const tree = fixture({
+    [file]: `import { execFile, execFileSync, spawn, spawnSync, fork } from "node:child_process";
+import { once } from "node:events";
+import { promisify } from "node:util";
+import { expect, test } from "vitest";
+test("ps calls", async () => {
+  ${body}
+});`,
+  });
+  commitFixture(tree);
+  const directory = makeTestTempDir("census-ps-");
+  const run = await child(tree, [...CLI, "run", directory, file]);
+  expect(run.exitCode, run.out + run.err).toBe(0);
+  const record: CensusRecord = JSON.parse(run.out);
+  expect(record.files.map((row) => row.file)).toEqual([file]);
+  return { directory, record, row: record.files[0]! };
+}
+
+const spawnCount = (count: number) => ({ count, seconds: expect.any(Number) });
+
+test("test: a planted file that runs ps under two allow-listed flag sets shows a per-site row each while program totals stay as before", { timeout: 90_000 }, async () => {
+  const { directory, record, row } = await censusPs(`
+    expect(spawnSync("ps", ["-o", "pid=", "-A"]).status).toBe(0);
+    execFileSync("ps", ["-A", "-o", "comm="]);
+    await promisify(execFile)("ps", ["-p", String(process.pid)]);
+    expect(await once(spawn("ps", ["-p", String(process.pid)], { stdio: "ignore" }), "exit")).toEqual([0, null]);
+  `);
+  expect(row.spawns).toEqual({ ps: spawnCount(4) });
+  expect(row.sites).toEqual({ "ps -A -o": spawnCount(2), "ps -p": spawnCount(2) });
+  expect(row.sites!["ps -A -o"]!.seconds + row.sites!["ps -p"]!.seconds).toBeCloseTo(row.spawns.ps!.seconds, 10);
+  const path = join(directory, "record.json");
+  writeFileSync(path, JSON.stringify(record));
+  const top = await child(ROOT, [...CLI, "top", path, "--limit", "1"]);
+  expect(top.exitCode, top.err).toBe(0);
+  const [header, totals, blank, siteHeader, ...sites] = top.out.trimEnd().split("\n");
+  expect(header).toBe("file\tpid\twall (s)\tcpu (s)\targv0 (count, child s)");
+  expect(totals).toContain(`"ps" (4, ${row.spawns.ps!.seconds.toFixed(3)})`);
+  expect(blank).toBe("");
+  expect(siteHeader).toBe("file\tpid\tsite\tcount\tchild (s)");
+  expect(sites).toEqual(["ps -A -o", "ps -p"].map((site) =>
+    `"${row.file}"\t${row.pid}\t"${site}"\t2\t${row.sites![site]!.seconds.toFixed(3)}`));
+});
+
+test("test: an allow-listed token used as an option value or after a double dash is dropped beside a kept genuine use and ps -t -x keeps only the program", { timeout: 90_000 }, async () => {
+  const { row } = await censusPs(`
+    spawnSync("ps", ["-A", "-o", "-x"]);
+    spawnSync("ps", ["-o", "pid=", "-A", "--", "-x", "private-operand"]);
+    spawnSync("ps", ["-x", "-o", "pid=", "-A"]);
+    spawnSync("ps", ["-t", "-x"]);
+  `);
+  expect(row.spawns).toEqual({ ps: spawnCount(4) });
+  expect(row.sites).toEqual({ ps: spawnCount(1), "ps -A -o": spawnCount(2), "ps -A -x -o": spawnCount(1) });
+});
+
+test("test: a forked child and a shell-form child record no flags while a spawned ps in the same test records its flags", { timeout: 90_000 }, async () => {
+  const { row } = await censusPs(`
+    await once(fork("-x", { execPath: "ps", execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"] }), "exit");
+    expect(spawnSync("ps", ["-x"], { shell: true, argv0: "ps", stdio: "ignore" }).status).toBe(0);
+    expect(await once(spawn("ps", ["-A"], { stdio: "ignore" }), "exit")).toEqual([0, null]);
+  `);
+  expect(row.spawns).toEqual({ ps: spawnCount(3) });
+  expect(row.sites).toEqual({ ps: spawnCount(2), "ps -A": spawnCount(1) });
+});
+
+test("census settles forks that write more than a pipe can hold to stdout or stderr", { timeout: 90_000 }, async () => {
+  // The original ps -x fork stalled when its unread stdout filled the pipe on busy hosts.
+  const writer = `const { writeSync } = require("node:fs");
+const chunk = Buffer.alloc(64 * 1024);
+for (let i = 0; i < 64; i++) writeSync(Number(process.argv[1]), chunk);`;
+  const { row } = await censusPs(`
+    for (const fd of ["1", "2"]) {
+      const child = fork(fd, {
+        execArgv: ["-e", ${JSON.stringify(writer)}],
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+      });
+      expect(await once(child, "exit")).toEqual([0, null]);
+    }
+  `);
+  expect(row.spawns).toEqual({ [process.execPath]: spawnCount(2) });
+  expect(row.sites).toEqual({ [process.execPath]: spawnCount(2) });
+});
+
+test("test: a census sidecar written before the site table renders its program totals and no site rows", () => {
+  const directory = makeTestTempDir("census-legacy-");
+  const nonce = "legacy";
+  const row = { file: "tests/old.test.ts", pid: 12, wallSeconds: 1,
+    cpu: { user: 100_000, system: 0 }, spawns: { ps: { count: 2, seconds: 0.5 } } };
+  writeFileSync(join(directory, "legacy.json"), JSON.stringify({ nonce, ...row }));
+  const files = readCensusFiles({ directory, nonce });
+  expect(files).toEqual([row]);
+  expect(renderCensusTop({ schema: "census/1", files }, 1)).toEqual([
+    "file\tpid\twall (s)\tcpu (s)\targv0 (count, child s)",
+    '"tests/old.test.ts"\t12\t1.000\t0.100\t"ps" (2, 0.500)',
+  ]);
 });
 
 test("test: a run with the census variable unset writes no sidecar and starts no extra process", { timeout: 90_000 }, async () => {

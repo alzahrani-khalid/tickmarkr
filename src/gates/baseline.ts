@@ -277,7 +277,7 @@ export interface BaselineCommand {
   /** fileDurationSumMs / durationMs — average implied file concurrency, not a configured fork count. */
   impliedParallelism?: number | null;
   /** The slowest per-file entry named by the runner; null when per-file timing is unavailable. */
-  longestFile?: BaselineFileDuration | null;
+  longestFile?: Omit<BaselineFileDuration, "status"> | null;
   /** VL-1: every per-file duration the runner named, so a later per-file hang budget (test-manifest.ts)
    * can be derived per file rather than from one slowest-file number; null when unavailable. */
   fileDurations?: BaselineFileDuration[] | null;
@@ -323,6 +323,8 @@ export interface BaselineFileDuration {
   durationMs: number;
   /** The file was RED in this capture (× or ❯): its duration ended early and is no measure of its green runtime. */
   failed?: true;
+  /** The module's first-pass reporter status. Absent when unknown. */
+  status?: "passed" | "failed" | "skipped";
 }
 
 /**
@@ -650,12 +652,13 @@ const normalizeLine = (l: string) => l.replace(/\d+/g, "#").replace(/\s+/g, " ")
 function fileTiming(files: BaselineFileDuration[], wallClockMs: number): Pick<BaselineCommand, "fileDurationSumMs" | "impliedParallelism" | "longestFile" | "fileDurations" | "fileOutcomes"> {
   if (!files.length) return { fileDurationSumMs: null, impliedParallelism: null, longestFile: null, fileDurations: null };
   const fileDurationSumMs = files.reduce((sum, entry) => sum + entry.durationMs, 0);
-  const longestFile = files.reduce((longest, entry) => entry.durationMs > longest.durationMs ? entry : longest);
+  const { status: _status, ...longestFile } = files.reduce((longest, entry) => entry.durationMs > longest.durationMs ? entry : longest);
   return {
     fileDurationSumMs,
     impliedParallelism: wallClockMs > 0 ? fileDurationSumMs / wallClockMs : null,
     longestFile,
-    fileDurations: files,
+    fileDurations: files.map(({ status, ...timing }) =>
+      status === "passed" || status === "failed" || status === "skipped" ? { ...timing, status } : timing),
     fileOutcomes: true,
   };
 }

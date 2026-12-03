@@ -186,9 +186,9 @@ test("an in-process executor answer is still held to the call deadline and outpu
   await expect(broken.send("t1", "x")).rejects.toMatchObject({ family: "send", reason: "could not be invoked (executor fault)" });
   // The bounds the client hands an executor are its own.
   const seen: unknown[] = [];
-  const spy = new HcClient({ hcBin: f.hc, env, timeoutMs: 900, outputCap: 2_048, executor: (bin, args, bounds) => { seen.push({ bin, args, bounds }); return f.executor()(bin, args, bounds); } });
+  const spy = new HcClient({ hcBin: f.hc, env, timeoutMs: 10_000, outputCap: 2_048, executor: (bin, args, bounds) => { seen.push({ bin, args, bounds }); return f.executor()(bin, args, bounds); } });
   await spy.get("t1");
-  expect(seen).toEqual([{ bin: f.hc, args: ["get", "t1", "--json"], bounds: { env, timeoutMs: 900, outputCap: 2_048 } }]);
+  expect(seen).toEqual([{ bin: f.hc, args: ["get", "t1", "--json"], bounds: { env, timeoutMs: 10_000, outputCap: 2_048 } }]);
 });
 
 // Repair (review of A7): the bounded input class an injected executor must answer exactly as the binary — the UTF-8 byte

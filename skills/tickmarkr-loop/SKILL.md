@@ -20,6 +20,7 @@ When working in a multi-agent terminal environment (herdr, the Herdr app or Orca
 - **Orchestrator:** your session was started to execute the mission. Rename your own tab/pane `ORCH · <label>` (short labels: ≤20 chars, `ROLE · token`) and run the loop below.
 - **Supervisor with a live orchestrator:** do not start a second run. Relay the mission to the existing orchestrator with a [verified handoff](#verified-handoffs-agent-to-agent-messaging), then supervise it as OVERSEER.
 - **Primary session without an orchestrator:** rename your own tab `OVERSEER · <label>` and your agent `overseer`, spawn one child orchestration session with your host's launch form, label its tab `ORCH · <label>` and name its agent, give it the mission and these rules verbatim, then supervise it. Do not drive a duplicate single-tier run yourself. Before spawning, retire any PREVIOUS orchestrator through [mission-end teardown](#mission-end-teardown-queue-row-240-d-2138-add1-r3-add4).
+  Follow [Tabs and waiting watchers](../tickmarkr-overseer/SKILL.md#tabs-and-waiting-watchers).
   - **On herdr (`HERDR_ENV=1`)**: **spawning on current herdr is two-step** — the one-shot `agent start --cwd/--tab/--no-focus` form was removed in the herdr CLI redesign and now fails with `unknown option` (OBS-138). First create the pane: `herdr tab create --workspace <ws> --cwd <repo> --label "ORCH · <label>"` (tab create does not steal focus unless `--focus` is passed; parse `result.root_pane.pane_id` from its JSON), then start the agent in it:
     - **Claude Code:** `herdr agent start orchestrator --kind claude --pane <root-pane-id> -- --permission-mode bypassPermissions`
     - **Codex:** `herdr agent start orchestrator --kind codex --pane <root-pane-id> -- --dangerously-bypass-approvals-and-sandbox` — the unsandboxed flag is REQUIRED, not optional: codex's `workspace-write` sandbox keeps `.git` refs read-only, so a sandboxed orchestrator's `tickmarkr run` dies at integration-branch creation (`git worktree add` cannot lock the ref). Do not downgrade this flag; the herdr pane and repo scope are the containment.
@@ -44,12 +45,10 @@ In a multi-tier session, the tiers clear each other at 50% context or more, afte
 
 ## On a plain host (neither herdr nor Orca)
 
-Neither `HERDR_ENV=1`, the HC pair (`HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`) nor the Orca markers are set: the Claude Desktop Code tab, a plain terminal, any
-agent session that owns no panes (queue row 192; D-2102). The role check above does not apply.
+Run [the loop](#the-loop) single-tier as the orchestrator, with headless workers and no board. Skip the two-tier setup.
+Follow [Tabs and waiting watchers](../tickmarkr-overseer/SKILL.md#tabs-and-waiting-watchers).
+On a positive Rex reading, follow [On Rex](../tickmarkr-overseer/SKILL.md#on-rex).
 
-- **This session runs SINGLE-TIER as the orchestrator.** There are no seats, no pane briefs, no tab
-  canon and no board: run every step of [the loop](#the-loop) yourself and skip every On herdr and On
-  Orca scope.
 - **An empty mission is asked for, never assumed.** With no spec named, ask the operator what to run
   end-to-end before compiling anything; there is no other tier to relay it to.
 - **Run and resume launch through the anchor-free lines** of the
@@ -66,7 +65,7 @@ agent session that owns no panes (queue row 192; D-2102). The role check above d
   in Claude Desktop: Plugins → Add marketplace (`alzahrani-khalid/tickmarkr`) → Add plugin
   (`tickmarkr`). It adds the `/tickmarkr-board` pane and the session-start waiter.
 - **The operator's view is `tickmarkr status <runId>`**, plus its live `status --watch --plain` form,
-  `tickmarkr status <runId> --watch --plain`, in a read-only Terminal tab beside this session.
+  `tickmarkr status <runId> --watch --plain`, for a read-only view.
 - **Reviews and judges run headless.** The subprocess driver runs every worker, judge and review as a
   headless CLI call with no pane to watch: read their verdicts from the journal, the gate evidence and
   `tickmarkr status <runId>`, never from a screen.

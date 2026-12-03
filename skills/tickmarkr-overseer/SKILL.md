@@ -151,16 +151,11 @@ by directory glob, directory sweep or worktree-list inventory. For each owned li
 
 ## On a plain host (neither herdr nor Orca)
 
-Neither `HERDR_ENV=1`, the HC pair (`HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`) nor the Orca markers are set: the Claude Desktop Code tab, a plain terminal, any
-agent session that owns no panes (queue row 192; D-2102). There is no hierarchy to build, so this scope
-replaces the two-tier setup.
+Run single-tier as the orchestrator with headless workers, no board and no pane briefs.
+Skip Setup steps 1–4 and the other hosts' seat recipes. Read
+[the orchestrator's duties](#what-the-orchestrator-does-and-what-you-require-of-it).
+Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
 
-- **This session runs SINGLE-TIER as the orchestrator.** The OVERSEER's rulings and the ORCHESTRATOR's
-  loop (`tickmarkr compile` → `plan` → `run` → `report`) are this one session: there are no seats, no
-  pane briefs, no tab canon and no board. Skip Setup steps 1–4, the seat-spawn recipes, the watcher
-  instruments and every On herdr and On Orca scope; read
-  [what the ORCHESTRATOR does](#what-the-orchestrator-does-and-what-you-require-of-it) as your own
-  duties and keep every ruling and evidence law.
 - **An empty mission is asked for, never assumed.** With an empty skill argument, ask the operator what
   to run end-to-end before doing anything else; there is no other tier to relay it to.
 - **Run and resume launch through the anchor-free lines** of the
@@ -177,7 +172,7 @@ replaces the two-tier setup.
   in Claude Desktop: Plugins → Add marketplace (`alzahrani-khalid/tickmarkr`) → Add plugin
   (`tickmarkr`). It adds the `/tickmarkr-board` pane and the session-start waiter.
 - **The operator's view is `tickmarkr status <runId>`**, plus its live `status --watch --plain` form,
-  `tickmarkr status <runId> --watch --plain`, in a read-only Terminal tab beside this session.
+  `tickmarkr status <runId> --watch --plain`, for a read-only view.
 - **Reviews and judges run headless.** The subprocess driver runs every worker, judge and review as a
   headless CLI call with no pane to watch: read their verdicts from the journal, the gate evidence and
   `tickmarkr status <runId>`, never from a screen. No seat transport rule applies: there are no seats.
@@ -186,7 +181,50 @@ replaces the two-tier setup.
 - **Keep a permission mode that never stalls per command** for the whole run (for example
   `bypassPermissions`): nobody answers a per-command approval prompt in an unattended session.
 
+### On Rex
+
+Require `TERM_PROGRAM` equal to `rex` ignoring case and at least one of
+`REX_SERVER`, `REX_SESSION` or `REX_BLOCK` nonblank after trimming. Otherwise open no Rex tab.
+Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
+
+Verify an explicit `<session>` first. Locally, one `rex whoami --json` must name that session for
+the current `REX_BLOCK`. Remotely, one `rex -S <host> session ls` must list it. For every remote
+call below insert the same `-S <host>` immediately after `rex`. If verification fails, open no tab.
+Check `rex session inspect <session> --json` for an active window. Open nothing unless focus can
+be kept in place.
+
+Open with `rex window new -s <session> <label> --focus=false --json -- <command>`. Record the
+creation receipt's full window and block IDs. Before each use, verify their binding with
+`rex window inspect <window> -s <session> --json`. Stop and report a mismatch or unreadable receipt.
+
+- Read with `rex capture -s <session> -b <block>`.
+- Send text with `rex send -s <session> -b <block> -- "<message>"`.
+- Send a key with `rex send-key -s <session> -b <block> <key>`.
+
+At close, inspect again. Keep and report the tab unless the window contains exactly the recorded
+owned blocks and every one is archived. Close using `rex block close -s <session> <block>...` with
+only those full block IDs. Never close the window itself. A later split survives. Read back
+`rex window ls -s <session> --json`.
+
+## Tabs and waiting watchers
+
+Open a seat or job tab unfocused or skip opening it. At launch, record its host, session, stable IDs,
+purpose and close condition in the handover inventory. At that condition, archive its output, verify
+ownership and the listing, close it and read the listing back. Keep and report the tab if the archive fails, ownership
+changes or the listing cannot be verified. At a milestone, sweep this session's leftover tabs using
+the same checks. Leave every other tab untouched and report it.
+
+Arm one waiting watcher per supervised seat or run in place of repeated check-ins. Re-arm after
+each wake while supervision continues. Each host scope's watcher duties take precedence. For a run,
+the supervising session uses the journal-backed `tickmarkr wait`. For a seat, use its host's done,
+idle or dialog wake. If unavailable, arm a bounded timer that wakes independently of the journal,
+at most five minutes apart, even without a run. On wake, re-read only the recorded owned seat.
+Report any dialog and leave it unanswered. Read a spawned seat's banner for model and effort.
+Record unknown for anything the banner does not show.
+
 ## On the Herdr app (HC pair, no classic marker)
+
+Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
 
 The host is read in this order (queue row 340; D-2180): `HERDR_ENV=1` is classic herdr even beside every
 other marker; otherwise both `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` nonblank after trim is the Herdr
@@ -338,6 +376,7 @@ overseer, loop and auto skills.
 1. **Workspace setup (host-specific)**:
    - **On herdr (`HERDR_ENV=1`)**: Load the `herdr` skill. `herdr pane list` to map the workspace — the focused pane is yours. Rename your
      tab OVERSEER; create ONE tab ORCHESTRATOR.
+     Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
      **FIVE-TAB CANON (standing operator layout — corrected three times on 2026-07-27, layout approved
      2026-07-29, re-earned 2026-08-17):**
      - `OVERSEER` — you. Do not add a live run surface here: launch the daemon detached at the ORCH's
@@ -367,6 +406,7 @@ overseer, loop and auto skills.
      with the task id and holding that task's worker plus its judge/review/consult panes (tickmarkr
      updates it). Never long context strings or ✓-chains.
    - **On Orca (`TERM_PROGRAM=Orca` and non-empty `ORCA_TERMINAL_HANDLE`)**: Do not load the `herdr` skill and do not map a Herdr workspace. Work from the current Orca terminal context. Keep the overseer in the launching terminal, name it in the same act — `orca terminal rename --terminal "$ORCA_TERMINAL_HANDLE" --title "OVERSEER · <label>"` (tab title; see the seat-name law under Seat-spawn recipes) — and inspect terminals with `orca terminal list --json`. Launch the daemon detached at the orchestrator terminal's recorded handle using the detached launch below — no pane of its own; its self-placed watch board stays in the ORCH tab.
+     Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
    - **On the Herdr app (HC pair, no classic marker)**: Do not load the `herdr` skill and map no Herdr workspace. In your launching `hc` terminal, record `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` and verified `herdr.space` from `hc get "$HC_TERMINAL_ID" --json`. Map, rename and read back your `OVERSEER · <label>` tab by the [Setup recipe above](#on-the-herdr-app-hc-pair-no-classic-marker).
 2. **Orchestrator**: First consume a successful `tickmarkr fleet --pick consult` in the seat repository, per the Fleet selection contract below; then launch the returned adapter/model with your agent host.
    - **On herdr (`HERDR_ENV=1`)**: Spawning on current herdr is two-step — the one-shot `agent start --cwd` form was removed in the herdr CLI redesign and now fails with `unknown option` (OBS-138): first create the pane with `herdr tab create --workspace <ws> --cwd <repo> --label "ORCH · <label>"` and parse `result.root_pane.pane_id` from its JSON, then start the agent in it. For Claude Code, use `herdr agent start orchestrator --kind claude --pane <root-pane-id> -- --permission-mode bypassPermissions` (append `--model <picked-model>` after the `--` from the Fleet receipt). For Codex, use `herdr agent start orchestrator --kind codex --pane <root-pane-id> -- --dangerously-bypass-approvals-and-sandbox` (add `--model <picked-model>` from the Fleet receipt). The unsandboxed flag is REQUIRED: codex's `workspace-write` sandbox keeps `.git` refs read-only, so a sandboxed orchestrator's `tickmarkr run` dies at integration-branch creation — do not downgrade it. Workers you never spawn — tickmarkr spawns its own visible worker panes. Auxiliary agents you do spawn (consultants, reviewers, scouts) follow the same forms: never launch a claude session in plan mode or default permission mode for autonomous work — both stall on per-command approval prompts nobody is watching; claude is always `--permission-mode bypassPermissions --settings '{"promptSuggestionEnabled":false}'`. **For a codex consultant, use `-a never --sandbox workspace-write` — NOT `--sandbox read-only`.** ⚠ **`--sandbox read-only` CONTRADICTS this skill's own completion protocol and will hang the seat.** Every seat you spawn is told to deliver an ARTIFACT ending in a terminal MARKER, because that is the only completion signal the artifact watcher can key on (`done` is turn end). A read-only sandbox cannot write that artifact, so codex blocks on `Would you like to make the following edits?` for its OWN report — and the report exists ONLY in the pending edit, so abandoning the prompt destroys the work rather than merely delaying it. Measured 2026-08-28: a consultant spawned `--sandbox read-only` finished a 14,604-byte verdict, sat blocked on the write, and the operator saw the prompt before the supervising tier did. `read-only` is correct ONLY for a seat that writes nothing at all — which, under the artifact+marker rule, is no seat this skill tells you to spawn. When the prompt does appear, answer **"Yes, and don't ask again for these files"** rather than plain yes: plain yes re-blocks on the next write of the same file. **That `--settings` pair is not cosmetic and it is not optional:** claude-code's AUTOSUGGEST renders context-plausible ghost text into an idle seat's prompt line that is BYTE-IDENTICAL to a typed draft in text-format reads (OBS-482), so a supervising tier cannot tell a seat's own unsent work from a rendering artifact without `agent read --format ansi`. Turning the suggester off at spawn removes the ambiguity at its source instead of paying for the discrimination at every read. Verified against the shipped binary: `claude --settings '{"promptSuggestionEnabled":false}' -p …` exits 0 with a real response, and the key appears in the binary's own settings schema. **For kimi, pass `-y`** (`herdr agent start <name> --kind kimi --pane <id> -- -y`) — the adapter already launches its own workers that way (`src/adapters/kimi.ts:204`), and a kimi seat spawned without it sits on an approval prompt having done nothing. **Herdr cannot see that state**: it reports a kimi pane as `agent_status: working` with `screen_detection_skipped: true` while the prompt is up, so the BLOCKED-STATE watcher in `references/watchers.md` is blind on this vendor and the spawn flag is the ONLY control. Every vendor you spawn needs its auto-approve form named here; a vendor absent from this list is a seat that will hang.
@@ -1013,8 +1053,9 @@ seat; never close the replacement by title, never rewrite ownership from a title
    Allocation alone is a guess about what the other tier is doing, and only this baseline-relative check
    catches you both guessing the same. Renumber the LATER entry and say so in its heading. **Never renumber a
    historical id**: every record already citing it would then point at the wrong finding.
-7. **Every fix is evaluated for shipping.** The tarball is `files: [dist, schema, skills, fixtures]` — so
-   `src/**` and `skills/**` reach users while `.overseer/**` and `.tickmarkr/**` reach nobody. Before
+7. **Every fix is evaluated for shipping.** The tarball carries `files: [dist, schema, skills, fixtures, .claude-plugin, hooks]`,
+   with the runtime in `src/**` compiled into `dist` and `schema` generated from source types, while
+   `.overseer/**` and `.tickmarkr/**` stay local. Before
    calling a fix done, ask where it lands: a local overlay or a scaffold script standing in for a source
    fix helps ONE operator and leaves every other user with the defect. If an overlay is the interim, it
    says so in writing and names its removal condition.

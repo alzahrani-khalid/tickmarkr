@@ -1,6 +1,6 @@
 {
   "name": "tickmarkr",
-  "version": "2.29.0",
+  "version": "2.30.0",
   "description": "Spec in, verified work out.",
   "type": "module",
   "license": "MIT",
@@ -108,6 +108,7 @@
       ".tickmarkr",
       ".overseer",
       ".claude",
+      ".trail",
       "docs",
       "ASSESSMENT-*.md",
       ".gitignore",

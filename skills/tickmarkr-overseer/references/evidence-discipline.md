@@ -289,11 +289,13 @@
     gets one of three written answers — **queued, shipped, or no-ship with the condition that removes it** —
     and *"recorded in an audit"* is none of them.
 27. **THE SEAT THAT RECORDS IS NOT THEREBY THE SEAT THAT SHIPS.** `.planning/`, `.tickmarkr/`, `.overseer/`
-    and `~/.claude/` reach **nobody**; the tarball is `files: [dist, schema, skills, fixtures]`. A ruling,
+    and `~/.claude/` reach **nobody**. The tarball carries `files: [dist, schema, skills, fixtures, .claude-plugin, hooks]`,
+    with the runtime in `src/**` compiled into `dist` and `schema` generated from source types. A ruling,
     an observation and a memory entry are all invisible to users, so a lesson written only there is a
     lesson the next operator re-earns at full price.
-    **Ask of every finding, at the moment it is made: which of `src/**` or `skills/**` carries this?**
-    If the answer is neither, it is operator-local and must say so in writing **with the condition that
+    **Ask of every finding, at the moment it is made: which of `src/**`, `skills/**`, `fixtures/**`,
+    `hooks/**`, or `.claude-plugin/**` carries this?**
+    If the answer is none of these, it is operator-local and must say so in writing **with the condition that
     changes it.** Prefer `src/**` — a rule in prose is obeyed by whoever read it, while a rule in code is
     obeyed by everyone. `skills/**` is the right home only for what the runtime genuinely cannot enforce,
     such as a host modal the harness cannot see.

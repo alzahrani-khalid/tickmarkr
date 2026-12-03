@@ -136,7 +136,9 @@ test("test: a baseline-red file early-ending timing never supplies its green han
     const entry = await captureModules([...order, longest, ...background]);
     const persisted = JSON.parse(JSON.stringify({ commands: { test: entry } })) as Baseline;
     expect(entry.fileOutcomes).toBe(true);
-    expect(entry.fileDurations).toEqual(expect.arrayContaining([red, otherProject, longest]));
+    expect(entry.fileDurations).toEqual(expect.arrayContaining([
+      { ...red, status: "failed" }, { ...otherProject, status: "skipped" }, { ...longest, status: "skipped" },
+    ]));
     expect(entry.longestFile).toEqual(longest);
     expect(fileHangBudgetMs(red.file, classifiedFileDurations(entry), 1_000_000, longest)).toBe(1_000_000);
     expect(fileHangBudgetMs(longest.file, classifiedFileDurations(entry), 1_000_000, longest)).toBe(652_629);

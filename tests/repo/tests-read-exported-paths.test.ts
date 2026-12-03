@@ -54,6 +54,7 @@ const EXPECTED_EXCLUDED_PATHS = [
   ".tickmarkr",
   ".overseer",
   ".claude",
+  ".trail",
   "docs",
   "ASSESSMENT-*.md",
   ".gitignore",

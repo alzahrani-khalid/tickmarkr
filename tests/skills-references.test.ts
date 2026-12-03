@@ -22,7 +22,7 @@ const sections = [
 ] as const;
 // Queue row 242; D-2141, D-2152: fingerprint the deleted rules and the retained durable core before moving bytes.
 const evidenceFile = "evidence-discipline.md";
-const evidenceHash = "cd0a5671e3f0d796f7041f6002ff9adb292a458b3bc9749782413bd5acba8edf";
+const evidenceHash = "1e2e53b6fbcdf972b9cceaaf91a5e2485cf8a5777df2bd5ab0fccd0ec1b27d01";
 const durableHeading = "## Evidence discipline — the durable core\n";
 const durableHash = "59d9f5b84e804b0307ec88266603663ff3b0fb7d9d47989420981c7b5758859d";
 const evidenceBullet = "- Read [evidence discipline](references/evidence-discipline.md) before writing or inheriting a queue, handoff, finding or instrument.";

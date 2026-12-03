@@ -119,10 +119,12 @@ test("Cite the replaced watcher line in each of the three plain-host sections, v
   // Rows 362 and 367, D-2187 condition 5: the overseer Fleet reviewer recipe now passes --author and records pick diagnostics.
   // Row 418, D-2187 add.84: the overseer's park-verb paragraph teaches the no-verdict review infra waive; overseer pin only.
   // Row 419, D-2187 add.89: the overseer's park-verb paragraph teaches approve --ruling; overseer pin only.
+  // Row 608: rule 7 names all six packaged trees.
+  // The Rex route and shared tab and watcher guidance move all three pins.
   const baseline = {
-    loop: "d1bd9807906f68435920fb4f710163b2ff1fd18d732dfeee5cf231bbd8962742",
-    auto: "1b07e1eb72d5b4cf3620a086e6958fc50d0aa673ad231a02d2ad58bf4d560f93",
-    overseer: "30254d1096d641d589fa5cbb8222d0cb6284fda918e169e2496f3724ed66b4d4",
+    loop: "89da5e623ed5e76349fa3f83fff82234ff62d45d4cbdbec88d1f82d5b61c5406",
+    auto: "6ec7405dbbee495118294d84bb8dc0f3da5ef08b50a33db7011e910aadea7278",
+    overseer: "9dbf20b2a8a8d2ca2568c5e1ad7cc0535a784714e4fedfc4dd20ede41876e172",
   };
   for (const name of SKILLS) {
     const markdown = readSkill(name);

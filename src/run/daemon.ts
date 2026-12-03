@@ -45,7 +45,7 @@ import { repairSelectionDecision, repairSelectionEnabled } from "./repair-select
 import { executedFullTest, failureDisposition, INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT, interruptedLedger, isInterruptedResult, LISTING_INVOCATION_SUFFIX, readAccountingJournal, refusedLedger, reserveInfrastructureRetry, type InterruptedLedger } from "./recovery.js";
 import { runEnvironment } from "./environment.js";
 import { isRegisteredWorktree, ownSafetyRefs, withKeptSafetyRefs, quarantineAndRetry, WorktreeInfraError, WorktreePathExistsError } from "./worktree-quarantine.js";
-import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readGateCapacity, reflogWitness, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, SUITE_PARENT_ENV, verificationProtocol, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
+import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, reflogWitness, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, SUITE_PARENT_ENV, verificationProtocol, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
 import { MASK } from "./redact.js";
 import { runInteractiveSeed, type InteractiveSeedResult } from "./interactive-seed.js";
 import { answerTrustDialog, type TrustAnswer } from "./trust-dialog.js";
@@ -3713,6 +3713,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   const baselinePath = join(journal.dir, "baseline.json");
   let baseline!: Baseline;
   let recapture = false;
+  let baselineReady = false;
+  let supersededBaseline: { bytes: Buffer; archive: string; reuse: boolean; capacity: RunCapacity } | undefined;
+  let baselineCapacityMismatch: Record<string, unknown> | undefined;
   let graphRehash: { from: string | null; to: string } | undefined;
   let removalRehashLine: number | undefined;
   const commands = detectGateCommands(repoRoot, cfg);
@@ -3728,26 +3731,63 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const start = launchEvents.find((e) => e.event === "run-start")!;
     baseRef = start.data.baseRef as string;
     graph = resumeGraph.graph;
-    // B (D-812): a daemon interrupted inside its capture leaves run-start without baseline.json. Only
-    // that absence recaptures; existing bytes that do not parse fail closed and are never written over.
+    // Only ENOENT permits a missing-file recapture. Unparseable bytes stay untouched.
+    // Only unmasked journaled commands can prove equality with the effective commands.
+    const changedCommands = () => {
+      const recorded = (typeof start.data.commands === "object" && start.data.commands !== null ? start.data.commands : {}) as Record<string, unknown>;
+      return [...new Set([...Object.keys(recorded), ...Object.keys(commands)])]
+        .filter((name) => recorded[name] !== commands[name] || String(recorded[name]).includes(MASK)).sort();
+    };
+    let baselineBytes: Buffer | undefined;
     try {
-      baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+      baselineBytes = readFileSync(baselinePath);
+      baseline = JSON.parse(baselineBytes.toString("utf8"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         throw new Error(`refusing to resume ${runId}: existing baseline.json is unreadable (${error instanceof Error ? error.message : String(error)}) — it is never recaptured over`);
       }
-      // The recapture measures run-start's commands; current config is no authority for that base.
-      // Only unmasked bytes prove equality: redaction maps a changed credential onto the same mask, so a
-      // journaled command carrying the mask cannot be proven unchanged and is refused like a change.
-      const recorded = (typeof start.data.commands === "object" && start.data.commands !== null ? start.data.commands : {}) as Record<string, unknown>;
-      const effective: Record<string, unknown> = commands;
-      const changed = [...new Set([...Object.keys(recorded), ...Object.keys(effective)])]
-        .filter((name) => recorded[name] !== effective[name] || String(recorded[name]).includes(MASK)).sort();
+      const changed = changedCommands();
       if (changed.length > 0) {
         throw new Error(`refusing to resume ${runId}: baseline recapture refused — effective commands differ from (or are masked in) run-start's journaled commands: ${changed.join(", ")}`);
       }
       recapture = true;
     }
+    if (baselineBytes && commands.test) {
+      const baselineCapacity = baseline?.commands?.test?.capacity;
+      const currentCapacity = resolvedCapacity();
+      const current = readCapacity(currentCapacity);
+      const recorded = readCapacity(baselineCapacity);
+      const mismatch = {
+        baselineCapacity: baselineCapacity === undefined ? null : baselineCapacity,
+        currentCapacity,
+        archive: null,
+        consequence: "evidence stamped at another capacity is not forgiven, cached or replayed, and no covering leg is admitted",
+      };
+      if (current.state !== "present") {
+        baselineCapacityMismatch = { ...mismatch, remedy: "none: the current capacity is unreadable" };
+      } else if (recorded.state !== "absent" && !sameCapacity(baselineCapacity, current.capacity)) {
+        if (changedCommands().length > 0) {
+          baselineCapacityMismatch = { ...mismatch, remedy: "none: commands changed or masked" };
+          // Admission can use the conservative budget. Make stamped entries incomparable
+          // even there, while leaving unstamped entries and the saved capture intact.
+          baseline = { ...baseline, commands: Object.fromEntries(Object.entries(baseline.commands).map(([name, entry]) =>
+            [name, entry?.capacity === undefined ? entry : { ...entry, capacity: { forkCap: 0, cores: 0 } }])) };
+        } else {
+          const archives = readdirSync(journal.dir)
+            .filter(name => /^baseline\.superseded-[1-9]\d*\.json$/.test(name))
+            .sort((a, b) => a.length - b.length || a.localeCompare(b));
+          const existing = archives.find(name => readFileSync(join(journal.dir, name)).equals(baselineBytes));
+          const occupied = new Set(archives);
+          let k = 1;
+          while (occupied.has(`baseline.superseded-${k}.json`)) k++;
+          const archive = existing ?? `baseline.superseded-${k}.json`;
+          supersededBaseline = { bytes: baselineBytes, archive, reuse: existing !== undefined, capacity: current.capacity };
+          baselineCapacityMismatch = { ...mismatch, archive, remedy: "recapture" };
+          recapture = true;
+        }
+      }
+    }
+    baselineReady = !recapture && !!baseline?.commands;
     // Row 581: a removed task is in no bucket — the replay never sets its status (its worktree, branch and refs stay).
     const removedIds = removedTasks(replayEvents);
     // journal.replayStatuses predates typed releases and re-pends even inert rows. Keep that
@@ -4173,6 +4213,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     releaseApprovalSerialization = undefined;
     warnInheritedScope();
     await placeBoard();
+    if (baselineCapacityMismatch) journal.append("baseline-capacity-mismatch", undefined, baselineCapacityMismatch);
     if (recapture) {
       // Moved HEAD is never baseline authority: measure the journaled base in a detached checkout this
       // daemon owns, and publish by rename so any interruption leaves no baseline.json or a whole one.
@@ -4196,8 +4237,21 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           await initializeHost();
           const captured: Baseline = { ...await captureBaseline(pristine, commands, { priors: newestCapturePriors(repoRoot, runId) }),
             provenance: { baseRef, capturedAt: new Date().toISOString() } };
+          if (supersededBaseline) {
+            const measuredCapacity = captured.commands.test?.capacity;
+            if (readCapacity(measuredCapacity).state !== "present" || !sameCapacity(measuredCapacity, supersededBaseline.capacity)) {
+              journal.append("baseline-recapture-unpublished", undefined, {
+                currentCapacity: supersededBaseline.capacity, measuredCapacity: measuredCapacity ?? null,
+              });
+              return;
+            }
+          }
           writeFileSync(staged, JSON.stringify(captured, null, 2));
+          if (supersededBaseline && !supersededBaseline.reuse) {
+            writeFileSync(join(journal.dir, supersededBaseline.archive), supersededBaseline.bytes, { flag: "wx" });
+          }
           renameSync(staged, baselinePath);
+          baselineReady = true;
           baseline = captured;
           journal.append("baseline-recapture-complete", undefined, { provenance: captured.provenance });
           for (const warning of captured.warnings ?? []) journal.append("baseline-warning", undefined, { ...warning });
@@ -4223,12 +4277,16 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // With no commands, capture is already complete: persist it before the probe can wait.
       // Otherwise a kill during startup can strand a resumable run without baseline.json.
       const emptyCapture = Object.keys(commands).length === 0 ? await captureBaseline(repoRoot, commands) : undefined;
-      if (emptyCapture) writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify(emptyCapture, null, 2));
+      if (emptyCapture) {
+        writeFileSync(baselinePath, JSON.stringify(emptyCapture, null, 2));
+        baselineReady = true;
+      }
       await initializeHost();
       // OBS-1123: the capture's identity and publication time ride the measurement every forgiveness reads.
       const captured: Baseline = { ...(emptyCapture ?? await captureBaseline(repoRoot, commands, { priors: newestCapturePriors(repoRoot, runId) })),
         provenance: { baseRef, capturedAt: new Date().toISOString() } };
-      writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify(captured, null, 2));
+      writeFileSync(baselinePath, JSON.stringify(captured, null, 2));
+      baselineReady = true;
       baseline = captured;
       for (const warning of captured.warnings ?? []) journal.append("baseline-warning", undefined, { ...warning });
       // These warning-only command oracles also run on the pristine repo before gates begin.
@@ -9487,9 +9545,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
 
     fatalPhase = "baseline";
     await baselineCapture.catch(error => {
-      // A host park is resumable only after baseline publication. Before that, retain the
-      // fatal baseline failure: resume requires baseline.json and cannot recover this capture.
-      if (!(error instanceof HostDegradedError) || !existsSync(join(journal.dir, "baseline.json"))) throw error;
+      // A host park requires a capture ready for this engagement. An old file beside
+      // an unfinished recapture cannot turn the capture failure into a park.
+      if (!(error instanceof HostDegradedError) || !baselineReady) throw error;
     });
 
     fatalPhase = "tip-verify";

@@ -286,15 +286,25 @@ describe("v2.6.7 T1 candidate policy (production daemon, fake adapters, zero tok
 
     // The covering price would refuse each of these. Here the changed test is itself the
     // known failing file, so its rerun precedes semantics and the full job.
-    const admissible = { "tests/a.test.ts": 10, "tests/b.test.ts": 5, "tests/hidden.test.ts": 85 };
     for (const [runId, durations, reason, capacity] of [
       ["run-order-ratio", { "tests/a.test.ts": 16, "tests/b.test.ts": 4, "tests/hidden.test.ts": 80 }, "diagnostic-cost-ratio"],
       ["run-order-estimate", { "tests/a.test.ts": 60_001, "tests/b.test.ts": 40_000, "tests/hidden.test.ts": 400_000 }, "diagnostic-cost-estimate"],
       // NaN (journaled as null) timing on the selected file is unknown cost, not a free screen
       ["run-order-nan", { "tests/a.test.ts": NaN, "tests/b.test.ts": 5, "tests/hidden.test.ts": 95 }, "diagnostic-unknown-cost"],
-      ["run-order-capacity", admissible, "diagnostic-capacity-mismatch", { forkCap: 997, cores: 1 }],
+      ["run-order-capacity", { "tests/a.test.ts": 10, "tests/b.test.ts": 5, "tests/hidden.test.ts": 85 }, "diagnostic-unknown-cost", { forkCap: 997, cores: 1 }],
     ] as const) {
       const c = await candidate({ runId, seed: [ATTRIBUTED_RED], ...(durations ? { durations } : {}), ...(capacity ? { capacity } : {}) });
+      if (capacity) {
+        const mismatch = c.events.filter(e => e.event === "baseline-capacity-mismatch");
+        expect(mismatch.map(e => e.data)).toEqual([expect.objectContaining({
+          baselineCapacity: capacity, archive: "baseline.superseded-1.json", remedy: "recapture",
+        })]);
+        const complete = c.events.findIndex(e => e.event === "baseline-recapture-complete");
+        expect(complete).toBeGreaterThan(c.events.indexOf(mismatch[0]!));
+        expect(complete).toBeLessThan(c.events.findIndex(e => e.event === "gate-result" && e.data.gate === "test" && e.data.pass === true));
+        const published = JSON.parse(readFileSync(join(Journal.open(c.repo, runId).dir, "baseline.json"), "utf8")) as Baseline;
+        expect(published.commands.test!.capacity).toEqual(mismatch[0]!.data.currentCapacity);
+      }
       expect(c.summary.done).toEqual(["T1"]);
       expect(c.rounds[0]!.starts).toEqual([...CHEAP, "test", ...SEMANTICS, "test"]);
       expect(c.log).toEqual(["tests/a.test.ts", ""]);

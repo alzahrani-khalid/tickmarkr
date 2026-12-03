@@ -604,10 +604,11 @@ async function runVitestManifestGate(
   baseline: Baseline,
   selected: readonly string[] | undefined,
   artifactDir?: string,
-  retry: RetryOptions & { evidence?: GateEvidenceOptions; retryBaseCommand?: string } = {},
+  retry: RetryOptions & { evidence?: GateEvidenceOptions; retryBaseCommand?: string; onGate?: GateContext["onGate"] } = {},
   retried = false,
 ): Promise<GateResult> {
   const entry = baseline.commands.test;
+  const startedAt = performance.now();
   const outcome = await evaluateManifestedTest(cmd, worktree, {
     baselineDurations: classifiedFileDurations(entry),
     longestFile: entry?.longestFile,
@@ -617,6 +618,7 @@ async function runVitestManifestGate(
     retryBaseCommand: retry.retryBaseCommand, // OBS-1166: the un-narrowed command for a selected screen's stranded retry
     allowStrandedRecovery: !retried,
   });
+  const wallMs = performance.now() - startedAt;
   const reportPath = outcome.reportPath;
   const capacity = combinePhaseCapacities(outcome.phaseCapacities, outcome.meta.nonce, outcome.meta.recovery);
   const evidence = { evidenceReceipt: outcome.evidenceReceipt, evidenceReceipts: outcome.evidenceReceipts,
@@ -631,6 +633,20 @@ async function runVitestManifestGate(
     if (!calmWindowReady()) return { ...result, meta: { ...result.meta, recoveryBlocked: "calm window unavailable within the existing wait ceiling" } };
     if (retry.authorizeRetry && !retry.authorizeRetry("infra")) {
       return { ...result, meta: { ...result.meta, recoveryBlocked: "infrastructure retry allowance exhausted or subject unavailable" } };
+    }
+    if (selected === undefined && retry.onGate) {
+      const { nonce, manifest } = outcome.meta;
+      const receipts = outcome.evidenceReceipts ?? (outcome.evidenceReceipt ? [outcome.evidenceReceipt] : []);
+      await retry.onGate({ phase: "note", gate: "test", name: "test-rerun-admitted", payload: {
+        nonce: typeof nonce === "string" && nonce.length > 0 ? nonce : null,
+        disposition: shaped ? "timeout-shaped behavioral" : "infrastructure",
+        classification: outcome.classification ?? null,
+        reportPath: reportPath ?? null,
+        manifestFiles: Array.isArray(manifest) ? manifest.length : null,
+        wallMs,
+        receiptInvocationIds: receipts.map((receipt) => receipt.invocationId),
+      } });
+      executionSignal()?.throwIfAborted();
     }
     const retriedResult = await runVitestManifestGate(worktree, cmd, baseline, selected, artifactDir, retry, true);
     const rerun = { count: 1, waitedMs, firstReportPath: reportPath };
@@ -1485,7 +1501,7 @@ export async function runGates(
       const opts = { ...retryOptions(identity), evidence };
       if (commands.test !== undefined && isVitestTestCommand(commands.test, ctx.worktree))
         return runVitestManifestGate(ctx.worktree, commands.test, ctx.baseline, selected, ctx.artifactDir,
-          { ...opts, ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
+          { ...opts, onGate: ctx.onGate, ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
       return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, onReceipt }))[0]!;
     }, onSample));
 
