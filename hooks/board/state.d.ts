@@ -81,6 +81,10 @@ export type RunSnapshot = {
    *  (D-2187 add.24): `cannotFinish` is true when a task cannot be reached (failed or parked, or behind one); then
    *  `stoppedBy` names the failed and parked roots and the minutes are 0, no estimate. Absent reads as false. */
   eta: { cleanMin: number; oneRepairMin: number; criticalPath: string[]; stoppedBy: string[]; cannotFinish?: boolean } | null;
+  /** R239, PORT-RULES B11: a halted run's last journal evidence and the recorded reason for stopping. */
+  halted?: { at: number; cause: "deliberate" | "unrecorded"; signal: string | null; line: number };
+  lastEventEpoch?: number | null;
+  from?: "local" | "remote";
   /** epoch seconds the snapshot describes (the run's end once it ended) */
   atEpoch: number;
   startEpoch: number | null;

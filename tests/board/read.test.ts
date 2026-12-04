@@ -41,9 +41,10 @@ function materialize(tmp: string, layout: Layout[]): void {
   }
 }
 /** Find the selected golden journal by its reported id and newest mtime, then inspect its materialized prefix. */
-function selectedJournal(tmp: string, c: Io, runId: string): { event: string }[] {
+function selectedJournal(tmp: string, c: Io, runId: string): { ts: string; line: number }[] {
   const candidates = c.layout.filter((f) => f.path.endsWith("/journal.jsonl")).map((f) => {
-    const events = lfLines(readFileSync(join(tmp, f.path), "utf8")).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+    const events = lfLines(readFileSync(join(tmp, f.path), "utf8"))
+      .flatMap((line, i) => line.startsWith("{") ? [{ ...JSON.parse(line), line: i + 1 }] : []);
     let id = "";
     for (const e of events) {
       if ((e.event === "run-start" || e.event === "run-resume") && !id) id = e.data?.runId || "";
@@ -53,15 +54,6 @@ function selectedJournal(tmp: string, c: Io, runId: string): { event: string }[]
   }).filter((f) => f.id === runId).sort((a, b) => b.mtime - a.mtime);
   expect(candidates.length, c.name).toBeGreaterThan(0);
   return candidates[0].events;
-}
-function isReopened(events: { event: string }[]): boolean {
-  let sawEnd = false;
-  let reopened = false;
-  for (const { event } of events) {
-    if (event === "run-end") { sawEnd = true; reopened = false; }
-    else if (event === "run-resume" && sawEnd) reopened = true;
-  }
-  return reopened;
 }
 const placeholder = (x: unknown, tmp: string): unknown => JSON.parse(JSON.stringify(x).replaceAll(tmp, "{root}"));
 function argsOf(args: string[], tmp: string): [string[], string[]] {
@@ -77,22 +69,29 @@ function runGolden(read: typeof readRunBoard, c: Io): void {
   const got = read(tmp, roots, releases, c.now) as Record<string, unknown>;
   expect(got.version, c.name).toBe(1);
   expect(got.readAt, c.name).toMatch(/^\d\d:\d\d:\d\d$/);
-  if (isReopened(selectedJournal(tmp, c, got.runId as string))) {
-    expect(got.ended, c.name).toBeNull();
-    expect(got.endEpoch, c.name).toBeNull();
-    expect(got.atEpoch, c.name).toBe(c.now);
-    return;
-  }
-  const { version: _v, readAt: _r, spec, supersededBy, ...rest } = got;
+  const { version: _v, readAt: _r, lastEventEpoch, halted, spec, supersededBy, ...rest } = got;
   expect(spec, c.name).toBeNull(); // the fixture graphs record no spec path (R1, queue row 335)
   expect(supersededBy, c.name).toBeNull(); // no golden run ended before its card's newest file (R12, queue row 393)
   expect(placeholder(rest, tmp), c.name).toStrictEqual(c.expected);
+  const events = selectedJournal(tmp, c, got.runId as string);
+  const newest = Math.max(...events.map((e) => Date.parse(e.ts))) / 1000;
+  expect(lastEventEpoch, c.name).toBe(newest);
+  if (c.expected.ended !== null || c.expected.alive === true) {
+    expect(got, c.name).not.toHaveProperty("halted");
+  } else {
+    const line = events.filter((e) => Date.parse(e.ts) / 1000 === newest).at(-1)?.line;
+    expect(halted, c.name).toStrictEqual({ at: newest, cause: "unrecorded", signal: null, line });
+  }
 }
 const journal = (runId: string, ts = "2026-11-01T00:00:00Z") => JSON.stringify({ ts, event: "run-start", data: { runId } }) + "\n";
 
-test("every golden io case, materialized under a temp folder with its mtimes and read with its args at its now in its tz, deep-equals its expected object once the temp path becomes the root placeholder and the top-level version and readAt are removed, and every golden release and releaseSelection case through the release reader deep-equals its expected card", () => {
-  expect([goldens.io.length, goldens.release.length, goldens.releaseSelection.length]).toEqual([5, 12, 4]);
+test("every golden io case keeps exact equality once lastEventEpoch and halted are removed and carries the newest timestamp of its selected journal", () => {
+  expect(goldens.io).toHaveLength(5);
   for (const c of goldens.io) runGolden(readRunBoard, c);
+});
+
+test("every golden release and releaseSelection case through the release reader deep-equals its expected card", () => {
+  expect([goldens.release.length, goldens.releaseSelection.length]).toEqual([12, 4]);
   for (const c of goldens.release) {
     const tmp = temp();
     for (const [name, text] of Object.entries(c.files)) put(join(tmp, c.dir, name), text);

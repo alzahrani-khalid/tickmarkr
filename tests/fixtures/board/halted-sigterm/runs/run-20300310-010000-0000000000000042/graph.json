@@ -1,0 +1,12 @@
+{
+  "tasks": [
+    { "id": "T1", "title": "Prepare the inputs", "deps": [] },
+    { "id": "T2", "title": "Validate the inputs", "deps": ["T1"] },
+    { "id": "T3", "title": "Assemble the report", "deps": ["T2"] },
+    { "id": "T4", "title": "Build the index", "deps": [] },
+    { "id": "T5", "title": "Record the input summary", "deps": ["T1"] },
+    { "id": "T6", "title": "Prepare examples", "deps": [] },
+    { "id": "T7", "title": "Check the examples", "deps": ["T6"] },
+    { "id": "T8", "title": "Review the documentation", "deps": [] }
+  ]
+}

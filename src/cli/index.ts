@@ -57,7 +57,7 @@ usage: tickmarkr <command>
   run           execute the graph (--concurrency N --driver auto|herdr|subprocess|orca|herdr-app --route-strict; auto: herdr, herdr-app, orca, else subprocess)
   status        live run state (--watch --events: JSON documents on stdout, keepalives on stderr; 2>&1 corrupts the stream)
   wait [<run>]  block until attention or run end (--after <line> --timeout <n>s|m|h --json)
-  board --json  print the newest run as one JSON line for the Claude Code board pane (--root <dir|glob> --release <dir|glob>, each repeatable)
+  board --json  print the newest run as one JSON line for the Claude Code board pane (--root <dir|glob> --release <dir|glob>, each repeatable). --remote=COMMAND prefers a remote run (10 s bound, one board JSON line), e.g. '--remote=ssh board.example tickmarkr board --json'
   stats         all-run channel delivery, red, rescue, author and reviewer statistics
   verify        run the gate battery standalone against merge-base(--base, HEAD)..HEAD — verdict/JSON on stdout, progress on stderr; 2>&1 corrupts the verdict stream (--base main --criteria <file> | --task <id> [--files <glob>] [--author adapter:model] [--no-review] [--json])
   resume <id>   continue a run from its journal

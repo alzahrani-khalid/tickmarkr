@@ -1,6 +1,6 @@
 // The run board's reader (queue rows 331 and 332): a port of the operator's run board reader, the frozen oracle
 // tests/fixtures/board/reference/summarize.py lines 425–560 (history_p50, suite_progress, expand, release_status and
-// main), under tests/fixtures/board/PORT-RULES.md rules R1–R13. It reads files only: never git, never a process (R10).
+// main), under tests/fixtures/board/PORT-RULES.md rules R1–R14. It reads files only: never git, never a process (R10).
 // The one call beyond the file system is the lock's `process.kill(pid, 0)` liveness probe (R5), which spawns nothing.
 import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { TaskSchema } from "../graph/schema.js";
 import { summarize, tsEpoch, type PhaseHistory, type SuiteProgress } from "./summarize.js";
 import { runTruth, type RunTruth } from "./run-truth.js";
+import { haltFields, type HaltFields } from "./halt.js";
 
 export type ReleaseStage = { name: string; state: "pending" | "running" | "done" | "failed"; detail: string };
 export type ReleaseSnapshot = {
@@ -15,7 +16,7 @@ export type ReleaseSnapshot = {
   stages: ReleaseStage[];
 };
 /** Wire contract version 1 (R1): a full snapshot, or exactly the empty answer. */
-export type RunBoard = (RunTruth & { // R13 (queue row 398): the summary with run-truth applied
+export type RunBoard = (RunTruth & HaltFields & { // R13 (queue row 398): the summary with run-truth applied
   version: 1; readAt: string; release: ReleaseSnapshot | null; spec: string | null;
   /** R12 (queue row 393, D-2187 add.16): the release card's version when it is newer than this ended run, else null */
   supersededBy: string | null;
@@ -614,7 +615,7 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const runDir = join(best.runs, best.name);
   // The line is the --park token. The reader numbers every line itself, overriding any `_line` the journal carries, so
   // each park line is a positive integer before summarizing (R9).
-  const events: Dict[] = lfLines(read(join(runDir, "journal.jsonl")))
+  const events: (Dict & { _line: number })[] = lfLines(read(join(runDir, "journal.jsonl")))
     .flatMap((l, i) => (startsJson(l) ? [{ ...JSON.parse(l), _line: i + 1 }] : []));
   const graphPath = join(runDir, "graph.json");
   const graph: unknown = mtimeNs(graphPath) !== null ? JSON.parse(read(graphPath)) : { tasks: [] };
@@ -642,5 +643,5 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   // R12 (queue row 393): an ended run older than the chosen card's newest file is not the newest run the release made
   const supersededBy = release && chosen && summary.ended && summary.endEpoch !== null
     && chosen.t > BigInt(Math.round(summary.endEpoch * 1000)) * 1_000_000n ? release.version || chosen.name : null; // ms-exact ts
-  return { version: 1, ...summary, runId, needsYou, eta, readAt, release, spec: specName(graph), supersededBy };
+  return { version: 1, ...summary, ...haltFields(events, summary), runId, needsYou, eta, readAt, release, spec: specName(graph), supersededBy };
 }

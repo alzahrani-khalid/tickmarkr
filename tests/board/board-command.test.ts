@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { readRunBoard } from "../../src/board/read.js";
+import * as remoteBoard from "../../src/cli/board-remote.js";
 import { commandHelp } from "../../src/cli/help.js";
 import { dispatch, USAGE } from "../../src/cli/index.js";
 
@@ -79,6 +80,41 @@ test("the board command in a temp repository prints one parseable line with vers
     expect(r.code, argv.join(" ")).toBe(1);
     expect(r.out.replace("tickmarkr board:", "").trim(), argv.join(" ")).not.toBe("");
   }
+  expect(read).not.toHaveBeenCalled();
+});
+
+test("quoted or comma holding or dash leading remote values pass whole while board help and board json remote help both print board help but help after a double dash refuses", async () => {
+  const d = repo();
+  const remote = vi.spyOn(remoteBoard, "readRemoteBoard");
+  const shell = `printf '%s\\n' "{\\"version\\":1,\\"empty\\":\\"remote's empty, with spaces\\"}"`;
+  const result = await board("--json", `--remote=${shell}`);
+  expect(remote).toHaveBeenLastCalledWith(shell);
+  expect(result.code, result.out).toBe(0);
+  expect(oneLine(result.out)).toEqual({
+    version: 1, empty: `no tickmarkr run under ${join(d, ".tickmarkr")}; remote: remote's empty, with spaces`,
+  });
+  // /bin/sh can treat a dash-leading command as an option. Check the exact value handed to the remote reader.
+  for (const command of ["-missing-command with, spaces", "--help"]) {
+    const refusal = await board("--json", `--remote=${command}`);
+    expect(remote).toHaveBeenLastCalledWith(command);
+    expect(refusal.code).toBe(1);
+    expect(refusal.out).toMatch(/^remote board source: exited \d+$/);
+  }
+
+  remote.mockClear();
+  read.mockClear();
+  const help = commandHelp("board");
+  const usage = USAGE.split("\n").find(line => line.startsWith("  board ")) ?? "";
+  for (const text of [help, usage]) {
+    for (const fragment of ["--remote=COMMAND", "10 s", "one board JSON line", "ssh board.example tickmarkr board --json"]) {
+      expect(text).toContain(fragment);
+    }
+  }
+  for (const flags of [["--help"], ["--json", "--remote", "--help"], ["--json", "-h", "--", "--help"]]) {
+    expect(await board(...flags)).toEqual({ code: 0, out: help });
+  }
+  expect(await board("--json", "--", "--help")).toEqual({ code: 1, out: "invalid board arguments; see tickmarkr board --help" });
+  expect(remote).not.toHaveBeenCalled();
   expect(read).not.toHaveBeenCalled();
 });
 

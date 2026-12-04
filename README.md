@@ -598,9 +598,17 @@ The board shows the current run's status and decisions.
 The board opens itself beside the chat only when the session's own folder holds tickmarkr state (a `.tickmarkr`
 directory) and the run has not ended. An ended run does not open automatically, even when it still owes checks;
 `/tickmarkr-board` still opens it. A terminal narrower than 144 columns may keep the automatic pane closed until
-`/tickmarkr-board`. The board reads files only: it polls `tickmarkr board --json` over the run's folders every
-five seconds and writes nothing. Its harness marks are plain glyphs by default; the `marks` setting (Devicons
-logos in place of the glyphs) needs Claude Code 2.1.271 or later.
+`/tickmarkr-board`. The board polls `tickmarkr board --json` every five seconds. By default it reads the
+run's folders without writing to them. Its harness marks are plain glyphs by default. The `marks` setting
+for Devicons logos needs Claude Code 2.1.271 or later.
+
+Set `remoteBoard` (**Remote board source**) to a shell command such as
+`ssh <host> 'cd <repo> && tickmarkr board --json'`. Its stdout must be exactly one
+`tickmarkr board --json` line. The board shows the remote run when one is reported.
+A valid empty JSON answer shows this machine's run if it has one. Blank stdout, a failed command,
+a timeout or malformed output shows an error. Local process listings show the command, so keep
+credentials in your SSH config or agent. A remote-only setup never opens the board by itself.
+Use `/tickmarkr-board` to open it.
 
 The plugin and `tickmarkr init --agent` use the same skills:
 

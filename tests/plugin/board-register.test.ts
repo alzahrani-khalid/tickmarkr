@@ -133,7 +133,7 @@ test("the controller has no effect for a missing, non-directory or rejected-chec
   expect(h.published).toEqual([
     { snapshot: null, empty: "no tickmarkr run under /work/repo/.tickmarkr", error: null },
     { snapshot: null, empty: null, error: "board: cannot read /work/repo/.tickmarkr" },
-    { snapshot: null, empty: null, error: "spawn tickmarkr ENOENT" },
+    { snapshot: null, empty: null, error: "the board read was rejected" },
     { snapshot: SNAPSHOT, empty: null, error: null },
   ]);
   for (const state of h.published) expect(Object.keys(state).sort()).toEqual(["empty", "error", "snapshot"]);

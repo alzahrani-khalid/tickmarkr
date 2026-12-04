@@ -95,5 +95,65 @@ const hmOf = (epoch: number): string => {
   replaceOne("        {s.tasks.map(t => card(t, t.id === s.needsYou[0]?.task))}\n      </Box>\n",
     "        {s.tasks.map(t => card(t, t.id === s.needsYou[0]?.task))}\n      </Box>\n      {/* queue row 408 (D-2187 add.48 and add.49): the budget left the last tasks out; one line counts them */}\n      {more > 0 ? <Text key=\"more\" color=\"subtle\" wrap=\"truncate-end\">{`+${more} more tasks (see tickmarkr status)`}</Text> : null}\n");
 
+  // R239, PORT-RULES B11: the halted pane table.
+  replaceOne("export const cellMarks = (t: TaskRow): Mark[] => {\n",
+    "export const cellMarks = (t: TaskRow, halted = false): Mark[] => {\n");
+  replaceOne("  if (t.state !== 'gates' || checksRed) return marks\n",
+    "  if (halted || t.state !== 'gates' || checksRed) return marks\n");
+  replaceOne("const seats = (t: TaskRow, logos: BoardProps['marks']): Piece[] => {\n  const [, a, r] = cellMarks(t)\n",
+    "const seats = (t: TaskRow, logos: BoardProps['marks'], halted: boolean): Piece[] => {\n  const [, a, r] = cellMarks(t, halted)\n");
+  replaceOne("    t.worker ? { role: 'worker', id: t.worker, active: t.state === 'worker' } : null,\n",
+    "    t.worker ? { role: 'worker', id: t.worker, active: !halted && t.state === 'worker' } : null,\n");
+  replaceOne("  const now = s.atEpoch + (live ? stale ? st.readTicks : st.ticks : 0)\n",
+    "  // R239, PORT-RULES B11: work stops at the last journal evidence. Age and staleness use the ticking frame clock.\n  const halt = s.halted\n  const now = halt?.at ?? s.atEpoch + (live ? stale ? st.readTicks : st.ticks : 0)\n  const stoppedAt = halt ? hmOf(halt.at) : ''\n  const stopped = (t: TaskRow): boolean => halt !== undefined && (t.state === 'worker' || t.state === 'waiting' || t.state === 'gates')\n");
+  replaceOne("  // anchored at this read plus the frame timer. Live durations keep `now`.\n",
+    "  // anchored at this read plus the frame timer.\n");
+  replaceOne("  const life = stale ? { word: `STALE · read ${s.readAt}`, color: INK.warn } : s.ended\n",
+    "  const life = stale ? { word: `STALE · read ${s.readAt}`, color: INK.warn } : halt\n    ? { word: `DAEMON DOWN · stopped ${stoppedAt} · ${ageOf(frame - halt.at)} ago`, color: INK.fail }\n    : s.ended\n");
+  replaceOne("  const eta = s.eta?.cannotFinish ? `cannot finish · stopped by ${s.eta.stoppedBy.join(', ')}`\n",
+    "  const eta = halt ? 'no ETA · daemon down'\n    : s.eta?.cannotFinish ? `cannot finish · stopped by ${s.eta.stoppedBy.join(', ')}`\n");
+  replaceOne("  const elapsed = s.startEpoch == null ? '' : `${dur((s.endEpoch ?? now) - s.startEpoch)} elapsed`\n",
+    "  const elapsed = s.startEpoch == null ? '' : `${dur((halt?.at ?? s.endEpoch ?? now) - s.startEpoch)} elapsed`\n");
+  replaceOne("    const st = statusOf(t)\n    const marks = cellMarks(t)\n",
+    "    const isStopped = stopped(t)\n    const st = isStopped ? { word: 'STOPPED', color: INK.fail } : statusOf(t)\n    const marks = cellMarks(t, halt !== undefined)\n");
+  replaceOne("    const ms = seats(t, logos)\n",
+    "    const ms = seats(t, logos, halt !== undefined)\n");
+  replaceOne("        borderColor={red ? stateColor(t) : working ? INK.warn : INK.chrome}>\n",
+    "        borderColor={isStopped ? INK.fail : red ? stateColor(t) : working ? INK.warn : INK.chrome}>\n");
+  replaceOne("            {t.state === 'done' ? null : <Text color={stateColor(t)} wrap=\"wrap\">{nowOf(t)}</Text>}\n",
+    "            {t.state === 'done' ? null : <Text color={isStopped ? INK.fail : stateColor(t)} wrap=\"wrap\">{isStopped ? `stopped ${stoppedAt} · was ${nowOf(t)}` : nowOf(t)}</Text>}\n");
+  replaceOne("        {stale ? <Text color={INK.warn}>not refreshed since {s.readAt} — /tickmarkr-board reloads it</Text> : null}\n",
+    "        {stale ? <Text color={INK.warn}>not refreshed since {s.readAt} — /tickmarkr-board reloads it</Text> : null}\n        {halt ? <Text color={INK.warn} wrap=\"wrap\">{`daemon stopped at ${stoppedAt} (${halt.cause === 'deliberate' ? (halt.signal === null ? 'deliberate exit' : `deliberate exit, ${halt.signal}`) : 'no exit cause recorded'}) — work times stop at its last journal event${s.from === 'remote' ? '' : `; tickmarkr resume ${s.runId} continues the run`}`}</Text> : null}\n");
+  replaceOne("            eta ? <Text color={s.eta?.cannotFinish ? INK.fail : 'subtle'}>{eta}</Text> : null,\n",
+    "            eta ? <Text color={halt || s.eta?.cannotFinish ? INK.fail : 'subtle'}>{eta}</Text> : null,\n");
+  replaceOne("              : <Text backgroundColor={stateColor(t)} color={INK.ink} bold>{` ${pillGlyph(t)} ${t.id} `}</Text>}\n",
+    "              : <Text backgroundColor={stopped(t) ? INK.fail : stateColor(t)} color={INK.ink} bold>{` ${stopped(t) ? '■' : pillGlyph(t)} ${t.id} `}</Text>}\n");
+  replaceOne("      {s.needsYou.length ? (\n",
+    "      {s.needsYou.length || (halt && s.approvalWindow) ? (\n");
+  replaceOne("          <Text color={INK.park} bold wrap=\"truncate-end\">\n",
+    "          {s.needsYou.length ? <Text color={INK.park} bold wrap=\"truncate-end\">\n");
+  replaceOne("            {clip(`◍ ${s.needsYou.map(n => n.task).join(', ')} ${s.needsYou.length > 1 ? 'need' : 'needs'} you — the approve command is in ${s.needsYou.length > 1 ? 'their cards' : 'its card'}`, TW - 4)}\n          </Text>\n",
+    "            {clip(`◍ ${s.needsYou.map(n => n.task).join(', ')} ${s.needsYou.length > 1 ? 'need' : 'needs'} you — the approve command is in ${s.needsYou.length > 1 ? 'their cards' : 'its card'}`, TW - 4)}\n          </Text> : null}\n");
+  replaceOne("            if (!w) return null\n",
+    "            if (!w) return null\n            if (halt) return <Text color={INK.warn} bold wrap=\"wrap\">approval window — daemon down, nothing closes it until the run resumes</Text>\n");
+  replaceOne("                <Box key={`time-bar-${t.id}`} flexShrink={0}><Text color={t.endEpoch == null ? stateColor(t) : INK.accent}>{bar(spanOf(t) / longest, barW)}</Text></Box>\n                <Box key={`time-dur-${t.id}`} flexShrink={0}><Text color={t.endEpoch == null ? stateColor(t) : 'subtle'} bold={t.endEpoch == null}>\n                  {`${dur(spanOf(t))}${t.endEpoch == null ? (t.state === 'parked' ? ' · parked' : ' · running') : ''}`}\n",
+    "                <Box key={`time-bar-${t.id}`} flexShrink={0}><Text color={t.endEpoch == null ? stopped(t) ? INK.fail : stateColor(t) : INK.accent}>{bar(spanOf(t) / longest, barW)}</Text></Box>\n                <Box key={`time-dur-${t.id}`} flexShrink={0}><Text color={t.endEpoch == null ? stopped(t) ? INK.fail : stateColor(t) : 'subtle'} bold={t.endEpoch == null}>\n                  {`${dur(spanOf(t))}${t.endEpoch == null ? (t.state === 'parked' ? ' · parked' : halt ? ' · stopped' : ' · running') : ''}`}\n");
+
+  // R239, PORT-RULES B12: the source-aware frame and display-only remote table.
+  replaceOne("type BoardState = { ticks:", "type BoardState = { identity: string; ticks:");
+  replaceOne("const Board: ClientModule", `// R239, PORT-RULES B12: the frame and the open latch share a source-plus-run-id key.
+export const boardIdentity = (s: RunSnapshot): string => \`\${s.from ?? 'local'}:\${s.runId}\`
+
+const Board: ClientModule`);
+  replaceOne("  const live = s.ended === null\n",
+    "  const live = s.ended === null\n  const remote = s.from === 'remote'\n  const identity = boardIdentity(s)\n");
+  replaceOne("    st = { ticks: 0, seen:", "  }\n  if (st?.identity !== identity) {\n    st = { identity, ticks: 0, seen:");
+  replaceOne("                <Button key={`copy-${t.id}`}", "                {remote ? null : <Button key={`copy-${t.id}`}");
+  replaceOne("surface.post({ copy: need.cmd })} />", "surface.post({ copy: need.cmd })} />}");
+  replaceOne("{need.cmd}</Text>", "{remote ? `${need.cmd} · on the remote board source` : need.cmd}</Text>");
+  replaceOne("        {stale ? <Text", '        {remote ? <Text color="subtle">read from the remote board source</Text> : null}\n        {stale ? <Text');
+  replaceOne("s.from === 'remote' ? ''", "remote ? '; resume it on the remote board source'");
+  replaceOne("attempts${s.needsYou.length ?", "attempts${!remote && s.needsYou.length ?");
+
   expect(source("hooks/board/board.tsx")).toBe(expected);
 });

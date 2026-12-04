@@ -184,3 +184,18 @@ describe("package bins", () => {
     }
   }, 60_000);
 });
+
+test("board refusals write one fixed stderr line and discard the remote command's output", () => {
+  const entry = privateBuiltCli();
+  const credential = "synthetic-remote-credential";
+  for (const [arg, reason] of [
+    [`--remote=printf '%s\\n' '${credential}'; printf '%s\\n' '${credential}' >&2`, "remote board source: printed malformed JSON"],
+    [`--${credential}`, "invalid board arguments; see tickmarkr board --help"],
+  ]) {
+    const result = spawnSync(process.execPath, [entry, "board", "--json", arg], { encoding: "utf8", timeout: 15_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(reason + "\n");
+  }
+});

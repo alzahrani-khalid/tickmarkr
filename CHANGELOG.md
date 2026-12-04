@@ -2,6 +2,13 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.31.0 — the board shows a run on another host, and a stopped run as stopped
+
+- `tickmarkr board --json --remote=<command>` reads one board line from a command you configure (for example over ssh). The command runs bounded and quiet: a 10 s deadline, a 4 MiB output cap, fixed refusal reasons that never echo the command, and this machine's run shown only when the remote host reports none.
+- The Claude Code board plugin gains a "Remote board source" setting. A remote snapshot is display-only (no copy controls), and the pane keeps its state per source and run id.
+- A run whose daemon stopped is drawn as stopped: the board records the last journal event and the halt cause, freezes work times, and offers resume only for a local run.
+- One shared wire validator checks board snapshots in the CLI and in the pane.
+
 ## v2.30.0 — clearer test and resume evidence, with Rex supervision guidance
 
 - A resume at a different Vitest fork cap reports the mismatch and captures evidence at the current capacity before using it.

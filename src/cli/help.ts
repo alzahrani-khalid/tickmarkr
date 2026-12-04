@@ -125,13 +125,14 @@ export const COMMAND_HELP = {
     }, examples: ["wait", "wait run-example --after 120 --timeout 30m", "wait run-example --json --timeout 1h"],
   },
   board: {
-    usage: "board --json [--root <dir|glob>]... [--release <dir|glob>]...",
-    description: "Print the newest run across this repository's worktrees and any named state roots as exactly one JSON line (wire version 1) for the Claude Code board pane, reading files only. With no run it prints the empty shape and still exits 0; invalid run data, a missing --json, an unknown option or a positional exits 1.",
+    usage: "board --json [--root <dir|glob>]... [--release <dir|glob>]... [--remote=COMMAND]",
+    description: "Print the newest run across this repository's worktrees and any named state roots as exactly one JSON line (wire version 1) for the Claude Code board pane. With no run it prints the empty shape and still exits 0; invalid run data, a missing --json, an unknown option or a positional exits 1.",
     options: {
       "--json": "Required: print the board snapshot as exactly one JSON line on stdout.",
       "--root <dir|glob>": "Also search this state root (a .tickmarkr folder, or a glob of them); repeat for more roots.",
       "--release <dir|glob>": "Show a release card for the newest of these release folders (a folder or glob); repeat for more.",
-    }, examples: ["board --json", "board --json --root '../*/.tickmarkr' --release 'releases/*'"],
+      "--remote=COMMAND": "Run one shell command with a 10 s bound and require one board JSON line on stdout. Prefer its snapshot. Read the local board only if the remote reports an empty answer.",
+    }, examples: ["board --json", "board --json --root '../*/.tickmarkr' --release 'releases/*'", "board --json '--remote=ssh board.example tickmarkr board --json'"],
   },
   stats: {
     usage: "stats", description: "Print all-run channel delivery, failure, rescue, author and reviewer statistics. Takes no run ID.",

@@ -1,12 +1,45 @@
 import { parseArgs } from "node:util";
 import { readRunBoard } from "../../board/read.js";
+import { readRemoteBoard } from "../board-remote.js";
 
-/** The run board as one JSON line for the Claude Code pane. Strict parsing: no positionals, no unknown flags, a string
- *  flag without its value refuses. Help is the dispatcher's; a throw becomes its one-line exit 1. */
-export async function board(argv: string[]): Promise<string> {
-  const { values } = parseArgs({ args: argv, strict: true, allowPositionals: false, options: {
-    json: { type: "boolean" }, root: { type: "string", multiple: true }, release: { type: "string", multiple: true },
-  } });
-  if (!values.json) throw new Error("--json is required: board prints one JSON line for the board pane");
-  return JSON.stringify(readRunBoard(process.cwd(), values.root ?? [], values.release ?? [], Date.now() / 1000));
+const refuse = (out: string) => ({ out, code: 1 });
+const invalidArgs = "invalid board arguments; see tickmarkr board --help";
+
+/** The run board as one JSON line for the Claude Code pane. The dispatcher handles help before parsing. */
+export async function board(argv: string[]) {
+  // R239, PORT-RULES R18: only an inline remote value is allowed, and it passes to the shell whole.
+  let remoteSeen = false;
+  for (const arg of argv) {
+    if (arg === "--") break;
+    if (arg === "--remote") return refuse("--remote takes its command in the same argument: --remote=COMMAND");
+    if (arg.startsWith("--remote=")) {
+      if (remoteSeen) return refuse("--remote may be given once");
+      if (!arg.slice("--remote=".length).trim()) return refuse("--remote needs a command");
+      remoteSeen = true;
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = parseArgs({ args: argv, strict: true, allowPositionals: false, options: {
+      json: { type: "boolean" }, root: { type: "string", multiple: true },
+      release: { type: "string", multiple: true }, remote: { type: "string" },
+    } });
+  } catch {
+    return refuse(invalidArgs);
+  }
+  const { values } = parsed;
+  if (!values.json) return refuse(invalidArgs);
+
+  const readLocal = () => readRunBoard(process.cwd(), values.root ?? [], values.release ?? [], Date.now() / 1000);
+  // R239, PORT-RULES R18, remote-preferred CASE table C1–C7: the remote decision comes first.
+  // Never compare host clocks. Only a valid remote empty answer permits a local read.
+  if (values.remote === undefined) return JSON.stringify(readLocal());
+  const result = await readRemoteBoard(values.remote);
+  if (!result.ok) return refuse(`remote board source: ${result.reason}`);
+  if (!("empty" in result.board)) return JSON.stringify({ ...result.board, from: "remote" });
+
+  const local = readLocal();
+  if (!("empty" in local)) return JSON.stringify({ ...local, from: "local" });
+  return JSON.stringify({ version: 1, empty: `${local.empty}; remote: ${result.board.empty}` });
 }

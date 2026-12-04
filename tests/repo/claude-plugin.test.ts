@@ -100,6 +100,12 @@ describe("Claude Code plugin package", () => {
           default: "glyph",
           options: ["glyph", "devicons"],
         },
+        remoteBoard: {
+          type: "string",
+          title: "Remote board source",
+          description: "A shell command that prints one tickmarkr board --json line from another host, for example ssh <host> 'cd <repo> && tickmarkr board --json', with credentials kept in your ssh config or agent. When set, the board shows that host's run, and this machine's run only when the host reports none; a failing, slow or malformed source shows an error.",
+          default: "",
+        },
       },
     });
     expect(manifest).not.toHaveProperty("skills");

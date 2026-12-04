@@ -65,8 +65,10 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   - A full snapshot: `{ version: 1, ...summarize(...), runId, readAt, release, spec }`. `readAt` is the local `HH:MM:SS`
     of `now` (epoch seconds). `release` is always present: a card or null. `spec` is always present (queue row 335,
     D-2178 add.203): the base name of the run's `graph.json` `spec.paths[0]` without a final `.spec.md`, or null when
-    the graph names no spec path.
-  - An empty answer: exactly `{ version: 1, empty: "no tickmarkr run under <roots>" }`.
+    the graph names no spec path. R12 adds `supersededBy`, R13 applies run truth, and R14 adds
+    `lastEventEpoch` and conditional `halted`. R18 adds `from` to a snapshot selected with a remote source.
+  - An empty answer: exactly `{ version: 1, empty: "no tickmarkr run under <roots>" }`, with the two texts
+    combined under R18 when both sources are empty.
 - R2 Repository roots come first, from git's own files and never by running git, in this order:
   1. The enclosing checkout's `.tickmarkr`.
   2. The main checkout's, when it is distinct.
@@ -188,7 +190,8 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   no newer than the run's end). The reference has no such field.
 - R13 Deliberate difference (queue row 398, D-2187 add.24): `src/board/run-truth.ts`, a pure module, is applied by
   `readRunBoard` after `summarize`; `summarize.ts` and the goldens are unchanged, and every golden layout (none holds a
-  failed or parked task, or an exclusion row naming a channel) keeps exact equality.
+  failed or parked task, or an exclusion row naming a channel) keeps exact equality with the R14 fields removed
+  alongside the existing snapshot metadata. The R14 fields are checked separately.
   - (a) A task is UNREACHABLE when it is not done and it is failed or parked, or its dependency closure reaches a
     failed or parked task. When any task is unreachable, a non-null `eta` gains `cannotFinish: true`, `stoppedBy`
     names the failed and parked roots (the unreachable tasks that are themselves failed or parked, in task order),
@@ -232,6 +235,92 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   - The reference promised a time while tasks had failed (`stoppedBy` named parked tasks only), listed no failed
     task under needs-you, read a task stranded behind a failed or parked task as pending (`waits on …`), showed no
     run-wide exclusion, and cut a failed task's error at 90 code points, mid-reason.
+
+- R14 (R239, reader half): after `summarize` succeeds, the pure `src/board/halt.ts` derives the full snapshot's
+  `lastEventEpoch` from the largest `tsEpoch` in the selected journal, independent of file mtime. A journal with no
+  events gives null. Invalid event timestamps still fail in `summarize`. The empty answer carries neither new field.
+  - `halted` is present only when `ended` is null, `alive` is not true and `lastEventEpoch` is a number. It uses R5's
+    existing verdict without another probe. A reused pid that probes successfully reads live, so there is no
+    `halted`. EPERM still reads false, and zero and negative pids still use R5's probe result.
+  - The closed halt table has exactly `at`, `cause`, `signal`, and `line`. In both cases `at` is `lastEventEpoch`.
+    A latest `exit-cause` row with `data.cause` equal to `deliberate` and no later `run-start` or `run-resume`
+    gives cause `deliberate`, its nonblank string `data.signal` (otherwise null), and its 1-based journal line.
+    Otherwise the cause is `unrecorded`, the signal is null, and the line is the newest timestamp's 1-based
+    journal line, with the later line winning ties. An `unclean` row describes an earlier leg.
+
+- R15 (R239, shared wire validation): the pure, import-free `src/board/wire.ts` is canonical and
+  `hooks/board/wire.ts` is its checked-in, byte-identical copy. The CLI can use the canonical module and the pane
+  uses the hooks copy. `checkBoard(value)` never throws. Its closed failure table uses the first matching row:
+  1. `not-object` for a value that cannot be inspected as an object, including null and arrays.
+  2. `version` for a missing version or a version other than 1.
+  3. `empty-shape` for an empty answer whose `empty` is a non-string or whose keys go beyond `version` and `empty`.
+  4. `snapshot-field` for a snapshot defect, with the first failing schema path in declaration order. Paths contain
+     schema names and integer list indices only. An invalid gate mark reports the `gates` path.
+  - A valid answer reports kind `empty` or `snapshot`. A snapshot also reports recency as `absent`, `null` or
+    `number`. The pane draws snapshots with absent recency from older CLIs.
+  - The existing snapshot checks apply to all nested rows. Optional `lastEventEpoch` accepts null or a finite
+    number in the inclusive range −8640000000000 to 8640000000000 seconds. Optional `halted` has exactly
+    `at`, `cause` (`deliberate` or `unrecorded`), `signal` (string or null) and `line` (positive integer).
+    It requires `ended` null, `alive` false or null, and a numeric `lastEventEpoch` exactly equal to `at`.
+    Optional `from` accepts `local` or `remote`.
+  - R15 supersedes B2's shape checks and B5's shape-validation and rejection-message clauses. `parseBoard`
+    delegates shape validation to `checkBoard`, maps its codes to the existing pane messages, and displays
+    `the board read was rejected` for a process rejection. B2's runtime import restriction still applies.
+
+- R16 (R239, remote process): `src/cli/board-remote.ts` runs the configured shell line once as the single argument
+  after `-c` in the argv for `/bin/sh`. It inherits the environment, closes stdin, discards stderr at the descriptor,
+  and uses a new local process group. Every kill targets only that group.
+  - The 10,000 ms bound (optionally shortened) runs until shell exit. Raw stdout bytes count before decoding or
+    trimming. Exactly 4,194,304 bytes pass. The bound or the first byte beyond the cap sends SIGKILL to the group.
+  - On shell exit, drain stdout for up to 250 ms, ending early at stdout EOF. Then send SIGKILL to the remaining
+    group, destroy the pipe, and resolve once with the shell's outcome and received bytes. A pipe held open past
+    the grace leaves a successful exit successful. The cap stays active during the drain. A breach during the
+    drain refuses exit zero, while a nonzero exit or an external signal keeps its reason.
+  - The runner never throws and returns `{ ok: true, stdout }` or `{ ok: false, reason }`. Reasons never contain the
+    command, stderr, spawn errors or stdout. The closed table uses the first matching row:
+    1. `could not start`
+    2. `timed out after S s`, with the bound in seconds
+    3. `killed by SIGNAL`, with a signal name from `os.constants.signals` that tickmarkr did not send to the shell
+    4. `printed more than 4 MiB`, on a cap breach, including during the drain when the shell exited zero
+    5. `exited CODE`, with the shell's integer nonzero exit code
+
+- R17 (R239 row (a), remote format): `readRemoteBoard` runs R16 once and passes through its refusal unchanged.
+  On success, trim surrounding whitespace, treat CRLF as LF, and count nonblank lines. The first failing row wins:
+  1. `printed nothing` for zero nonblank lines.
+  2. `printed N lines, expected one board JSON line` for two or more nonblank lines.
+  3. `printed malformed JSON` if parsing fails.
+  4. `printed a misshapen answer` for the shared validator's non-object refusal.
+  5. `printed wire version V, expected 1` for a version refusal with an integer from 0 to 999 or a string of one
+     to three ASCII digits. All other version refusals say `printed an unreadable wire version`.
+  6. `printed a misshapen empty answer` for the shared validator's empty-shape refusal.
+  7. `printed a misshapen snapshot (FIELD)` for the shared validator's first failing snapshot schema path.
+  8. `printed a misshapen snapshot (runId)` for a snapshot ID that fails `src/board/read.ts`'s `RUN_ID` rule,
+     including the empty string.
+  9. `is older than tickmarkr 2.31.0` for a snapshot with absent `lastEventEpoch`.
+
+  An accepted empty answer or snapshot with null or numeric `lastEventEpoch` passes through as parsed.
+  Format reasons use only the fixed texts, integer line count, allowlisted version, and schema field path.
+
+- R18 (R239 row (a), board command): `board --json` accepts at most one remote source, as one argv element
+  `--remote=COMMAND`. Pass the value whole to R17, including leading dashes, commas, quotes, spaces and
+  `--help`. The dispatcher gives a standalone `-h` or `--help` before `--` precedence over all argument
+  errors. Without help, validate all arguments before either source runs. A bare `--remote` refuses with
+  `--remote takes its command in the same argument: --remote=COMMAND`, a trim-blank command with
+  `--remote needs a command`, and a second `--remote=` with `--remote may be given once`. All other
+  argument errors, including any argument after `--`, refuse with
+  `invalid board arguments; see tickmarkr board --help`. These texts echo no input.
+
+  The remote-preferred CASE table emits exactly one R1 answer on success and never compares host clocks.
+
+  | Case | Sources | Outcome |
+  | --- | --- | --- |
+  | C1 | No remote source | The local reader's answer, with no `from` key. |
+  | C2 | Remote snapshot | Return that snapshot with `from: "remote"`, replacing any incoming `from`. Skip the local reader. |
+  | C3 | Remote empty, local snapshot | Read the local board and return its snapshot with `from: "local"`. |
+  | C4 | Both empty | Return one empty answer with the local empty text followed by `; remote: ` and the remote empty text. |
+  | C5 | Remote refusal | Exit 1 with the single stderr line `remote board source: REASON`. Skip the local reader. |
+  | C6 | Remote empty, local reader throws | Exit 1 with the existing R9 local error. |
+  | C7 | Remote snapshot fields | Preserve `alive`, `pid`, `halted`, `readAt`, `release` and `needsYou` as reported. The local release card has no role. |
 
 ## B. Plugin board (`hooks/board/`)
 
@@ -277,15 +366,11 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   line. The reference test pins every other line.
 - B2 `state.d.ts` declares wire contract version 1 (R1), with no repository runtime import:
   - `RunSnapshot` gains `version: 1`, `readAt: string`, `release: ReleaseSnapshot | null` and `spec: string | null`,
-    and the optional `supersededBy?: string | null` (R12): its shape check accepts the field absent, which reads as
-    null, so a pane over an older CLI still draws.
-  - `eta` gains the optional `cannotFinish?: boolean` (R13, queue row 398, D-2187 add.24): its shape check accepts the
-    field absent, which reads as false, and rejects any other type.
-  - A task row's `state` may also read `blocked` (R13 (c), queue row 398, D-2187 add.24); its shape check accepts it
-    and still rejects any state outside the union. An older CLI never sends it.
-  - The snapshot gains the optional `exclusions?: { channel: string; cause: string; line: number }[]` (R13 (d), queue
-    row 398, D-2187 add.24): its shape check accepts the field absent, which reads as none, and rejects a non-list or
-    an entry missing a field or carrying another type.
+    and the optional `supersededBy?: string | null` (R12). Absent reads as null.
+  - `eta` gains the optional `cannotFinish?: boolean` (R13, queue row 398, D-2187 add.24). Absent reads as false.
+  - A task row's `state` may also read `blocked` (R13 (c), queue row 398, D-2187 add.24).
+  - The snapshot gains the optional `exclusions?: { channel: string; cause: string; line: number }[]` (R13 (d),
+    queue row 398, D-2187 add.24). Absent reads as none.
   - The empty answer is `{ version: 1; empty: string }`.
   - It exports `BoardState = { snapshot: RunSnapshot | null; empty: string | null; error: string | null }` and declares
     the plugin-state key `tickmarkr` as `{ runBoard: BoardState }`, so one host write replaces the whole state.
@@ -295,10 +380,11 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   copy with every nested string through `visible`. Props, the fallback render, `boardStatusLine`, and every error,
   empty and diagnostic string pass through `visible`.
 - B4 `boardArgs(options)`: each trimmed, nonblank, comma-separated `stateRoots` entry becomes `--root`, and each
-  `releaseRoots` entry becomes `--release`.
-- B5 `parseBoard(ran)` returns exactly one of snapshot, empty or error, with the other two null, and validates the full
-  or empty shape:
-  - A rejection uses its message.
+  `releaseRoots` entry becomes `--release`. R239 appends one `--remote=VALUE` argument after both sets of flags
+  for a nonblank string `remoteBoard`. Trim its outer whitespace and pass the command whole, including commas.
+  A blank, missing or non-string value adds no argument.
+- B5 `parseBoard(ran)` returns exactly one of snapshot, empty or error, with the other two null, with shape validation and
+  rejection text governed by R15.
   - A nonzero exit uses its last nonblank stderr line, or `tickmarkr board exited <code>; install tickmarkr 2.19.0 or
     later`.
   - Truncated output and malformed or misshapen JSON are errors.
@@ -373,3 +459,51 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   - `state.d.ts` declares the budget's types (`BudgetBounds`, `BudgetLevel`, `BudgetMeasure`, `BudgetResult`).
     model.ts itself still imports neither claude-code nor src/board; through budget.ts it reaches board.tsx, whose
     JSX the host compiles with its own runtime. The frozen reference is not edited.
+
+- B11 R239 (b), pane half. The closed halted table applies only when the snapshot carries `halted`.
+  It supersedes B1's last-read freeze of durations, countdown and ETA and its unchanged daemon-down head
+  for that snapshot.
+  - H1 Every `{since}` fill, card elapsed line, header elapsed, running attempt part and time-chart
+    duration uses `halted.at` for the work clock. The B1 frame clock continues to count age and staleness.
+  - H2 The life word reads `DAEMON DOWN · stopped <HH:MM> · <age> ago` in `INK.fail`. The time is local
+    to `halted.at` and B1's age formatting applies to the frame clock minus `halted.at`. Staleness keeps precedence.
+  - H3 One `INK.warn` line under the head, after the stale line when present, reads
+    `daemon stopped at <HH:MM> (<why>) — work times stop at its last journal event`. The cause reads
+    `deliberate exit, <signal>`, `deliberate exit` for a null signal, or `no exit cause recorded`.
+    A local snapshot (`from` absent or `local`) appends `; tickmarkr resume <runId> continues the run`.
+  - H4 Worker, waiting and gates cards draw `STOPPED` in `INK.fail`. Their now line prefixes the filled
+    sentence with `stopped <HH:MM> · was `, and their strip pill fills `INK.fail` with glyph `■`.
+    Done, parked, failed, blocked and pending cards keep their words.
+  - H5 No seat draws active. Gate cells keep completed pass and fail marks. Running and queued predictions read pending.
+  - H6 The time chart reads ` · stopped` wherever it would read ` · running`.
+  - H7 The ETA slot reads `no ETA · daemon down` in `INK.fail`, replacing any ETA or cannot-finish text.
+  - H8 An approval window reads `approval window — daemon down, nothing closes it until the run resumes`
+    and has no countdown.
+  - H9 Without `halted`, every drawn line equals the base whenever B10's shed output is unchanged.
+    Any change in shedding caused by the larger snapshot, including an omission-count change within level 3,
+    is the exception.
+
+- B12 R239 (a), pane half. This closed table supersedes B1's frame reset and footer, B6 for remote
+  snapshots, B7's run-id latch and stop-on-missing-folder rule in remote mode, and B8's snapshot
+  rule for an oversized remote answer.
+  - M1 A snapshot with `from: "remote"` adds one subtle head line, `read from the remote board source`.
+  - M2 Each needs-you command draws as plain text followed by ` · on the remote board source`.
+    The Copy control and the footer's copy prompt are absent. The B11 halted warning ends
+    `; resume it on the remote board source` and has no local resume command.
+  - M3 `copyTarget` returns undefined for a remote snapshot, including for commands shared with
+    a local run of the same id and for posts from a local frame after switching to remote.
+  - M4 The source plus the run id keys both autoOpen's once-per-session latch and the pane frame.
+    An absent source reads as local. Any identity change resets the frame's ticks, selection and
+    anchor, and an unfinished identity can open once even when the preceding run id was equal.
+  - M5 Remote mode applies when any controller argv element begins `--remote=`. Automatic ticks
+    in this mode read in the session cwd without probing for its `.tickmarkr`, and the absence of
+    local state never cancels the poll. A manual open keeps one poll armed. Session start still
+    autoloads only under B7's local-state condition, so a remote-only start has no board effect in
+    2.31.0. The register guards still apply.
+  - M6 A remote answer still over any B10 bound after the last shedding level draws the fixed error
+    `the remote board answer is too large to draw` instead of passing oversized props to the pane.
+    A local answer follows the base budget behavior.
+  - M7 A local snapshot follows B11, with M4 and M5 applying as above. A steady remote snapshot
+    without needs-you entries or a halted record differs from its local twin only by the M1 line
+    whenever B10's shed output is unchanged. A change in shedding, including the omission count,
+    is the exception.

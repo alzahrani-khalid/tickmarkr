@@ -50,8 +50,8 @@ test("copyTarget returns the raw command for its shown form and undefined for an
     .toBe("no tickmarkr run under /w/.tickmarkr");
 
   const errorOf = (ran: Parameters<typeof parseBoard>[0]) => one(parseBoard(ran), "error").error;
-  expect(errorOf({ rejected: new Error("spawn tickmarkr ENOENT") })).toBe("spawn tickmarkr ENOENT");
-  expect(errorOf({ rejected: "timed out\x1b[2K" })).toBe("timed out\\x1b[2K");
+  expect(errorOf({ rejected: new Error("spawn tickmarkr ENOENT") })).toBe("the board read was rejected");
+  expect(errorOf({ rejected: "timed out\x1b[2K" })).toBe("the board read was rejected");
   expect(errorOf({ exitCode: 1, stdout: "", stderr: "warming up\nboard: unknown option '--json'\n\n  \n" })).toBe("board: unknown option '--json'");
   expect(errorOf({ exitCode: 1, stdout: "", stderr: "bad \x07bell\n" })).toBe("bad \\x07bell");
   for (const stderr of ["", " \n\n", undefined]) {

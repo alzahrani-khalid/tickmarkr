@@ -1,0 +1,8 @@
+{"ts":"2030-03-10T01:00:00.000Z","event":"run-start","data":{"runId":"run-20300310-010000-0000000000000042","effectivePolicy":{"concurrency":2}}}
+{"ts":"2030-03-10T01:00:00.100Z","event":"task-dispatch","taskId":"T1","data":{"attempt":0,"retryMode":"fresh"}}
+{"ts":"2030-03-10T01:00:00.100Z","event":"phase-start","taskId":"T1","data":{"attempt":0,"phase":"worker"}}
+{"ts":"2030-03-10T04:16:33.174Z","event":"task-human","taskId":"T1","data":{"reason":"Input needs operator review"}}
+{"ts":"2030-03-10T04:16:33.275Z","event":"task-dispatch","taskId":"T4","data":{"attempt":0,"retryMode":"fresh"}}
+{"ts":"2030-03-10T04:16:33.275Z","event":"phase-start","taskId":"T4","data":{"attempt":0,"phase":"worker"}}
+{"ts":"2030-03-10T04:16:33.793Z","event":"worker-launch","taskId":"T4","data":{"attempt":0,"retryMode":"fresh"}}
+{"ts":"2030-03-10T04:16:53.813Z","event":"exit-cause","data":{"cause":"deliberate","signal":"SIGTERM"}}

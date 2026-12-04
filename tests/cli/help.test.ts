@@ -242,6 +242,26 @@ test("The production dispatcher answers --help and -h for every registered comma
   }
 });
 
+function exampleArgs(example: string): string[] {
+  return [...example.matchAll(/'([^']*)'|"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+}
+
+test("board remote examples pass the complete shell command to the production parser as one argument", () => {
+  const boardSource = registeredSources().get("board")!;
+  const { options } = parserOf(boardSource);
+  const remoteExamples = COMMAND_HELP.board.examples.filter(example => example.includes("--remote="));
+  expect(remoteExamples.length).toBeGreaterThan(0);
+  const usageLine = USAGE.split("\n").find(line => line.startsWith("  board "));
+  const usageExample = usageLine?.split("e.g. ")[1];
+  expect(usageExample).toBeDefined();
+
+  for (const example of [...remoteExamples, `board --json ${usageExample}`]) {
+    const [, ...args] = exampleArgs(example);
+    const { values } = parseArgs({ args, options, strict: true, allowPositionals: false });
+    expect(values.remote, example).toBe("ssh board.example tickmarkr board --json");
+  }
+});
+
 test("Command help describes every flag accepted by each production parser and the delivered examples, with a drift test grounded in the registered command set. In particular verify files/author/baseline/record/no-review/no-acceptance, ui delivered views/setup, unlock garbage/yes, doctor fix-only, scope preview/yes and report --md stdout are actionable. A parser-supported flag omitted from its help, an invented option or an example launching deferred view 2, 3 or 6 fails.", async () => {
   const registered = registeredSources();
   expect(Object.keys(COMMAND_HELP).sort()).toEqual([...registered.keys()].sort());
@@ -259,7 +279,7 @@ test("Command help describes every flag accepted by each production parser and t
     }
     for (const example of help.examples) {
       expect(result.out).toContain(`tickmarkr ${example}`);
-      const argv = [...example.matchAll(/'([^']*)'|"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+      const argv = exampleArgs(example);
       expect(argv.shift()).toBe(command);
       const redirect = argv.indexOf(">");
       if (redirect >= 0) argv.splice(redirect);

@@ -1,6 +1,7 @@
-import type { BoardProps } from "./board";
+import { boardIdentity, type BoardProps } from "./board";
 import { budget } from "./budget";
 import type { BoardState, RunSnapshot } from "./state";
+import { checkBoard } from "./wire";
 
 /**
  * The board's model and lifecycle (queue rows 280, 331, 332 and 343). Pure but for its plain-function deps: nothing
@@ -21,15 +22,19 @@ export const visible = (text: unknown): string => String(text).replace(/[\x00-\x
 export const shown = (snapshot: RunSnapshot): RunSnapshot => deep(snapshot) as RunSnapshot;
 const deep = (value: unknown): unknown => typeof value === "string" ? visible(value)
   : Array.isArray(value) ? value.map(deep)
-  : isRecord(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, deep(item)]))
+  : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, deep(item)]))
   : value;
 
 /** The manifest's comma lists (stateRoots, releaseRoots) as `tickmarkr board` flags: trimmed, blanks dropped. */
-export function boardArgs(options: { stateRoots?: unknown; releaseRoots?: unknown } | undefined): string[] {
+export function boardArgs(options: { stateRoots?: unknown; releaseRoots?: unknown; remoteBoard?: unknown } | undefined): string[] {
   const list = (value: unknown): string[] =>
     (Array.isArray(value) ? value.map(String) : String(value ?? "").split(",")).map(entry => entry.trim()).filter(Boolean);
-  return [...list(options?.stateRoots).flatMap(root => ["--root", root]),
+  const args = [...list(options?.stateRoots).flatMap(root => ["--root", root]),
     ...list(options?.releaseRoots).flatMap(release => ["--release", release])];
+  // R239, PORT-RULES B4: the remote command travels whole as one inline argument.
+  const remote = typeof options?.remoteBoard === "string" ? options.remoteBoard.trim() : "";
+  if (remote) args.push(`--remote=${remote}`);
+  return args;
 }
 
 /** What one `tickmarkr board --json` run gave: the process result, or the rejection of the run itself. */
@@ -39,10 +44,8 @@ export const NEEDS_VERSION = "the board needs tickmarkr 2.19.0 or later";
 /** Exactly one of snapshot, empty and error; every read is a whole replacement, so no previous verdict survives. */
 export function parseBoard(ran: BoardRun): BoardState {
   const error = (text: string): BoardState => ({ snapshot: null, empty: null, error: visible(text) });
-  if ("rejected" in ran) {
-    const why = ran.rejected instanceof Error ? ran.rejected.message : String(ran.rejected);
-    return error(why.trim() ? why : "the board read was rejected");
-  }
+  // R239, PORT-RULES R15: process rejections may contain credentials.
+  if ("rejected" in ran) return error("the board read was rejected");
   if (ran.exitCode !== 0) {
     const last = String(ran.stderr ?? "").split("\n").map(line => line.trim()).filter(Boolean).pop();
     return error(last ?? `tickmarkr board exited ${ran.exitCode}; install tickmarkr 2.19.0 or later`);
@@ -54,69 +57,27 @@ export function parseBoard(ran: BoardRun): BoardState {
   } catch (thrown) {
     return error(`tickmarkr board printed malformed JSON: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
   }
-  if (!isRecord(parsed)) return error("tickmarkr board printed a misshapen answer");
-  if (parsed.version !== 1) return error(NEEDS_VERSION);
-  if ("empty" in parsed) {
-    return Object.keys(parsed).length === 2 && typeof parsed.empty === "string"
-      ? { snapshot: null, empty: parsed.empty, error: null } : error("tickmarkr board printed a misshapen empty answer");
+  const checked = checkBoard(parsed);
+  if (!checked.ok) {
+    switch (checked.code) {
+      case "not-object": return error("tickmarkr board printed a misshapen answer");
+      case "version": return error(NEEDS_VERSION);
+      case "empty-shape": return error("tickmarkr board printed a misshapen empty answer");
+      case "snapshot-field": return error("tickmarkr board printed a misshapen snapshot");
+    }
   }
-  return SNAPSHOT(parsed) ? { snapshot: parsed as RunSnapshot, empty: null, error: null }
-    : error("tickmarkr board printed a misshapen snapshot");
+  return checked.kind === "empty"
+    ? { snapshot: null, empty: (parsed as { empty: string }).empty, error: null }
+    : { snapshot: parsed as RunSnapshot, empty: null, error: null };
 }
-
-// The shape checks: each field the board reads, with the type the wire contract gives it.
-type Check = (value: unknown) => boolean;
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-const str: Check = value => typeof value === "string";
-const num: Check = value => typeof value === "number" && Number.isFinite(value);
-const bool: Check = value => typeof value === "boolean";
-const nullable = (check: Check): Check => value => value === null || check(value);
-const list = (check: Check): Check => value => Array.isArray(value) && value.every(check);
-const oneOf = (...allowed: unknown[]): Check => value => allowed.includes(value);
-const shape = (fields: Record<string, Check>, optional: Record<string, Check> = {}): Check => value =>
-  isRecord(value) && Object.entries(fields).every(([key, check]) => Object.hasOwn(value, key) && check(value[key]))
-  && Object.entries(optional).every(([key, check]) => !Object.hasOwn(value, key) || check(value[key]));
-const strs = list(str);
-const PART = shape({ text: str, tone: oneOf("pass", "fail", "wait", "open") }, { reason: str, since: num });
-// queue row 398 (D-2187 add.24): a task row may read blocked, behind a failed or parked task
-const TASK = shape({
-  id: str, title: str, state: oneOf("pending", "worker", "waiting", "gates", "parked", "done", "failed", "blocked"),
-  attempt: num, dispatched: bool, budget: num, launches: num,
-  gates: value => isRecord(value) && Object.values(value).every(oneOf("pass", "fail")),
-  note: str, deps: strs, blocks: strs, worker: str, judge: str, reviewer: str, suiteWaiting: bool, now: str,
-  nowSince: nullable(num), history: list(shape({ att: num, start: str, parts: list(PART) })),
-  startEpoch: nullable(num), endEpoch: nullable(num), startedAt: str, endedAt: str,
-  tokens: nullable(shape({ input: num, output: num, cacheRead: num })),
-});
-const RELEASE = shape({
-  version: str, dir: str, ciRun: nullable(str), mirror: nullable(str), status: str, conclusion: str, polledAt: str,
-  stages: list(shape({ name: str, state: oneOf("pending", "running", "done", "failed"), detail: str })),
-});
-// queue row 393 (D-2187 add.16): supersededBy is optional, so a pane over an older CLI still draws; absent reads as null
-const SNAPSHOT = shape({
-  version: oneOf(1), runId: str, alive: nullable(bool), pid: nullable(num), elapsedMin: num,
-  ended: nullable(shape({
-    done: strs, failed: strs, human: strs, blocked: strs, pending: strs, tipVerify: nullable(str), owed: nullable(num),
-  })),
-  tasks: list(TASK),
-  needsYou: list(shape({ task: str, kind: str, reason: str, since: num, blocks: strs, cmd: str })),
-  approvalWindow: nullable(shape({ closesAt: num, parked: strs })),
-  // queue row 398 (D-2187 add.24): cannotFinish is optional, so a snapshot from an older CLI still draws
-  eta: nullable(shape({ cleanMin: num, oneRepairMin: num, criticalPath: strs, stoppedBy: strs }, { cannotFinish: bool })),
-  atEpoch: num, startEpoch: nullable(num), endEpoch: nullable(num), readAt: str, release: nullable(RELEASE),
-  spec: nullable(str),
-  // queue row 398 (D-2187 add.24): exclusions is optional, sent only while a channel stands excluded run-wide; absent
-  // reads as none, so a snapshot from an older CLI still draws
-}, { supersededBy: nullable(str), exclusions: list(shape({ channel: str, cause: str, line: num })) });
 
 /**
  * The raw command a Copy press may copy: the board shows (and so posts) `visible(cmd)`, which two raw commands can
  * share (a literal `\x1b` and the ESC byte), so only a post naming exactly one distinct raw cmd of the current snapshot
- * copies; an ambiguous, stale or non-string post copies nothing.
+ * copies; an ambiguous, stale or non-string post copies nothing. R239, PORT-RULES B12 makes remote commands display-only.
  */
 export function copyTarget(snapshot: RunSnapshot | null, posted: unknown): string | undefined {
-  if (snapshot === null || typeof posted !== "string") return undefined;
+  if (snapshot === null || snapshot.from === "remote" || typeof posted !== "string") return undefined;
   const matches = new Set(snapshot.needsYou.map(need => need.cmd).filter(cmd => visible(cmd) === posted));
   return matches.size === 1 ? [...matches][0] : undefined;
 }
@@ -139,13 +100,16 @@ const EMPTY_PREFIX = "no tickmarkr run under ";
 
 /**
  * What the pane draws: the board over the shown snapshot, or one block of visible text. Queue row 408 (D-2187 add.48,
- * add.49): the props pass the board budget before they reach the pane, so the host never refuses them; a snapshot
- * within every bound passes as the same value.
+ * add.49): the props pass through the board budget. R239, PORT-RULES B12 draws a fixed error for a remote answer
+ * still over a bound after shedding.
  */
 export type BoardView = { props: BoardProps } | { text: string };
 export function view(state: BoardState, marks: "glyph" | "devicons" = "glyph", fit?: number): BoardView {
   if (state.snapshot !== null) {
-    return { props: budget({ snap: shown(state.snapshot), error: null, marks, ...(fit === undefined ? {} : { fit }) }).props };
+    const result = budget({ snap: shown(state.snapshot), error: null, marks, ...(fit === undefined ? {} : { fit }) });
+    return state.snapshot.from === "remote" && !result.fits
+      ? { text: "the remote board answer is too large to draw" }
+      : { props: result.props };
   }
   if (state.empty !== null) {
     const roots = state.empty.startsWith(EMPTY_PREFIX) ? state.empty.slice(EMPTY_PREFIX.length) : state.empty;
@@ -179,10 +143,10 @@ export const READY_HINT = "Run board ready — /tickmarkr-board opens it";
 const STALE_READ_TICKS = 12;
 
 /**
- * queue row 280: a session opens the board by itself only where its own folder holds tickmarkr state, so a session
- * anywhere else never polls. Queue row 343 (D-2180): it reads first and opens only a run that has not ended, once per
- * run id this session, and keeps that one poll while the pane stays closed. B7 (D-2184): the command leaves exactly
- * one armed timer — a stopped poll is armed again, an armed poll stays that subscription — and starts a fresh read.
+ * Queue row 280: autoload at session start requires the session folder to hold tickmarkr state. Queue row 343
+ * (D-2180): it reads first and opens only a run that has not ended, keeping one poll while the pane stays closed.
+ * R239, PORT-RULES B12: placement latches per source and run id, and remote-mode ticks use the current cwd directly.
+ * B7 (D-2184): the command leaves exactly one armed timer, rearming a stopped poll, and starts a fresh read.
  * A read in flight for 12 automatic ticks is replaced. Those ticks are counted when they start and stay bound to
  * the read then in flight, rejected checks included. Newest wins: only the most recently started read publishes,
  * sets the status line or feeds autoOpen, so a placement that resolves after a newer empty or failed read does not
@@ -190,6 +154,7 @@ const STALE_READ_TICKS = 12;
  * checks first, so a late read lands nowhere.
  */
 export function boardController(deps: BoardDeps) {
+  const remoteMode = deps.args?.some(arg => arg.startsWith("--remote=")) ?? false;
   let session = 0;
   let cancel: (() => void) | undefined;
   let timerGen = 0;
@@ -203,7 +168,7 @@ export function boardController(deps: BoardDeps) {
    */
   let flight = 0;
   let latest: BoardState | undefined;
-  /** Run ids successfully placed this session, by an automatic open or by a command that displayed a snapshot. */
+  /** Snapshot identities successfully placed this session, by an automatic open or by a command that displayed a snapshot. */
   const opened = new Set<string>();
   /** One automatic placement at a time. A narrow miss does not enter `opened`, so the next poll may try again. */
   let placing = false;
@@ -276,13 +241,14 @@ export function boardController(deps: BoardDeps) {
 
   // Automatic placement only. The decision uses the snapshot just published — never a second read. Daemon liveness
   // is not an input: an unfinished run opens once whether the daemon is alive, down or unknown. A false placement
-  // keeps the ready hint and leaves the id unlatched. Concurrent completions share this gate, so two of them cannot
-  // open the same id, and a miss cannot become a latch.
+  // keeps the ready hint and leaves the identity unlatched. Concurrent completions share this gate, so two of them
+  // cannot open the same identity, and a miss cannot become a latch.
   const autoOpen = async (live: number, mine: number): Promise<void> => {
     if (live !== session || mine !== current || placing) return;
     const snap = latest?.snapshot ?? null;
-    if (snap === null || snap.ended !== null || opened.has(snap.runId)) return;
-    const runId = snap.runId;
+    if (snap === null || snap.ended !== null) return;
+    const identity = boardIdentity(snap);
+    if (opened.has(identity)) return;
     placing = true;
     const gen = placeGen;
     try {
@@ -290,10 +256,10 @@ export function boardController(deps: BoardDeps) {
       if (live !== session) return;
       // A successful placement still latches, including when a newer read began while the pane request was open.
       if (placed) {
-        opened.add(runId);
+        opened.add(identity);
         return;
       }
-      if (opened.has(runId)) return;
+      if (opened.has(identity)) return;
       // Contract C's newest-wins status rule applies even when the newer read is still pending or shows the same run.
       if (mine !== current) return;
       deps.status(READY_HINT);
@@ -302,26 +268,26 @@ export function boardController(deps: BoardDeps) {
     }
   };
 
-  // Every automatic refresh, after start and after the command alike, rechecks the session folder and reads only in the
-  // folder it checked. B7 (D-2184): a rejected folder check (a throw) keeps polling and this tick reads nothing; a
+  // Local-mode automatic refreshes recheck the session folder and read there. B7 (D-2184): a rejected folder
+  // check (a throw) keeps polling and this tick reads nothing; a
   // check that answers not-a-directory stops polling, including when `.tickmarkr` is gone. The tick's age is measured
   // before that check and bound to the read already in flight, so rejected ticks count toward STALE_READ_TICKS and a
-  // probe that resolves after a newer read has started does not age the newer one. Only the command's own refresh is
-  // unconditional. A read in flight for fewer than STALE_READ_TICKS ticks is shared; the 12th eligible one replaces it.
+  // probe that resolves after a newer read has started does not age the newer one. R239, PORT-RULES B12: remote-mode
+  // ticks bypass the folder check. A read in flight for fewer than STALE_READ_TICKS ticks is shared.
   const tick = async (): Promise<void> => {
     const live = session;
     const agedRead = reading === undefined ? undefined : current;
     const agedFlight = agedRead === undefined ? flight : flight + 1;
     if (agedRead !== undefined) flight = agedFlight;
-    const found = await probe();
+    const found = remoteMode ? undefined : await probe();
     if (live !== session) return;
-    if (!found.ok) {
+    if (found && !found.ok) {
       if (!found.rejected) stopPolling();
       return;
     }
     const replace = agedRead !== undefined && agedRead === current && reading !== undefined
       && agedFlight >= STALE_READ_TICKS;
-    const mine = await refresh(found.cwd, replace);
+    const mine = await refresh(found?.cwd, replace);
     if (live !== session || mine !== current) return;
     await autoOpen(live, mine);
   };
@@ -341,7 +307,7 @@ export function boardController(deps: BoardDeps) {
       poll();
       await autoOpen(live, mine);
     },
-    /** /tickmarkr-board: exactly one armed timer, a fresh read, and a placed snapshot's run id counts as opened. */
+    /** /tickmarkr-board: exactly one armed timer, a fresh read, and a placed snapshot's identity counts as opened. */
     async command(): Promise<void> {
       const live = session;
       poll();
@@ -350,8 +316,8 @@ export function boardController(deps: BoardDeps) {
       const snap = latest?.snapshot ?? null;
       const placed = await deps.open();
       if (live !== session || mine !== current) return;
-      // An empty or failed display has no run id. A false placement records none, so a later poll may still open.
-      if (placed && snap !== null) opened.add(snap.runId);
+      // An empty or failed display has no snapshot identity. A false placement records none, so a later poll may still open.
+      if (placed && snap !== null) opened.add(boardIdentity(snap));
     },
     /** session.end: cancel the timer, drop this session's autoload memory, and invalidate every pending effect. */
     end(): void {
