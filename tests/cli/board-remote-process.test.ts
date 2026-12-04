@@ -1,4 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { REMOTE_DRAIN_GRACE_MS, REMOTE_STDOUT_CAP, runRemoteCommand } from "../../src/cli/board-remote.js";
 
@@ -72,9 +75,37 @@ test("the cap refuses one raw stdout byte past four mebibytes before any decodin
   expect(exact.ok && exact.stdout.slice(0, 2)).toBe("\u00FF\uFFFD");
   const refusal = { ok: false, reason: "printed more than 4 MiB" };
   expect(await runRemoteCommand(spill(REMOTE_STDOUT_CAP + 1))).toEqual(refusal);
-  expect(await runRemoteCommand(
-    `${printAnswer}; ${delayedSpill(REMOTE_STDOUT_CAP - Buffer.byteLength(answer) + 1)} exit 0`,
-  )).toEqual(refusal);
+  // Queue row 637: the descendant spills only after the parent's exit event has been observed (a marker written from
+  // that event) and the drain timer is frozen, so the post-exit cap check refuses on any host; a real watchdog bounds it.
+  const real = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+  const dir = mkdtempSync(join(tmpdir(), "tkr-cap-grace-"));
+  const marker = join(dir, "exited");
+  let child: ReturnType<typeof real.spawn> | undefined;
+  const mark = () => { try { writeFileSync(marker, ""); } catch { /* the directory is gone after a watchdog expiry */ } };
+  vi.mocked(spawn).mockImplementationOnce(((command: string, args: readonly string[], options: object) => {
+    child = real.spawn(command, args, options);
+    child.once("exit", mark);
+    return child;
+  }) as unknown as typeof spawn);
+  const [realSetTimeout, realClearTimeout] = [globalThis.setTimeout, globalThis.clearTimeout];
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let watchdog: ReturnType<typeof realSetTimeout> | undefined;
+  try {
+    const afterExit = `(while [ ! -f '${marker}' ]; do sleep 0.01; done; ${spill(REMOTE_STDOUT_CAP - Buffer.byteLength(answer) + 1)}) &`;
+    const expired = new Promise<never>((_, reject) => {
+      watchdog = realSetTimeout(() => reject(new Error("no settlement within 10 s")), 10_000);
+    });
+    expect(await Promise.race([runRemoteCommand(`${printAnswer}; ${afterExit} exit 0`), expired])).toEqual(refusal);
+  } catch (error) {
+    child?.off("exit", mark);
+    if (child?.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+    child?.stdout?.destroy();
+    throw error;
+  } finally {
+    realClearTimeout(watchdog);
+    vi.useRealTimers();
+    rmSync(dir, { recursive: true, force: true });
+  }
 }, 15_000);
 
 test("compound terminal failures report the first matching reason in the closed order and a kill tickmarkr sent never reads as a signal and an external signal kill followed by an in-grace cap breach reads killed by signal", async () => {
