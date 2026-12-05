@@ -189,6 +189,9 @@ export const CLI_CATALOG: readonly CliEntry[] = [
       // any real worker task. --dangerously-skip-permissions: a permission prompt in print mode
       // has no answerer.
       headless: `agy --add-dir "$PWD" --dangerously-skip-permissions --print-timeout 240m --model {model} -p "$(cat {promptFile})"`,
+      // Queue row 625: a pane review closed after 31 s with zero seat bytes as launch-never-started
+      // while agy's transcript showed it reading the diff throughout. agy -p paints nothing until its verdict.
+      paneReviewBuffersOutput: true,
       // No interactive probe is recorded (PROBE-agy-v190.md names the falsifier) — null keeps the
       // claim honest and the print fallback drives visible panes.
       interactive: null,

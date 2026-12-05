@@ -64,9 +64,13 @@ Per release:
    filename, 15 fewer models on raw.
 2. In the private repository, bump `version` in `package.json` and commit it. The proof and mirror push
    are step 3; do not tag or publish from the private repository.
-3. Produce and retain the release proof, including lint, before grading CI. From the private tree run,
-   passing the persistent mirror. `verify:export` runs the exporter's `--onto` target checks first and
-   refuses, before `npm ci`, with that script's own message when the mirror is unclean (ignored files included):
+3. Produce and retain the release proof, including lint, before grading CI. The private rehearsal
+   requires installed source dependencies (`npm ci` in the private checkout) and trusted historical
+   tags for every recorded shipped-skill version. Run the following from the private tree with the
+   persistent mirror. `verify:export` runs the exporter's `--onto` preflight first, including its
+   cleanliness check for ignored files. After preflight succeeds, it removes the previous proof and
+   runs the read-only `--require-certified` check, which verifies the historical tags against their
+   recorded snapshots before exporting the candidate or running its npm commands.
 
    ```bash
    VITEST_MAX_FORKS=6 npm run-script verify:export -- --onto /path/to/tickmarkr-public-mirror
@@ -78,7 +82,7 @@ Per release:
    and `SET_ORACLE` lines), and only a zero exit writes the **export proof** — `tickmarkr-export-proof/1`,
    naming this `HEAD`, the exported tree, the version and those two lines — at
    `$(git rev-parse --git-path tickmarkr-release/export-proof.json)`: inside the git directory, so the tree
-   stays clean. Every run first removes the previous proof. Then export into the persistent mirror:
+   stays clean. An `--onto` preflight refusal preserves the previous proof. Then export into the persistent mirror:
 
    ```bash
    bash scripts/export-public.sh --onto /path/to/tickmarkr-public-mirror
@@ -111,7 +115,7 @@ Per release:
    in-progress run — with the shipped tri-state grader, giving it the mirror clone that holds the commit:
 
    ```bash
-   bash skills/tickmarkr-overseer/scripts/grade-ci.sh <run-id> "$MIRROR_COMMIT" /path/to/tickmarkr-public-mirror v2.31.0
+   bash skills/tickmarkr-overseer/scripts/grade-ci.sh <run-id> "$MIRROR_COMMIT" /path/to/tickmarkr-public-mirror v2.32.0
    ```
 
    The grader is bound to that head: a run of any other commit, or one not yet at run-end, reads
@@ -132,7 +136,7 @@ Per release:
 
    ```bash
    npx --no-install tsx scripts/ci/cli.ts release subject /path/to/tickmarkr-public-mirror "$MIRROR_COMMIT"
-   npx --no-install tsx scripts/ci/cli.ts release tag-absent /path/to/tickmarkr-public-mirror v2.31.0
+   npx --no-install tsx scripts/ci/cli.ts release tag-absent /path/to/tickmarkr-public-mirror v2.32.0
    ```
 
    Only after the grader prints `VERDICT rc=0` (GREEN for every job of the inventory), tag `MIRROR_COMMIT` in the **public**
@@ -141,8 +145,8 @@ Per release:
 
    ```bash
    cd /path/to/tickmarkr-public-mirror
-   git tag -a v2.31.0 "$MIRROR_COMMIT" -m "v2.31.0"
-   git push origin v2.31.0
+   git tag -a v2.32.0 "$MIRROR_COMMIT" -m "v2.32.0"
+   git push origin v2.32.0
    ```
 
 5. The tag push runs `release.yml` in the public repository:
@@ -200,8 +204,8 @@ Per release:
    ```bash
    cd /path/to/tickmarkr-private-main
    PRIVATE_RELEASE_COMMIT=$(git -C /path/to/tickmarkr-private-main rev-parse main)
-   npx --no-install tsx scripts/ci/cli.ts release trees-equal /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" /path/to/tickmarkr-public-mirror v2.31.0
-   git -C /path/to/tickmarkr-private-main tag -a v2.31.0 "$PRIVATE_RELEASE_COMMIT" -m "v2.31.0"
+   npx --no-install tsx scripts/ci/cli.ts release trees-equal /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" /path/to/tickmarkr-public-mirror v2.32.0
+   git -C /path/to/tickmarkr-private-main tag -a v2.32.0 "$PRIVATE_RELEASE_COMMIT" -m "v2.32.0"
    ```
 
 ### 8. Branch deletion after the private tag
@@ -213,7 +217,7 @@ Per release:
    by hand only after `GREEN` (exit 0):
 
    ```bash
-   BRANCHES_TO_DELETE=(spec/v2.31.0 tickmarkr/run-<run-id>)
+   BRANCHES_TO_DELETE=(spec/v2.32.0 tickmarkr/run-<run-id>)
    npx --no-install tsx scripts/ci/cli.ts release prune-safe /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" "${BRANCHES_TO_DELETE[@]}"
    git -C /path/to/tickmarkr-private-main branch -d "${BRANCHES_TO_DELETE[@]}"
    ```
@@ -232,7 +236,7 @@ registry shows the new version:
 
    ```bash
    cd /path/to/tickmarkr-private-main
-   npx --no-install tsx scripts/ci/cli.ts release installed-version tickmarkr 2.31.0
+   npx --no-install tsx scripts/ci/cli.ts release installed-version tickmarkr 2.32.0
    ```
 
    `tickmarkr version` must report exactly the just-published version. A mismatch is a hard

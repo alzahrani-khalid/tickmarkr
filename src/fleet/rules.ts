@@ -1,7 +1,7 @@
 // Lifting the rules that keep one model from one role, and turning the result into config edits.
 // Used by the consult item (a yes) and by a line changed by hand (a tick on a model a rule keeps out).
 import { DENY_SCOPES, type TickmarkrConfig } from "../config/config.js";
-import { disallowedBy, entryMatchesChannel, observedSeat, type PreferenceRole } from "../route/preference.js";
+import { disallowedBy, entryMatchesChannel, exclusionCollector, observedSeat, type PreferenceRole } from "../route/preference.js";
 import type { FleetModel } from "./model.js";
 import type { Edit, Layer } from "./edits.js";
 
@@ -40,6 +40,9 @@ export const WORK = "all work (every shape, plan and spec too)";
  * and still takes none.
  */
 export function freeSeat(routing: Routing, seat: SeatId, key: string, role: PreferenceRole, others: readonly SeatId[]): { freed: boolean; why: string[] } {
+  // Queue row 624(b): check the role deny before lifting any editable exclusion in the draft.
+  const roleDeny = exclusionCollector(seat, routing, role).find(({ path }) => path.startsWith(`routing.deny.${role}.`));
+  if (roleDeny) return { freed: false, why: [`the deny rule ${roleDeny.entry} in ${roleDeny.path}`] };
   const why: string[] = [];
   // its own: the entry matches no other model of the config, by the matcher the router itself uses
   // (a CLI's id, a bare model id two CLIs serve and an alias family all match more than one)

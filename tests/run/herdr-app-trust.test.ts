@@ -176,10 +176,13 @@ type DownEffect = { screen: string } | "foreign-owner" | "gone" | "owner-after-y
 // trust read land after the deadline (no Down at all). A refused seat is then ENDED (finished, drained screen), so the
 // readiness wait after the refusal proves drain at once instead of sleeping out the budget; no key follows either way.
 // SCOPE-2290 A7: eligible calls use the in-process fake. The witness passes `real`.
-async function appSeed(first: string, onDown: DownEffect, minutes = 1, real = false) {
+async function appSeed(first: string, onDown: DownEffect, minutes = 1, real = false, delayDelivery = false) {
   const f = new FakeHerdrApp(makeTestTempDir("hcapp-trust-"));
   const repo = makeRepo({ "a.txt": "a" });
-  const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 50, readinessMs: 1_500, confirmMs: 1_000,
+  // Queue row 633: give spawned hc calls a post-trust seed delivery margin (15 s readiness,
+  // 10 s confirmation). These are driver deadlines, which a longer Vitest timeout cannot widen.
+  const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH }, pollMs: 50,
+    readinessMs: real ? 15_000 : 1_500, confirmMs: real ? 10_000 : 1_000,
     hcExecutor: real ? undefined : f.executor() });
   const screen = (text: string): FakeTerm["screen"] => ({ text, complete: true, how: "screen" });
   f.update((s) => { s.spawn = { state: "live", reported: true, status: { state: "blocked" }, screen: screen(first) }; });
@@ -192,7 +195,7 @@ async function appSeed(first: string, onDown: DownEffect, minutes = 1, real = fa
     { match: ["keys", "t1", "enter"], once: true, output: KEYS_OK,
       mutate: { t1: { screen: screen("TUI ready"), history: { text: "TUI ready", complete: true }, status: { state: "idle" } } } },
   );
-  const slot = await d.slot(repo, name);
+  const slot = await d.slot(repo, name, delayDelivery ? { agent: ASSIGNMENT.adapter } : undefined);
   const answers: TrustAnswer[] = [];
   // Every hc call is the real driver's; owner-after-yes only arms the fake once Down has been answered, so the next
   // rendered read (the read-back) is served the captured after-Down read and moves the owner.
@@ -200,19 +203,36 @@ async function appSeed(first: string, onDown: DownEffect, minutes = 1, real = fa
     await d.sendKey(s, key);
     if (key === "Down") f.rule({ match: ["read", "t1", "--lines", "0"], once: true, output: ARTIFACT.files["04-read-after-down.json"]!, mutate: { t1: foreign } });
   };
-  const error = await runInteractiveSeed({
-    driver: { run: d.run.bind(d), waitOutput: d.waitOutput.bind(d), read: d.read.bind(d), sendKey },
+  const result = await runInteractiveSeed({
+    driver: {
+      run: async (s, cmd) => {
+        if (delayDelivery && answers.some((answer) => answer.outcome === "answered")) {
+          // Preserve the rendered echo for driver confirmation and show a fresh prompt
+          // after the submitted seed in the history read by runInteractiveSeed.
+          f.setTerm("t1", { onSend: { history: { text: `TUI ready\n${cmd}\n❯`, complete: true } } });
+          // Paint the empty Claude composer on the delayed readiness read while hc reports
+          // working. The next rendered read must confirm delivery from the actual send's echo.
+          f.rule(
+            { match: ["read", "t1", "--lines", "0"], once: true, pass: true, sleepMs: 1_600,
+              mutate: { t1: { status: { state: "working" }, screen: screen("TUI ready\n────────\n❯\u00a0\n────────") } } },
+            { match: ["read", "t1", "--lines", "0"], once: true, pass: true, sleepMs: 1_100 },
+          );
+        }
+        await d.run(s, cmd);
+      },
+      waitOutput: d.waitOutput.bind(d), read: d.read.bind(d), sendKey,
+    },
     slot, adapter: seatOf(CLAUDE_TRUST_DIALOG), assignment: ASSIGNMENT, promptFile: join(repo, "prompt.md"), taskTimeoutMinutes: minutes,
     onTrustAnswered: (answer) => {
       answers.push(answer);
       if (answer.outcome === "refused" && f.read().terminals.t1) f.setTerm("t1", { state: "finished", exit_code: 1, reason: "exited" });
     },
-  }).then(() => undefined, (e: unknown) => e);
+  }).then((seed) => ({ seed, error: undefined }), (error: unknown) => ({ seed: undefined, error }));
   // The ordered trail of rendered screen reads and keys the driver issued for the owned terminal.
   const trail = f.calls().filter((c) => c.tool === "hc" && c.argv[1] === "t1"
     && (c.argv[0] === "keys" || (c.argv[0] === "read" && c.argv[c.argv.indexOf("--lines") + 1] === "0")))
     .map((c) => (c.argv[0] === "keys" ? `keys ${c.argv[2]}` : "screen"));
-  return { f, answers, error, trail, keys: f.hcCalls("keys") };
+  return { f, answers, ...result, trail, keys: f.hcCalls("keys") };
 }
 
 // ── the REAL HerdrAppDriver over the executable hc fake, driven through the daemon's worker wait (review park 1159) ──
@@ -296,8 +316,11 @@ esac
 }
 
 describe("Claude trust answers verify the selected option (contract C; queue row 342; D-2180)", () => {
-  test("the herdr-app-trust real-process witness answers captured Claude trust through the fake hc binary and reds on a planted stacked modal", async () => {
-    const ok = await appSeed(BEFORE, { screen: AFTER }, 1, true);
+  test("test: delayed hc calls still complete the real post trust seed delivery with no seed error while the stacked modal control sends no Enter as a margin fix", async () => {
+    const ok = await appSeed(BEFORE, { screen: AFTER }, 1, true, true);
+    expect(ok.error, String(ok.error)).toBeUndefined();
+    expect(ok.seed).toMatchObject({ seedFailed: false, trustAnswered: true });
+    expect(ok.seed?.seedError).toBeUndefined();
     expect(ok.answers).toEqual([{ outcome: "answered" }]);
     expect(ok.keys).toEqual([["keys", "t1", "down", "--json"], ["keys", "t1", "enter", "--json"]]);
     expect(ok.f.inProcessCalls).toBe(0); // every call was a spawned fake binary

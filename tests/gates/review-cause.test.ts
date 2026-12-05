@@ -4,10 +4,11 @@ import { mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
+import { SHIPPED_CLI_CATALOG } from "../../src/adapters/catalog.js";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { claudeCode } from "../../src/adapters/claude-code.js";
 import { qwen } from "../../src/adapters/qwen.js";
-import { adaptersFromCliEntries } from "../../src/adapters/registry.js";
+import { adaptersFromCliEntries, getAdapter } from "../../src/adapters/registry.js";
 import { shq, type Assignment, type BillingChannel, type WorkerAdapter } from "../../src/adapters/types.js";
 import { PLAIN_BANNER } from "../../src/brand.js";
 import { DEFAULT_CONFIG } from "../../src/config/config.js";
@@ -216,7 +217,7 @@ const busyTree = (pane: ClockedPane) => ({
   async start() {}, async stop() {}, read: () => ({ cpu: { ms: 40 + pane.elapsed, resolutionMs: 10 }, gaps: 0 }),
 });
 
-async function clockedReview(text: string, ceiling: number, artifacts?: string, initialText?: string, tree = flatTree, seat: WorkerAdapter = reviewer(), pane: ClockedPane = new ClockedPane(text, initialText)) {
+async function clockedReview(text: string, ceiling: number, artifacts?: string, initialText?: string, tree = flatTree, seat: WorkerAdapter = reviewer(), pane: ClockedPane = new ClockedPane(text, initialText), pool = channels) {
   const { repo, base } = repoWithCommit();
   const cfg = structuredClone(DEFAULT_CONFIG);
   cfg.review.timeoutMs = ceiling;
@@ -224,7 +225,7 @@ async function clockedReview(text: string, ceiling: number, artifacts?: string, 
   const clock = vi.spyOn(Date, "now").mockImplementation(() => origin + pane.elapsed);
   setGateCpuAccountantFactoryForTests(() => tree(pane));
   try {
-    const row = await reviewGate(task, repo, base, author, channels, [seat], cfg,
+    const row = await reviewGate(task, repo, base, author, pool, [seat], cfg,
       { ...via(pane), keep: true }, [], artifacts);
     return { row, pane };
   } finally {
@@ -388,6 +389,21 @@ test("row 358: a declared catalog reviewer survives the first pane liveness beat
   expect(undeclared.row.meta).toMatchObject({ cause: "silent", seatAuthoredBytes: 11, infra: true });
   expect(undeclared.pane.elapsed).toBe(REVIEW_FIRST_LIVENESS_MS);
   expect(undeclared.pane.closed).toBe(1);
+});
+
+test("test: an agy review seat silent past the first liveness beat on a pane driver is never closed as a launch that never started", async () => {
+  const agy = getAdapter("agy", adaptersFromCliEntries(SHIPPED_CLI_CATALOG));
+  const pool: BillingChannel[] = [
+    { ...author, vendor: "author-vendor" },
+    { adapter: agy.id, model: "agy-review-model", vendor: "review-vendor", channel: "api", tier: "frontier" },
+  ];
+  const exitsAt = REVIEW_FIRST_LIVENESS_MS * 2;
+  const pane = new BufferingPane(ORCA_PREAMBLE, exitsAt);
+  const { row } = await clockedReview(ORCA_PREAMBLE, 900_000, undefined, ORCA_PREAMBLE, undefined, agy, pane, pool);
+
+  expect(row).toMatchObject({ pass: true, meta: { reviewer: "agy:agy-review-model" } });
+  expect(pane.elapsed).toBe(exitsAt);
+  expect(pane.closed).toBe(0);
 });
 
 test("test: every orca launch preamble measures zero seat-authored bytes at every read position after launch, bare and line-terminated, the checkout frame row with or without an empty row above it, the same frame still painting as the last row, and the launch echo naming the frame's own checkout directly above the frame, each followed by the banner, the blank row and the bare identity row, with qwen's SAFE MODE row and either recorded yolo wording or with no adapter rows, while each complete preamble followed by one seat word measures exactly that word's bytes", () => {

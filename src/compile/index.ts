@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { repoOverlayPath } from "../config/config.js";
+import { repoOverlayPath, repositoryFollowers } from "../config/config.js";
 import { type RunGraph, type SpecSource, validateGraph } from "../graph/schema.js";
 import { taskUnitContractErrors } from "./collateral.js";
 import { blocksCompile, ownershipFindings, renderOwnershipFinding } from "./ownership.js";
@@ -45,20 +45,14 @@ function detect(src: string): SourceType | null {
   return null;
 }
 
-// OBS-212/214: the Task Unit Contract is enforced for EVERY front-end here, at the one seam they all
-// pass through, so no spec dialect can author a graph whose independence claim is false or whose
-// tasks are too large to converge. A violation is a compile error, never a warning — the failures it
-// prevents (silently dropped commits, a 28-dispatch task) are invisible until they have already cost
-// hours, which is exactly the class of thing that has to fail at authoring time.
-function repoOverlayMode(repoRoot?: string): string | undefined {
+function readRepoOverlay(repoRoot?: string): unknown {
   if (!repoRoot) return undefined;
   // Queue row 195 / D-2102: the ONE repo-layer path rule — a linked worktree without an overlay of
   // its own proves against the main checkout's file, never against defaults.
   const path = repoOverlayPath(repoRoot);
   if (!existsSync(path)) return undefined;
   try {
-    const cfg = parse(readFileSync(path, "utf8")) as { routing?: { mode?: unknown } } | null;
-    return typeof cfg?.routing?.mode === "string" ? cfg.routing.mode : undefined;
+    return parse(readFileSync(path, "utf8"));
   } catch (error) {
     throw new CompileError(
       `${path} does not parse, so compile cannot prove the repository routing overlay: `
@@ -77,19 +71,18 @@ function hasModeOverride(src: string): boolean {
   return false;
 }
 
-function enforceModeOverlay(graph: RunGraph, src: string, repoRoot?: string): void {
+function enforceModeOverlay(graph: RunGraph, src: string, overlay: unknown): void {
   if (graph.spec.source !== "native") return;
-  // Read every native compile's overlay before checking whether either side declares a mode. A
-  // corrupt file cannot masquerade as an absent mode and silently skip the disagreement gate.
-  const overlayMode = repoOverlayMode(repoRoot);
+  const overlayMode = (overlay as { routing?: { mode?: unknown } } | null | undefined)?.routing?.mode;
   if (graph.mode === undefined) return;
-  if (overlayMode === undefined || overlayMode === graph.mode || hasModeOverride(src)) return;
+  if (typeof overlayMode !== "string" || overlayMode === graph.mode || hasModeOverride(src)) return;
   throw new CompileError(
     `${src} front-matter mode ${graph.mode} disagrees with repository routing.mode ${overlayMode}; `
     + `write mode-override: true beside the mode line to make the override explicit.`,
   );
 }
 
+// OBS-212/214: every front-end enforces separability and task size before dispatch.
 function enforceTaskUnitContract(g: RunGraph, src: string, repoRoot?: string): RunGraph {
   const errors = taskUnitContractErrors(g.tasks, repoRoot);
   if (errors.length > 0) {
@@ -101,7 +94,12 @@ function enforceTaskUnitContract(g: RunGraph, src: string, repoRoot?: string): R
   return g;
 }
 
-export function finalizePlan(plan: PlanIR, src: string, repoRoot?: string): RunGraph {
+export function finalizePlan(
+  plan: PlanIR,
+  src: string,
+  repoRoot?: string,
+  options: CompileOptions = {},
+): RunGraph {
   const graph = validateGraph({
     version: plan.version,
     ...(plan.mode !== undefined ? { mode: plan.mode } : {}),
@@ -115,7 +113,9 @@ export function finalizePlan(plan: PlanIR, src: string, repoRoot?: string): RunG
   });
   // Overlay readability is compile truth, not a mode-disagreement optimization. Check it before
   // other repo-dependent lints so malformed native config cannot be hidden by an earlier finding.
-  enforceModeOverlay(graph, src, repoRoot);
+  const overlay = readRepoOverlay(repoRoot);
+  enforceModeOverlay(graph, src, overlay);
+  const followers = repositoryFollowers(overlay);
   enforceTaskUnitContract(graph, src, repoRoot);
   // overseer-217 removal condition, now paid: on this milestone's authored graph the conventional
   // name map emitted 21 raw unowned-test findings; review found 1 real and 20 false, while intersecting
@@ -124,18 +124,19 @@ export function finalizePlan(plan: PlanIR, src: string, repoRoot?: string): RunG
   // name/import/ownership relation (one of its three members has no matching literal anywhere), so this
   // rule could not have caught it and does not claim to. The promoted rule already earned a true positive
   // during authoring: assigning the plan command to oracle-preflight left two dedicated plan tests unowned.
-  if (repoRoot) {
-    const findings = ownershipFindings(graph.tasks, repoRoot);
-    const blocking = findings.filter(blocksCompile);
-    for (const finding of findings.filter((item) => !blocksCompile(item))) {
-      console.warn(renderOwnershipFinding(finding));
-    }
-    if (blocking.length > 0) {
-      throw new CompileError(
-        `${src} violates cross-task test ownership (${blocking.length} error${blocking.length === 1 ? "" : "s"}):\n`
-          + blocking.map((finding) => `  - ${renderOwnershipFinding(finding)}`).join("\n"),
-      );
-    }
+  const findings = ownershipFindings(graph.tasks, repoRoot, followers);
+  // Queue row 634 (W1): only the earlier-suite finding gains a strict-mode refusal.
+  const isBlocking = (finding: (typeof findings)[number]) =>
+    blocksCompile(finding) || (options.strict === true && finding.code === "unowned-earlier-suite");
+  const blocking = findings.filter(isBlocking);
+  for (const finding of findings.filter((item) => !isBlocking(item))) {
+    console.warn(renderOwnershipFinding(finding));
+  }
+  if (blocking.length > 0) {
+    throw new CompileError(
+      `${src} violates cross-task test ownership (${blocking.length} error${blocking.length === 1 ? "" : "s"}):\n`
+        + blocking.map((finding) => `  - ${renderOwnershipFinding(finding)}`).join("\n"),
+    );
   }
   return graph;
 }
@@ -170,5 +171,5 @@ export function compileSource(
   beforeFinalize: PlanFinalizationHook = (plan) => plan,
   options: CompileOptions = {},
 ): RunGraph {
-  return finalizePlan(beforeFinalize(compilePlan(src, type, root, options)), src, root);
+  return finalizePlan(beforeFinalize(compilePlan(src, type, root, options)), src, root, options);
 }

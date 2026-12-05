@@ -67,6 +67,28 @@ const readinessFailingDriver = (failures: number, waitedMs = 875, transcript = "
 };
 
 
+// Queue row 626: give reversals a second independent seat while retaining the fixture's judge script order.
+function independentJudges(repo: string, fake: FakeAdapter, scriptPath: string): FakeAdapter[] {
+  const id = "fixture-judges";
+  const models = ["primary", "adjudicator"];
+  const config = join(repo, ".tickmarkr", "config.yaml");
+  writeFileSync(config, readFileSync(config, "utf8")
+    .replace("judge: { adapter: fake, model: fake-1 }", `judge: { adapter: ${id}, model: primary }`)
+    + `routing:
+  deny:
+    workers: { adapters: [${id}] }
+    review: { adapters: [${id}] }
+    consult: { adapters: [${id}] }
+    judge: { adapters: [fake] }
+`);
+  const seat = new FakeAdapter(scriptPath);
+  seat.id = seat.vendor = id;
+  seat.probe = async () => ({ installed: true, authed: true, version: "fake", models, modelAuth: authedModels(models) });
+  seat.channels = () => models.map((model) => ({ adapter: id, model, vendor: id, channel: "api", tier: "frontier" }));
+  seat.headlessCommand = fake.headlessCommand.bind(fake);
+  return [fake, seat];
+}
+
 describe("daemon integration (fake adapter, zero tokens)", () => {
   const tipMovingDriver = (moves: number, file = "payload.txt") => {
     const inner = new SubprocessDriver();
@@ -654,7 +676,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
   });
 
   test("OBS-15: the one re-gate allowance does not reset on a worker retry", async () => {
-    const { repo, fake } = setupRepo(
+    const { repo, fake, scriptPath } = setupRepo(
       [T("T1", { files: ["allowed.txt"], gates: ["build", "test", "lint", "evidence", "scope", "acceptance"] })],
       { judge: [
         { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] },
@@ -671,7 +693,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
     );
     const { driver } = tipMovingDriver(2, "allowed.txt");
 
-    const s = await runDaemon(repo, { adapters: [fake], runId: "run-tip-moved-retry", driver });
+    const s = await runDaemon(repo, { adapters: independentJudges(repo, fake, scriptPath), runId: "run-tip-moved-retry", driver });
 
     expect(s.human).toEqual(["T1"]);
     const events = Journal.open(repo, "run-tip-moved-retry").read();
@@ -1137,7 +1159,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
 
   test("a judge refusal that evaluated the diff still charges its attempt as a quality failure even when its prose mentions credentials, secrets, tokens or a keyring, so a classifier that reads a judge's reason text fails", async () => {
     const reason = "the login handler accepts the credentials but the error banner is missing; its secret and token copy also names the system keyring";
-    const { repo, fake } = setupRepo(
+    const { repo, fake, scriptPath } = setupRepo(
       [T("T1")],
       {
         judge: [
@@ -1149,7 +1171,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
       },
     );
 
-    const summary = await runDaemon(repo, { adapters: [fake], runId: "run-judge-prose-quality" });
+    const summary = await runDaemon(repo, { adapters: independentJudges(repo, fake, scriptPath), runId: "run-judge-prose-quality" });
     expect(summary.done).toEqual(["T1"]);
     const events = Journal.open(repo, "run-judge-prose-quality").read();
     const refusals = events.filter((event) =>

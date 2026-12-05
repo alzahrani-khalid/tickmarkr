@@ -2,6 +2,20 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.32.0 — the review seat you rank, deny or readmit is the seat that runs, and every gate verdict stands on independent evidence
+
+- `review.prefer` is now a strict order: listed review seats rank in list order ahead of medians and rotation, and a demoted listed seat ranks after healthy listed seats but before every unlisted one. One review-entry matcher (exact `adapter:model`, then a known adapter id, then an exact model id) decides it everywhere: routing, plan lints and the fleet. With no `review.prefer`, the order is unchanged.
+- `routing.deny` takes `review`, `judge` and `consult` lists that remove a seat from that role alone. A judge-only deny draws a replacement judge at every draw stage, and `tickmarkr fleet` keeps every role deny block you did not touch byte for byte and cannot free a role-denied seat.
+- Independence holds at every vote: a judgment from a stand-in of the author's own vendor never becomes a durable vote beyond what an independent adjudicator confirmed, an adjudicator sharing the author's vendor never adjudicates, and the adjudicator-independence park settles behind a material review red and names its own cause in plain `status`.
+- An author outside a role pool still supplies its identity to the resolver and the gates, an absent author draws no seat, and plan, the fleet screens and `verify` stop reporting a false review gap.
+- A resume that readmits a review seat clears the no-verdict strikes that retired it.
+- agy review seats declare that their pane buffers output until the verdict, so the first liveness beat no longer closes them.
+- Compile warns when a later task declares a source that overlaps an earlier task without owning that task's suite. A repository can declare follower paths, and compile refuses a task that can touch a follower glob without owning them.
+- A gate-fail park outside a task's scope records its failing files as a repair hint the operator can grant with `approve --files`.
+- A baseline capture killed at the floor ceiling recaptures exactly once, at the ceiling its own kill measured.
+- Release tooling: the export proof is refused unless a read-only check certifies the shipped skill provenance in the checkout.
+- Three tests that failed only under full-suite load now use deterministic fixtures and a load-independent cost measure.
+
 ## v2.31.0 — the board shows a run on another host, and a stopped run as stopped
 
 - `tickmarkr board --json --remote=<command>` reads one board line from a command you configure (for example over ssh). The command runs bounded and quiet: a 10 s deadline, a 4 MiB output cap, fixed refusal reasons that never echo the command, and this machine's run shown only when the remote host reports none.

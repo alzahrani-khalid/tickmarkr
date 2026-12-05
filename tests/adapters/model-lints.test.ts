@@ -809,7 +809,7 @@ describe("v1.54 T3 prefer-entry dead-steering sweep", () => {
     const c = cfg();
     c.review.prefer = ["grok:grok-4.5"];
     expect(preferEntryLints(c, health())).toEqual([
-      "review.prefer 'grok:grok-4.5' names uninstalled adapter 'grok' — dead steering (entry can never match)",
+      "review.prefer 'grok:grok-4.5' matches no installed configured channel — dead steering (entry can never match)",
     ]);
   });
 
@@ -833,7 +833,7 @@ describe("v1.54 T3 prefer-entry dead-steering sweep", () => {
     const c = cfg();
     c.review.prefer = ["codex:gpt-9-nova"];
     expect(preferEntryLints(c, health())).toEqual([
-      "review.prefer 'codex:gpt-9-nova' names model 'gpt-9-nova' absent from codex's configured channels — dead steering (entry can never match)",
+      "review.prefer 'codex:gpt-9-nova' matches no installed configured channel — dead steering (entry can never match)",
     ]);
   });
 

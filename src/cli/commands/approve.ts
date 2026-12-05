@@ -6,6 +6,7 @@ import { loadConfig } from "../../config/config.js";
 import { integrationBranch } from "../../run/merge.js";
 import { gitSync } from "../../run/git.js";
 import { integrationAnchor } from "../../run/daemon.js";
+import { grantableRepairPath } from "../../run/repair-disposition.js";
 import { separabilityConflicts, surfaceErrors, taskBudgetErrors } from "../../compile/collateral.js";
 import { GATE_NAMES, type GateName, type Task } from "../../graph/schema.js";
 import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, noVerdictReview, parseBindingToken, physicalLine, removedTasks, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
@@ -134,14 +135,6 @@ export function newestFailure(events: readonly JournalEvent[], taskId: string, s
 
 const TOOL_GATES: readonly string[] = ["build", "test", "lint"];
 const isToolGate = (gate: string | undefined): gate is string => gate !== undefined && TOOL_GATES.includes(gate);
-
-/** Exact literals in the shared files[] matcher, including its literal parentheses convention. */
-function grantableRepairPath(path: string): boolean {
-  return /^[A-Za-z0-9/ #$%&'()+\-.:;<=>@\]^_}~`]+$/.test(path)
-    && !path.startsWith(":") && !path.startsWith("/") && !path.endsWith("/")
-    && !path.startsWith(" ") && !path.endsWith(" ")
-    && path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
-}
 
 /** The release marker this command appends for a verb on a park — the fact a read-back must match. */
 export function releaseForDecision(verb: DecisionVerb, park: Pick<NewestPark, "kind" | "failedGate">): string | undefined {

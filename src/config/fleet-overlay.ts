@@ -1,7 +1,8 @@
 // Fleet-overlay mutation, serialization, and diff rendering for the `tickmarkr fleet` write path.
+import { isDeepStrictEqual } from "node:util";
 import { type Alias, type Node as YamlNode, isAlias, isCollection, isMap, isNode, isScalar, isSeq, parseDocument, stringify, visit } from "yaml";
 import { keepingFileForm, setInPlain, styleOf } from "./overlay-form.js";
-import { ConfigError, DENY_SCOPES, type DenyScope, type FleetEditable, type FleetUniverseRow, type LowerLayerModelOverrides, type MapEntry, type RoutingMode, type Tier, universeCovers, universeEntryMatches } from "./config.js";
+import { ConfigError, DENY_SCOPES, ROLE_DENY_ROLES, type DenyScope, type FleetEditable, type FleetUniverseRow, type LowerLayerModelOverrides, type MapEntry, type RoutingMode, type Tier, universeCovers, universeEntryMatches } from "./config.js";
 
 // OBS-1099 add.1: the writer ranges over the schema-derived scopes. The flat (all-seats) scopes
 // take part in the membership/allow-form write; every nested scope (routing.deny.workers.*) is a
@@ -723,12 +724,68 @@ function renderPlainWrite(priorBytes: string, write: FleetOverlayWrite): string 
   return overlayDocBytes(doc, priorBytes);
 }
 
+const roleDenyPair = (doc: OverlayDocument, role: string) => {
+  const deny = doc.getIn(["routing", "deny"], true);
+  return isMap(deny) ? deny.items.find(({ key }) => isScalar(key) && key.value === role) : undefined;
+};
+
+function roleDenyRange(doc: OverlayDocument, role: string, bytes: string) {
+  const pair = roleDenyPair(doc, role);
+  if (!isScalar(pair?.key) || !pair.key.range || !isNode(pair.value) || !pair.value.range) return;
+  let start = pair.srcToken?.start.find((token) => token.type === "explicit-key-ind")?.offset ?? pair.key.range[0];
+  let end = pair.value.range[2];
+  // The key's own leading comments can span lines, including blank lines between comments.
+  if (pair.key.commentBefore && /^[ \t]*$/.test(bytes.slice(bytes.lastIndexOf("\n", start - 1) + 1, start))) {
+    let line = bytes.lastIndexOf("\n", start - 1);
+    for (const _ of pair.key.commentBefore.split("\n")) {
+      while (line > 0) {
+        const previous = bytes.lastIndexOf("\n", line - 1) + 1;
+        const prefix = bytes.slice(previous, line);
+        if (/^[ \t]*#/.test(prefix)) start = previous;
+        line = previous - 1;
+        if (prefix.trim()) break;
+      }
+    }
+  }
+  // In flow maps yaml can move a value's note across the following comma. Take the
+  // separator with the entry and keep any inline comment immediately following it.
+  const deny = doc.getIn(["routing", "deny"], true);
+  const comma = isMap(deny) && deny.flow ? /^[ \t\n]*,(?:[ \t]*#[^\n]*)?/.exec(bytes.slice(end)) : null;
+  if (comma) end += comma[0].length;
+  const newline = bytes[end - 1] === "\n" || bytes[end] === "\n";
+  if (bytes[end - 1] === "\n") end--;
+  return { start, end, comma: Boolean(comma), newline };
+}
+
+function keepBlockIndent(bytes: string, prior: OverlayDocument, priorBytes: string, path: OverlayPath): string {
+  const before = prior.getIn(path, true);
+  const after = parseDocument(bytes).getIn(path, true);
+  if (!isMap(before) || before.flow || !before.range || !isMap(after) || after.flow || !after.range) return bytes;
+  const lineStart = (text: string, offset: number) => text.lastIndexOf("\n", offset - 1) + 1;
+  const [start, , end] = after.range;
+  const firstLine = lineStart(bytes, start);
+  const from = start - firstLine;
+  const to = before.range[0] - lineStart(priorBytes, before.range[0]);
+  if (from === to) return bytes;
+  const indent = new RegExp(`^ {${from}}`, "gm");
+  return bytes.slice(0, firstLine) + bytes.slice(firstLine, end).replace(indent, " ".repeat(to)) + bytes.slice(end);
+}
+
 /**
  * An edited overlay document back to bytes, leaving every line the edit did not touch as it was.
  * Every writer of an overlay goes through here: the fleet screen's edits (src/fleet/edits.ts) as
  * well as the write above.
  */
 export function overlayDocBytes(doc: OverlayDocument, priorBytes: string): string {
+  // Queue row 624(b): the fleet save boundary keeps untouched role deny entries byte for byte,
+  // including their noncanonical flow spacing and comments, even beside an edited flat deny.
+  // Compare syntax trees before marking comments. An alias detached by releaseAnchors has changed
+  // syntax even though its entries are unchanged, so its original source must not be put back.
+  const prior = parseDocument(priorBytes, { keepSourceTokens: doc.options.keepSourceTokens });
+  const keptRoleDenies = ROLE_DENY_ROLES.filter((role) => {
+    const pair = roleDenyPair(prior, role);
+    return pair && isDeepStrictEqual(pair, roleDenyPair(doc, role));
+  });
   // OBS-505: fleet's two-space note style (`tier: mid  # note`) applies to INLINE comments only.
   // The previous commentString prefixed " #" onto EVERY comment line, so block comments — the
   // whole init scaffold at column 0, and indented operator essays — each gained a stray leading
@@ -784,7 +841,30 @@ export function overlayDocBytes(doc: OverlayDocument, priorBytes: string): strin
   // With list items at their key's indent, yaml writes a list emptied under a comment as "[]" at
   // that same indent, which does not parse. A write never leaves a file that does not parse: such a
   // file gets its lists indented, the one line of style it loses.
-  return !style.indentSeq && parseDocument(out).errors.length ? render({ ...style, indentSeq: true }) : out;
+  let bytes = !style.indentSeq && parseDocument(out).errors.length ? render({ ...style, indentSeq: true }) : out;
+  if (!keptRoleDenies.length) return bytes;
+  // A block role's continuation has its source indentation. Align its enclosing block maps
+  // before restoring it, including when the rest of the file uses a different indent width.
+  bytes = keepBlockIndent(bytes, prior, priorBytes, ["routing"]);
+  bytes = keepBlockIndent(bytes, prior, priorBytes, ["routing", "deny"]);
+  const sourceDoc = doc.options.keepSourceTokens ? prior : parseDocument(priorBytes, { keepSourceTokens: true });
+  const rendered = parseDocument(bytes, { keepSourceTokens: true });
+  const replacements = keptRoleDenies.flatMap((role) => {
+    const range = roleDenyRange(sourceDoc, role, priorBytes);
+    const target = roleDenyRange(rendered, role, bytes);
+    if (!range || !target) return [];
+    let source = priorBytes.slice(range.start, range.end);
+    if (range.newline && target.comma && !range.comma) {
+      const line = bytes.lastIndexOf("\n", target.start - 1) + 1;
+      source += "\n" + (/^ +/.exec(bytes.slice(line))?.[0] ?? "");
+    } else if (range.newline && bytes[target.end] !== "\n") source += "\n";
+    if (target.comma && !range.comma) source += ",";
+    return [{ ...target, source }];
+  });
+  for (const { start, end, source } of replacements.sort((a, b) => b.start - a.start)) {
+    bytes = bytes.slice(0, start) + source + bytes.slice(end);
+  }
+  return bytes;
 }
 
 /** T10: the 1-based line of the key that holds `path` in these overlay bytes — the path's own key, the

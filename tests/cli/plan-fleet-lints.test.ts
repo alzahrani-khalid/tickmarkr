@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { writeDoctor } from "../../src/adapters/registry.js";
 import { channelsFromConfig, type WorkerAdapter } from "../../src/adapters/types.js";
 import { compile } from "../../src/cli/commands/compile.js";
@@ -9,7 +9,7 @@ import { plan } from "../../src/cli/commands/plan.js";
 import { resume } from "../../src/cli/commands/resume.js";
 import { saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
-import { authedModels, makeRepo } from "../helpers/tmprepo.js";
+import { authedModels, makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 // The pair text is byte-pinned by tests/fixtures/brand-surfaces/plan-lints.txt (a fixture this task does not
 // own), so the two lints are separated by their own texts and repairs rather than by rewording that one.
@@ -46,6 +46,9 @@ function repoWithDoctor(health: Parameters<typeof writeDoctor>[1]): string {
 }
 
 describe("plan review fleet lints", () => {
+  beforeEach(() => vi.stubEnv("XDG_CONFIG_HOME", makeTestTempDir("plan-lints-config-")));
+  afterEach(() => vi.unstubAllEnvs());
+
   test("test: with review.required and zero discovered channels, plan lints that no channel can route instead of staying silent", async () => {
     const out = await plan([], repoWithDoctor(NO_CHANNELS_DOCTOR));
 

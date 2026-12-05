@@ -74,13 +74,14 @@ export function otherParts(inp: OtherViewInput, w = 100): { body: OneLine[]; foo
     const writers = M.sample().workers.flatMap((x) => M.pools.worker.filter((c) => channelKey(c) === x.key));
     // a skip below the bar remembers what raised the bar for its writer (the writer's level, or review.floor)
     const barBy = new WeakMap<SeatSkip, string>();
+    // Queue row 624(b): each writer resolves through discovery before the review draw.
     // per writer only, as task review resolves: with no writer no task is reviewed, and nobody is asked first (D-2187 add.413)
     const review = (pool: readonly BillingChannel[], prefer: readonly string[]) => writers.map((w) => {
-      const bar = gateReviewerFloor({}, M.cfg, w, M.pools.review), r = resolveSeats({ role: "review", pool, prefer, ...view, author: w, authors: [channelKey(w)], floor: bar.floor });
+      const bar = gateReviewerFloor({}, M.cfg, w, M.pools.review), r = resolveSeats({ role: "review", pool, prefer, ...view, authorChannels: M.authorChannels, author: w, authors: [channelKey(w)], floor: bar.floor });
       for (const x of r.skips) barBy.set(x, bar.cause);
       return r;
     });
-    // the entry alone, over the whole pool (a writer must be found in it): it works when a model it names is ranked
+    // the entry alone, over the whole candidate pool: it works when a model it names is ranked
     const resolve = (prefer: readonly string[]) => (id === "review" ? review(M.pools.review, prefer)
       : [resolveSeats({ role: "consult", pool: M.pools.consult, ...view, cfg: { ...M.cfg, consult: { ...M.cfg.consult, prefer: [...prefer] } } })]);
     const alone = (k: string) => resolve([k]);

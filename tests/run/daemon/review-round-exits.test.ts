@@ -12,7 +12,7 @@ import { shq, type BillingChannel } from "../../../src/adapters/types.js";
 import { approve, newestPark, permittedDecisionVerbs } from "../../../src/cli/commands/approve.js";
 import { SubprocessDriver } from "../../../src/drivers/subprocess.js";
 import type { Slot } from "../../../src/drivers/types.js";
-import type { Tier } from "../../../src/config/config.js";
+import type { TickmarkrConfig, Tier } from "../../../src/config/config.js";
 import { validateGraph, type GateName, type GateResult, type Task } from "../../../src/graph/schema.js";
 import { extractPromptNonce } from "../../../src/gates/llm.js";
 import * as gateRunner from "../../../src/gates/run-gates.js";
@@ -467,9 +467,21 @@ describe("C — each failed review round has its lawful exit (production daemon,
       const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("l0"), work("l1", "fix.txt"), work("l2", "fix2.txt")] } }, reviewCfg(["seat-a", "seat-b"]));
       const a = new Seat(scriptPath, "seat-a");
       const b = new Seat(scriptPath, "seat-b", false); // round 1's replacement asks for changes: a second round is drawn
+      const author = new Author(scriptPath);
+      const channels = author.channels.bind(author);
+      let prefer: string[] | undefined;
+      author.channels = (cfg?: TickmarkrConfig) => {
+        prefer = cfg?.review.prefer ?? prefer;
+        return channels();
+      };
       let failures = 0;
-      const { driver } = launchDriver((seat) => seat === "seat-a" && failures++ < 2 ? error : undefined);
-      await runDaemon(repo, { adapters: [new Author(scriptPath), a, b], runId, driver });
+      const { driver } = launchDriver((seat) => {
+        if (seat !== "seat-a" || failures >= 2) return;
+        // A is already seated on its relaunch. B leads the list for the replacement and closure.
+        if (++failures === 2) prefer?.splice(0, prefer.length, "seat-b:seat-b", "seat-a:seat-a");
+        return error;
+      });
+      await runDaemon(repo, { adapters: [author, a, b], runId, driver });
       const rows = rowsOf(repo, runId);
       const reviewers = gateRows(rows, "review").map((row) => row.data.reviewer);
       expect(reviewers[0], name).toBe("seat-b:seat-b");

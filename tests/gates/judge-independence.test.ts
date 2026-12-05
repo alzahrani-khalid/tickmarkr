@@ -94,7 +94,7 @@ test("a judge retry whose pool ranks a channel of the author's vendor first retr
   expect(adjudicated.result.meta?.judgeIndependent).toBeUndefined();
 });
 
-test("when only seats of the authors' vendors exist the configured judge, its retry or its adjudicator still runs and the acceptance row records its judge as not independent, while a battery judged by an independent seat records nothing, so a shortage that parks or stays unrecorded fails", async () => {
+test("when only seats of the authors' vendors exist a primary or retry can stand in but an adjudicator must park", async () => {
   const second = seat("second", "author-vendor");
   const alone = await battery([primary]);
   expect(alone.result.pass).toBe(true);
@@ -103,12 +103,13 @@ test("when only seats of the authors' vendors exist the configured judge, its re
   expect(retry.result.pass).toBe(true);
   expect(retry.result.meta).toMatchObject({ judge: channelKey(second), judgeIndependent: false });
   const adjudicated = await battery([primary, second], { adjudicate: true });
-  expect(adjudicated.result.pass).toBe(true);
-  expect(adjudicated.result.meta).toMatchObject({ judgeIndependent: false, adjudication: { adjudicator: channelKey(second) } });
+  expect(adjudicated.result).toMatchObject({ pass: false, meta: { judgeIndependent: false, cause: "adjudicator-not-independent" } });
+  expect(adjudicated.calls.second).toEqual([]);
   const fallback = await battery([other, primary], { configured: other, replies: { other: ["garbage"] } });
   expect(fallback.result.meta).toMatchObject({ judge: channelKey(primary), judgeIndependent: false });
   const fallbackAdjudicator = await battery([other, primary], { configured: other, adjudicate: true });
-  expect(fallbackAdjudicator.result.meta).toMatchObject({ judgeIndependent: false, adjudication: { adjudicator: channelKey(primary) } });
+  expect(fallbackAdjudicator.result).toMatchObject({ pass: false, meta: { cause: "adjudicator-not-independent" } });
+  expect(fallbackAdjudicator.calls.primary).toEqual([]);
   const independent = await battery([primary, outside]);
   expect(independent.result.meta).not.toHaveProperty("judgeIndependent");
   const unresolved = await battery([], { configured: outside });
@@ -131,4 +132,25 @@ test("the authors excluded are every lifetime author of the task, so a configure
   });
   expect(result.result.meta?.judge).toBe(channelKey(outside));
   expect(result.calls.primary).toEqual([]);
+});
+
+test("a distinct adjudicator must be independent of both the current and earlier author to settle a reversal", async () => {
+  const earlier = seat("earlier", "old-vendor");
+  for (const vendor of [author.vendor, earlier.vendor, outside.vendor]) {
+    const second = seat("second", vendor);
+    const { result, calls } = await battery([other, second], {
+      configured: other, adjudicate: true,
+      authors: [channelKey(earlier), channelKey(author)], reviewChannels: [author, earlier],
+    });
+    if (vendor === outside.vendor) {
+      expect(calls.second).toEqual([second.model]);
+      expect(result).toMatchObject({ pass: true, meta: {
+        adjudication: { adjudicator: channelKey(second), agreed: true, adjudicatorIndependent: true },
+      } });
+    } else {
+      expect(calls.second).toEqual([]);
+      expect(result).toMatchObject({ pass: false, meta: { cause: "adjudicator-not-independent", retryable: false } });
+      expect(result.meta).not.toHaveProperty("judgment");
+    }
+  }
 });

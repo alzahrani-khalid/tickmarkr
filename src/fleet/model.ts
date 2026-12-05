@@ -2,7 +2,7 @@
 // routing the same sample tasks through route() and the seat resolver. Pure: the caller hands in
 // the two config layers as text, the doctor results and the adapters; nothing here reads a file.
 import { type AuthHealth, type BillingChannel, channelKey, quotaSignal, type WorkerAdapter } from "../adapters/types.js";
-import { rolePools } from "../adapters/registry.js";
+import { discoverChannelIdentities, rolePools } from "../adapters/registry.js";
 import { loadConfigWithMode, type ModeResolution, TIER_RANK, type Tier, type TickmarkrConfig } from "../config/config.js";
 import { gateReviewerFloor } from "../gates/review.js";
 import { SHAPES, type Shape, type Task } from "../graph/schema.js";
@@ -92,6 +92,7 @@ export interface FleetModel {
   cfg: TickmarkrConfig; mode: ModeResolution;
   health: Record<string, AuthHealth> | null; hasProbe: boolean;
   pools: Record<PreferenceRole, BillingChannel[]>;
+  authorChannels: BillingChannel[];
   seats: Seat[]; seat(key: string): Seat | undefined; name(key: string): string; provider(key: string): string;
   sample(): Sample;
   /**
@@ -142,6 +143,8 @@ export function buildFleetModel(inputs: FleetInputs): FleetModel {
   const health = assumed(inputs.health, inputs.assume ?? [], inputs.now);
   const pools = health ? rolePools(cfg, inputs.adapters, health)
     : { worker: [], judge: [], review: [], consult: [] } as Record<PreferenceRole, BillingChannel[]>;
+  // Queue row 624(b): author identity is shared by the fleet views independently of their role pools.
+  const authorChannels = health ? discoverChannelIdentities(cfg, inputs.adapters, health) : [];
   const inPool = Object.fromEntries(ROLES.map((r) => [r, new Set(pools[r].map(channelKey))])) as Record<PreferenceRole, Set<string>>;
   const seats: Seat[] = Object.entries(cfg.tiers).flatMap(([adapter, t]) => Object.entries(t.models).map(([model, tier]) => {
     const vendor = t.modelOverrides?.[model]?.vendor ?? t.vendor ?? "unknown";
@@ -163,7 +166,7 @@ export function buildFleetModel(inputs: FleetInputs): FleetModel {
   const lowered: FleetModel["lowered"] = {};
   for (const sh of own) { const o = cfg.routing.floors[sh], m = byMode[sh]; if (m && TIER_RANK[o] < TIER_RANK[m]) lowered[sh] = { own: o, mode: m }; }
   const model: FleetModel = {
-    inputs, cfg, mode, health, hasProbe: health !== null, pools, seats, lowered,
+    inputs, cfg, mode, health, hasProbe: health !== null, pools, authorChannels, seats, lowered,
     seat: (k) => byKey.get(k),
     name: (k) => byKey.get(k)?.name ?? shortName(splitKey(k)[1]),
     provider: (k) => byKey.get(k)?.provider ?? modelProvider(splitKey(k)[1], "unknown"),
@@ -176,18 +179,18 @@ export function buildFleetModel(inputs: FleetInputs): FleetModel {
 
 /** The judge and the reviewer one worker's task gets, by the calls `fleet --pick judge|review --author` makes. */
 function checkers(M: FleetModel, author: BillingChannel): { judge: string | null; independent: boolean; reviewer: string | null } {
-  const { cfg, pools, health } = M;
+  const { cfg, pools, health, authorChannels } = M;
   const authors = [channelKey(author)];
   const seats = [...pools.judge, ...pools.review];
   let judge: string | null = null, independent = false, reviewer: string | null = null;
-  const j = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorPool: pools.review, health, authors });
+  const j = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorChannels, health, authors });
   if (!j.disallowed && j.pick) {
     judge = channelKey(j.pick);
     const s = seats.find((c) => channelKey(c) === judge);
-    independent = !!s && isIndependentJudge(s, carriedAuthorVendors(seats, authors), authors);
+    independent = !!s && isIndependentJudge(s, carriedAuthorVendors(authorChannels, authors), authors);
   }
   const { floor } = gateReviewerFloor({}, cfg, author, pools.review);
-  const r = resolveSeats({ role: "review", pool: pools.review, prefer: cfg.review.prefer ?? [], author, authors, floor, cfg, adapters: M.inputs.adapters, health });
+  const r = resolveSeats({ role: "review", pool: pools.review, authorChannels, prefer: cfg.review.prefer ?? [], author, authors, floor, cfg, adapters: M.inputs.adapters, health });
   if (r.pick) reviewer = channelKey(r.pick);
   return { judge, independent, reviewer };
 }

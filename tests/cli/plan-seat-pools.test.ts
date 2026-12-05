@@ -81,7 +81,7 @@ test("an allowed seat outside the listed review pool appears in plan's effective
     review: { prefer }, routing: { allow: { models: [...prefer, extra] } },
   }, { ...PINS, implement: { pin: { via: "alpha", model: "a-hi" } } });
   const pool = rolePools(loadConfig(repo), ADAPTERS, health).review;
-  const picked = pickReviewer(FLEET.alpha![0]!, pool, [], prefer, "frontier", ["beta:b-hi"]);
+  const picked = pickReviewer(FLEET.alpha![0]!, pool, ["beta:b-hi"], prefer, "frontier");
   expect(picked && channelKey(picked)).toBe(extra);
   const { block } = await planned(repo);
   expect(block.find((line) => line.startsWith("  review:"))).toBe(
@@ -96,7 +96,7 @@ describe("plan seat pools (rows 362 and 367 R5)", () => {
     const { repo, health } = planRepo({
       judge: { adapter: "beta", model: "b-mid" },
       consult: { adapter: "gamma", model: "c-hi", prefer: ["alpha:a-hi", "beta:b-hi"] },
-      review: { prefer: ["alpha:a-hi", "gamma"] },
+      review: { prefer: ["alpha:a-hi", "gamma:c-hi"] },
       routing: { deny: { models: ["alpha:a-hi"] } },
     });
     const { out, rows, block } = await planned(repo);
@@ -106,7 +106,7 @@ describe("plan seat pools (rows 362 and 367 R5)", () => {
       "  worker: alpha:a-mid, beta:b-hi, beta:b-mid, gamma:c-hi",
       // The configured judge, then the failover draw: other adapters first (tier, then cost), then its own.
       "  judge: beta:b-mid, gamma:c-hi, alpha:a-mid, beta:b-hi",
-      "  review: gamma:c-hi, beta:b-hi (eligible outside review.prefer), alpha:a-mid (eligible outside review.prefer), beta:b-mid (eligible outside review.prefer)",
+      "  review: gamma:c-hi, alpha:a-mid (eligible outside review.prefer), beta:b-hi (eligible outside review.prefer), beta:b-mid (eligible outside review.prefer)",
       "    skipped alpha:a-hi (alpha:a-hi) — denied: routing.deny (alpha:a-hi)",
       dead("review"),
       "  consult: beta:b-hi, gamma:c-hi",
@@ -196,7 +196,7 @@ test("plan warns when three worker vendors reached by repairs leave one lawful r
 });
 
 test("plan previews the lawful reviewer with the shortest recorded median review time from the run journals", async () => {
-  const { repo } = planRepo({ review: { prefer: ["alpha:a-hi", "gamma:c-hi"] } });
+  const { repo } = planRepo({});
   expect((await planned(repo)).rows.find((row) => row.id === "T1")?.review).toMatch(/^alpha:a-hi /);
 
   const prior = Journal.create(repo, "run-previous");
@@ -218,4 +218,13 @@ test("plan previews the lawful reviewer with the shortest recorded median review
   expect((await planned(repo)).rows.find((row) => row.id === "T1")?.review).toBe("gamma:c-hi (seat 2 of 2) — reviewPolicy full");
   sample(current, "alpha:a-hi", 0);
   expect((await planned(repo)).rows.find((row) => row.id === "T1")?.review).toBe("alpha:a-hi (seat 1 of 2) — reviewPolicy full");
+});
+
+test("no plan lint calls a live bare model review entry dead while a review entry matching nothing is still reported", async () => {
+  const { repo } = planRepo({ review: { prefer: ["b-hi", "missing-review-model"] } });
+  const { out, block } = await planned(repo);
+  expect(block.find((line) => line.startsWith("  review:"))).toMatch(/^  review: beta:b-hi,/);
+  expect(out).not.toContain("review.prefer 'b-hi'");
+  expect(out).toContain("review.prefer 'missing-review-model' matches no installed configured channel");
+  expect(out).toContain("review.prefer 'missing-review-model' resolves to no live channel of review pool");
 });

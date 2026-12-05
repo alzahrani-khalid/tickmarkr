@@ -123,6 +123,14 @@ export const DenyBlockSchema = PrefBlockSchema.extend({
   workers: PrefBlockSchema.optional(),
 });
 
+// Queue row 624(b): role deny blocks are routing policy outside the fleet-editable schema.
+const RoleDenyBlockShape = {
+  review: PrefBlockSchema.optional(),
+  judge: PrefBlockSchema.optional(),
+  consult: PrefBlockSchema.optional(),
+};
+export const ROLE_DENY_ROLES = Object.keys(RoleDenyBlockShape) as (keyof typeof RoleDenyBlockShape)[];
+
 // OBS-1099 add.1: every deny scope the schema accepts, DERIVED from DenyBlockSchema's shape — one
 // scope per string-array leaf, nested blocks walked. The reader, the fleet browser and the writer
 // all range over this list, so a list the schema gains is a scope the fleet edits: nothing repeats
@@ -391,6 +399,58 @@ export const ExecutionPolicySchema = z.object({
   taskExecutionLimitMs: z.number().int().positive(),
 }).strict();
 
+const followerGlobMeta = /[*?[\]{}]/;
+const canonicalRepoPath = (path: string): boolean =>
+  path.trim() !== "" && !/^[a-z]:/i.test(path) && !/[\\\x00-\x1f\x7f]/.test(path)
+  && path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+
+/** W2: bounded positive glob analysis. Undefined means no safe inference is possible. */
+export function followerGlobMembers(pattern: string): string[] | undefined {
+  if (pattern.length > 65536 || /[\\|"\x00-\x1f\x7f]|[?*+@!]\(|[\]}]\+/.test(pattern)) return undefined;
+  const pending = [pattern];
+  const members: string[] = [];
+  for (let i = 0; i < pending.length; i++) {
+    const candidate = pending[i];
+    // Skip bracket classes while looking for the innermost brace.
+    const tokens = candidate.matchAll(/\[[^/[\]]+\]|\{((?:\[[^/[\]]+\]|[^{}[\]])*)\}/g);
+    const brace = [...tokens].find((token) => token[1] !== undefined);
+    if (brace) {
+      const body = brace[1];
+      const range = /^([A-Za-z0-9])\.\.([A-Za-z0-9])$/.exec(body);
+      const alternatives = range ? [`[${range.slice(1).sort().join("-")}]`]
+        : body.split(/,(?![^[\]]*\])/);
+      if ((!range && alternatives.length < 2) || pending.length + alternatives.length > 256) return undefined;
+      for (const alternative of alternatives) {
+        pending.push(candidate.slice(0, brace.index) + alternative + candidate.slice(brace.index + brace[0].length));
+      }
+      continue;
+    }
+    if (candidate.startsWith("!") || !canonicalRepoPath(candidate)
+      || /[[\]{}]/.test(candidate.replace(/\[[^/[\]]+\]/g, ""))) return undefined;
+    members.push(candidate);
+  }
+  return members;
+}
+
+const CompileConfigSchema = z.object({
+  followers: z.array(z.strictObject({
+    when: z.string().refine((pattern) => followerGlobMembers(pattern) !== undefined,
+      "must be a supported positive repository-relative glob"),
+    own: z.array(z.string().refine((path) =>
+      canonicalRepoPath(path) && !path.startsWith("!") && !followerGlobMeta.test(path),
+    "must be a literal canonical repository-relative path")).min(1),
+  })).default([]),
+}).default({ followers: [] });
+
+export type CompileFollower = z.infer<typeof CompileConfigSchema>["followers"][number];
+
+export function repositoryFollowers(overlay: unknown): CompileFollower[] {
+  const compile = (overlay as { compile?: unknown } | null | undefined)?.compile;
+  const result = CompileConfigSchema.safeParse(compile);
+  if (!result.success) throw new ConfigError(`compile: ${z.prettifyError(result.error)}`);
+  return result.data.followers;
+}
+
 export const TickmarkrConfigSchema = z.object({
   // Opt-in recovery experiment. The original run snapshot owns this across resumes.
   executionPolicy: ExecutionPolicySchema.optional(),
@@ -468,7 +528,7 @@ export const TickmarkrConfigSchema = z.object({
     // Pre-v1.21 doctor.json lacks per-model verdicts. Keep legacy unknown-is-routable behavior opt-in.
     allowUnverifiedModels: z.boolean(),
     allow: PrefBlockSchema.optional(),
-    deny: DenyBlockSchema.optional(),
+    deny: DenyBlockSchema.extend(RoleDenyBlockShape).optional(),
   }),
   tiers: TiersSchema,
   pricing: z.record(z.string(), z.number()),
@@ -552,7 +612,10 @@ export const TickmarkrConfigSchema = z.object({
     workersPerTab: z.number().int().positive(),
   }),
 });
-export type TickmarkrConfig = z.infer<typeof TickmarkrConfigSchema>;
+export type TickmarkrConfig = z.infer<typeof TickmarkrConfigSchema> & {
+  // W2: repository-only metadata is validated separately from the merged settings schema.
+  compile?: { followers: CompileFollower[] };
+};
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -942,13 +1005,19 @@ export function loadConfigWithMode(
       throw new ConfigError(`${name} holds ${Array.isArray(layer) ? "a list" : "a single value"}, not settings: write it as \`key: value\` lines`);
     }
   }
-  const merged = deepMerge(deepMerge(structuredClone(DEFAULT_CONFIG), globalCfg), repoCfg);
+  // W2: pass repository compile settings directly to validation so a global row
+  // cannot be inherited and a malformed repository value cannot become a tombstone.
+  const { compile: _globalCompile, ...globalSettings } = globalCfg as Record<string, unknown> | null | undefined ?? {};
+  const { compile: repoCompile, ...repoSettings } = repoCfg as Record<string, unknown> | null | undefined ?? {};
+  const merged = deepMerge(deepMerge(structuredClone(DEFAULT_CONFIG), globalSettings), repoSettings);
+  const followers = repositoryFollowers(repoCfg);
   const r = TickmarkrConfigSchema.safeParse(merged);
   if (!r.success) throw new ConfigError(z.prettifyError(r.error));
   // The vendored table attests Tickmarkr's built-in seed artifact. Operator overlays remain free to
   // declare private/future models and deliberately smaller test windows without pretending T20 cited them.
   assertSeededModelWindows();
-  return { cfg: r.data, mode: resolveRoutingMode(r.data, [globalCfg, repoCfg]) };
+  const cfg: TickmarkrConfig = repoCompile === undefined ? r.data : { ...r.data, compile: { followers } };
+  return { cfg, mode: resolveRoutingMode(cfg, [globalCfg, repoCfg]) };
 }
 
 /** OBS-1182: tiers.<adapter>.modelOverrides as the layers under the written overlay resolve them. */

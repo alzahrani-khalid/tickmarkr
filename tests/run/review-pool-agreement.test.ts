@@ -6,7 +6,8 @@ import { type BillingChannel, channelKey, shq } from "../../src/adapters/types.j
 import { plan } from "../../src/cli/commands/plan.js";
 import { loadConfig } from "../../src/config/config.js";
 import { extractPromptNonce } from "../../src/gates/llm.js";
-import { pickReviewer } from "../../src/gates/review.js";
+import * as review from "../../src/gates/review.js";
+import * as gateRunner from "../../src/gates/run-gates.js";
 import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { Journal } from "../../src/run/journal.js";
@@ -28,21 +29,30 @@ class Reviewer extends FakeAdapter {
   }
 }
 
-function fixture() {
+function fixture(offline?: string) {
   vi.stubEnv("XDG_CONFIG_HOME", makeTestTempDir("review-agreement-config-"));
   const { repo, scriptPath, fake } = setupRepo([T("T1", { files: ["work.txt"],
     acceptance: [{ oracle: "command", command: "true" }] })], {
     tasks: { T1: [{ shell: `echo work >> work.txt && ${COMMIT} work`, result: { ok: true, summary: "work committed" } }] },
   }, `visibility: { llm: pane }
-review: { prefer: [seat-a, seat-b], floor: frontier }
+review: { prefer: [${offline ? `${offline}, ` : ""}seat-a, seat-b], floor: frontier }
+${offline ? `tiers: { ${offline}: { vendor: offline, channel: sub, models: { offline-model: frontier } } }` : ""}
 routing: { map: { implement: { pin: { via: fake, model: fake-1 } } } }`);
   // A mid-tier author is present for the diversity check and below the global review floor.
   const author: BillingChannel = { adapter: "fake", model: "fake-1", vendor: "fake-a", channel: "sub", tier: "mid" };
   fake.channels = () => [author];
   const seats = ["seat-a", "seat-b", "seat-c"].map((id) => new Reviewer(scriptPath, id));
+  if (offline) {
+    const collision = seats[2]!;
+    collision.channels = () => [{ adapter: collision.id, model: offline, vendor: collision.id, channel: "sub", tier: "frontier" }];
+    collision.probe = async () => ({ installed: true, authed: true, models: [offline], modelAuth: authedModels([offline]) });
+  }
   return { repo, author, seats, adapters: [fake, ...seats] };
 }
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 test("under the same inputs plan's effective review preview and the run's selectable reviewer set are equal through a closure, a replacement and a health refresh", async () => {
   const { repo, author, adapters } = fixture();
@@ -70,7 +80,7 @@ test("under the same inputs plan's effective review preview and the run's select
     expect(printed).toEqual(expected);
     const drawn: string[] = [];
     for (;;) {
-      const pick = pickReviewer(author, live, [...retired, ...drawn], cfg.review.prefer, "frontier", history,
+      const pick = review.pickReviewer(author, live, [...retired, ...drawn], cfg.review.prefer, "frontier", history,
         undefined, undefined, undefined, undefined, undefined, { closure, retired: [...retired] });
       if (!pick) break;
       expect(drawn).not.toContain(channelKey(pick));
@@ -81,7 +91,7 @@ test("under the same inputs plan's effective review preview and the run's select
   }
 
   retire(C);
-  await check([A, B], B); // keep B even though ordinary rotation would pick A
+  await check([A, B], A); // the earlier list entry displaces B
   reviewed(B);
   retire(B);
   await check([A], A); // B's closure can no longer be kept
@@ -92,13 +102,13 @@ test("under the same inputs plan's effective review preview and the run's select
     retired.delete(key);
     refreshReviewPool(live, cfg, adapters, health);
   });
-  await check([A, C], C); // same in-flight pool, newly healthy unlisted seat wins rotation
+  await check([A, C], A); // the refreshed seat is eligible behind the listed seat
 });
 
 test("every review pick journals one pick row with its pool member, rotation seat and fallback reason before the seat launches", async () => {
-  const { repo, seats, adapters } = fixture();
-  // A measured preferred seat lets ordinary rotation draw B at seat 2. After B's verdict,
-  // the unmeasured C would win the next ordinary draw. Closure must still record B's actual seat.
+  const { repo, seats, adapters } = fixture("offline-retry");
+  const retryPicks = vi.spyOn(review, "pickReviewer");
+  // The first list entry leads even with a recorded median. Closure records its actual seat.
   const prior = Journal.create(repo, "run-previous");
   prior.append("gate-result", "T0", { gate: "review", pass: true, reviewer: A, seatDurationMs: 100 });
   prior.append("run-end");
@@ -115,23 +125,45 @@ test("every review pick journals one pick row with its pool member, rotation sea
       const findings = [{ severity: "material", note: "work.txt:1 — missing boundary check" }];
       const nonce = extractPromptNonce(prompt);
       const answer = launches.length === 1 ? { nonce, findings }
-        : member === A ? { nonce, findings: [], resolved, reraised: [] } : { findings: [] }; // no nonce: replace this seat
+        : launches.length === 2 ? { findings: [] } : { nonce, findings: [], resolved, reraised: [] }; // replace the silent closure seat
       return `printf '%s' ${shq(JSON.stringify(answer))}`;
     };
   }
   const result = await runDaemon(repo, { adapters, runId, approvalWindowMs: 1 });
   expect(result.done).toEqual(["T1"]);
-  expect(launches).toEqual([B, B, C, A].map((member, i) => ({ member, recorded: member, count: i + 1 })));
+  // runGates uses this pick to decide whether a different adapter is available.
+  expect(retryPicks.mock.results.map(({ value }) => value && channelKey(value))).toEqual([B]);
+  expect(launches).toEqual([A, A, B].map((member, i) => ({ member, recorded: member, count: i + 1 })));
   const rows = picks().map((row) => row.data);
   expect(rows).toHaveLength(launches.length);
   expect(rows.map((r) => [r.reviewer, r.rotationSeat, r.rotationCount])).toEqual([
-    [B, 2, 3], [B, 2, 3], [C, 2, 2], [A, 1, 1],
+    [A, 1, 3], [A, 1, 3], [B, 1, 2],
   ]);
-  expect(rows[0]?.reason).toContain("review duration ranking");
+  expect(rows[0]?.reason).toContain("review.prefer");
   expect(rows[0]?.fallbackReason).toBeUndefined();
   expect(rows[1]?.reason).toBe("kept lawful closure seat");
-  expect(rows[2]?.fallbackReason).toContain(`different-adapter retry; excluded flaked adapter seat-b after ${B}: no-verdict`);
-  expect(rows[2]?.fallbackReason).toContain(`closure fallback from ${B}: closure seat is excluded from this pick`);
-  expect(rows[2]?.fallbackReason).toContain("eligible outside review.prefer");
-  expect(rows[3]?.fallbackReason).toContain(`excluded flaked adapter seat-c after ${C}: no-verdict`);
+  expect(rows[2]?.fallbackReason).toContain(`different-adapter retry; excluded flaked adapter seat-a after ${A}: no-verdict`);
+  expect(rows[2]?.fallbackReason).toContain(`closure fallback from ${A}: closure seat is excluded from this pick`);
+}, 90_000);
+
+test("daemon recovery journals the first eligible preference ahead of a model named for an offline adapter", async () => {
+  const { repo, adapters } = fixture("offline-recovery");
+  const journalRows = () => Journal.open(repo, runId).read();
+  let rounds = 0;
+  vi.spyOn(gateRunner, "runGates").mockImplementation(async (task, ctx) => {
+    const results = task.gates.filter((gate) => gate !== "review").map((gate) => ({ gate, pass: true, details: "ok" }));
+    const first = rounds++ === 0;
+    const reviewer = first ? A : String(journalRows().find((row) => row.event === "review-infra-retry")?.data.reviewer);
+    const result = first
+      ? { gate: "review" as const, pass: false, details: "timed out",
+        meta: { reviewer, cause: "timeout", noVerdict: true, infra: true, classification: "infra" } }
+      : { gate: "review" as const, pass: true, details: "approved", meta: { reviewer } };
+    if (first) await ctx.onGate?.({ phase: "note", gate: "review", name: "review-no-verdict", payload: result.meta, result });
+    await ctx.onGate?.({ phase: "end", gate: "review", result });
+    return { results: [...results, result], commits: [] };
+  });
+
+  const result = await runDaemon(repo, { adapters, runId, approvalWindowMs: 1 });
+  expect(result.done).toEqual(["T1"]);
+  expect(journalRows().filter((r) => r.event === "review-infra-retry").map((r) => r.data.reviewer)).toEqual([B]);
 }, 90_000);

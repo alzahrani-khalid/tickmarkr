@@ -26,7 +26,7 @@ export function pickRole(
   const { excludeVendors, eligible } = opts;
   // No pin and no author: every seat the resolver can return here is a pool channel.
   const channel = role === "review"
-    ? resolveSeats({ role, pool, prefer, excludeVendors, eligible }).pick
+    ? resolveSeats({ role, cfg, pool, prefer, excludeVendors, eligible }).pick
     : resolveSeats({ role: "consult", cfg, pool, excludeVendors, eligible }).pick as BillingChannel | null;
   return channel ? { ok: true, channel } : { ok: false, reason: "no-eligible-preferred-channel" };
 }

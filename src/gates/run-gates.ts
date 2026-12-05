@@ -17,7 +17,7 @@ import { evidenceGate } from "./evidence.js";
 import { captureLlmOutput, type GateVia, SeatLaunchError } from "./llm.js";
 import { withLaunchGuard } from "../drivers/orca.js";
 import type { Slot } from "../drivers/types.js";
-import { isIndependentJudge, type JudgeStage, resolveSeats } from "../route/seat-resolver.js";
+import { isIndependentJudge, type JudgeStage, resolveSeats, unresolvedAuthorKeys } from "../route/seat-resolver.js";
 import { carriedAuthorVendors, gateReviewerFloor, pickReviewer, type PriorReviewer, type ReviewClosure, reviewGate } from "./review.js";
 import { scopeGate } from "./scope.js";
 import { discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv } from "./test-manifest.js";
@@ -206,6 +206,7 @@ export interface GateContext {
   // v1.87 T2: the judge-role pool for the GATE-09 failover pick. Absent means no alternate seat;
   // the configured judge remains the only truthful fallback and review channels are never judges.
   judgeChannels?: BillingChannel[];
+  authorChannels?: readonly BillingChannel[];
   /** Registry exclusions, retained so an otherwise eligible unprobed review seat gets its own remedy. */
   modelAuthExclusions?: readonly { key: string; reason: string }[];
   /** OBS-1186: doctor's cached verdict — the observed identity of the configured judge seat. Absent ⇒ unknown (conservative deny). */
@@ -1019,6 +1020,7 @@ export async function runGates(
   const shapeGates = ctx.cfg.gates.byShape?.[task.shape];
   const enabled = (g: GateName) =>
     task.gates.includes(g) && (g !== "acceptance" && g !== "review" || shapeGates?.[g] !== false);
+  const testRuns = enabled("test") && ctx.commands.test !== undefined;
   const semantic = enabled("acceptance") || enabled("review");
   // v2.6.7 T1 (closed order table): after the cheap build/lint/evidence/scope checks, acceptance and
   // review run BEFORE any test-gate payload for every candidate — fresh, semantic repair, or a test-red
@@ -1033,6 +1035,8 @@ export async function runGates(
   // D-974: set once the cheap checks pass. From then on an enabled gate the round leaves unrun is owed
   // proof (done()) unless a decisive red already decided the round.
   let proofOwed = false;
+  let independencePark = false;
+  let independenceTestOwed = false;
   // v2.0 T2 (OBS-554): this round's per-gate measurement. Every interval a gate actually spends
   // executing is added HERE, at the call site that runs it, so a gate that runs twice (the test
   // gate's screen and its full suite) sums to its own cost and never to the span between them.
@@ -1119,10 +1123,13 @@ export async function runGates(
 
   // The stamp lands here, on the ONE object that is both pushed and published, so the round's record
   // and its event stream carry byte-identical results — an invariant the fixtures pin.
-  const record = async (result: GateResult, tree?: string) => {
-    const stamped = await withTelemetry(result, tree);
+  const publish = (stamped: GateResult, afterSettlement?: () => void) => {
     results.push(stamped);
-    await ctx.onGate?.({ phase: "end", gate: stamped.gate as GateName, result: stamped });
+    afterSettlement?.();
+    return ctx.onGate?.({ phase: "end", gate: stamped.gate as GateName, result: stamped });
+  };
+  const record = async (result: GateResult, tree?: string) => {
+    await publish(await withTelemetry(result, tree));
   };
 
   const recordSelected = async (result: GateResult, files: string[], tree?: string, reused = false) => {
@@ -1189,14 +1196,15 @@ export async function runGates(
     const unsatisfied = results.filter((r) => !(r.pass || r.meta?.skipped === true) || r.meta?.infra === true);
     const decisiveSelection = selectedRed() ? lastSelected : undefined;
     if (decisiveSelection) unsatisfied.push(decisiveSelection);
-    if (proofOwed && unsatisfied.length && unsatisfied.every((r) => r.meta?.infra === true || r.meta?.noVerdict === true)) {
-      for (const gate of sequence) {
-        if (gate === "test" && (ctx.commands.test === undefined || decisiveSelection)) continue;
-        if (results.some(r => r.gate === gate)) continue;
-        await record({ gate, pass: false, details: `${gate} not run — the round ended on a recoverable non-verdict before `
-          + `${gate === "test" ? "its full verification job" : "this gate published a verdict"}; that proof is still owed on this subject`,
-        meta: { skipped: true, infra: true, classification: "infra", retryable: false, gateOwed: gate, ...(gate === "test" ? { testOwed: true } : {}) } });
-      }
+    const recoverable = proofOwed && unsatisfied.length > 0
+      && unsatisfied.every((r) => r.meta?.infra === true || r.meta?.noVerdict === true);
+    for (const gate of sequence) {
+      // Queue row 626: a published review refusal keeps its own disposition while the test is owed.
+      const owed = gate === "test" ? testRuns && !decisiveSelection && (recoverable || independenceTestOwed) : recoverable;
+      if (!owed || results.some(r => r.gate === gate)) continue;
+      await record({ gate, pass: false, details: `${gate} not run — the round ended on a recoverable non-verdict before `
+        + `${gate === "test" ? "its full verification job" : "this gate published a verdict"}; that proof is still owed on this subject`,
+      meta: { skipped: true, infra: true, classification: "infra", retryable: false, gateOwed: gate, ...(gate === "test" ? { testOwed: true } : {}) } });
     }
     return { results: projectResults(), commits };
   };
@@ -1661,36 +1669,41 @@ export async function runGates(
 
   // acceptance judge — LLM spend, so everything deterministic has already passed when this runs
   const runAcceptance = async (): Promise<{ result: GateResult; invocations: JudgeInvocationEvidence[] }> => {
-    // Row 367 R1 (D-2187): every judge seat — primary, GATE-09 failover and adjudicator — is drawn by the
-    // one seat resolver: the configured judge, then an independent automatic pick, then the same-vendor
-    // fallback (annotated not independent below). v1.87 T2 / OBS-1186: the configured judge is checked
-    // against the operator's policy under its cached identity BEFORE any dispatch; a disallowed one is
-    // refused with no pick.
-    // Queue row 34(a) (D-2134 R5): resolve every lifetime author through both role pools.
     const authors = ctx.carriedAuthors?.length ? ctx.carriedAuthors : [channelKey(ctx.author)];
+    // Use one identity snapshot for the draw, verdict annotation and adjudication.
+    const authorChannels = ctx.authorChannels && [...ctx.authorChannels];
+    const channels = authorChannels ?? [...(ctx.judgeChannels ?? []), ...ctx.channels];
+    const missing = unresolvedAuthorKeys(channels, authors);
     const judgeSeats = (stage: JudgeStage) =>
-      resolveSeats({ role: "judge", cfg: ctx.cfg, pool: ctx.judgeChannels ?? [], authorPool: ctx.channels, health: ctx.health, authors, stage });
-    const { pick: primary, disallowed: judgeDenied } = judgeSeats({ kind: "primary" });
-    if (judgeDenied) {
-      return {
-        result: {
-          gate: "acceptance",
-          pass: false,
-          details: `judge ${channelKey({ adapter: ctx.cfg.judge.adapter, model: ctx.cfg.judge.model })} is disallowed by routing.${judgeDenied.by} (${judgeDenied.entry}) — remove the ${judgeDenied.by} entry or re-point cfg.judge at an allowed channel`,
-          meta: { judgeDisallowed: { by: judgeDenied.by, entry: judgeDenied.entry } },
-        },
-        invocations: [],
-      };
-    }
-    const channels = [...(ctx.judgeChannels ?? []), ...ctx.channels];
+      resolveSeats({ role: "judge", cfg: ctx.cfg, pool: ctx.judgeChannels ?? [], authorPool: ctx.channels,
+        authorChannels, health: ctx.health, authors, stage });
+    const { pick: primary, disallowed: judgeDenied, judgeRoleDeny } = judgeSeats({ kind: "primary" });
     const authorVendors = carriedAuthorVendors(channels, authors);
-    const independent = (seat: BillingChannel) => isIndependentJudge(seat, authorVendors, authors);
+    const independent = (seat: BillingChannel) => !missing.length && isIndependentJudge(seat, authorVendors, authors);
     if (!primary) {
+      // Queue row 624(b): preserve deterministic oracles when policy or missing identity blocks the draw.
+      const acceptance = task.acceptance.filter((item) => typeof item !== "string" && item.oracle !== "judge");
+      const deterministic = await acceptanceGate({ ...task, acceptance }, ctx.worktree, ctx.baseRef, {
+        model: ctx.cfg.judge.model,
+        get adapter(): WorkerAdapter { throw new Error("deterministic acceptance cannot dispatch a judge"); },
+      }, undefined, { testCmd: ctx.commands.test });
+      if (!deterministic.pass || acceptance.length === task.acceptance.length) {
+        return { result: deterministic, invocations: [] };
+      }
+      // Queue row 624(b): J1 keeps the base refusal. J3 parks with the exact judge deny path.
+      const details = judgeDenied
+        ? `judge ${channelKey(ctx.cfg.judge)} is disallowed by routing.${judgeDenied.by} (${judgeDenied.entry}) — remove the ${judgeDenied.by} entry or re-point cfg.judge at an allowed channel`
+        : judgeRoleDeny
+          ? `no judge with a known vendor is available after ${judgeRoleDeny.path} excluded ${judgeRoleDeny.channel} (${judgeRoleDeny.entry})`
+          : missing.length
+            ? `no judge available: unresolved author channel(s): ${missing.join(", ")}`
+            : "no judge with a known vendor is available; declare the gateway model's vendor or select another judge";
       return {
         result: {
           gate: "acceptance", pass: false,
-          details: "no judge with a known vendor is available; declare the gateway model's vendor or select another judge",
-          meta: { classification: "infra", infra: true, retryable: false, judgeIndependent: false },
+          details: acceptance.length ? `${deterministic.details}\n${details}` : details,
+          meta: judgeDenied ? { judgeDisallowed: { by: judgeDenied.by, entry: judgeDenied.entry } }
+            : { classification: "infra", infra: true, retryable: false, judgeIndependent: false, ...(judgeRoleDeny ? { judgeRoleDeny } : {}) },
         },
         invocations: [],
       };
@@ -1766,23 +1779,34 @@ export async function runGates(
       const criteria = (fresh.meta!.judgment as JudgedCriterion[]).map((c) => ({
         id: c.id, key: judgmentSubjectKey(task, c.criterion, ctx.operatorContext), met: c.met, paths: c.paths,
       }));
-      const record: PriorJudgment = { commit, judge: primary, criteria };
-      const stamped: GateResult = { ...fresh, meta: { ...fresh.meta, judgment: record } };
-      if (!commit || !ctx.priorJudgments?.length) return commit ? stamped : { ...fresh, meta: { ...fresh.meta, judgment: undefined } };
-      const disputed = await judgeContradictions(ctx.worktree, commit, criteria, ctx.priorJudgments);
-      if (!disputed.length) return stamped;
-      await ctx.onGate?.({ phase: "note", gate: "acceptance", name: "judge-disagreement", payload: { primary, commit, disputed } });
+      const record = commit ? { commit, judge: primary, criteria } : undefined;
       let notIndependent = fresh.meta?.judgeIndependent === false;
       const independence = () => notIndependent ? { judgeIndependent: false } : {};
-      const park = (why: string, adjudicator?: string): GateResult => ({
+      // Queue row 626 R1–R4 apply at journal append. Keep the whole observed judgment
+      // here so the daemon can classify and fund repairs from every unmet criterion.
+      const stamp = (adjudication?: { primary: string; adjudicator: string; criteria: string[]; agreed: true; adjudicatorIndependent?: true }): GateResult => ({
+        ...fresh,
+        meta: { ...fresh.meta, ...independence(), ...(adjudication ? { adjudication } : {}),
+          judgment: record },
+      });
+      if (!commit || !ctx.priorJudgments?.length) return stamp();
+      const disputed = await judgeContradictions(ctx.worktree, commit, criteria, ctx.priorJudgments);
+      if (!disputed.length) return stamp();
+      await ctx.onGate?.({ phase: "note", gate: "acceptance", name: "judge-disagreement", payload: { primary, commit, disputed } });
+      const park = (why: string, adjudicator?: string, cause = "judge-disagreement"): GateResult => ({
         gate: "acceptance", pass: false,
-        details: `judge disagreement on ${disputed.map((d) => d.id).join(", ")}: ${primary} reverses an earlier ruling over identical cited blobs (${[...new Set(disputed.flatMap((d) => d.paths))].join(", ")}) — ${why}; parked for an operator ruling, no worker charge`,
-        meta: { classification: "infra", infra: true, retryable: false, cause: "judge-disagreement", judge: primary, ...independence(),
+        details: cause === "adjudicator-not-independent" ? why
+          : `judge disagreement on ${disputed.map((d) => d.id).join(", ")}: ${primary} reverses an earlier ruling over identical cited blobs (${[...new Set(disputed.flatMap((d) => d.paths))].join(", ")}) — ${why}; parked for an operator ruling, no worker charge`,
+        meta: { classification: "infra", infra: true, retryable: false, cause, judge: primary, ...independence(),
           judgeDisagreement: { primary, ...(adjudicator ? { adjudicator } : {}), disputed, outcome: why } },
       });
-      // One DISTINCT seat: never the primary channel, a different adapter when the pool has one.
+      // Queue row 624(b), J2: exhaust the distinct allowed pool into the existing A1 park.
       const seat = judgeSeats({ kind: "adjudicate", avoid: primary }).pick;
       if (!seat) return park("no distinct eligible judge is available");
+      // Queue row 626 A1–A3: keep the distinct draw, and require positive vendor evidence for every author.
+      if (!("tier" in seat) || !independent(seat)) {
+        return park("no adjudicator independent of the task's authors is available", undefined, "adjudicator-not-independent");
+      }
       const adjudicator = channelKey(seat);
       const seatAdapter = getAdapter(seat.adapter, ctx.adapters);
       const seatVia = via
@@ -1806,7 +1830,10 @@ export async function runGates(
       if (second.meta?.unparseable === true || !rulings) return park("the adjudicating judge returned no readable verdict", adjudicator);
       const agreed = disputed.every((d) => rulings.some((r) => r.id === d.id && r.met === d.met && r.paths.length > 0));
       if (!agreed) return park("the adjudicating judge split from the fresh ruling", adjudicator);
-      return { ...stamped, meta: { ...stamped.meta, ...independence(), adjudication: { primary, adjudicator, criteria: disputed.map((d) => d.id), agreed: true } } };
+      return stamp({
+        primary, adjudicator, criteria: disputed.map((d) => d.id), agreed: true,
+        ...(second.meta?.judge === adjudicator && "tier" in seat && independent(seat) ? { adjudicatorIndependent: true } : {}),
+      });
     };
     // OBS-1182: every judge seat launches at its OWN configured effort, never the worker's.
     let a = await invokeJudge(judgeAdapter, primary.model, jvia, configuredEffort(ctx.cfg, primary));
@@ -1847,7 +1874,14 @@ export async function runGates(
     } else if (!cancelled && Array.isArray(a.meta?.judgment)) a = await adjudicate(a);
     // No dispatch, no key: a deterministic-oracle round writes no `invocations` field rather than an
     // empty array a reader could mistake for "measured, and it cost nothing".
-    return { result: invocationSpans.length ? { ...a, meta: { ...a.meta, invocations: invocationSpans } } : a, invocations };
+    if (invocationSpans.length || judgeRoleDeny) {
+      a = { ...a, meta: {
+        ...a.meta,
+        ...(invocationSpans.length ? { invocations: invocationSpans } : {}),
+        ...(judgeRoleDeny ? { judgeRoleDeny } : {}),
+      } };
+    }
+    return { result: a, invocations };
   };
 
   // cross-vendor review
@@ -1964,7 +1998,7 @@ export async function runGates(
         task, ctx.worktree, ctx.baseRef, ctx.author, ctx.channels, adapters, fixtureCfg,
         seatVia, exclude, ctx.artifactDir, ctx.reviewHistory, ctx.demotedReviewers, ctx.carriedFindings, prior, carriedAuthors,
         ctx.operatorContext, ctx.modelAuthExclusions, ctx.reviewMedians, {
-          closure: ctx.reviewClosure, head: ctx.reviewHead, retired: retiredNow,
+          closure: ctx.reviewClosure, head: ctx.reviewHead, retired: retiredNow, authorChannels: ctx.authorChannels,
           onPick: async (decision, pick) => {
             if (pick) {
               const fallbackReason = [retry, ...withdrawn.map((key) => `replaced ${key}: retired before launch`),
@@ -2058,8 +2092,8 @@ export async function runGates(
       const retryFloor = gateReviewerFloor(task, ctx.cfg, ctx.author, ctx.channels, retryPrior).floor;
       const crossAdapter = pickReviewer(
         ctx.author, ctx.channels, [...exclusions(), ...adapterExclusions],
-        ctx.cfg.review.prefer ?? [], retryFloor, undefined, undefined, undefined, carriedAuthorVendors(ctx.channels, carriedAuthors),
-        carriedAuthors.length ? carriedAuthors : undefined, ctx.reviewMedians,
+        ctx.cfg.review.prefer ?? [], retryFloor, undefined, undefined, undefined, carriedAuthorVendors(ctx.authorChannels ?? ctx.channels, carriedAuthors),
+        carriedAuthors.length ? carriedAuthors : undefined, ctx.reviewMedians, undefined, ctx.cfg, ctx.authorChannels,
       );
       const exclusion = crossAdapter ? "adapter" : "channel";
       if (crossAdapter) excludedAdapters.add(flakedAdapter);
@@ -2140,10 +2174,11 @@ export async function runGates(
     const tip = (ctx.journalTestTree || ctx.reusedSemantics) && await shGit("git rev-parse HEAD", ctx.worktree);
     const head = tip && tip.code === 0 ? tip.stdout.trim() : undefined;
     const tree = head && (!ctx.reviewHead || head === ctx.reviewHead) ? await getWorktreeTree(ctx.worktree) : "";
-    const recordSemantic = (r: GateResult) => record(tree ? {
+    const semanticResult = (r: GateResult) => tree ? {
       ...r, meta: { ...r.meta, subjectHead: head, tree,
         ...(ctx.semanticVerdictKey && { semanticInputs: ctx.semanticVerdictKey(r) }) },
-    } : r);
+    } : r;
+    const recordSemantic = (r: GateResult) => record(semanticResult(r));
     const needsExecution = async (gate: "acceptance" | "review") => {
       if (!enabled(gate)) return false;
       const hit = ctx.reusedSemantics?.[gate];
@@ -2178,7 +2213,8 @@ export async function runGates(
     // or without an execution policy, so no verdict of a settled round publishes after its engagement.
     // v2.6.7 T1: a seatless REVIEW is recoverable (runReviewRecovery re-asks it alone), so it cancels
     // nothing — acceptance finishes independently and publishes its own result.
-    const seatless = (r: GateResult) => r.meta?.cause === "seat-launch-failed" && r.meta?.infra === true;
+    const seatless = (r: GateResult) => r.meta?.infra === true
+      && (r.meta.cause === "seat-launch-failed" || r.meta.cause === "adjudicator-not-independent");
     let failure: { reason: unknown } | undefined;
     const fail = (reason: unknown) => {
       if (!cancelled) failure ??= { reason };
@@ -2186,6 +2222,23 @@ export async function runGates(
     };
     const judged = judging?.then(async (outcome) => {
       if (cancelled) return;
+      if (seatless(outcome.result) && outcome.result.meta?.cause === "adjudicator-not-independent") {
+        const stamped = await withTelemetry(semanticResult(outcome.result));
+        if (cancelled) return;
+        // Queue row 626 S1–S6: sample the sibling at the same in-memory settlement that accepts
+        // this row. A pending review loses publication before cleanup or either end sink can yield.
+        const sibling = results.find((r) => r.gate === "review");
+        const missing = sibling?.meta?.noVerdict === true;
+        const materialRed = sibling?.pass === false && sibling.meta?.skipped !== true && typeof sibling.meta?.reviewer === "string"
+          && Array.isArray(sibling.meta.findings);
+        independencePark = true;
+        independenceTestOwed = testRuns && !missing && !materialRed;
+        const settled = missing
+          ? { ...stamped, meta: { ...stamped.meta, skipped: true, gateOwed: "acceptance" } } : stamped;
+        await withJudgeInvocationEvidence(outcome.invocations, async () =>
+          publish(settled, review && !sibling ? cancelSemantic : undefined));
+        return;
+      }
       // D-974: a seatless judge beside an already-settled no-verdict review has no sibling to cancel —
       // acceptance is MISSING proof: its row is owed and the round still buys its full job.
       const missing = seatless(outcome.result) && results.some((r) => r.gate === "review" && r.meta?.noVerdict === true);
@@ -2195,7 +2248,9 @@ export async function runGates(
     }).catch(fail);
     const reviewed = reviewing?.then(async (outcome) => {
       if (cancelled) return;
-      await recordSemantic(outcome);
+      const stamped = await withTelemetry(semanticResult(outcome));
+      if (independencePark && cancelled) return;
+      await publish(stamped);
     }).catch(fail);
     // ponytail: a headless seat has no slot to close; it is awaited to its own timeout, never abandoned.
     await Promise.all([judged, reviewed]);
@@ -2206,7 +2261,6 @@ export async function runGates(
   };
 
   proofOwed = true;
-  const testRuns = enabled("test") && ctx.commands.test !== undefined;
   // Row 561: the repair and covering legs have separate admission and price evidence. Leg one reruns
   // the surviving known failing files alone whatever their cost; leg two, only when an admitted covering
   // set adds a file, runs one manifest of both. Each executed leg publishes its own row.
@@ -2285,7 +2339,7 @@ export async function runGates(
     }
   }
   if (!diagnosed) {
-    await runBattery(ctx.commands, undefined, enabled("test") ? ["test"] : []);
+    await runBattery(ctx.commands, undefined, enabled("test") && (!independencePark || testRuns) ? ["test"] : []);
     if (failed()) return done();
   }
 

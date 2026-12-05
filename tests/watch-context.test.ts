@@ -189,11 +189,15 @@ interface Watcher {
   exited: Promise<number | null>;
 }
 
+const AMBIENT_WATCH_ENV = /^(HERDR_|HC_|REX_|TKR_|ORCA_)/;
+
 /** args: role target warn act handoff poll cap */
 function watch(stub: Stub, repo: string, args: string[], env: NodeJS.ProcessEnv = {}): Watcher {
+  // Queue row 636: keep the watcher's home and terminal configuration local to the fixture.
+  const ambient = Object.fromEntries(Object.entries(process.env).filter(([name]) => !AMBIENT_WATCH_ENV.test(name)));
   const proc = spawn("bash", [SCRIPT, ...args], {
     cwd: repo,
-    env: { ...process.env, ...env, PATH: `${stub.dir}:${process.env.PATH}` },
+    env: { ...ambient, HOME: stub.dir, ...env, PATH: `${stub.dir}:${process.env.PATH}` },
     stdio: ["ignore", "pipe", "pipe"],
   });
   live.push(proc);
@@ -406,6 +410,44 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     expect(idlePrompts.some((line) => line.includes("/clear"))).toBe(true);
     expect(idlePrompts.some((line) => line.includes(idleHandoff))).toBe(true);
   }, 60_000);
+
+  test("test: the context watcher reports the same source and percentage under conflicting ambient home terminal and tickmarkr variables as under none", async () => {
+    const home = mkdtempSync(join(tmpdir(), "tickmarkr-watch-context-ambient-"));
+    const project = join(home, ".claude", "projects", "fixture");
+    const session = "ambient-session";
+    const target = "ambient-seat";
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, `${session}.jsonl`), JSON.stringify({ message: { usage: { input_tokens: 800 } } }) + "\n");
+
+    const observe = async () => {
+      const repo = seedRepo();
+      const stub = makeStub(repo, REAL_CAPTURED_STATUSLINE, { agentSession: { target, session } });
+      const watcher = watch(stub, repo, ["overseer", target, "1", "1", "", "1", "600"]);
+      expect(await watcher.exited).toBe(0);
+      return watcher.out().split("\n").filter((line) => /^CONTEXT_(SOURCE|ACT_UNSAFE) /.test(line));
+    };
+
+    try {
+      for (const name of Object.keys(process.env).filter((name) => name === "HOME" || AMBIENT_WATCH_ENV.test(name))) {
+        vi.stubEnv(name, undefined);
+      }
+      const clean = await observe();
+      expect(clean).toEqual([
+        expect.stringContaining(`CONTEXT_SOURCE banner ${target}`),
+        expect.stringContaining(`CONTEXT_ACT_UNSAFE ${target} 35%`),
+      ]);
+
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("HERDR_SOCKET", join(home, "herdr.sock"));
+      vi.stubEnv("HC_TERMINAL_ID", "t9");
+      vi.stubEnv("REX_SESSION_ID", "foreign-rex");
+      vi.stubEnv("ORCA_SESSION_ID", "foreign-orca");
+      vi.stubEnv("TKR_CONTEXT_WINDOW", "1000");
+      expect(await observe()).toEqual(clean);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   test("test: a JSONL percentage above the act threshold cannot satisfy the clear receipt against a lower banner percentage; the receipt waits for the banner itself to drop", async () => {
     const repo = seedRepo();

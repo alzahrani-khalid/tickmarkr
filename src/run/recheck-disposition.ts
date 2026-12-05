@@ -29,8 +29,26 @@ export function parseOnRed(value: string | undefined): OnRed {
 export const recheckParksOnRed = (decision: { data: Record<string, unknown> } | undefined): boolean =>
   decision?.data.onRed === "park";
 
-/** The first red gate in declaration order (build, test, lint, evidence, scope, acceptance, review). */
-export function firstRedGate(failing: ReadonlyArray<{ gate: string }>): GateName | undefined {
+export const ADJUDICATOR_INDEPENDENCE_CAUSE = "adjudicator-not-independent";
+
+// Queue row 626 D1 (S3): a delivered material review decides even when acceptance
+// was journaled first. An owed acceptance (S2) belongs to the no-verdict branch.
+export function adjudicatorParkHasMaterialReview(
+  acceptance: Record<string, unknown> | undefined, review: Record<string, unknown> | undefined,
+): boolean {
+  return acceptance?.cause === ADJUDICATOR_INDEPENDENCE_CAUSE && acceptance.skipped !== true
+    && review !== undefined && review.skipped !== true && review.infra !== true
+    && review.cause === undefined && review.noVerdict !== true && review.noEligibleReviewer !== true
+    && review.unparseable !== true && review.closureInvalid !== true && review.parkKind !== "diff-cap"
+    && typeof review.reviewer === "string" && Array.isArray(review.findings);
+}
+
+/** The first red gate in declaration order, subject to the queue row 626 D1 settlement. */
+export function firstRedGate(failing: ReadonlyArray<{ gate: string; meta?: Record<string, unknown> }>): GateName | undefined {
+  if (adjudicatorParkHasMaterialReview(
+    failing.find((r) => r.gate === "acceptance")?.meta,
+    failing.find((r) => r.gate === "review")?.meta,
+  )) return "review";
   return GATE_NAMES.find((g) => failing.some((r) => r.gate === g));
 }
 

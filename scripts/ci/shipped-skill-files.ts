@@ -55,8 +55,7 @@ function currentTree(root: string): Tree {
   }));
 }
 
-async function releasedTrees(root: string): Promise<{ tags: Set<string>; releases: Record<string, Tree> }> {
-  const tags = new Set((await git(root, ["tag", "--list", "v*"])).toString("utf8").trim().split("\n").filter(Boolean).sort());
+async function releasedTrees(root: string, tags: ReadonlySet<string>): Promise<Record<string, Tree>> {
   const blobs = new Map<string, Buffer>();
   const readBlob = async (oid: string) => {
     if (!blobs.has(oid)) blobs.set(oid, await git(root, ["cat-file", "blob", oid]));
@@ -88,7 +87,7 @@ async function releasedTrees(root: string): Promise<{ tags: Set<string>; release
     }
     releases[version] = tree;
   }
-  return { tags, releases };
+  return releases;
 }
 
 // Read data, never execute the generated module. A malformed or unreferenced entry is corruption,
@@ -198,23 +197,28 @@ function render(data: Provenance): string {
 }
 
 /** Checks content, not serialized bytes or commit ids. A redundant new tag needs no regeneration. */
-export async function generateShippedSkillFiles(root: string, check = false): Promise<GenerationResult> {
+export async function generateShippedSkillFiles(root: string, check: boolean | "--require-certified" = false): Promise<GenerationResult> {
   const lines: string[] = [];
   try {
     const path = join(root, MODULE);
     const source = existsSync(path) ? readFileSync(path, "utf8") : undefined;
     const previous = source === undefined ? undefined : readProvenance(source);
-    const { tags, releases } = await releasedTrees(root);
+    const tags = new Set((await git(root, ["tag", "--list", "v*"])).toString("utf8").trim().split("\n").filter(Boolean).sort());
+    const absent = Object.keys(previous?.SHIPPED_RELEASES ?? {}).filter((version) => !tags.has(version));
+    // Queue row 623 (R240). Read-only certification reports all missing refs before checking snapshots.
+    if (check === "--require-certified") {
+      for (const version of absent) lines.push(`absent recorded version: ${version}`);
+    }
+    const releases = await releasedTrees(root, tags);
     const current = currentTree(root);
-    const absent: string[] = [];
     if (previous) {
       for (const [version, refs] of Object.entries(previous.SHIPPED_RELEASES)) {
-        if (!tags.has(version)) { absent.push(version); continue; }
+        if (!tags.has(version)) continue;
         if (!Object.hasOwn(releases, version) || treeKey(decode(previous, refs)) !== treeKey(releases[version]!))
           fail(`${version}: skills differ from the recorded release snapshot`);
       }
     }
-    if (absent.length) lines.push(`shipped-skill-files: advisory — recorded versions absent: ${absent.join(", ")}; history is not certified`);
+    if (absent.length && check !== "--require-certified") lines.push(`shipped-skill-files: advisory — recorded versions absent: ${absent.join(", ")}; history is not certified`);
     const certified = absent.length === 0;
     if (check) {
       const known = previous && Object.fromEntries(Object.entries(previous.SHIPPED_SNAPSHOTS).map(([skill, list]) =>
@@ -222,6 +226,7 @@ export async function generateShippedSkillFiles(root: string, check = false): Pr
       const stale = !previous || treeKey(decode(previous, previous.CURRENT_SNAPSHOT)) !== treeKey(current)
         || Object.values(releases).some((tree) => Object.entries(tree).some(([skill, snapshot]) => !known?.[skill]?.has(key(snapshot))));
       if (stale) return { status: 1, lines: [...lines, STALE], certified: false };
+      if (check === "--require-certified" && !certified) return { status: 1, lines, certified };
       return { status: 0, lines: [...lines, `shipped-skill-files: current — ${certified ? "certified; all recorded versions present" : "history advisory"}`], certified };
     }
     if (absent.length) fail(`write refused: recorded versions absent: ${absent.join(", ")}`);
@@ -239,11 +244,12 @@ export async function generateShippedSkillFiles(root: string, check = false): Pr
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.slice(2).some((arg) => arg !== "--check")) {
-    console.error("shipped-skill-files: usage: npx tsx scripts/ci/shipped-skill-files.ts [--check]");
+  const args = process.argv.slice(2);
+  if (args.some((arg) => arg !== "--check" && arg !== "--require-certified")) {
+    console.error("shipped-skill-files: usage: npx tsx scripts/ci/shipped-skill-files.ts [--check|--require-certified]");
     process.exitCode = 3;
   } else {
-    const result = await generateShippedSkillFiles(process.cwd(), process.argv.includes("--check"));
+    const result = await generateShippedSkillFiles(process.cwd(), args.includes("--require-certified") ? "--require-certified" : args.includes("--check"));
     for (const line of result.lines) console.log(line);
     process.exitCode = result.status;
   }

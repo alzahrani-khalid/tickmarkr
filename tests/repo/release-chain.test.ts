@@ -6,7 +6,7 @@
 // URL with a repository-local insteadOf onto a local stand-in (tests/repo/release-docs.test.ts's mirror fixtures).
 // The candidate's npm is a stand-in: `ci` links the dependencies, `test` writes the record a green suite would.
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, test } from "vitest";
 import { ownedFailures, runOwned } from "../helpers/owned-process.js";
@@ -18,6 +18,7 @@ const MIRROR_HOOK_INSTALLER = join(ROOT, ".planning/install-mirror-hooks.sh");
 const PUBLIC_HTTPS = "https://github.com/alzahrani-khalid/tickmarkr.git";
 const PAGES = ["ARCHITECTURE.md", "CLI-DESIGN.md", "CONVENTIONS.md", "INTEGRATIONS.md", "STACK.md", "STRUCTURE.md", "TESTING.md"];
 const TESTS = ["tests/chain/a.test.ts", "tests/chain/b.test.ts"];
+const SKILL_TAGS = ["v9.9.8", "v9.9.9"];
 
 type Ran = { status: number | null; stdout: string; stderr: string };
 const git = (dir: string, ...args: string[]): Promise<Ran> => sh(dir, "git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args]);
@@ -50,11 +51,24 @@ function snapshot(dir: string): Record<string, string> {
  * the exporter ships), a scratch mirror with its identity guard installed, and the two production entries. */
 async function chain(root: string) {
   const source = join(root, "source");
+  const dependencies = join(ROOT, "node_modules");
+  const sourceModules = join(source, "node_modules");
+  // OBSERVER R258/R259, queue row 623 (R240). Install the fixture's source runner for generation
+  // and verification, then remove the fixture link so the original cleanliness check still covers every path.
+  const withSourceRunner = async (run: () => Promise<Ran>) => {
+    symlinkSync(dependencies, sourceModules, "dir");
+    try {
+      return await run();
+    } finally {
+      unlinkSync(sourceModules);
+    }
+  };
   const write = (path: string, text: string | Buffer) => {
     mkdirSync(join(path, ".."), { recursive: true });
     writeFileSync(path, text);
   };
-  write(join(source, "package.json"), `${JSON.stringify({ name: "fixture", version: "9.9.9", type: "module" }, null, 2)}\n`);
+  write(join(source, "package.json"), `${JSON.stringify({ name: "fixture", version: "9.9.9", type: "module", files: ["skills"] }, null, 2)}\n`);
+  write(join(source, ".gitignore"), "/node_modules\n");
   for (const page of PAGES) write(join(source, "docs/codebase", page), `# ${page}\n`);
   for (const script of [EXPORT_SCRIPT, VERIFY_SCRIPT]) write(join(source, "scripts", script.split("/").at(-1)!), readFileSync(script));
   cpSync(join(ROOT, "scripts/ci"), join(source, "scripts/ci"), { recursive: true });
@@ -62,6 +76,17 @@ async function chain(root: string) {
   await out(source, "init", "-q");
   await out(source, "add", "-A");
   await out(source, "commit", "-qm", "source");
+  for (const tag of SKILL_TAGS) {
+    write(join(source, "skills/probe/SKILL.md"), `# Skill as shipped in ${tag}\n`);
+    await out(source, "add", "skills");
+    await out(source, "commit", "-qm", `ship skill in ${tag}`);
+    await out(source, "-c", "tag.gpgsign=false", "tag", tag);
+  }
+  const generated = await withSourceRunner(() =>
+    sh(source, "./node_modules/.bin/tsx", ["scripts/ci/shipped-skill-files.ts"], { TSX_DISABLE_CACHE: "1" }));
+  expect(generated.status, generated.stdout + generated.stderr).toBe(0);
+  await out(source, "add", "src/cli/shipped-skill-files.ts");
+  await out(source, "commit", "-qm", "record shipped skill provenance");
 
   const origin = join(root, "origin");
   write(join(origin, "previous-release.txt"), "previous public release\n");
@@ -85,12 +110,12 @@ esac
   write(join(root, "suite.record.json"), recordText("@HEAD@", TESTS.map((file) => [file, "suite"] as const)));
   const env = {
     PATH: `${bin}:${process.env.PATH}`, VITEST_MAX_FORKS: "1",
-    NODE_MODULES_FIXTURE: join(ROOT, "node_modules"), SUITE_RECORD: join(root, "suite.record.json"),
+    NODE_MODULES_FIXTURE: dependencies, SUITE_RECORD: join(root, "suite.record.json"),
   };
   const proofPath = await out(source, "rev-parse", "--path-format=absolute", "--git-path", "tickmarkr-release/export-proof.json");
   return {
     source, origin, mirror, proofPath,
-    verify: () => sh(source, "bash", ["scripts/verify-export.sh"], env),
+    verify: () => withSourceRunner(() => sh(source, "bash", ["scripts/verify-export.sh"], env)),
     publish: () => sh(source, "bash", ["scripts/export-public.sh", "--onto", mirror], env),
     proof: () => JSON.parse(readFileSync(proofPath, "utf8")) as Record<string, string>,
   };
@@ -99,6 +124,33 @@ esac
 // skipped on the exported tree: scripts/export-public.sh, scripts/verify-export.sh and the .planning mirror-hook
 // installer are absent there (the exporter excludes all three), as tests/repo/release-docs.test.ts's mirror suite is
 describe.skipIf(!existsSync(MIRROR_HOOK_INSTALLER) || !existsSync(EXPORT_SCRIPT) || !existsSync(VERIFY_SCRIPT))("the release chain from the proven export to the mirror commit (skipped on the exported tree: scripts/export-public.sh is absent)", () => {
+  test("the release chain issues a proof only while both recorded skill tags can be certified", { timeout: 600_000 }, async () => {
+    const root = scratch("tickmarkr-release-chain-certify-");
+    try {
+      const c = await chain(root);
+      const verified = await c.verify();
+      expect(verified.status, verified.stdout + verified.stderr).toBe(0);
+      const proof = readFileSync(c.proofPath);
+
+      for (const tag of SKILL_TAGS) {
+        const revision = await out(c.source, "rev-parse", tag);
+        await out(c.source, "tag", "-d", tag);
+        const refused = await c.verify();
+        expect(refused.status, refused.stdout + refused.stderr).toBe(1);
+        expect(refused.stdout.split("\n")).toContain(`absent recorded version: ${tag}`);
+        expect(existsSync(c.proofPath)).toBe(false);
+        await out(c.source, "-c", "tag.gpgsign=false", "tag", tag, revision);
+        writeFileSync(c.proofPath, proof);
+      }
+
+      const restored = await c.verify();
+      expect(restored.status, restored.stdout + restored.stderr).toBe(0);
+      expect(readFileSync(c.proofPath)).toEqual(proof);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("test: a green verify export writes the export proof naming the source head, the export tree, the version and its record and set lines, and the mirror publish with the head unchanged prints the mirror commit whose tree equals that export tree (C-P1)", { timeout: 600_000 }, async () => {
     const root = scratch("tickmarkr-release-chain-");
     try {

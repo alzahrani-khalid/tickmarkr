@@ -56,14 +56,14 @@ test("test: a verify capture killed at its ceiling leaves a marker recording the
   });
   const cache = baselineCachePath(repo, base, commands);
   await verified(repo);
-  expect(armed).toEqual([30 * minute]);
+  expect(armed).toEqual([30 * minute, 90 * minute]);
   expect(existsSync(cache)).toBe(false);
   const marker = JSON.parse(readFileSync(`${cache}.verdictless`, "utf8"));
-  expect(marker).toEqual({ base, commands: ["test"], measurements: { test: { durationMs: 30 * minute, ceilingMs: 90 * minute } } });
+  expect(marker).toEqual({ base, commands: ["test"], measurements: { test: { durationMs: 90 * minute, ceilingMs: 270 * minute } } });
 
   kill = false;
   await verified(repo);
-  expect(armed).toEqual([30 * minute, 90 * minute]);
+  expect(armed).toEqual([30 * minute, 90 * minute, 240 * minute]);
   expect(existsSync(`${cache}.verdictless`)).toBe(false);
   expect(JSON.parse(readFileSync(cache, "utf8")).commands.test).toMatchObject({ durationMs: 28 * minute, ceilingMs: 84 * minute });
 });

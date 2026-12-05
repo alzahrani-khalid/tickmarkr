@@ -781,9 +781,20 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
         T0: [work("z0", "t0.txt")], T1: [t1First ? work("t1", "t1.txt") : gated("t1")], T2: [t1First ? gated("t2") : work("t2", "t2.txt")],
       } }, reviewCfg(["seat-a", "seat-b"]));
       const retiredA = () => Journal.open(repo, runId).read().some((row) => row.event === "review-pool-demotion" && row.data.reviewer === A && Array.isArray(row.data.causes));
+      const author = new Author(scriptPath);
+      const channels = author.channels.bind(author);
+      let prefer: string[] | undefined;
+      author.channels = (cfg?: typeof DEFAULT_CONFIG) => {
+        prefer = cfg?.review.prefer ?? prefer;
+        return channels();
+      };
       let bForT1 = false;
       const { driver, seated } = launchDriver(async (seat, _n, task) => {
+        // After T0's replacement, keep A first even if its first strike demoted it.
+        if (!t1First && seat === "seat-b" && task === "T0") prefer?.splice(0, prefer.length, A);
         if (seat === "seat-a" && task === (t1First ? "T1" : "T2")) {
+          // A's pick is pending. Put B first for the worker this launch releases.
+          if (!t1First) prefer?.splice(0, prefer.length, B, A);
           writeFileSync(first, "");
           if (t1First) await poll("A retired by T2", retiredA);
           else await poll("T1's B launch", () => bForT1);
@@ -797,7 +808,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
         return undefined;
       });
       const a = new Seat(scriptPath, "seat-a", { T0: "nonceless", T2: "nonceless", T1: shape === "malformed" ? "malformed" : "approve" });
-      const s = await runDaemon(repo, { adapters: [new Author(scriptPath), a, new Seat(scriptPath, "seat-b")], runId, driver, reviewMedians: false });
+      const s = await runDaemon(repo, { adapters: [author, a, new Seat(scriptPath, "seat-b")], runId, driver, reviewMedians: false });
       const rows = rowsOf(repo, runId);
       expect(existsSync(first), shape).toBe(true);
       expect(rows.filter((row) => row.event === "review-pool-demotion").map((row) => row.data.reviewer), shape).toEqual([A]);

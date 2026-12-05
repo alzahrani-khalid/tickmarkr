@@ -84,6 +84,21 @@ ${options.outsideBytes ? "scope: { allowDeviations: [outside.txt] }" : ""}
   }
   const a = new Reviewer(made.scriptPath, "seat-a", options.reroute ? "fake-b" : "vendor-a", options.lateFinding);
   const b = new Reviewer(made.scriptPath, "seat-b", "vendor-b");
+  if (options.judgeRed) {
+    const channels = a.channels.bind(a);
+    const command = a.headlessCommand.bind(a);
+    let prefer: string[] | undefined;
+    a.channels = (cfg?: typeof DEFAULT_CONFIG) => {
+      prefer = cfg?.review.prefer ?? prefer;
+      return channels();
+    };
+    a.headlessCommand = (file) => {
+      const reply = command(file);
+      // A has already picked up the original diff. Prefer B for the ordinary repair round.
+      prefer?.splice(0, prefer.length, B, A);
+      return reply;
+    };
+  }
   const runId = "run-review-closure";
   const journal = () => Journal.open(made.repo, runId);
   const run = (overrides: Parameters<typeof runDaemon>[1] = {}) =>
@@ -232,6 +247,8 @@ test("test: a non-decisive review red or a missing closure provenance keeps the 
     if (missing === "provenance") delete row.data.reviewClosure;
     else Object.assign(row.data.reviewClosure as object, { reviewedCommit: "f".repeat(40) });
     writeFileSync(join(j.dir, "journal.jsonl"), events.map((event) => JSON.stringify(event)).join("\n") + "\n");
+    const configPath = join(f.repo, ".tickmarkr", "config.yaml");
+    writeFileSync(configPath, readFileSync(configPath, "utf8").replace("[seat-a, seat-b]", "[seat-b, seat-a]"));
     expect((await f.run({ resume: true, retryFailed: true })).done).toEqual(["T1"]);
     expect(picks(j).at(-1)).toMatchObject({
       reviewer: B, kept: false, reason: expect.stringContaining(missing === "provenance" ? "missing closure provenance" : "reviewed commit is absent"),

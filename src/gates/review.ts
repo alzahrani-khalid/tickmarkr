@@ -17,7 +17,7 @@ import { trustedCommonDir } from "../run/git-trust.js";
 import { carryReviewFindings, isDeferredFinding, observedReviewFingerprints, reviewFingerprintMatches, structuredFindings, type StructuredFinding, UNIDENTIFIED } from "../run/journal.js";
 import { redactSecrets } from "../run/redact.js";
 import { exclusionCollector, modelProvider, observedSeat } from "../route/preference.js";
-import { carriedAuthorVendors, effectiveReviewPool, modelId, resolveSeats, reviewPreferenceFallback } from "../route/seat-resolver.js";
+import { carriedAuthorVendors, effectiveReviewPool, modelId, resolveSeats, reviewPreferenceFallback, unresolvedAuthorKeys } from "../route/seat-resolver.js";
 import { resolveStateDir, stampStructuredInfra } from "./cache.js";
 import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, dewrapPaneVerdict, extractVerdictJson, generateVerdictNonce, type GateVia, parseAnchoredComments, runLlmDetailed, SeatLaunchError, verdictNonceLine } from "./llm.js";
 import type { GateResult } from "./types.js";
@@ -511,6 +511,7 @@ interface ReviewClosurePick {
 }
 
 interface ReviewGateOptions {
+  authorChannels?: readonly BillingChannel[];
   closure?: ReviewClosure;
   head?: string;
   retired?: () => readonly string[];
@@ -555,6 +556,8 @@ export function pickReviewer(
   authors: readonly string[] = [channelKey(author)],
   medians?: ReadonlyMap<string, number>,
   closure?: { closure?: ReviewClosure; retired: readonly string[]; unavailable?: string; onPick?: (decision: ReviewClosurePick, pick?: ReviewPick) => void },
+  cfg?: TickmarkrConfig,
+  authorChannels?: readonly BillingChannel[],
 ): BillingChannel | null {
   // Row 367 R1 (D-2187): the review entry point of the one seat resolver. Every actual author resolves,
   // never a vendor guessed from an adapter id; RF-1 floors the reviewer at the author's tier; vendor,
@@ -565,22 +568,25 @@ export function pickReviewer(
   const key = prior?.reviewer;
   const retired = closure?.retired ?? [];
   const retain = key && closure?.unavailable === undefined && !demoted.has(key) && !retired.includes(key) ? key : undefined;
-  const { pick, seat, pickReason } = effectiveReviewPool({
-    role: "review", pool: channels, prefer, author, authors, floor, exclude, history, demoted, excludeVendors, medians,
+  const { pick, seat, pickReason, ranked } = effectiveReviewPool({
+    role: "review", cfg, pool: channels, prefer, author, authors, authorChannels, floor, exclude, history, demoted, excludeVendors, medians,
   }, retain);
   const reviewer = pick ? channelKey(pick) : undefined;
   const kept = retain !== undefined && reviewer === retain && !!pick?.vendor;
   let reason = provenance && "reason" in provenance ? provenance.reason : "no review-funded repair";
   if (prior) {
-    reason = kept ? "kept lawful closure seat" : closure?.unavailable ?? closureSeatBlocker(prior.reviewer, channels,
-      authors, excludeVendors, resolveReviewerFloor(author.tier, floor).floor, exclude, retired, demoted);
+    reason = kept ? "kept lawful closure seat"
+      : retain && ranked.some((c) => channelKey(c) === retain && c.vendor)
+        ? "review.prefer orders another eligible reviewer first"
+        : closure?.unavailable ?? closureSeatBlocker(prior.reviewer, channels,
+          authors, excludeVendors, resolveReviewerFloor(author.tier, floor).floor, exclude, retired, demoted);
   }
   const decision = { reviewer, kept, reason, ...(prior ? {
     closureReviewer: prior.reviewer, verdictLine: prior.verdictLine, subject: prior.subject,
   } : {}) };
   if (pick && seat) {
     const fallbackReason = [prior && !kept ? `closure fallback from ${prior.reviewer}: ${reason}` : undefined,
-      provenance && "reason" in provenance ? provenance.reason : undefined, reviewPreferenceFallback(pick, prefer)].filter(Boolean).join("; ");
+      provenance && "reason" in provenance ? provenance.reason : undefined, reviewPreferenceFallback(pick, prefer, cfg)].filter(Boolean).join("; ");
     closure?.onPick?.(decision, { poolMember: channelKey(pick), rotationSeat: seat.seat, rotationCount: seat.count,
       reason: pickReason!, ...(fallbackReason ? { fallbackReason } : {}) });
     onSeat?.(seat.seat, seat.count);
@@ -954,8 +960,9 @@ async function reviewGateFresh(
   const { floor: reviewerFloor, cause: reviewerFloorCause } = gateReviewerFloor(task, cfg, author, channels, priorReviewers);
   const floorMeta = { reviewerFloor, reviewerFloorCause };
   const authors = carriedAuthors.length ? carriedAuthors : [channelKey(author)];
-  const authorVendors = carriedAuthorVendors(channels, authors);
-  const unresolvedAuthors = authors.filter((key) => !channels.some((c) => channelKey(c) === key));
+  const authorChannels = options?.authorChannels ?? channels;
+  const authorVendors = carriedAuthorVendors(authorChannels, authors);
+  const unresolvedAuthors = unresolvedAuthorKeys(authorChannels, authors);
   const excludeReviewers = typeof exclusions === "function" ? exclusions() : exclusions;
   let rotationSeat: number | undefined;
   let closurePick: ReviewClosurePick | undefined;
@@ -967,7 +974,7 @@ async function reviewGateFresh(
       closure: requested, retired: options.retired?.() ?? [],
       onPick: (decision, pick) => { closurePick = decision; reviewPick = pick; },
       ...(provenance && !closure ? { unavailable: "reviewed commit is absent from the worktree's Git store" } : {}),
-    },
+    }, cfg, options?.authorChannels,
   );
   // Reserve before the journal sink can yield, as in an ordinary rotation pick.
   if (reviewer) reviewHistory?.push(channelKey(reviewer));
@@ -989,19 +996,19 @@ async function reviewGateFresh(
         ?? (observed.identity && modelProvider(observed.identity) === "anthropic" ? "anthropic" : "unknown") : c.vendor);
       return { ...observed, vendor };
     });
-    const authorSeats = authors.map((key) => live.get(key) ?? configured.find((c) => channelKey(c) === key))
+    const diagnosticIdentities = options?.authorChannels ?? [...channels, ...configured];
+    const authorSeats = authors.map((key) => diagnosticIdentities.find((c) => channelKey(c) === key))
       .filter((c): c is BillingChannel => c !== undefined);
-    const pool = [...configured, ...authorSeats];
     // Ask the resolver for diversity and tie order before imposing any repairable blocker.
     // The diagnostic floor admits all configured tiers. The real floor above still governs dispatch.
-    const { ranked } = resolveSeats({ role: "review", pool, author: { ...author, tier: "cheap" }, authors,
+    const { ranked } = resolveSeats({ role: "review", cfg, pool: configured, author: { ...author, tier: "cheap" }, authors, authorChannels: options?.authorChannels,
       prefer: cfg.review.prefer ?? [], history: reviewHistory, demoted: demotedReviewers, medians: reviewMedians });
     const nearest = ranked.sort((a, b) => TIER_RANK[b.tier] - TIER_RANK[a.tier])[0];
     const lines = [`unreadable — no cross-vendor reviewer available at or above ${reviewerFloor} floor (${reviewerFloorCause})`];
     for (const key of new Set(authors)) {
       const seat = authorSeats.find((c) => channelKey(c) === key);
       if (seat) lines.push(`excluded author vendor ${seat.vendor} (author ${key})`);
-      if (!live.has(key)) lines.push(`unresolved author channel in the review pool: ${key}`);
+      if (unresolvedAuthors.includes(key)) lines.push(`unresolved author channel: ${key}`);
     }
     let remedy: string;
     if (nearest) {
@@ -1011,9 +1018,9 @@ async function reviewGateFresh(
       const blockers = reviewSeatBlockers(nearest, reviewerFloor, cfg, health, authExclusion,
         excludeReviewers?.includes(key) ?? false, fleet?.retired.includes(key));
       remedy = `nearest configured review model ${key}${blockers.length ? `: ${blockers.join("; ")}` : ""}`;
-      if (unresolvedAuthors.length) remedy += `\nrestore the author channels to the review pool: ${unresolvedAuthors.join(", ")}`;
+      if (unresolvedAuthors.length) remedy += `\nrestore discovery of the author channels: ${unresolvedAuthors.join(", ")}`;
     } else if (authorSeats.length !== authors.length) {
-      remedy = `to determine reviewer independence, restore these author channels to the review pool: ${unresolvedAuthors.join(", ")}`;
+      remedy = `to determine reviewer independence, restore discovery of these author channels: ${unresolvedAuthors.join(", ")}`;
     } else if (configured.some((c) => c.vendor !== "unknown" && !authorSeats.some((a) => a.vendor === c.vendor))) {
       remedy = "add a review model whose vendor, provider and base model differ from every author";
     } else {

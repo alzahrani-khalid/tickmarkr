@@ -1243,7 +1243,8 @@ describe("SB-2 concurrent baseline capture", () => {
     );
     const baselinePath = join(tickmarkrDir(repo), "runs", runId, "baseline.json");
     const realSh = gitModule.sh;
-    let killed = false;
+    const captureArms: number[] = [];
+    const firstDurationMs = baselineModule.CAPTURE_CEILING_MS + 38;
     let gateReads = 0;
     vi.spyOn(gitModule, "sh").mockImplementation(async (cmd, cwd, ...rest) => {
       if (cmd === command && cwd === repo) {
@@ -1251,18 +1252,18 @@ describe("SB-2 concurrent baseline capture", () => {
         while (!existsSync(marker) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
         expect(existsSync(marker)).toBe(true);
         expect(existsSync(baselinePath)).toBe(false);
-        expect(rest[0]).toBe(baselineModule.CAPTURE_CEILING_MS);
+        captureArms.push(rest[0]!);
         // Exercise the real process-group ceiling kill and real capture classification with a
         // short test ceiling. The partial diagnostic must never become a forgiveness fingerprint.
         const result = await realSh("printf 'error TS1234: broken\\n'; sleep 30", cwd, 100);
         expect(result.timedOut).toBe(true);
-        killed = true;
+        if (captureArms.length === 1) return { ...result, durationMs: firstDurationMs };
         writeFileSync(marker + "-ended", "killed");
         return result;
       }
       if (cmd === command && cwd !== repo) {
         gateReads++;
-        expect(killed).toBe(true);
+        expect(captureArms).toEqual([baselineModule.CAPTURE_CEILING_MS, 3 * firstDurationMs]);
         const persisted = JSON.parse(readFileSync(baselinePath, "utf8"));
         expect(persisted.commands.build).toMatchObject({ infra: true, fingerprints: [] });
       }
@@ -1270,7 +1271,7 @@ describe("SB-2 concurrent baseline capture", () => {
     });
     try {
       const summary = await runDaemon(repo, { adapters: [fake], runId });
-      expect(killed).toBe(true);
+      expect(captureArms).toEqual([baselineModule.CAPTURE_CEILING_MS, 3 * firstDurationMs]);
       expect(gateReads).toBeGreaterThan(0);
       expect(summary.done).toEqual([]);
       const events = Journal.open(repo, runId).read();

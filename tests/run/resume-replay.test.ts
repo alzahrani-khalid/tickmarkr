@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
@@ -13,7 +13,29 @@ import { runDaemon } from "../../src/run/daemon.js";
 import { gitHead } from "../../src/run/git.js";
 import * as journalModule from "../../src/run/journal.js";
 import { Journal, type JournalEvent } from "../../src/run/journal.js";
-import { COMMIT, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
+import { authedModels, COMMIT, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
+
+// Queue row 626: give reversals a second independent seat while retaining the fixture's judge script order.
+function independentJudges(repo: string, fake: FakeAdapter, scriptPath: string): FakeAdapter[] {
+  const id = "fixture-judges";
+  const models = ["primary", "adjudicator"];
+  const config = join(repo, ".tickmarkr", "config.yaml");
+  writeFileSync(config, readFileSync(config, "utf8")
+    .replace("judge: { adapter: fake, model: fake-1 }", `judge: { adapter: ${id}, model: primary }`)
+    + `routing:
+  deny:
+    workers: { adapters: [${id}] }
+    review: { adapters: [${id}] }
+    consult: { adapters: [${id}] }
+    judge: { adapters: [fake] }
+`);
+  const seat = new FakeAdapter(scriptPath);
+  seat.id = seat.vendor = id;
+  seat.probe = async () => ({ installed: true, authed: true, version: "fake", models, modelAuth: authedModels(models) });
+  seat.channels = () => models.map((model) => ({ adapter: id, model, vendor: id, channel: "api", tier: "frontier" }));
+  seat.headlessCommand = fake.headlessCommand.bind(fake);
+  return [fake, seat];
+}
 
 // Phase 46 (RES-01/RES-02 daemon half): zero-token daemon-level oracles through the REAL runDaemon on
 // the FakeAdapter. Assertions read JOURNAL EVENTS (task-dispatch/resume-restore data), never internals.
@@ -40,7 +62,7 @@ const setupResumeRepo = (judge: unknown = { pass: true, criteria: [{ criterion: 
     consult: { action: "retry", notes: "retry" },
     tasks: { T1: [{ shell: `echo done > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1 done" } }] },
   }));
-  return { repo, fake: new FakeAdapter(scriptPath) };
+  return { repo, fake: new FakeAdapter(scriptPath), scriptPath };
 };
 
 // Pre-write a journal: run-start (REAL baseRef, required by the resume path) + the given events, then
@@ -583,7 +605,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
     } as ExecutorDriver;
   };
   const seedInterrupted = async (runId: string, pane: string | Error | undefined, committed: boolean, benchAuthor = false, judge?: unknown) => {
-    const { repo, fake } = setupResumeRepo(judge);
+    const { repo, fake, scriptPath } = setupResumeRepo(judge);
     const base = await gitHead(repo);
     const wt = await new SubprocessDriver().worktree(repo, `tickmarkr/${runId}--T1`, base);
     if (committed) {
@@ -611,7 +633,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
         await new Promise(() => {});
       },
     });
-    return { repo, fake, driver, host, interruptAt: (state: string) => { interruptAt = state; }, resumeNormally: () => { interruptAt = undefined; } };
+    return { repo, fake, scriptPath, driver, host, interruptAt: (state: string) => { interruptAt = state; }, resumeNormally: () => { interruptAt = undefined; } };
   };
   const rowsAfterLastResume = (rows: JournalEvent[]) => rows.slice(rows.map((e) => e.event).lastIndexOf("run-resume") + 1);
   const finishedPane = `TICKMARKR_RESULT_${nonce} {"ok":true,"summary":"t1 finished","deviations":[]}\n`;
@@ -622,8 +644,8 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
     expect(await exitCode).toBe(143);
   };
   // the second resume gates the one recorded harvest under its producer: nothing is redone or recorded twice
-  const gatesHarvestUnderProducer = async (repo: string, fake: FakeAdapter, runId: string, driver: () => ExecutorDriver) => {
-    const s = await runDaemon(repo, { adapters: [fake], runId, resume: true, driver: driver() });
+  const gatesHarvestUnderProducer = async (repo: string, adapters: FakeAdapter[], runId: string, driver: () => ExecutorDriver) => {
+    const s = await runDaemon(repo, { adapters, runId, resume: true, driver: driver() });
     expect(s.done).toEqual(["T1"]);
     const all = Journal.open(repo, runId).read();
     expect(all.filter((e) => e.event === "worker-result-harvested")).toHaveLength(1);
@@ -650,7 +672,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
       expect(first.filter((e) => e.event === "worker-result-harvested")).toHaveLength(1);
       expect(first.filter((e) => ["task-dispatch", "gate-result", "task-done"].includes(e.event))).toEqual([]);
       resumeNormally();
-      await gatesHarvestUnderProducer(repo, fake, runId, driver);
+      await gatesHarvestUnderProducer(repo, [fake], runId, driver);
     }
     // (a2) killed BETWEEN the harvest's worker-result and its harvest row: the next resume finishes that
     // one record from the result it wrote, and never falls back to redispatching the finished attempt
@@ -677,7 +699,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
       const first = rowsAfterLastResume(Journal.open(repo, runId).read());
       expect(first.filter((e) => e.event === "worker-result")).toHaveLength(1);
       expect(first.filter((e) => e.event === "worker-result-harvested")).toEqual([]);
-      const all = await gatesHarvestUnderProducer(repo, fake, runId, driver);
+      const all = await gatesHarvestUnderProducer(repo, [fake], runId, driver);
       expect(all.find((e) => e.event === "worker-result-harvested")!.data).toMatchObject({
         attempt: 0, source: "resume", trailer: true, summary: "t1 finished",
       });
@@ -687,7 +709,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
     // recorded gates and still gates — and credits — the harvest under its producer, not the new route
     {
       const runId = "run-harvest-gated";
-      const { repo, fake, driver, interruptAt, resumeNormally } = await seedInterrupted(runId, finishedPane, true, true, [
+      const { repo, fake, scriptPath, driver, interruptAt, resumeNormally } = await seedInterrupted(runId, finishedPane, true, true, [
         { pass: false, criteria: [{ criterion: "c1", met: false, reason: "not yet" }] },
         { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] },
       ]);
@@ -701,7 +723,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
       // only the harvest's own record can still name its author
       Journal.open(repo, runId).append("consult-verdict", "T1", { action: "reroute", notes: "reroute", adapter: "fake", model: "fake-1", vendor: "fake-a" });
       resumeNormally();
-      await gatesHarvestUnderProducer(repo, fake, runId, driver);
+      await gatesHarvestUnderProducer(repo, independentJudges(repo, fake, scriptPath), runId, driver);
     }
     // (a4) a LIVE daemon recorded the worker's own result and died before gating it (no harvest row,
     // no gate result): the next resume finishes that record and gates it — it never redispatches
@@ -709,7 +731,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
       const runId = "run-harvest-live-result";
       const { repo, fake, driver } = await seedInterrupted(runId, undefined, true, true);
       Journal.open(repo, runId).append("worker-result", "T1", { ok: true, summary: "t1 finished", deviations: [], finished: true, exitCode: 0, mode: "print" });
-      const all = await gatesHarvestUnderProducer(repo, fake, runId, driver);
+      const all = await gatesHarvestUnderProducer(repo, [fake], runId, driver);
       expect(all.find((e) => e.event === "worker-result-harvested")!.data).toMatchObject({ attempt: 0, source: "resume", trailer: true, summary: "t1 finished" });
     }
     // (b) unfinished — no trailer, nothing committed — (c) a pane holding ANOTHER attempt's trailer over

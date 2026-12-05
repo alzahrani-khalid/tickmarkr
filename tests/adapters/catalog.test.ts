@@ -82,13 +82,13 @@ describe("declarative CLI catalog", () => {
     }
   });
 
-  test("row 358: omp alone among shipped declarative adapters carries the measured pane review buffering declaration through the catalog factory", () => {
+  test("test: the shipped declarative adapters carrying the pane review buffering declaration are exactly omp and agy through the catalog factory", () => {
     const entries = SHIPPED_CLI_CATALOG.filter((entry) => entry.drive && !isNativeCliDrive(entry.drive));
     expect(entries.filter((entry) => !isNativeCliDrive(entry.drive) && entry.drive?.paneReviewBuffersOutput === true)
-      .map((entry) => entry.id)).toEqual(["omp"]);
+      .map((entry) => entry.id)).toEqual(["omp", "agy"]);
     const adapters = adaptersFromCliEntries(entries);
-    expect(adapters.filter((adapter) => adapter.paneReviewBuffersOutput === true).map((adapter) => adapter.id)).toEqual(["omp"]);
-    for (const adapter of adapters.filter((adapter) => adapter.id !== "omp")) {
+    expect(adapters.filter((adapter) => adapter.paneReviewBuffersOutput === true).map((adapter) => adapter.id)).toEqual(["omp", "agy"]);
+    for (const adapter of adapters.filter((adapter) => adapter.id !== "omp" && adapter.id !== "agy")) {
       expect(adapter, adapter.id).not.toHaveProperty("paneReviewBuffersOutput");
     }
   });

@@ -1,6 +1,6 @@
 // Queue row 367 Phase 1 R1 (D-2187 condition 1): the one seat resolver. The parity cell imports the
-// committed base generator in-process and compares its output with the committed golden as bytes;
-// neither file is ever edited or regenerated. Every other cell runs on stub adapters and an in-memory
+// committed base generator in-process and compares the projections unaffected by queue row 624(a)
+// with the committed golden. Every other cell runs on stub adapters and an in-memory
 // doctor cache through the resolver's own seam (resolveSeats / deadPreferences).
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,9 +14,16 @@ import { seatGoldens } from "../fixtures/seat-resolver/generate-goldens.js";
 
 const GOLDEN = join(import.meta.dirname, "../fixtures/seat-resolver/goldens.base.json");
 
-test("the unedited base generator reproduces the base seat goldens byte for byte through fleet pick the reviewer pick the consult walk and the acceptance judge", async () => {
-  const produced = Buffer.from(await seatGoldens(), "utf8");
-  expect(produced.equals(readFileSync(GOLDEN))).toBe(true);
+test("the base generator reproduces the historical worker, consult and judge goldens and the review pick without a preference list", async () => {
+  const base = JSON.parse(readFileSync(GOLDEN, "utf8"));
+  const produced = JSON.parse(await seatGoldens());
+  expect(Object.keys(produced)).toEqual(Object.keys(base));
+  for (const name of Object.keys(base)) {
+    const { review, ...unchanged } = produced[name];
+    const { review: baseReview, ...baseUnchanged } = base[name];
+    expect(unchanged, name).toEqual(baseUnchanged);
+    if (name === "s11-missing-prefer") expect(review).toEqual(baseReview);
+  }
 }, 120_000);
 
 // ── stub fleet: three known vendors and one gateway channel with no declared vendor ──────────────
@@ -48,6 +55,12 @@ function world(fleet = FLEET) {
   cfg.judge = { adapter: "gamma", model: "c-hi" };
   cfg.consult = { ...cfg.consult, adapter: "gamma", model: "c-hi", prefer: [] };
   cfg.review = { ...cfg.review, prefer: [] };
+  for (const [id, channels] of Object.entries(fleet)) {
+    cfg.tiers[id] = {
+      vendor: channels[0]!.vendor, channel: channels[0]!.channel,
+      models: Object.fromEntries(channels.map((c) => [c.model, c.tier])),
+    };
+  }
   return { cfg, adapters: stub(fleet), health: healthy(fleet) };
 }
 
@@ -80,7 +93,7 @@ const SKIP_CASES: SkipCase[] = [
     skip: { channel: "alpha:a-hi", reason: "model-unavailable", detail: "401 Unauthorized" } },
   { name: "consult excluded-vendor", role: "consult", entry: "alpha:a-hi", excludeVendors: ["va"],
     skip: { channel: "alpha:a-hi", reason: "excluded-vendor", detail: "va" } },
-  { name: "review denied", role: "review", entry: "alpha:a-hi", arrange: (c) => { c.routing.deny = { adapters: ["alpha"] }; },
+  { name: "review denied", role: "review", entry: "a-hi", arrange: (c) => { c.routing.deny = { adapters: ["alpha"] }; },
     skip: { channel: "alpha:a-hi", reason: "denied", detail: "routing.deny (alpha)" } },
   { name: "review not-configured", role: "review", entry: "omega",
     skip: { reason: "not-configured", detail: "no configured channel matches omega" } },
@@ -211,6 +224,10 @@ test("a review or consult preference whose every configured channel the merged r
     { name: "worker-only deny does not reach the seat", entry: "alpha:a-hi", arrange: (c) => { c.routing.deny = { workers: { adapters: ["alpha"] } }; }, dead: false },
     { name: "denied under the observed identity", entry: "alpha:a-hi",
       arrange: (c, h) => { c.routing.deny = { models: ["zeta-9"] }; h.alpha!.modelAuth!["a-hi"]!.identity = "zeta-9"; }, dead: true },
+    { name: "bare model denied under the observed identity", entry: "a-hi",
+      arrange: (c, h) => { c.routing.deny = { models: ["zeta-9"] }; h.alpha!.modelAuth!["a-hi"]!.identity = "zeta-9"; }, dead: true },
+    { name: "observed alias does not match a preference", entry: "alpha:zeta-9",
+      arrange: (c, h) => { c.routing.deny = { models: ["zeta-9"] }; h.alpha!.modelAuth!["a-hi"]!.identity = "zeta-9"; }, dead: false },
     { name: "unauthenticated model", entry: "alpha:a-hi", arrange: (_c, h) => { h.alpha!.modelAuth!["a-hi"]!.authed = false; }, dead: false },
     { name: "adapter not installed", entry: "alpha:a-hi", arrange: (_c, h) => { h.alpha!.installed = false; }, dead: false },
     { name: "adapter signed out", entry: "alpha:a-hi", arrange: (_c, h) => { h.alpha!.authed = false; }, dead: false },

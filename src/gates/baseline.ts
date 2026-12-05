@@ -1246,10 +1246,25 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     // caller's own evidence environment when it supplies one (D-1659), never in place of it.
     const vitest = (name === "test" || name === "tipTest") && isVitestTestCommand(cmd, cwd);
     const env = vitest ? manifestChildEnv(cwd, opts.evidence?.env) : opts.evidence?.env;
-    const ceilingMs = captureCeilingMs(opts.priors?.[name]);
+    let ceilingMs = captureCeilingMs(opts.priors?.[name]);
     const reporterBase = vitest ? vitestArgumentBase(cmd, cwd) : undefined;
-    const startedAt = performance.now();
-    const { result: r, report, receipt } = await runCapture(name, cmd, cwd, ceilingMs, opts, env, reporterBase);
+    let startedAt = performance.now();
+    let capture = await runCapture(name, cmd, cwd, ceilingMs, opts, env, reporterBase);
+    // Queue row 631 (R241), closed rerun table: C1 settles a completed first capture as before.
+    // C2 reruns a floor kill once at its own measured ceiling (R241 implied 5400114ms).
+    // C3 settles a kill above the floor. Only C2 changes the armed ceiling, and its rerun settles.
+    if (capture.result.timedOut === true && ceilingMs === CAPTURE_CEILING_MS) {
+      const killed = invalidCaptureEntry(capture.result.durationMs ?? ceilingMs, "ceiling-kill");
+      const rerunCeilingMs = captureCeilingMs(killed);
+      console.error(`tickmarkr: baseline capture for "${name}" was killed at its ${ceilingMs}ms ceiling — rerunning once at ${rerunCeilingMs}ms.`);
+      ceilingMs = rerunCeilingMs;
+      startedAt = performance.now();
+      capture = await runCapture(name, cmd, cwd, ceilingMs, opts, env, reporterBase);
+      if (capture.result.timedOut !== true) {
+        console.error(`tickmarkr: baseline capture rerun for "${name}" completed at its ${ceilingMs}ms ceiling with exit code ${capture.result.code}.`);
+      }
+    }
+    const { result: r, report, receipt } = capture;
     (base.evidenceReceipts ??= {})[name] = receipt;
     const files = Object.values(report?.fileDurations ?? {});
     // ponytail: strip the executing cwd so repo-root capture and worktree compare fingerprint identically; /private-vs-/tmp symlink variance is out of scope

@@ -821,9 +821,22 @@ export function discoverChannels(
   role: PreferenceRole = "worker",
   gateway: string | undefined = claudeGatewayHost(),
 ): BillingChannel[] {
+  const channels = discoverChannelIdentities(cfg, adapters, health, gateway);
+  if (!cfg.routing.allow && !cfg.routing.deny) return channels;
+  return channels.filter((c) => disallowedBy(c, cfg.routing, role) === null);
+}
+
+// Queue row 624(b): lifetime author identity comes from discovery before routing policy.
+// Callers use the role pools separately to decide which channels may be drawn.
+export function discoverChannelIdentities(
+  cfg: TickmarkrConfig,
+  adapters: WorkerAdapter[],
+  health: Record<string, AuthHealth>,
+  gateway: string | undefined = claudeGatewayHost(),
+): BillingChannel[] {
   // Queue row 392 R6 law 3 (D-2187 add.11): the latest doctor's confirmed proxy, read from doctor.json's gateway key.
   const proxy = confirmedClaudeProxy((health as Record<string, unknown>).gateway);
-  const base = adapters
+  return adapters
     .filter((a) => health[a.id]?.installed && health[a.id]?.authed)
     .flatMap((a) => {
       const h = health[a.id];
@@ -854,8 +867,6 @@ export function discoverChannels(
           return { ...observed, vendor };
         });
     });
-  if (!cfg.routing.allow && !cfg.routing.deny) return base;
-  return base.filter((c) => disallowedBy(c, cfg.routing, role) === null);
 }
 
 // v1.87 T2: the role-scoped pool builder. One doctor probe, one discovery pass per role — so the

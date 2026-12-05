@@ -147,8 +147,9 @@ export function judgesOf(M: FleetModel): { judges: string[]; when: (k: string) =
   const judge = channelKey(M.cfg.judge);
   const byJudge = new Map<string, Set<string>>();
   const writers = M.sample().workers.map((x) => x.key);
+  // Queue row 624(b): a writer can be absent from both gate candidate pools.
   for (const author of writers.length ? writers : [null]) {
-    const r = resolveSeats({ role: "judge", cfg: M.cfg, pool: M.pools.judge, authorPool: M.pools.review, health: M.health, authors: author ? [author] : [] });
+    const r = resolveSeats({ role: "judge", cfg: M.cfg, pool: M.pools.judge, authorChannels: M.authorChannels, health: M.health, authors: author ? [author] : [] });
     if (r.disallowed || !r.pick) continue;
     const k = channelKey(r.pick), v = (author && M.pools.worker.find((c) => channelKey(c) === author)?.vendor) || "unknown";
     byJudge.set(k, (byJudge.get(k) ?? new Set()).add(v));

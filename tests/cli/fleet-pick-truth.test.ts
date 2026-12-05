@@ -187,7 +187,8 @@ describe("fleet pick truth (rows 362 and 367 R2/R5, Q-a)", () => {
 
   test("a judge or review pick with an author returns the seat the run would choose for that author", async () => {
     // Review: the review gate's first round for the author — its floor, review.prefer, no rotation history.
-    const f = fixture({ ...CONSULT, review: { prefer: ["gamma", "alpha:a-hi"] } });
+    const f = fixture({ ...CONSULT, review: { prefer: ["gamma", "alpha:a-hi"] },
+      tiers: { gamma: { vendor: "vc", channel: "sub", models: { "c-hi": "frontier" } } } });
     const health = writeCache(f.repo, 5 * MINUTE);
     const cfg = f.cfg();
     const pools = rolePools(cfg, ADAPTERS, health);
@@ -195,7 +196,7 @@ describe("fleet pick truth (rows 362 and 367 R2/R5, Q-a)", () => {
     const authors = [channelKey(author)];
     const gateReviewer = (exclude: string[]) => pickReviewer(
       author, pools.review, [], cfg.review.prefer ?? [], gateReviewerFloor({}, cfg, author, pools.review).floor,
-      [], undefined, new Set(), new Set([...carriedAuthorVendors(pools.review, authors), ...exclude]), authors,
+      [], undefined, new Set(), new Set([...carriedAuthorVendors(pools.review, authors), ...exclude]), authors, undefined, undefined, cfg,
     );
     for (const exclude of [[], ["vc"]]) {
       const got = await pick(f, ["--pick", "review", "--author", "beta:b-hi", ...exclude.flatMap((v) => ["--exclude-vendor", v])]);

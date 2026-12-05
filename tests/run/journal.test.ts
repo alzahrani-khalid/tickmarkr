@@ -915,13 +915,19 @@ describe("redactSecrets (persistence-seam redaction pass)", () => {
       measure(payload, 1); measure(doubled, 1);
       let repeats = 1;
       while (measure(payload, repeats) < 100) repeats *= 2;
-      const ratios = Array.from({ length: 3 }, (_, i) => {
+      // JOURNAL-TF4 (OBSERVER R273): host interference adds elapsed time and compresses
+      // single-batch ratios toward 1. Take the minimum of five batches for each size.
+      let minPayload = Infinity;
+      let minDoubled = Infinity;
+      for (let i = 0; i < 5; i++) {
         // Alternate order to avoid systematically favouring either size as the host load changes.
-        const times = i % 2 ? [measure(doubled, repeats), measure(payload, repeats)].reverse()
+        const [payloadTime, doubledTime] = i % 2
+          ? [measure(doubled, repeats), measure(payload, repeats)].reverse()
           : [measure(payload, repeats), measure(doubled, repeats)];
-        return times[1]! / Math.max(100, times[0]!);
-      });
-      return ratios.sort((a, b) => a - b)[1]!;
+        minPayload = Math.min(minPayload, payloadTime!);
+        minDoubled = Math.min(minDoubled, doubledTime!);
+      }
+      return minDoubled / minPayload;
     };
     const linear = (ratio: number) => expect(ratio).toBeLessThan(3);
     linear(costRatio(redactSecrets));

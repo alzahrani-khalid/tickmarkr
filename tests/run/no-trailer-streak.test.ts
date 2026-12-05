@@ -17,6 +17,28 @@ import { Journal, type JournalEvent } from "../../src/run/journal.js";
 import { NoTrailerStreak } from "../../src/run/no-trailer-streak.js";
 import { authedModels, COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
+// Queue row 626: give reversals a second independent seat while retaining the fixture's judge script order.
+function independentJudges(repo: string, fake: FakeAdapter, scriptPath: string): FakeAdapter[] {
+  const id = "fixture-judges";
+  const models = ["primary", "adjudicator"];
+  const config = join(repo, ".tickmarkr", "config.yaml");
+  writeFileSync(config, readFileSync(config, "utf8")
+    .replace("judge: { adapter: fake, model: fake-1 }", `judge: { adapter: ${id}, model: primary }`)
+    + `routing:
+  deny:
+    workers: { adapters: [${id}] }
+    review: { adapters: [${id}] }
+    consult: { adapters: [${id}] }
+    judge: { adapters: [fake] }
+`);
+  const seat = new FakeAdapter(scriptPath);
+  seat.id = seat.vendor = id;
+  seat.probe = async () => ({ installed: true, authed: true, version: "fake", models, modelAuth: authedModels(models) });
+  seat.channels = () => models.map((model) => ({ adapter: id, model, vendor: id, channel: "api", tier: "frontier" }));
+  seat.headlessCommand = fake.headlessCommand.bind(fake);
+  return [fake, seat];
+}
+
 const STALL = { shell: "echo stall; exit 0" }; // no trailer, no commit: a window that counts at once
 const harvest = (id: string) => ({ shell: `echo ${id} > ${id}.txt && ${COMMIT} ${id}` }); // commits, no trailer
 const finish = (id: string) => ({ ...harvest(id), result: { ok: true, summary: id } });
@@ -319,7 +341,7 @@ describe("row 396: a harvested no-trailer window counts unless its gate round en
   // decision. In window order A | B resets | C the streak is 1: counting A after B's reset reaches 2.
   const crossed = async (runId: string, judge: unknown[], t1: object[], then: () => void = () => {}) => {
     const gate = join(makeTestTempDir("row396-"), "gate");
-    const { repo, fake } = setupRepo([T("T1"), T("T2"), T("T3", { deps: ["T2"] })], {
+    const { repo, fake, scriptPath } = setupRepo([T("T1"), T("T2"), T("T3", { deps: ["T2"] })], {
       judge, consult: RETRY, tasks: { T1: t1, T2: [finishAfter(gate, "b")], T3: [STALL, harvest("d")] },
     });
     let open!: () => void;
@@ -332,7 +354,7 @@ describe("row 396: a harvested no-trailer window counts unless its gate round en
       await t3Done;
       then();
     } };
-    const s = await runDaemon(repo, { adapters: [fake], runId, driver,
+    const s = await runDaemon(repo, { adapters: independentJudges(repo, fake, scriptPath), runId, driver,
       narrate: (e) => { if (e.event === "task-done" && e.taskId === "T3") open(); } });
     const rows = rowsOf(repo, runId);
     const b = of(rows, "worker-result", "T2")[0]!;

@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { allAdapters, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
+import { allAdapters, discoverChannelIdentities, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
 import { loadConfig, type TickmarkrConfig } from "../../config/config.js";
 import { captureBaseline, detectGateCommands, staleFileCountCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
@@ -535,6 +535,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   let reviewModelAuthExclusions: ReturnType<typeof modelAuthExclusions> = [];
   let author: Assignment = HUMAN_AUTHOR;
   let carriedAuthors: string[] = [];
+  let recordedAuthorChannels: BillingChannel[] | undefined;
   let fixer: BillingChannel | undefined;
   const adapters = allAdapters();
   if (wantAcceptance || wantReview || sup) {
@@ -554,17 +555,22 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     }
     if (owed.length) {
       // The run's lifetime patch authors bind the reviewer's exclusions; --author never overrides
-      // them. An author the pool cannot resolve leaves review unseatable, which fails closed.
+      // them. Queue row 624(b): resolve those authors before filtering review candidates.
+      recordedAuthorChannels = discoverChannelIdentities(cfg, adapters, health);
       carriedAuthors = [...new Set(owed.flatMap((o) => o.authors))];
       if (sup) {
         // Row 339 (D-2181 D5): the declared fixer of owedHead..HEAD JOINS the recorded authors in every exclusion,
         // resolved once here (human is the sentinel channel) and recorded apart from them as fixAuthors.
         const fix = claimed ?? HUMAN_CHANNEL;
         fixer = fix;
-        if (!channels.some((c) => channelKey(c) === channelKey(fix))) channels = [...channels, fix];
-        carriedAuthors = [...new Set([...carriedAuthors, channelKey(fix)])];
+        const fixKey = channelKey(fix);
+        if (!carriedAuthors.includes(fixKey) || !recordedAuthorChannels.some((c) => channelKey(c) === fixKey)) {
+          recordedAuthorChannels = [fix, ...recordedAuthorChannels.filter((c) => channelKey(c) !== fixKey)];
+        }
+        if (!channels.some((c) => channelKey(c) === fixKey)) channels = [...channels, fix];
+        carriedAuthors = [...new Set([...carriedAuthors, fixKey])];
       } else if (values.author) console.error(`verify: --author ${values.author} ignored — ${values.record}'s recorded patch authors (${carriedAuthors.join(", ")}) bind this discharge`);
-      const first = channels.find((c) => channelKey(c) === carriedAuthors[0]);
+      const first = recordedAuthorChannels.find((c) => channelKey(c) === carriedAuthors[0]);
       if (first) author = { adapter: first.adapter, model: first.model, channel: first.channel, tier: first.tier };
     } else if (claimed) {
       author = { adapter: claimed.adapter, model: claimed.model, channel: claimed.channel, tier: claimed.tier };
@@ -682,7 +688,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   const gateRun = async (phaseGates: GateName[], baseline: Baseline): Promise<GateResult[]> => (await runGates({ ...ruled, gates: phaseGates }, {
     worktree: cwd, baseRef: mergeBase,
     result: { ok: true, summary: "standalone verify — no worker claims to trust", deviations: [], raw: "" },
-    author, ...(carriedAuthors.length ? { carriedAuthors } : {}), commands, baseline, channels, modelAuthExclusions: reviewModelAuthExclusions, ...(judgeChannels ? { judgeChannels } : {}), adapters, cfg,
+    author, authorChannels: recordedAuthorChannels, ...(carriedAuthors.length ? { carriedAuthors } : {}), commands, baseline, channels, modelAuthExclusions: reviewModelAuthExclusions, ...(judgeChannels ? { judgeChannels } : {}), adapters, cfg,
     evidence: options.evidence,
     verificationScope: "standalone", artifactDir, stateDir: stagedStateDir,
     onGate: async (e) => {
@@ -831,7 +837,9 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     const facts = (key: string) => channels.find((c) => channelKey(c) === key);
     const reviewer = typeof review?.meta?.reviewer === "string" ? facts(review.meta.reviewer) : undefined;
     // A supersede keeps the original authors' proof intact; its fixer rides apart, as fixAuthors.
-    const authorChannels = (sup ? sup.o.authors : carriedAuthors).map(facts).filter((c): c is BillingChannel => c !== undefined);
+    const authorChannels = (sup ? sup.o.authors : carriedAuthors)
+      .map((key) => recordedAuthorChannels?.find((c) => channelKey(c) === key))
+      .filter((c): c is BillingChannel => c !== undefined);
     const data = {
       ids: owed.map((o) => o.id), gates: owed.map((o) => o.gate), mapping, mergeBase, head, criteria: owedCriteria(acceptance),
       ...(mapping === "integration" ? { patch: owed[0]!.patch } : {}),

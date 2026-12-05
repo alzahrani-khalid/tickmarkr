@@ -109,5 +109,9 @@ export async function readmitRetiredSeats(
 }
 
 /** Seeding: the seat a readmit row clears (its earlier strikes stop counting), else undefined. */
-export const readmittedSeat = (event: JournalEvent): string | undefined =>
-  event.event === SEAT_READMIT_EVENT && typeof event.data.seat === "string" ? event.data.seat : undefined;
+export function readmittedSeat(event: JournalEvent): string | undefined {
+  // Queue row 626: an operator's channel-readmit row clears that seat's prior review strikes too.
+  if (event.event === "channel-readmit" && typeof event.data.channel === "string") return event.data.channel;
+  if (event.event === SEAT_READMIT_EVENT && typeof event.data.seat === "string") return event.data.seat;
+  return undefined;
+}

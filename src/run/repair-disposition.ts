@@ -2,6 +2,15 @@ import type { ScopeCollateralVerdict } from "../compile/collateral.js";
 import type { GateResult } from "../gates/types.js";
 import { filesGlob } from "../graph/files-glob.js";
 
+// Queue row 635: approve and the daemon share the literal check for repair hints.
+/** Exact literals in the shared files[] matcher, including its literal parentheses convention. */
+export function grantableRepairPath(path: string): boolean {
+  return /^[A-Za-z0-9/ #$%&'()+\-.:;<=>@\]^_}~`]+$/.test(path)
+    && !path.startsWith(":") && !path.startsWith("/") && !path.endsWith("/")
+    && !path.startsWith(" ") && !path.endsWith(" ")
+    && path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
+
 /** Pure decision table of the scope-red disposition (OBS-1077, OBS-1074 residual): no filesystem,
  * process, clock or journal. The caller supplies the inventory and performs every side effect. */
 

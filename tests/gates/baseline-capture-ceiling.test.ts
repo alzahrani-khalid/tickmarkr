@@ -40,10 +40,15 @@ test("test: a baseline capture runs each command under the ceiling its own prior
   for (const [prior, expected] of rows) {
     armed.length = 0; errors.mockClear();
     const captured = await captureBaseline(repo, { build: "probe build", test: "probe test" }, { priors: { build: prior } });
-    expect(armed).toEqual([expected, 30 * minute]);
+    const floorRerun = CAPTURE_CEILING_MS * 3;
+    const buildReruns = expected === CAPTURE_CEILING_MS;
+    const settledBuild = buildReruns ? floorRerun : expected;
+    expect(armed).toEqual([expected, ...(buildReruns ? [floorRerun] : []), CAPTURE_CEILING_MS, floorRerun]);
+    expect(errors).toHaveBeenCalledTimes(armed.length);
     expect(errors.mock.calls[0]?.[0]).toContain(`"build" was killed at its ${expected}ms ceiling`);
-    expect(errors.mock.calls[1]?.[0]).toContain(`"test" was killed at its ${30 * minute}ms ceiling`);
-    expect(captured.commands.build).toMatchObject({ infra: true, invalidCause: "ceiling-kill", durationMs: expected, ceilingMs: expected * 3, fingerprints: [] });
+    expect(errors.mock.calls.at(-2)?.[0]).toContain(`"test" was killed at its ${CAPTURE_CEILING_MS}ms ceiling`);
+    expect(errors.mock.calls.at(-1)?.[0]).toContain(`"test" was killed at its ${floorRerun}ms ceiling`);
+    expect(captured.commands.build).toMatchObject({ infra: true, invalidCause: "ceiling-kill", durationMs: settledBuild, ceilingMs: settledBuild * 3, fingerprints: [] });
     expect(captured.commands.build?.exitCode).toBeUndefined();
   }
 });
@@ -92,14 +97,15 @@ test("a baseline capture killed at its ceiling keeps the parent runner's complet
       setInterval(() => {}, 1000);
     }` });
   const shell = git.sh;
+  const aboveFloor = CAPTURE_CEILING_MS + 1;
   vi.spyOn(git, "sh").mockImplementation(async (cmd, cwd, armed, options) => {
-    expect(armed).toBe(CAPTURE_CEILING_MS);
+    expect(armed).toBe(aboveFloor);
     const result = await shell(cmd, cwd, 3000, options); // real group kill at a fixture-sized ceiling
     expect(result.stdout).toContain("nested.test.ts (1 test) 999999ms");
     return result;
   });
   vi.spyOn(console, "error").mockImplementation(() => {});
-  const baseline = await captureBaseline(repo, { test: "node vitest.mjs run" });
+  const baseline = await captureBaseline(repo, { test: "node vitest.mjs run" }, { priors: { test: { ceilingMs: aboveFloor } } });
   const entry = baseline.commands.test!;
   expect(entry).toMatchObject({ infra: true, invalidCause: "ceiling-kill", partial: true, capacity: git.resolvedCapacity(),
     fingerprints: [], fileDurationSumMs: 42, fileOutcomes: true });

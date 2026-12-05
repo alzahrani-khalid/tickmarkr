@@ -6,6 +6,7 @@ import { gitSync } from "../run/git.js";
 import type { Task } from "../graph/schema.js";
 import { piModelVendor } from "./pi.js";
 import { buildTaskPrompt } from "./prompt.js";
+import { reviewEntryMatcher } from "../route/seat-resolver.js";
 import { channelKey, MODEL_ID_RE, type AuthHealth, type ModelRetirement, type WorkerAdapter } from "./types.js";
 import { resolveCatalogModel, type CatalogModelEvidence, type CatalogReadResult } from "./catalog-remote.js";
 export const SEED_STAMPED = "2026-07-09";
@@ -566,11 +567,12 @@ export function deadPoolLints(
 // no-match case as a silent no-op, which makes a typo invisible. Advisory only: reads config + doctor
 // health (no live probes), never touches routing. Seed map prefers stay seedPreferLints' turf;
 // mapShapes limits this sweep to operator-authored entries so a bare default fleet isn't double-linted.
-// Entry grammar mirrors preferIndex: adapter | adapter:model (first colon).
+// Worker and consult entry grammar mirrors preferIndex: adapter | adapter:model.
 export function preferEntryLints(
   cfg: TickmarkrConfig,
   health: Record<string, AuthHealth>,
   mapShapes: ReadonlySet<string> = new Set(),
+  adapters?: readonly WorkerAdapter[],
 ): string[] {
   const lints: string[] = [];
   const sweep = (surface: string, entries?: readonly string[]) => {
@@ -586,7 +588,19 @@ export function preferEntryLints(
     }
   };
   for (const shape of mapShapes) sweep(`routing.map.${shape}.prefer`, cfg.routing.map[shape]?.prefer);
-  sweep("review.prefer", cfg.review.prefer);
+  if (cfg.review.prefer?.length) {
+    const configured = adapters
+      ? adapters.flatMap((adapter) => adapter.channels?.(cfg) ?? [])
+      : Object.entries(cfg.tiers).flatMap(([adapter, tier]) =>
+        Object.keys(tier.models).map((model) => ({ adapter, model })));
+    const installed = configured.filter((c) => health[c.adapter]?.installed);
+    const matches = reviewEntryMatcher(cfg);
+    for (const entry of cfg.review.prefer) {
+      if (!installed.some((c) => matches(entry, c))) {
+        lints.push(`review.prefer '${entry}' matches no installed configured channel — dead steering (entry can never match)`);
+      }
+    }
+  }
   sweep("consult.prefer", cfg.consult.prefer);
   return lints;
 }

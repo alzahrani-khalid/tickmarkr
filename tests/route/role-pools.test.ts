@@ -276,7 +276,8 @@ test("test: the production review gate shares the strict review picker preferenc
   const approving = seatAdapter("fake", { approve: true, issues: [] });
   fake.headlessCommand = approving.adapter.headlessCommand;
   const cfg = structuredClone(DEFAULT_CONFIG);
-  cfg.visibility.llm = "headless";
+  cfg.visibility.llm = "pane";
+  const via = { driver: new SubprocessDriver(), nameFor: () => "review-order", labelFor: () => "REVIEW" };
   const pool: BillingChannel[] = [
     ...FAKE_TWO_CHANNELS,
     { adapter: "fake", model: "same-vendor", vendor: "fake-a", channel: "sub", tier: "frontier" },
@@ -293,13 +294,16 @@ test("test: the production review gate shares the strict review picker preferenc
     expect(strict.ok).toBe(true);
     if (!strict.ok) throw new Error(strict.reason);
     expect(channelKey(strict.channel)).toBe(order[0]);
-    const result = await reviewGate(mkTask(), repo, base, author, discoverChannels(cfg, [fake], health, "review"), [fake], cfg);
-    expect(result.pass).toBe(true);
+    const result = await reviewGate(mkTask(), repo, base, author, discoverChannels(cfg, [fake], health, "review"), [fake], cfg, via);
+    expect(result.pass, result.details).toBe(true);
     expect(result.meta?.reviewer).toBe(channelKey(strict.channel));
     expect(approving.calls.at(-1)).toBe(strict.channel.model);
+    // Queue row 624 orders the eligible preference list ahead of rotation.
+    for (const history of [order, [...order].reverse(), [order[0]!]]) {
+      const picked = pickReviewer(author, pool, [], cfg.review.prefer, "frontier", history);
+      expect(picked && channelKey(picked)).toBe(order[0]);
+    }
   }
-  // Rotation and task history remain review constraints above preference ranking.
-  expect(pickReviewer(author, pool, [], cfg.review.prefer, "frontier", ["fake:fake-2"])?.model).toBe("third");
   expect(pickRole("review", cfg, [fake], health, {
     excludeVendors: new Set(pool.map((c) => c.vendor)),
   })).toEqual({ ok: false, reason: "no-eligible-preferred-channel" });

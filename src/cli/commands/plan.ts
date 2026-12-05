@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { allAdapters, doctorAgeMs, modelAuthExclusions, probeAll, readDoctor, rolePools, servableExclusions, servabilityLine } from "../../adapters/registry.js";
+import { allAdapters, discoverChannelIdentities, doctorAgeMs, modelAuthExclusions, probeAll, readDoctor, rolePools, servableExclusions, servabilityLine } from "../../adapters/registry.js";
 import { aliasIdentityHeadlines } from "../../adapters/model-discovery-check.js";
 import { formatModelAuthLine, contextWindowLints, modelLints, preferEntryLints, ttyVisual, type RoutedAssignment } from "../../adapters/model-lints.js";
 import { GLYPHS, dim, rule, title, warn } from "../../brand.js";
@@ -12,11 +12,11 @@ import { batteryPriority, chainDepth, dispatchWaves, graphDefinitionHash, loadGr
 import { filesGlob } from "../../graph/files-glob.js";
 import { renderAcceptanceItem, type RunGraph, type Task, type TaskStatus } from "../../graph/schema.js";
 import { pendingDaemonApprovalActions, replayedReviewNoVerdicts, replayedReviewerDemotions, resolveRunMode } from "../../run/daemon.js";
-import { disallowedBy, excludedChannels, exclusionLine, observedSeat, routingEntrySeatLines } from "../../route/preference.js";
+import { excludedChannels, exclusionLine, routingEntrySeatLines } from "../../route/preference.js";
 import { decayWeight, HALF_LIFE_RUNS, staffLedEvidence } from "../../route/profile.js";
 import { channelExclusion, inTaskPool, resolvedFloor, route, RoutingError } from "../../route/router.js";
 import { auditNamedTestOracles, listVitestTests, type VitestListResult } from "../../gates/acceptance.js";
-import { deadPreferences, effectiveReviewPool, isIndependentJudge, resolveSeats, reviewPreferenceFallback, type SeatSkip } from "../../route/seat-resolver.js";
+import { deadPreferences, effectiveReviewPool, isIndependentJudge, resolveSeats, reviewEntryMatcher, reviewPreferenceFallback, type SeatSkip } from "../../route/seat-resolver.js";
 import { deadPreferenceLine } from "./doctor.js";
 import { carriedAuthorVendors, gateReviewerFloor, modelId, modelProvider } from "../../gates/review.js";
 import { Journal, loadRoutingProfile, readProfileCursor, readReviewDurationHistory, recordedGraphDefinitionHash, RUNS_WINDOW, type JournalEvent } from "../../run/journal.js";
@@ -44,24 +44,16 @@ const stylizePlan = (out: string): string => {
   }).join("\n");
 };
 
-const fleetCanCrossVendorReview = (channels: BillingChannel[]) => {
-  // Queue row 311: a gateway channel with no declared vendor is `unknown` — it works, but it can never
-  // review or judge, so it must not count as a vendor of its own when pairing the fleet for review.
-  const seated = channels.filter((c) => c.vendor !== "unknown");
-  for (let i = 0; i < seated.length; i++)
-    for (let j = 0; j < seated.length; j++)
-      if (
-        i !== j
-        && seated[i].vendor !== seated[j].vendor
-        && modelProvider(seated[i].model, seated[i].vendor) !== modelProvider(seated[j].model, seated[j].vendor)
-        && modelId(seated[i].model) !== modelId(seated[j].model)
-      ) return true;
-  return false;
-};
+// Queue row 624(b): pair a routable writer with a review candidate using discovered identities.
+const fleetCanCrossVendorReview = (
+  workers: BillingChannel[], review: BillingChannel[], authorChannels: BillingChannel[],
+) => workers.some((writer) => effectiveReviewPool({
+  role: "review", pool: review, prefer: [], authors: [channelKey(writer)], authorChannels,
+}).ranked.length > 0);
 
 function repairReviewLints(
   task: Task, author: BillingChannel, workers: BillingChannel[], review: BillingChannel[],
-  floor: BillingChannel["tier"], exclude: string[],
+  authorChannels: BillingChannel[], floor: BillingChannel["tier"], exclude: string[],
 ): string[] {
   const byVendor = new Map<string, string[]>();
   for (const worker of workers) {
@@ -79,7 +71,7 @@ function repairReviewLints(
       const [vendor, keys] = groups[i];
       const nextVendors = [...vendors, vendor];
       const nextAuthors = [...authors, ...keys];
-      const { ranked } = resolveSeats({ role: "review", pool: review, prefer: [], author, authors: nextAuthors, floor, exclude });
+      const { ranked } = resolveSeats({ role: "review", pool: review, prefer: [], authorChannels, author, authors: nextAuthors, floor, exclude });
       const identities = new Set(ranked.map((s) => s.identity ?? modelId(s.model)));
       if (identities.size <= 1) {
         lines.push(`${task.id}: repairs by ${nextVendors.join(", ")} leave ${identities.size} lawful reviewers (${ranked.map(channelKey).join(", ") || "none"})`);
@@ -303,6 +295,7 @@ export async function plan(
   const cached = readDoctor(cwd);
   const health = cached ?? (await probeAll(adapters));
   const pools = rolePools(cfg, adapters, health);
+  const authorChannels = discoverChannelIdentities(cfg, adapters, health);
   const channels = pools.worker;
   const workerExcluded = channelExclusion(channels, demotedWorkers);
   // VIS-04 trust ramp (VALIDATION 13-01-11): preview:true bypasses the routing.learned:off short-circuit so
@@ -328,14 +321,16 @@ export async function plan(
     ...(runLine ? [runLine] : []),
     "",
   ];
-  // OBS-1186: the judge seat is judged under doctor's cached identity for that exact channel — the
-  // runtime judge's rule; unknown stays conservative (alias-family deny).
-  const judgeDeny = disallowedBy(observedSeat(health, cfg.judge.adapter, cfg.judge.model), cfg.routing, "judge");
-  if (judgeDeny?.by === "deny") {
+  // Queue row 624(b): use the runtime's J1–J4 decision with doctor's cached identity.
+  const judgePool = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorChannels, health, authors: [] });
+  if (judgePool.disallowed?.by === "deny") {
     lines.push(
-      `REFUSAL OBS-576: judge seat ${cfg.judge.adapter}:${cfg.judge.model} is removed by flat routing.deny (${judgeDeny.entry}) — move worker-only policy to routing.deny.workers`,
+      `REFUSAL OBS-576: judge seat ${channelKey(cfg.judge)} is removed by flat routing.deny (${judgePool.disallowed.entry}) — move worker-only policy to routing.deny.workers`,
       "",
     );
+  } else if (judgePool.judgeRoleDeny) {
+    const { channel, path, entry } = judgePool.judgeRoleDeny;
+    lines.push(`judge seat ${channel} is excluded by ${path} (${entry})`, "");
   }
   // v2.6.5 T9 (H): alias drift is read from the identity doctor persisted, never re-probed here.
   const aliasHeadlines = aliasIdentityHeadlines(cfg, health);
@@ -407,12 +402,13 @@ export async function plan(
   }
   lints.push(...modelLints(cfg, health, adapters, { tty: ttyVisual() })); // health may be pre-v1.5/probeAll-fallback — no-detection branch covers both
   // v1.54 T3: dead-steering sweep — advisory only, renders with the routing lints, never alters routing.
-  lints.push(...preferEntryLints(cfg, health, overlayPreferShapes(cwd)));
-  const preferMatches = (entry: string, pool: BillingChannel[]) => pool.some((c) =>
-    entry === c.adapter || entry === `${c.adapter}:${c.model}`);
+  lints.push(...preferEntryLints(cfg, health, overlayPreferShapes(cwd), adapters));
+  const reviewMatches = reviewEntryMatcher(cfg);
   const lintInertPrefer = (surface: string, entries: readonly string[] | undefined, poolName: string, pool: BillingChannel[]) => {
+    const matches = poolName === "review" ? reviewMatches : (entry: string, c: BillingChannel) =>
+      entry === c.adapter || entry === channelKey(c);
     for (const entry of entries ?? []) {
-      if (!preferMatches(entry, pool)) lints.push(`${surface} '${entry}' resolves to no live channel of ${poolName} pool`);
+      if (!pool.some((c) => matches(entry, c))) lints.push(`${surface} '${entry}' resolves to no live channel of ${poolName} pool`);
     }
   };
   for (const [shape, entry] of Object.entries(cfg.routing.map)) {
@@ -433,7 +429,7 @@ export async function plan(
   // does not own that fixture, so the pair lint keeps naming the waiver as the repair it can offer inline.
   if (cfg.review.required && channels.length === 0) {
     lints.push("review: review.required is set but no channel can route — the fleet is empty; install or authenticate an adapter");
-  } else if (cfg.review.required && !fleetCanCrossVendorReview(pools.review)) {
+  } else if (cfg.review.required && !fleetCanCrossVendorReview(channels, pools.review, authorChannels)) {
     lints.push("review: no cross-vendor reviewer pair in fleet — set review.required: false to waive");
   }
   // Queue row 311 (a): a detected gateway benches every claude-code model with no declared vendor —
@@ -465,11 +461,14 @@ export async function plan(
     if (!task.gates.includes("acceptance") || shapeGates?.acceptance === false) return { line: "none — acceptance gate disabled", cost: 0 };
     if (!judgeOracle(task)) return { line: "none — no judge oracle", cost: 0 };
     const authors = [channelKey(author)];
-    const { pick, disallowed } = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorPool: pools.review, health, authors });
+    const { pick, disallowed, judgeRoleDeny } = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorChannels, health, authors });
     if (disallowed) return { line: `none — ${channelKey(cfg.judge)} is disallowed by routing.${disallowed.by} (${disallowed.entry})`, cost: 0 };
-    if (!pick) return { line: "none — no judge with a known vendor is available", cost: 0 };
+    if (!pick) return {
+      line: `none — no judge with a known vendor is available${judgeRoleDeny ? ` after ${judgeRoleDeny.path} excluded ${judgeRoleDeny.channel}` : ""}`,
+      cost: 0,
+    };
     const seat = judgeSeats.find((c) => channelKey(c) === channelKey(pick));
-    const independent = !!seat && isIndependentJudge(seat, carriedAuthorVendors(judgeSeats, authors), authors);
+    const independent = !!seat && isIndependentJudge(seat, carriedAuthorVendors(authorChannels, authors), authors);
     return { line: `${channelKey(pick)}${independent ? "" : " (not independent)"}`, cost: seatCost(pools.judge.find((c) => c === seat)) };
   };
   const reviewSeat = (task: Task, author: Assignment): { line: string; cost: number } => {
@@ -485,7 +484,7 @@ export async function plan(
     }
     // Never dispatched, daemon.ts subjectAuthors is just the fresh author; its vendor stays off the review.
     const authors = [channelKey(author)];
-    const authorVendors = carriedAuthorVendors(pools.review, authors);
+    const authorVendors = carriedAuthorVendors(authorChannels, authors);
     // Production's inputs as the task's first review round sees them: excludeReviewers = daemon badReviewers,
     // empty at resume (a replayed demotion is soft). run-gates floors on THIS task's journaled reviewers at their
     // dispatched tiers (daemon taskReviewers) ∪ excludeReviewers, and picks with excludeReviewers ∪ retired.
@@ -497,10 +496,10 @@ export async function plan(
     const first = channels.find((c) => channelKey(c) === channelKey(author));
     if (first) {
       const candidates = channels.filter((c) => inTaskPool(task, cfg, channelKey(c)) && !workerExcluded(c));
-      lints.push(...repairReviewLints(task, first, candidates, pools.review, reviewFloor, exclusions));
+      lints.push(...repairReviewLints(task, first, candidates, pools.review, authorChannels, reviewFloor, exclusions));
     }
     const { pick: reviewer, seat, ranked: seats } = effectiveReviewPool({
-      role: "review", pool: pools.review, prefer: cfg.review.prefer ?? [], author, authors, floor: reviewFloor,
+      role: "review", cfg, pool: pools.review, authorChannels, prefer: cfg.review.prefer ?? [], author, authors, floor: reviewFloor,
       exclude: exclusions, history: reviewHistory, demoted: demotedReviewers, excludeVendors: authorVendors, medians: reviewMedians,
     });
     if (!reviewer || !seat) return { line: "none — no cross-vendor reviewer available", cost: 0 };
@@ -548,12 +547,11 @@ export async function plan(
     ...skips.map((s) => `    skipped ${s.entry}${s.channel ? ` (${s.channel})` : ""} — ${s.reason}${s.detail ? `: ${s.detail}` : ""}`),
     ...deadPreferences(cfg, view.adapters, health).filter((d) => d.role === role).map((d) => `    ${deadPreferenceLine(d)}`),
   ];
-  const judgePool = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorPool: pools.review, health, authors: [] });
   const prefer = cfg.review.prefer ?? [];
-  const reviewPool = effectiveReviewPool({ role: "review", pool: pools.review, prefer, exclude: retiredReviewers,
+  const reviewPool = effectiveReviewPool({ role: "review", pool: pools.review, authorChannels, prefer, exclude: retiredReviewers,
     floor: cfg.review.floor === "worker" ? undefined : cfg.review.floor, ...view });
   const reviewMembers = reviewPool.ranked.map((c) => {
-    const fallback = reviewPreferenceFallback(c, prefer);
+    const fallback = reviewPreferenceFallback(c, prefer, cfg);
     return fallback ? `${channelKey(c)} (${fallback})` : channelKey(c);
   });
   const consultPool = resolveSeats({ role: "consult", pool: pools.consult, pin: { adapter: cfg.consult.adapter, model: cfg.consult.model }, ...view });

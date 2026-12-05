@@ -10,18 +10,18 @@ const alpha = seat("alpha");
 const beta = seat("beta");
 const a = channelKey(alpha);
 const b = channelKey(beta);
-const request = { role: "review", author, pool: [author, alpha, beta], prefer: [a, b] } as const;
+const request = { role: "review", author, pool: [author, alpha, beta], prefer: [] } as const;
 
-test("the review ranking closed order table holds for demotion, medians, rotation and preference", () => {
+test("the review ranking closed order table holds for demotion, medians and rotation without a preference list", () => {
   const cases: { name: string; input: Partial<ReviewSeatRequest>; ranked: string[] }[] = [
     { name: "demotion beats an unmeasured seat", input: { demoted: new Set([a]), medians: new Map([[b, 900]]) }, ranked: [b, a] },
     { name: "demotion beats the shorter median", input: { demoted: new Set([a]), medians: new Map([[a, 0], [b, 900]]) }, ranked: [b, a] },
     { name: "unmeasured beats even zero", input: { medians: new Map([[a, 0]]), history: [b] }, ranked: [b, a] },
     { name: "shortest among demoted seats", input: { demoted: new Set([a, b]), medians: new Map([[a, 101], [b, 100]]) }, ranked: [b, a] },
     { name: "equal medians rotate by last pick", input: { medians: new Map([[a, 100], [b, 100]]), history: [a, b, a] }, ranked: [b, a] },
-    { name: "equal medians and equal rotation use preference", input: { medians: new Map([[a, 100], [b, 100]]) }, ranked: [a, b] },
-    { name: "neither measured, rotation precedes preference", input: { medians: new Map(), history: [a] }, ranked: [b, a] },
-    { name: "no input preserves preference", input: {}, ranked: [a, b] },
+    { name: "equal medians and equal rotation preserve base order", input: { medians: new Map([[a, 100], [b, 100]]) }, ranked: [a, b] },
+    { name: "neither measured, rotate by last pick", input: { medians: new Map(), history: [a] }, ranked: [b, a] },
+    { name: "no input preserves base order", input: {}, ranked: [a, b] },
   ];
   for (const { name, input, ranked } of cases) {
     const result = resolveSeats({ ...request, ...input });

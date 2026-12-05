@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { batchedProcessProbes, runnerPids } from "./suite-census.js";
 import { parse, stringify } from "yaml";
 import { BOOTSTRAP_FAILURE_RE, classifyDeadChannel, classifyTransientCapacity, trailerPattern, writePrompt } from "../adapters/prompt.js";
-import { allAdapters, getAdapter, modelAuthExclusions, probeAll, readDoctor, refreshReviewPool, rolePools } from "../adapters/registry.js";
+import { allAdapters, discoverChannelIdentities, getAdapter, modelAuthExclusions, probeAll, readDoctor, refreshReviewPool, rolePools } from "../adapters/registry.js";
 import { matchStartupBanner, startupBannersFor } from "../adapters/startup-banners.js";
 import { type Assignment, SettledTrailerTracker, addUsage, CAPACITY_RE, channelKey, matchesInputBox, matchesTrustDialog, quotaSignal, type TokenUsage, type WorkerAdapter, type WorkerResult } from "../adapters/types.js";
 import { bannerShell, paneDispatchCommand } from "../brand.js";
@@ -49,9 +49,9 @@ import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBa
 import { MASK } from "./redact.js";
 import { runInteractiveSeed, type InteractiveSeedResult } from "./interactive-seed.js";
 import { answerTrustDialog, type TrustAnswer } from "./trust-dialog.js";
-import { classifyRepairDisposition, namedPaths, resolveScopeHints } from "./repair-disposition.js";
+import { classifyRepairDisposition, grantableRepairPath, namedPaths, resolveScopeHints } from "./repair-disposition.js";
 import { poolExcludedPark, poolExclusionPark } from "./pool-exclusion.js";
-import { firstRedGate, recheckParkInForce } from "./recheck-disposition.js";
+import { ADJUDICATOR_INDEPENDENCE_CAUSE, adjudicatorParkHasMaterialReview, firstRedGate, recheckParkInForce } from "./recheck-disposition.js";
 import { applyScopeAmendments, activeRetryBan, interruptedAttempt, RESUME_HARVEST_SOURCE, resumeHarvestAuthor, approvalAction, APPROVAL_REFUSED, ATTEMPT_CAP_RELEASE, REVIEW_UPHELD_RELEASE, effectiveEvents, foldDecisions, physicalLine, staleApprovals, classifyTaskFailure, classifyWorkerResultCause, deferredReviewFindings, formatPriorFindingEvidence, GATE_FINGERPRINT_CAP, GATE_SATISFIED_RELEASE, identicalGateFailures, isDeferredFinding, journaledFailureBrief, Journal, loadRoutingProfile, newRunId, normalizeGateFailure, outstandingConsultGuidance, readableExcerpt, receiptOrigin, recordedBinding, outstandingReviewFindings, pendingApprovalActions, pendingRechecks, pendingRepairFindings, phaseForGate, priorJudgments, readPriorRunEvidence, recordedTaskFailureKind, reraisedReviewChains, RECHECK_RELEASE, renderStructuredReviewFinding, repairReachSinceApproval, repairsSinceApproval, reviewRoundsSinceApproval, runHasEnded, standingRulings, structuredFindings, upheldFeedbackByTask, type CurrentAttemptGateReplay, type JournalEvent, type ParkKind, type ResumeState, type RetryMode, type StructuredFinding } from "./journal.js";
 import { waiveProof } from "./waive-proof.js";
 import { decisionCommands, type DecisionPark } from "./decision-verbs.js";
@@ -576,7 +576,7 @@ export function replayedReviewerDemotions(events: readonly JournalEvent[]): Set<
   return new Set(events.filter((event) => event.event === "review-pool-demotion" && typeof event.data.reviewer === "string"
     && !launchCausedDemotion(event.data)).map((event) => event.data.reviewer as string));
 }
-/** Reconstruct the live review strikes, including the seats readmitted by a health refresh. */
+/** Reconstruct the live review strikes, including seats readmitted by a health refresh or the operator. */
 export function replayedReviewNoVerdicts(events: readonly JournalEvent[]): Map<string, string[]> {
   const reviewNoVerdicts = new Map<string, string[]>();
   for (const event of events) {
@@ -1264,8 +1264,12 @@ export function decisiveReviewRounds(events: JournalEvent[]): JournalEvent[] {
   const spent = new Set<JournalEvent>();
   const close = (taskId: string) => {
     const round = open.get(taskId) ?? [];
-    if (round.some((e) => e.data.gate !== "review" && e.data.pass === false)) {
-      for (const e of round) if (e.data.gate === "review" && e.data.pass === false) spent.add(e);
+    const acceptance = round.find((e) => e.data.gate === "acceptance" && e.data.cause === ADJUDICATOR_INDEPENDENCE_CAUSE);
+    const blocked = round.some((e) => e.data.gate !== "review" && e.data.pass === false && e !== acceptance);
+    for (const e of round) {
+      if (e.data.gate !== "review" || e.data.pass !== false) continue;
+      // Queue row 626 D1–D3: only the material sibling spends a review round beside A3.
+      if (blocked || (acceptance && !adjudicatorParkHasMaterialReview(acceptance.data, e.data))) spent.add(e);
     }
     open.delete(taskId);
   };
@@ -1309,11 +1313,13 @@ function semanticInputs(task: RuledTask, ctx: GateContext, events: JournalEvent[
     files: task.files, outOfScope: task.outOfScope, diffCap: ctx.cfg.gates.diffCap,
     allow: ctx.cfg.routing.allow, deniedAdapters: ctx.cfg.routing.deny?.adapters, deniedModels: ctx.cfg.routing.deny?.models };
   const digest = (inputs: object) => createHash("sha256").update(canonicalJson({ ...common, ...inputs })).digest("hex");
+  const authorFacts = ctx.authorChannels?.filter((c) => authors.includes(channelKey(c)))
+    .map((c) => ({ key: channelKey(c), vendor: c.vendor, identity: c.identity })).sort((a, b) => a.key.localeCompare(b.key));
   const acceptance = digest({ judge: ctx.cfg.judge, testCommand: ctx.commands.test,
-    vendors: [...carriedAuthorVendors([...(ctx.judgeChannels ?? []), ...ctx.channels], authors)].sort() });
+    judgeDeny: ctx.cfg.routing.deny?.judge, authorFacts });
   const reviewKey = (findings: readonly StructuredFinding[], closure?: ReviewClosure) => digest({
     policy: ctx.cfg.review, author: ctx.author.adapter, complexity: task.complexity, rulings: task.rulings,
-    findings, closure, vendors: [...carriedAuthorVendors(ctx.channels, authors)].sort(),
+    findings, closure, reviewDeny: ctx.cfg.routing.deny?.review, authorFacts,
   });
   const review = reviewKey(ctx.carriedFindings ?? [], ctx.reviewClosure);
   return {
@@ -3431,6 +3437,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // the pool their own deny scope allows, so routing.deny.workers benches a channel for dispatch
   // without also removing it from the seats that verify the work.
   const pools = rolePools(cfg, adapters, health);
+  const authorChannels = discoverChannelIdentities(cfg, adapters, health);
   const channels = pools.worker;
   // v1.6 ROUTE-06: build the learned profile ONCE at startup (never per task, never in the comparator).
   // No preview — the daemon honors routing.learned:off and gets undefined; this snapshot is immutable
@@ -3623,19 +3630,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // live — a SOFT preference (reviewer role only; the worker channel is untouched — channel-demotion is
   // the worker fold, replayExcludedChannels). The seat ranks last, even over prefer, and may still be
   // re-tried at the end of the rotation; a resume never hardens one strike into an exclusion. Retirement
-  // is the only hard rule: two real no-verdict strikes (the tally below) put a seat out for the run,
-  // in-session and after resume alike, whatever prefer or history say. A launch-caused demotion an older
+  // is the only hard rule: two real no-verdict strikes put a seat out for the run
+  // until readmitted, whatever prefer or history say. A launch-caused demotion an older
   // engine journaled is not replayed at all — neither soft nor hard.
   const demotedReviewers = replayedReviewerDemotions(journal.read());
-  // OBS-1025 add.2 / OBS-1052 (Leg-2): the run-scoped no-verdict tally run-gates retires a seat from at two
-  // strikes. execTask's badReviewers already excludes a seat after ONE strike within a task, so this map
-  // is what bounds a seat that flakes once per task (or once per session) across the run. Seeded from the
-  // journal's review-no-verdict rows — the same notes noteReviewEvent appends — so a resumed daemon keeps
-  // the count; run-gates appends to it in place, exactly as it does demotedReviewers.
-  // v2.6.8 T1: a launch failure never struck the live tally (run-gates), so a resume never seeds one.
-  // Keep all no-verdict strikes, including closure mismatches; malformed deliveries also strike
-  // unless they are delivered closure violations, matching the live tally.
-  const reviewNoVerdicts = replayedReviewNoVerdicts(journal.read());
   const reviewHistory = journal.read()
     .filter((event) => event.event === "gate-result" && event.data.gate === "review" && event.data.reused !== true && typeof event.data.reviewer === "string")
     .map((event) => event.data.reviewer as string);
@@ -4318,6 +4316,18 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     prior?.append("superseded", undefined, { by: runId });
   }
 
+  // OBS-1025 add.2 / OBS-1052 (Leg-2): run-gates retires a seat at two strikes in this run-scoped
+  // no-verdict tally. execTask's badReviewers already excludes a seat after ONE strike within a task, so this map
+  // is what bounds a seat that flakes once per task (or once per session) across the run. Seeded from the
+  // journal's review-no-verdict rows — the same notes noteReviewEvent appends — so a resumed daemon keeps
+  // the count; run-gates appends to it in place, exactly as it does demotedReviewers.
+  // v2.6.8 T1: a launch failure never struck the live tally (run-gates), so a resume never seeds one.
+  // Keep all no-verdict strikes, including closure mismatches; malformed deliveries also strike
+  // unless they are delivered closure violations, matching the live tally.
+  // Queue row 626: seed after resume appends its channel-readmit rows so the named seat can review this session.
+  // A fresh run starts with an empty tally and needs no journal read before integration setup.
+  const reviewNoVerdicts = replayedReviewNoVerdicts(resumeGraph ? journal.read() : []);
+
   // Keep this session's rows after its lifecycle boundary: pre-resume rows would erase
   // the prior engagement's interruption span, and refused resumes must not start a child.
   // caffeinate follows this daemon's pid even if termination bypasses our finally.
@@ -4528,9 +4538,12 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const read = readTestHistory(join(journal.dir, "journal.jsonl"));
     return read.ok ? testRedEvidence(read.events, runId, t.id, subject, read.unreadable) : { kind: "unproved", interrupted: false };
   };
-  const withTestRedWording = (t: Task, reason: string): string => {
+  const latestGateRound = (t: Task): JournalEvent[] => {
     const own = journal.read().filter((e) => e.taskId === t.id);
-    const round = own.slice(own.map((e) => e.event === "phase-start" && e.data.phase === "gates").lastIndexOf(true) + 1);
+    return own.slice(own.map((e) => e.event === "phase-start" && e.data.phase === "gates").lastIndexOf(true) + 1);
+  };
+  const withTestRedWording = (t: Task, reason: string): string => {
+    const round = latestGateRound(t);
     const red = round.filter((e) => e.event === "gate-result" && e.data.pass === false && e.data.skipped !== true).at(-1);
     if (red?.data.gate !== "test" || round.some((e) => e.event === "worker-launch")) return reason;
     const subject = typeof red.data.commit === "string" ? red.data.commit : "";
@@ -4541,31 +4554,31 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     return at < 0 ? `${reason} — ${wording}` : `${reason.slice(0, at)} — ${wording}${reason.slice(at)}`;
   };
 
-  const park = async (t: Task, reason: string, kind: ParkKind, assignment: Assignment | null, attempts: number, startMs: number, gateFails = 0, consults = 0, tokens?: TokenUsage, metered = 0, retryMode: RetryMode = "fresh", details: Record<string, unknown> & { reviewCapGuidance?: string; onRedDisposition?: OnRedDenial } = {}) => {
+  const park = async (t: Task, reason: string, kind: ParkKind, assignment: Assignment | null, attempts: number, startMs: number, gateFails = 0, consults = 0, tokens?: TokenUsage, metered = 0, retryMode: RetryMode = "fresh", details: Record<string, unknown> & { reviewCapGuidance?: string; onRedDisposition?: OnRedDenial; repairHint?: string[] } = {}) => {
     if (TEST_RED_PARKS.has(kind)) reason = withTestRedWording(t, reason);
     if (details.onRedDisposition) reason = `On-red repair was not funded (${details.onRedDisposition.class}). ${reason}`;
     // OBS-979: a worker refusal can identify the missing authoring scope even when gates
     // subsequently supply the park's disposition. Keep that actionable path on the park itself.
+    // Queue row 635: merge certified gate attribution and the worker refusal at the park seam.
+    const { repairHint, ...parkDetails } = details;
+    const paths = [...(repairHint ?? [])];
+    const allowed = filesGlob(t.files);
     const worker = journal.read().reverse().find((e) => e.taskId === t.id && e.event === "worker-result");
     if (!details.approveCommand && t.files.length > 0 && worker?.data.ok === false && typeof worker.data.summary === "string") {
-      const allowed = filesGlob(t.files);
       // OBS-1072 residual: the same inventory as the main path — the task tree and its diff from the
       // task's PINNED base, never the main checkout and never the moving integration branch.
       const wt = worktreePath(repoRoot, `${branch}--${t.id}`);
       const inventory = existsSync(wt) ? await treeOrDiffPaths(taskBases.get(t.id) ?? "HEAD", wt) : new Set<string>();
-      const paths = resolveScopeHints(namedPaths(worker.data.summary).filter((path) => !allowed(path)), inventory)
-        .resolved.filter((path) => !allowed(path));
-      if (paths.length) {
-        reason += ` — files[] repair hint: ${paths.join(", ")}`;
-        details = { ...details, repairHint: paths };
-      }
+      paths.push(...resolveScopeHints(namedPaths(worker.data.summary).filter((path) => !allowed(path)), inventory).resolved);
     }
+    const hint = [...new Set(paths)].filter((path) => !allowed(path) && grantableRepairPath(path)).sort();
+    if (hint.length) reason += ` — files[] repair hint: ${hint.join(", ")}`;
     graph = setStatus(graph, t.id, "human");
     saveGraph(repoRoot, graph);
     // Queue row 372 (D-2186): the park definition record — the task as this daemon held it when it parked
     // (after approved scope amendments) — is what a later graph-changed resume compares to release it.
     // Row 418 (D-2187 add.84): an infra park records the task's enabled gates, so every surface's waive proof reads them.
-    journal.append("task-human", t.id, { ...details, reason, kind, definition: parkDefinition(t), ...(kind === "infra" ? { enabledGates: [...t.gates] } : {}) });
+    journal.append("task-human", t.id, { ...parkDetails, ...(hint.length ? { repairHint: hint } : {}), reason, kind, definition: parkDefinition(t), ...(kind === "infra" ? { enabledGates: [...t.gates] } : {}) });
     // Read the just-journaled park, including its failed gate and immutable physical token.
     const { events: parkEvents, lines: parkLines } = journal.readSourced();
     const parked = newestPark(parkEvents, t.id, parkLines.map(line => line - 1));
@@ -4608,16 +4621,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     return red !== undefined
       && conclusiveGateFailures(journal.read(), runId, t.id, "test", normalizeGateFailure(String(red.data.details))) < GATE_FINGERPRINT_CAP;
   };
-  // C: the forced re-execution's own round failed again only outside files[]: independent evidence the
-  // worker cannot act on. It keeps its red row and parks gate-fail before any cap, consult or repair move.
-  const freshOutsideScopeRed = (t: Task, subject: OutsideScopeSubject): boolean => {
-    const own = journal.read().filter((e) => e.taskId === t.id);
-    return allOutsideScopeReds(t, own.slice(own.map((e) => e.event === "phase-start" && e.data.phase === "gates").lastIndexOf(true) + 1), subject);
-  };
   // Row 337 (D-2181 D4): worded from what the subject's latest test red PROVES (testRedEvidence), never from a
   // force marker: the fresh re-execution sentence only for a full execution after the subject's force.
-  const outsideScopePark = (t: Task, commit: string) => gateFailApprovalReason(t.id,
-    testRedWording(parkTestEvidence(t, commit), true));
+  const outsideScopePark = (t: Task, commit: string, round: readonly JournalEvent[], subject: OutsideScopeSubject) => ({
+    reason: gateFailApprovalReason(t.id, testRedWording(parkTestEvidence(t, commit), true)),
+    // Queue row 635: the caller has certified every matched red in this parking battery.
+    repairHint: testRedsOnSubject(round, subject).flatMap((red) =>
+      repairSelectionDecision([red], t.id, true).requiredFiles),
+  });
 
   // OBS-1106 residual: before a timeout or wall-budget red accompanied by runner infra diagnostics — or, rows 486 and
   // 508 (b), a red isolatedRerunTrigger names (outside files[], wall-clock bounds only, mean load >= 2x cores) — is
@@ -5283,7 +5294,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // launch failures count too — runGates folds every excluded seat into its own floor.
       const pick = (exclude: string[]) => pickReviewer(ctx.author, ctx.channels, exclude, cfg.review.prefer ?? [],
         gateReviewerFloor(task, ctx.cfg, ctx.author, ctx.channels, [...(ctx.priorReviewers ?? []), ...badReviewers, ...roundTimeouts]).floor,
-        reviewHistory, undefined, demotedReviewers, carriedAuthorVendors(ctx.channels, authors), authors, ctx.reviewMedians);
+        reviewHistory, undefined, demotedReviewers, carriedAuthorVendors(ctx.authorChannels ?? ctx.channels, authors), authors, ctx.reviewMedians, undefined, ctx.cfg, ctx.authorChannels);
       // v2.6.8 T1: soft preference is not retirement. demotedReviewers — live or replayed on resume — only
       // ranks a seat last, so a once-demoted seat stays seatable; a seat two REAL no-verdict strikes retired
       // is out for the run, so every recovery pick excludes it outright — prefer and history can never
@@ -5422,6 +5433,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         ...(gateSubject?.replayMeasurement && (gateSubject.journaledGates?.includes(g.gate) ?? true) ? { replayMeasurement: true } : {}),
         ...(gateSubject?.replayedFromAttempt !== undefined ? { replayedFromAttempt: gateSubject.replayedFromAttempt } : {}),
         ...(g.meta?.skipped === true || noVerdictReview ? { skipped: true } : {}),
+        // Queue row 626: the acceptance cause and each gate's debt are independent evidence.
+        ...(g.gate === "acceptance" && g.meta?.cause === ADJUDICATOR_INDEPENDENCE_CAUSE ? { cause: g.meta.cause } : {}),
+        ...(g.meta?.gateOwed === g.gate ? { gateOwed: g.gate } : {}),
+        ...(g.gate === "test" && g.meta?.testOwed === true ? { testOwed: true } : {}),
         // T9: an infra-only exit is journaled AS one. The operator reading a red `test` row has to
         // be able to tell "the suite found a defect" from "the runner never ran", and the merge
         // predicate's reason for refusing has to be legible in the ledger it refused from.
@@ -5817,6 +5832,30 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       const recheckBattery = recheckRound === "repair" || recheckRound === "legacy";
       const denyOnRed = recheckRound === "repair";
       const denial = (redClass: string) => denyOnRed ? onRedDenial(redClass) : undefined;
+      // Queue row 626 D1 (S3): keep A3 on disk and bind the park to the material review,
+      // even when the daemon held the review's journal write behind acceptance.
+      const acceptancePark = results.find((g) => g.gate === "acceptance" && g.meta?.cause === ADJUDICATOR_INDEPENDENCE_CAUSE);
+      const reviewRed = results.find((g) => g.gate === "review" && gateFailed(g));
+      if (acceptancePark && reviewRed && adjudicatorParkHasMaterialReview(acceptancePark.meta, reviewRed.meta)) {
+        const gate = firstRedGate(results.filter(gateFailed));
+        const reason = recheckParkInForce(journal.read(), t.id) ? `recheck red on ${gate} — ${reviewRed.details}` : `review: ${reviewRed.details}`;
+        await parkAs(gateFailApprovalReason(t.id, reason, true), "gate-fail", { firstRedGate: gate });
+        return { kind: "parked" };
+      }
+      // D2 (S5): preserve the typed reviewer remedy or let the review diff-cap
+      // settlement below apply. D3: every other A3 row is its own infra park.
+      const reviewRefusal = acceptancePark && acceptancePark.meta?.skipped !== true ? reviewRed : undefined;
+      const reviewCap = reviewRefusal && isDiffCapPark(reviewRefusal) ? reviewRefusal : undefined;
+      if (reviewRefusal && (reviewRefusal.meta?.noEligibleReviewer === true || reviewRefusal.meta?.closureInvalid === true)) {
+        const remedy = reviewRefusal.meta.seatRemedy;
+        await parkAs(gateFailApprovalReason(t.id, typeof remedy === "string" ? remedy : reviewRefusal.details, true),
+          "gate-fail", { firstRedGate: "review", ...denial("review refusal") });
+        return { kind: "parked" };
+      }
+      if (acceptancePark && !reviewCap) {
+        await parkAs(p.infraReason(acceptancePark), "infra", { cause: ADJUDICATOR_INDEPENDENCE_CAUSE, ...denial("infrastructure result") });
+        return { kind: "parked" };
+      }
       const unavailableReview = results.find((g) => gateFailed(g) && g.meta?.noEligibleReviewer === true);
       if (unavailableReview) {
         const remedy = unavailableReview.meta?.seatRemedy;
@@ -5847,7 +5886,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         return { kind: "parked" };
       }
       // OBS-1106: same predicate as classification — an infra replay is parked, never repaired.
-      const infra = results.find((g) => gateFailed(g) && isInfraResult(g));
+      const infra = reviewCap ? undefined : results.find((g) => gateFailed(g) && isInfraResult(g));
       if (infra) {
         const redClass = infra.gate === "review" && infra.meta?.noVerdict === true ? "review with no verdict"
           : inconclusiveTestRed(infra) ? "inconclusive test result" : "infrastructure result";
@@ -5861,7 +5900,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // OBS-1007: a cap trip is a typed park of its own — the diff cannot shrink by retrying and the
       // only honest verb is a recheck under a raised cap. Decided BEFORE the authoring classifier, which
       // used to lift `gates.diffCap` out of the cap prose as a files[] hint.
-      const capTrip = results.find(isDiffCapPark);
+      const capTrip = reviewCap ?? results.find(isDiffCapPark);
       // Row 584 (D-2187 add.670): only the recheck battery's own approval that EXPLICITLY recorded onRed repair, bound
       // to the diff-cap park it released and to the typed cap gate, funds ONE cap repair. The funding is a durable
       // repair-attempt row keyed to that approval, written before the dispatch (a restart resumes it through
@@ -5893,9 +5932,12 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       }
       if (await adjudicateInfraShapedRed(t, results, p.wt, p.commit, p.reobserve.attempt, p.reobserve.replayed,
         (reason) => parkAs(reason, "infra", denial("test red left unresolved by isolated rerun settlement")), p.singleExecution)) return { kind: "parked" };
-      if ((p.outsideScopeForced || ((recheckBattery || p.fundedRefresh) && test && gateFailed(test) && parkTestEvidence(t, p.commit).kind === "fresh"))
-        && freshOutsideScopeRed(t, p)) {
-        await parkAs(outsideScopePark(t, p.commit), "gate-fail", denial("fresh outside-scope test red"));
+      const outsideScopeCandidate = p.outsideScopeForced
+        || ((recheckBattery || p.fundedRefresh) && test && gateFailed(test) && parkTestEvidence(t, p.commit).kind === "fresh");
+      const round = outsideScopeCandidate ? latestGateRound(t) : undefined;
+      if (round && allOutsideScopeReds(t, round, p)) {
+        const { reason, repairHint } = outsideScopePark(t, p.commit, round, p);
+        await parkAs(reason, "gate-fail", { repairHint, ...denial("fresh outside-scope test red") });
         return { kind: "parked" };
       }
       // OBS-547: who pays for this red is decided by the run's collateral prediction (see
@@ -6596,7 +6638,22 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             persistedRetry = [restoreGateRow({ ...last.data, gate: "test", pass: false })];
           }
         }
-        const persisted = persistedRetry ?? persistedRecheck;
+        // Queue row 626 D1: a complete A3/material-review pair settles a park
+        // recheck after restart without buying a second review of the same subject.
+        let persistedMaterialReview: GateResult[] | undefined;
+        if (unsettledRecheck && replayComparable) {
+          const afterDecision = new Set(lastRound.slice(lastRound.map((e) => e.event).lastIndexOf("task-approved") + 1));
+          const currentRows = measured.filter((e) => e.data.commit === subject.commit && afterDecision.has(e)).reverse();
+          const acceptanceRow = currentRows.find((e) => e.data.gate === "acceptance");
+          const reviewRow = currentRows.find((e) => e.data.gate === "review");
+          if (acceptanceRow && reviewRow?.data.pass === false && adjudicatorParkHasMaterialReview(acceptanceRow.data, reviewRow.data)) {
+            const protocol = verificationProtocol(process.env, wt);
+            if ([acceptanceRow, reviewRow].every((e) => sameGateCapacity(e.data, sessionCapacity) && sameVerification(e.data.verification, protocol))) {
+              persistedMaterialReview = [restoreGateRow(acceptanceRow.data), restoreGateRow(reviewRow.data)];
+            }
+          }
+        }
+        const persisted = persistedRetry ?? persistedRecheck ?? persistedMaterialReview;
         // Row 337 (D-2181 D3): a persisted test verdict executed before the subject's still-owed force (or under
         // unprovable force accounting) never answers it, and D2's bound forbids another execution under the same
         // recheck or reservation: park infra, executing nothing — never a restored green or red.
@@ -6623,7 +6680,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           if (lastRound.some((e) => outsideScopeForceOn(t, e, subject)) || (evidence.kind === "fresh" && evidence.funded)) {
             if (await adjudicateInfraShapedRed(t, [restoreGateRow(latest.data)], wt, measuredCommit, rs?.attempts ?? 0, true, (reason) =>
               park(t, reason, "infra", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode))) return;
-            await park(t, outsideScopePark(t, measuredCommit), "gate-fail", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode);
+            const { reason, repairHint } = outsideScopePark(t, measuredCommit, lastRound, subject);
+            await park(t, reason, "gate-fail", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode, { repairHint });
             return;
           }
         }
@@ -6673,6 +6731,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
               journal.append(row.event, t.id, row.data);
               reviewNoVerdicts.delete(seat);
               refreshReviewPool(pools.review, cfg, adapters, health);
+              authorChannels.splice(0, authorChannels.length, ...discoverChannelIdentities(cfg, adapters, health));
             });
         };
         // A test recheck can answer review without a seat. Only a miss opens a review phase.
@@ -6684,7 +6743,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           producer: producerNow(),
           operatorContext,
           worktree: wt, baseRef: taskBase, result: priorResult, author: gateAuthor,
-          commands, baseline, channels: pools.review, modelAuthExclusions: modelAuthExclusions(cfg, adapters, health), judgeChannels: pools.judge, health, adapters, cfg: batteryConfig, artifactDir: journal.dir,
+          commands, baseline, channels: pools.review, modelAuthExclusions: modelAuthExclusions(cfg, adapters, health), judgeChannels: pools.judge, authorChannels, health, adapters, cfg: batteryConfig, artifactDir: journal.dir,
           collateral: collateral.get(t.id) ?? [],
           // a recheck re-verifies a human's release: it never selects tests down, it runs the suite.
           via: cfg.visibility.llm === "pane"
@@ -6805,9 +6864,11 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
               rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode, { firstRedGate: parkOn });
             return;
           }
-          if (postWaive && failing.every((g) => g.gate === "test") && freshOutsideScopeRed(t, subject)) {
-            await park(t, outsideScopePark(t, gateSubject.commit), "gate-fail", gateAuthor, rs?.attempts ?? 0,
-              startMs, gateFails, consults, tokens, metered, retryMode);
+          const round = postWaive && failing.every((g) => g.gate === "test") ? latestGateRound(t) : undefined;
+          if (round && allOutsideScopeReds(t, round, subject)) {
+            const { reason, repairHint } = outsideScopePark(t, gateSubject.commit, round, subject);
+            await park(t, reason, "gate-fail", gateAuthor, rs?.attempts ?? 0,
+              startMs, gateFails, consults, tokens, metered, retryMode, { repairHint });
             return;
           }
           if (!postWaive || !failing.some((g) => g.gate === "review")) {
@@ -9048,7 +9109,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             producer: producerNow(),
             operatorContext,
             worktree: wt, baseRef: taskBase, result, author: assignment,
-            commands, baseline, channels: pools.review, modelAuthExclusions: modelAuthExclusions(cfg, adapters, health), judgeChannels: pools.judge, health, adapters, cfg: batteryConfig, artifactDir: journal.dir,
+            commands, baseline, channels: pools.review, modelAuthExclusions: modelAuthExclusions(cfg, adapters, health), judgeChannels: pools.judge, authorChannels, health, adapters, cfg: batteryConfig, artifactDir: journal.dir,
             collateral: collateral.get(t.id) ?? [],
             selectTests: !testGateFailed,
             cachedRedBypass: operatorRerun ? "operator-rerun" : freshTimeout ? "timeout-fresh" : outsideScopeForced ? "out-of-scope-fresh" : undefined,

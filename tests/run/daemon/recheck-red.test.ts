@@ -8,7 +8,29 @@ import { channelKey, shq } from "../../../src/adapters/types.js";
 import { approve } from "../../../src/cli/commands/approve.js";
 import { runDaemon } from "../../../src/run/daemon.js";
 import { Journal, type JournalEvent } from "../../../src/run/journal.js";
-import { COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
+import { authedModels, COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
+
+// Queue row 626: give reversals a second independent seat while retaining the fixture's judge script order.
+function independentJudges(repo: string, fake: FakeAdapter, scriptPath: string): FakeAdapter[] {
+  const id = "fixture-judges";
+  const models = ["primary", "adjudicator"];
+  const config = join(repo, ".tickmarkr", "config.yaml");
+  writeFileSync(config, readFileSync(config, "utf8")
+    .replace("judge: { adapter: fake, model: fake-1 }", `judge: { adapter: ${id}, model: primary }`)
+    + `routing:
+  deny:
+    workers: { adapters: [${id}] }
+    review: { adapters: [${id}] }
+    consult: { adapters: [${id}] }
+    judge: { adapters: [fake] }
+`);
+  const seat = new FakeAdapter(scriptPath);
+  seat.id = seat.vendor = id;
+  seat.probe = async () => ({ installed: true, authed: true, version: "fake", models, modelAuth: authedModels(models) });
+  seat.channels = () => models.map((model) => ({ adapter: id, model, vendor: id, channel: "api", tier: "frontier" }));
+  seat.headlessCommand = fake.headlessCommand.bind(fake);
+  return [fake, seat];
+}
 
 const rows = (repo: string, runId: string) => Journal.open(repo, runId).read();
 const afterResume = (all: JournalEvent[]): JournalEvent[] => all.slice(all.map((e) => e.event).lastIndexOf("run-resume") + 1);
@@ -94,7 +116,8 @@ describe("v2.5.6 — a recheck re-measures: cached reds are discarded, the pin h
       expect(of(rows(repo, runId), "gate-result").filter((e) => e.data.gate === "test")).toEqual([]);
       writeFileSync(scriptPath, JSON.stringify({ ...JSON.parse(readFileSync(scriptPath, "utf8")), judge: { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] } }));
       await approve([runId, "T1", "--recheck", "--by", "op"], repo);
-      expect((await runDaemon(repo, { adapters: [new FakeAdapter(scriptPath)], runId, resume: true })).done).toEqual(["T1"]);
+      const adapters = independentJudges(repo, new FakeAdapter(scriptPath), scriptPath);
+      expect((await runDaemon(repo, { adapters, runId, resume: true })).done).toEqual(["T1"]);
       const post = afterResume(rows(repo, runId));
       expect(of(post, "gate-reused-verdict").filter((e) => e.data.gate === "test")).toEqual([]);
       expect(of(post, "gate-result").filter((e) => e.data.gate === "test").map((e) => e.data.pass)).toEqual([true]);

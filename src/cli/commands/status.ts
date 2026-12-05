@@ -41,6 +41,7 @@ import {
   visibleControls,
   withPhysicalLine,
 } from "../../run/journal.js";
+import { ADJUDICATOR_INDEPENDENCE_CAUSE } from "../../run/recheck-disposition.js";
 import { poolExcludedPark } from "../../run/pool-exclusion.js";
 import { isPidLive, runLockRunId, runStatusLine } from "../../run/lock.js";
 import { normalizeGateOutcome, type GateOutcomeKind } from "../../run/outcome.js";
@@ -1282,11 +1283,24 @@ const recordedDone = (tasks: readonly Task[], rows: Map<string, TaskRow>): numbe
 const judgeIndependenceNotes = (events: readonly JournalEvent[]): string[] => {
   // Queue row 34(a) (D-2134 R5): only the newest acceptance row owns this note.
   const acceptance = new Map<string, JournalEvent>();
-  for (const event of events) {
-    if (event.taskId && event.event === "gate-result" && event.data.gate === "acceptance") acceptance.set(event.taskId, event);
+  const parks = new Map<string, JournalEvent>();
+  for (const event of effectiveEvents(events)) {
+    if (!event.taskId) continue;
+    if (event.event === "gate-result" && event.data.gate === "acceptance") acceptance.set(event.taskId, event);
+    if (["task-human", "task-approved", "task-done", "task-failed", "task-dispatch"].includes(event.event)) {
+      parks.set(event.taskId, event);
+    }
   }
-  return [...acceptance].filter(([, event]) => event.data.judgeIndependent === false)
-    .map(([id]) => `${sanitizeTaskText(id)} judge not independent`);
+  // Queue row 626 D3: the current A3 infra park speaks in its own words.
+  return [...acceptance].flatMap(([id, event]) => {
+    const park = parks.get(id);
+    if (park?.event === "task-human" && park.data.kind === "infra"
+      && park.data.cause === ADJUDICATOR_INDEPENDENCE_CAUSE && typeof park.data.reason === "string") {
+      return [sanitizeTaskText(`${id} ${park.data.reason}`)];
+    }
+    return event.data.cause !== ADJUDICATOR_INDEPENDENCE_CAUSE && event.data.judgeIndependent === false
+      ? [`${sanitizeTaskText(id)} judge not independent`] : [];
+  });
 };
 
 // Queue row 363 (D-2187 add.3): one note per task whose current engagement (the rows after its newest

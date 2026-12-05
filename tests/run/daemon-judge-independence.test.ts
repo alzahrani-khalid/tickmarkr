@@ -31,9 +31,14 @@ test("a daemon run whose worker channel is the configured judge journals its acc
     expect(dispatch.data.assignment).toMatchObject({ adapter: "fake", model: "fake-1" });
     const acceptance = rows.filter((r) => r.event === "gate-result" && r.data.gate === "acceptance");
     expect(acceptance).toHaveLength(1);
-    expect(acceptance[0]!.data).toMatchObject({ pass: true, judgment: { judge: shortage ? "fake:fake-1" : "fake:fake-2" } });
+    expect(acceptance[0]!.data.pass).toBe(true);
     expect(fake.judges).toEqual([shortage ? "fake-1" : "fake-2"]);
-    if (shortage) expect(acceptance[0]!.data.judgeIndependent).toBe(false);
-    else expect(acceptance[0]!.data).not.toHaveProperty("judgeIndependent");
+    if (shortage) {
+      expect(acceptance[0]!.data.judgeIndependent).toBe(false);
+      expect(acceptance[0]!.data).not.toHaveProperty("judgment");
+    } else {
+      expect(acceptance[0]!.data).not.toHaveProperty("judgeIndependent");
+      expect(acceptance[0]!.data.judgment).toMatchObject({ judge: "fake:fake-2" });
+    }
   }
 });

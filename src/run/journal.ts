@@ -1331,21 +1331,42 @@ export function carryReviewFindings(
  * after round re-seats ONE fingerprint, and a revised rationale replaces the prior rationale on that
  * row. N rounds of the same concern therefore carry the newest accepted explanation once, not N rows.
  */
+type JudgmentCriterion = { id: string; key: string; met: boolean; paths: string[] };
+type JournalJudgment = { commit: string; judge?: string; criteria: JudgmentCriterion[] };
+
+/** Queue row 626, shared by the writer and reader. */
+function durableJudgment(data: Record<string, unknown>): JournalJudgment | undefined {
+  const { judgment, judgeIndependent: independence, adjudication } = data;
+  if (!judgment || typeof judgment !== "object") return undefined; // R1: require a well-formed judgment.
+  const { commit, judge, criteria } = judgment as Record<string, unknown>;
+  if (typeof commit !== "string" || !commit || !Array.isArray(criteria)) return undefined;
+  const rows = criteria.filter((c): c is JudgmentCriterion =>
+    !!c && typeof c.id === "string" && typeof c.key === "string" && typeof c.met === "boolean"
+    && Array.isArray(c.paths) && c.paths.every((p: unknown) => typeof p === "string"));
+  if (rows.length !== criteria.length) return undefined;
+  const record = { commit, ...(typeof judge === "string" ? { judge } : {}), criteria: rows };
+  if (independence === undefined || independence === true) return record; // R2: ordinary judgment.
+  if (independence === false && adjudication && typeof adjudication === "object") {
+    const { adjudicatorIndependent, agreed, criteria: ids } = adjudication as Record<string, unknown>;
+    if (adjudicatorIndependent === true && agreed === true && Array.isArray(ids)
+        && ids.every((id) => typeof id === "string")) {
+      const confirmed = rows.filter((c) => ids.includes(c.id));
+      if (confirmed.length) return { ...record, criteria: confirmed }; // R3: only the confirmed criterion records.
+    }
+  }
+  return undefined; // R4: no durable vote from the remaining rows.
+}
+
 /** OBS-1151: this task's journaled judgments, newest first — subjects to compare a fresh ruling against,
  * never verdicts to reuse. A row without a well-formed judgment (legacy, park, unparseable) is skipped. */
-export function priorJudgments(events: readonly JournalEvent[], taskId: string): Array<{
-  commit: string; judge?: string; criteria: Array<{ id: string; key: string; met: boolean; paths: string[] }>;
-}> {
-  const out: ReturnType<typeof priorJudgments> = [];
+export function priorJudgments(events: readonly JournalEvent[], taskId: string): JournalJudgment[] {
+  const out: JournalJudgment[] = [];
   for (const e of events) {
-    const j = e.taskId === taskId && e.event === "gate-result" && e.data.gate === "acceptance" ? e.data.judgment : undefined;
-    if (!j || typeof j !== "object") continue;
-    const { commit, judge, criteria } = j as Record<string, unknown>;
-    if (typeof commit !== "string" || !commit || !Array.isArray(criteria)) continue;
-    const rows = criteria.filter((c): c is { id: string; key: string; met: boolean; paths: string[] } =>
-      !!c && typeof c.id === "string" && typeof c.key === "string" && typeof c.met === "boolean"
-      && Array.isArray(c.paths) && c.paths.every((p: unknown) => typeof p === "string"));
-    out.unshift({ commit, ...(typeof judge === "string" ? { judge } : {}), criteria: rows });
+    // Queue row 626 R1–R4: validate the record, then apply the same voting table as the writer.
+    // Older rows stay in the journal, including stand-in agreements without explicit independence.
+    if (e.taskId !== taskId || e.event !== "gate-result" || e.data.gate !== "acceptance") continue;
+    const judgment = durableJudgment(e.data);
+    if (judgment) out.unshift(judgment);
   }
   return out;
 }
@@ -2610,13 +2631,21 @@ export class Journal {
         : inputData;
     const evidence = judgePersistence.getStore();
     const failed = evidence?.invocations.filter((invocation) => invocation.transcript !== undefined) ?? [];
-    const persistedData = event === "judge-retry" && failed.length > 0
+    let persistedData: Record<string, unknown> = event === "judge-retry" && failed.length > 0
       ? {
           ...reducedData,
           transcript: failed[0]!.transcript,
           ...(failed[1] ? { retryTranscript: failed[1].transcript } : {}),
         }
       : reducedData;
+    // Queue row 626 R1–R4: persist only the eligible comparison record. The observed
+    // judgment remains available to the daemon through its in-round gate result.
+    if (event === "gate-result" && persistedData.gate === "acceptance" && "judgment" in persistedData) {
+      const judgment = durableJudgment(persistedData);
+      persistedData = { ...persistedData };
+      if (judgment) persistedData.judgment = judgment;
+      else delete persistedData.judgment;
+    }
     const row: JournalEvent = decisionRow
       ? { ...decisionRow, data: persistedData }
       : { ts: new Date().toISOString(), event, ...(taskId ? { taskId } : {}), data: persistedData };

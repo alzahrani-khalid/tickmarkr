@@ -2,12 +2,13 @@
 // (primary, failover and adjudicating seat), the review gate's reviewer pick, the escalation consult's
 // seat walk and `tickmarkr fleet --pick` (pickRole) all rank through resolveSeats; no other ranking of
 // those seats remains at those seams. Pure: it reads the pool, the configuration and the doctor cache it
-// is handed and imports nothing from src/gates, src/run or src/cli. The base seat orders are preserved
-// when no review medians are supplied (tests/fixtures/seat-resolver/goldens.base.json).
+// is handed and imports nothing from src/gates, src/run or src/cli. Review preserves its base order
+// when no preference entry matches an eligible seat.
+import { SHIPPED_CLI_CATALOG } from "../adapters/catalog.js";
 import type { Assignment, AuthHealth, BillingChannel, WorkerAdapter } from "../adapters/types.js";
 import { channelKey } from "../adapters/types.js";
 import { type TickmarkrConfig, TIER_RANK, type Tier } from "../config/config.js";
-import { type Disallowed, disallowedBy, modelProvider, observedSeat, type PreferenceRole } from "./preference.js";
+import { type Disallowed, disallowedBy, exclusionCollector, modelProvider, observedSeat, type PreferenceRole } from "./preference.js";
 import { marginalCostRank, preferIndex, rankPreferredChannels, reviewPreferenceTieBreak } from "./router.js";
 
 /** A seat a role can draw: a pool channel, or a configured pin that may sit outside the pool. */
@@ -31,6 +32,8 @@ export interface SeatResolution<S> {
   seat?: { seat: number; count: number };
   /** Judge: the configured judge the operator's routing disallows — the base refusal, no pick. */
   disallowed?: Disallowed;
+  /** Judge-only exclusion of the configured seat, including the authored list. */
+  judgeRoleDeny?: { channel: string; path: string; entry: string };
 }
 
 /** The configured view skip rows read: without adapters no skip row is computed. */
@@ -41,7 +44,7 @@ export interface WorkerSeatRequest { role: "worker"; pool: readonly BillingChann
 /**
  * Review. With `author` it is the review gate's reviewer (pickReviewer): cross-vendor, cross-provider
  * and cross-base-model against every author, a known vendor, and the author-tier floor. Lawful seats
- * rank by demotion, median review time, rotation and preference. Without an author, preference is strict.
+ * rank by the effective review order. Without an author, preference is strict.
  */
 export interface ReviewSeatRequest extends ConfiguredView {
   role: "review";
@@ -49,6 +52,7 @@ export interface ReviewSeatRequest extends ConfiguredView {
   prefer: readonly string[];
   author?: Assignment;
   authors?: readonly string[];
+  authorChannels?: readonly BillingChannel[];
   floor?: Tier;
   exclude?: readonly string[];
   history?: readonly string[];
@@ -74,7 +78,9 @@ export interface JudgeSeatRequest {
   cfg: TickmarkrConfig;
   pool: readonly BillingChannel[];
   health?: Record<string, AuthHealth> | null;
-  /** Further channels that resolve author keys (the review pool). */
+  /** Queue row 624(b): discovered identities, independent of the role candidate pool. */
+  authorChannels?: readonly BillingChannel[];
+  /** Further channels for callers still using role pools to resolve identity. */
   authorPool?: readonly BillingChannel[];
   authors: readonly string[];
   stage?: JudgeStage;
@@ -88,6 +94,10 @@ export function modelId(model: string): string {
   return model.slice(model.lastIndexOf("/") + 1);
 }
 
+export function unresolvedAuthorKeys(channels: readonly BillingChannel[], authors: readonly string[]): string[] {
+  return authors.filter((key) => !channels.some((c) => channelKey(c) === key));
+}
+
 /** OBS-1033: the vendors of the seats that authored commits inside the accumulated diff. */
 export function carriedAuthorVendors(channels: readonly BillingChannel[], carriedAuthors: readonly string[] = []): Set<string> {
   const vendors = new Set<string>();
@@ -99,6 +109,7 @@ export function carriedAuthorVendors(channels: readonly BillingChannel[], carrie
 
 export function isIndependentJudge(seat: BillingChannel, authorVendors: ReadonlySet<string>, authors: readonly string[]): boolean {
   return !!seat.vendor && seat.vendor !== "unknown"
+    && !authorVendors.has("unknown") && !authorVendors.has("")
     && !authorVendors.has(seat.vendor) && !authors.includes(channelKey(seat));
 }
 
@@ -137,19 +148,45 @@ export function resolveSeats(
 
 interface Eligibility { reason: SkipReason; detail?: string }
 
+// Queue row 624(a): one review entry matcher for routing and plan. Qualified channels
+// come first, then known adapters (shipped catalog and configured tiers), then exact model IDs.
+// Doctor identities are outside this grammar.
+export function reviewEntryMatcher(
+  cfg?: TickmarkrConfig,
+): (entry: string, seat: Seat) => boolean {
+  const declared = Object.keys(cfg?.tiers ?? {});
+  const adapters = new Set([...SHIPPED_CLI_CATALOG.map((entry) => entry.id), ...declared]);
+  return (entry, seat) => {
+    if (entry === channelKey(seat)) return true;
+    if (adapters.has(entry)) return entry === seat.adapter;
+    const colon = entry.indexOf(":");
+    if (colon >= 0 && adapters.has(entry.slice(0, colon))) return false;
+    return entry === seat.model;
+  };
+}
+
+function reviewPreferRank(
+  prefer: readonly string[], cfg?: TickmarkrConfig,
+): (seat: Seat) => number {
+  const matches = reviewEntryMatcher(cfg);
+  return (seat) => {
+    const index = prefer.findIndex((entry) => matches(entry, seat));
+    return index === -1 ? prefer.length : index;
+  };
+}
+
 function resolveReview(req: ReviewSeatRequest): SeatResolution<BillingChannel> {
   const { pool, prefer, author } = req;
   const excludeVendors = req.excludeVendors ?? new Set<string>();
   if (!author) {
     // fleet --pick review at the base: strict preference, no author, no floor.
-    const ranked = rankPreferredChannels(
-      pool.filter((c) => !excludeVendors.has(c.vendor) && (req.eligible?.(c) ?? true)), prefer,
-      { tieBreak: reviewPreferenceTieBreak },
-    );
+    const rank = reviewPreferRank(prefer, req.cfg);
+    const ranked = pool.filter((c) => !excludeVendors.has(c.vendor) && (req.eligible?.(c) ?? true) && rank(c) < prefer.length)
+      .sort((a, b) => rank(a) - rank(b) || reviewPreferenceTieBreak(a, b));
     const pick = ranked[0] ?? null;
     return {
       pick, ranked,
-      skips: skipRows(req, pool, "review", prefer, pick, pick ? preferIndex(pick, prefer) : prefer.length,
+      skips: skipRows(req, pool, "review", prefer, pick, pick ? rank(pick) : prefer.length,
         pick ? (c) => reviewPreferenceTieBreak(c, pick) : undefined, (c) => strictIneligible(c, excludeVendors)),
     };
   }
@@ -161,13 +198,16 @@ function resolveReview(req: ReviewSeatRequest): SeatResolution<BillingChannel> {
 export function effectiveReviewPool(req: ReviewSeatRequest, retain?: string): SeatResolution<BillingChannel> & { pickReason?: string } {
   const { pool, prefer, author, exclude = [], excludeVendors = new Set<string>() } = req;
   const authors = req.authors ?? (author ? [channelKey(author)] : []);
-  const authorChannels = authors.map((key) => pool.find((c) => channelKey(c) === key));
+  const authorChannels = authors.map((key) => (req.authorChannels ?? pool).find((c) => channelKey(c) === key));
   const floor = author && (!req.floor || TIER_RANK[author.tier] > TIER_RANK[req.floor]) ? author.tier : req.floor;
   // The diversity filter runs BEFORE preference ranking, so prefer cannot resurrect an excluded channel.
   const ineligible = (c: BillingChannel): Eligibility | null => {
     if (excludeVendors.has(c.vendor)) return { reason: "excluded-vendor", detail: c.vendor };
     if (c.vendor === "unknown") return { reason: "unknown-vendor" };
     for (const [i, a] of authorChannels.entries()) {
+      if (a && req.authorChannels && (!a.vendor || a.vendor === "unknown")) {
+        return { reason: "unknown-vendor", detail: `author ${authors[i]} has no known vendor` };
+      }
       const axis = a ? sharedAxis(c, a) : null;
       if (axis) return { reason: "author", detail: `shares ${axis} with author ${authors[i]}` };
     }
@@ -175,27 +215,40 @@ export function effectiveReviewPool(req: ReviewSeatRequest, retain?: string): Se
     if (exclude.includes(channelKey(c))) return { reason: "excluded" };
     return null;
   };
+  // Queue row 624(b): candidate ranking requires every lifetime author to resolve.
   if (authorChannels.some((c) => !c)) {
     return { pick: null, ranked: [], skips: skipRows(req, pool, "review", prefer, null, prefer.length, undefined, ineligible) };
   }
-  const byPreference = rankPreferredChannels(pool.filter((c) => ineligible(c) === null), prefer, {
-    includeUnpreferred: true,
-    tieBreak: reviewPreferenceTieBreak,
-  });
+  const rank = reviewPreferRank(prefer, req.cfg);
+  const eligible = pool.filter((c) => ineligible(c) === null);
+  const listed = (c: BillingChannel) => rank(c) < prefer.length;
+  const hasListed = eligible.some(listed);
+  // Keep the preference-band numbering used in review pick receipts.
+  const byPreference = [...eligible].sort((a, b) => rank(a) - rank(b) || reviewPreferenceTieBreak(a, b));
   const demoted = req.demoted ?? new Set<string>();
   const history = req.history ?? [];
-  // Stable sort leaves equal priorities in preference order.
+  const preferenceReason = "review.prefer order";
+  const demotion = { rank: (c: BillingChannel) => Number(demoted.has(channelKey(c))), reason: "non-demoted reviewer" };
+  // Queue row 624(a): after eligibility, the closed sort key is listed status, demotion,
+  // first matching entry, median (unmeasured first), then least recent use. Closure retention
+  // requires equality on all five keys. Without an eligible match, use the base sort and retention.
   const priorities = [
-    { rank: (c: BillingChannel) => Number(demoted.has(channelKey(c))), reason: "non-demoted reviewer" },
+    ...(hasListed ? [
+      { rank: (c: BillingChannel) => Number(!listed(c)), reason: preferenceReason },
+      demotion,
+      { rank, reason: preferenceReason },
+    ] : [demotion]),
     { rank: (c: BillingChannel) => req.medians?.get(channelKey(c)) ?? -1, reason: "review duration ranking (unmeasured first, then shortest median)" },
     { rank: (c: BillingChannel) => history.lastIndexOf(channelKey(c)), reason: "least recently used reviewer" },
   ];
   const decidingPriority = (a: BillingChannel, b: BillingChannel) => priorities.find((p) => p.rank(a) !== p.rank(b));
-  const ranked = [...byPreference].sort((a, b) => {
+  const ranked = [...(hasListed ? eligible : byPreference)].sort((a, b) => {
     const priority = decidingPriority(a, b);
     return priority ? priority.rank(a) - priority.rank(b) : 0;
   });
-  const kept = retain === undefined ? -1 : ranked.findIndex((c) => channelKey(c) === retain && c.vendor);
+  const winner = ranked[0];
+  const kept = retain === undefined ? -1 : ranked.findIndex((c) => channelKey(c) === retain && c.vendor
+    && (!hasListed || !decidingPriority(c, winner)));
   if (kept > 0) {
     const [retained] = ranked.splice(kept, 1);
     ranked.unshift(retained);
@@ -203,19 +256,21 @@ export function effectiveReviewPool(req: ReviewSeatRequest, retain?: string): Se
   const pick = ranked[0] ?? null;
   // Explain a later seat against the preference leader it displaced. The next-ranked seat
   // may have displaced that leader for the same reason, and would conceal it as a tie.
-  const alternative = pick === byPreference[0] ? ranked[1] : byPreference[0];
+  const alternative = hasListed || pick === byPreference[0] ? ranked[1] : byPreference[0];
   const pickReason = kept >= 0 ? "kept lawful closure seat" : pick && alternative
-    ? decidingPriority(pick, alternative)?.reason ?? "review preference, tier and cost order" : "only eligible reviewer";
+    ? decidingPriority(pick, alternative)?.reason ?? (hasListed ? "stable review pool order" : "review preference, tier and cost order") : "only eligible reviewer";
   return {
     pick, ranked, ...(pick ? { pickReason } : {}),
-    skips: skipRows(req, pool, "review", prefer, pick, pick ? preferIndex(pick, prefer) : prefer.length,
+    skips: skipRows(req, pool, "review", prefer, pick, pick ? rank(pick) : prefer.length,
       pick ? (c) => reviewPreferenceTieBreak(c, pick) : undefined, ineligible),
     ...(pick ? { seat: { seat: byPreference.indexOf(pick) + 1, count: byPreference.length } } : {}),
   };
 }
 
-export function reviewPreferenceFallback(c: BillingChannel, prefer: readonly string[]): string | undefined {
-  return prefer.length > 0 && preferIndex(c, prefer) === prefer.length ? "eligible outside review.prefer" : undefined;
+export function reviewPreferenceFallback(
+  c: BillingChannel, prefer: readonly string[], cfg?: TickmarkrConfig,
+): string | undefined {
+  return prefer.length > 0 && reviewPreferRank(prefer, cfg)(c) === prefer.length ? "eligible outside review.prefer" : undefined;
 }
 
 const strictIneligible = (c: Seat, excludeVendors?: ReadonlySet<string>): Eligibility | null =>
@@ -241,17 +296,31 @@ function resolveConsult(req: ConsultSeatRequest<Seat>): SeatResolution<Seat> {
 function resolveJudge(req: JudgeSeatRequest): SeatResolution<BillingChannel | Seat> {
   const { cfg } = req;
   const judgeKey = channelKey(cfg.judge);
-  // v1.87 T2 / OBS-1186: the configured judge is checked against the operator's policy under its cached
-  // identity BEFORE any seat is drawn; a disallowed one is the base refusal — no pick, no dispatch.
   const judgeSeat = observedSeat(req.health, cfg.judge.adapter, cfg.judge.model);
-  const denied = disallowedBy(judgeSeat, cfg.routing, "judge");
-  if (denied) return { pick: null, ranked: [], skips: [], disallowed: denied };
-  // Queue row 34(a) (D-2134 R5): resolve every lifetime author through both role pools.
-  const channels = [...req.pool, ...(req.authorPool ?? [])];
+  const exclusions = exclusionCollector(judgeSeat, cfg.routing, "judge");
+  const isJudgeDeny = (exclusion: { path: string }) => exclusion.path.startsWith("routing.deny.judge.");
+  // Queue row 624(b), J1: flat deny and allow misses refuse every draw, including mixed exclusions.
+  const refusal = exclusions.find((exclusion) => !isJudgeDeny(exclusion));
+  if (refusal) {
+    const { by, entry } = refusal;
+    return { pick: null, ranked: [], skips: [], disallowed: { by, entry } };
+  }
+  const roleDeny = exclusions.find(isJudgeDeny);
+  const receipt = roleDeny ? { judgeRoleDeny: { channel: judgeKey, path: roleDeny.path, entry: roleDeny.entry } } : {};
+  // J2/J3: every stage shares the same eligible pool. J3 has no known-vendor replacement.
+  const judgePool = req.pool.filter((c) => c.vendor && c.vendor !== "unknown"
+    && !(roleDeny && channelKey(c) === judgeKey)
+    && disallowedBy(c.identity ? c : observedSeat(req.health, c.adapter, c.model), cfg.routing, "judge") === null);
+  if (roleDeny && !judgePool.length) return { pick: null, ranked: [], skips: [], ...receipt };
   const authors = req.authors;
+  const channels = req.authorChannels ?? [...req.pool, ...(req.authorPool ?? [])];
+  // Queue row 624(b): an absent lifetime author blocks the base draw and the judge-only
+  // deny replacement before either can rank candidates.
+  if (req.authorChannels && unresolvedAuthorKeys(channels, authors).length) {
+    return { pick: null, ranked: [], skips: [] };
+  }
   const authorVendors = carriedAuthorVendors(channels, authors);
   const independent = (seat: BillingChannel) => isIndependentJudge(seat, authorVendors, authors);
-  const judgePool = req.pool.filter((c) => c.vendor !== "unknown" && disallowedBy(c, cfg.routing, "judge") === null);
   const rank = (pool: BillingChannel[]) => [...pool]
     .sort((x, y) => TIER_RANK[y.tier] - TIER_RANK[x.tier] || marginalCostRank(x) - marginalCostRank(y));
   // A different adapter first when the pool has one, then the avoided adapter's own channels.
@@ -260,17 +329,20 @@ function resolveJudge(req: JudgeSeatRequest): SeatResolution<BillingChannel | Se
   const configured = channels.find((c) => channelKey(c) === judgeKey);
   // Pin-then-auto: the configured judge unless it is an author or not independent of one; then an
   // independent seat; then the configured judge again, or (for an unknown-vendor pin) any known-vendor seat.
-  const primaryChain: Seat[] = authors.includes(judgeKey) || (configured && !independent(configured))
+  // J2 starts with an independent replacement and then permits a stand-in. J4 keeps the base draw.
+  const primaryChain: Seat[] = roleDeny
+    ? [...draw(judgePool.filter(independent), cfg.judge.adapter), ...draw(judgePool, cfg.judge.adapter)]
+    : authors.includes(judgeKey) || (configured && !independent(configured))
     ? [...draw(judgePool.filter(independent), cfg.judge.adapter),
       ...(configured?.vendor === "unknown" ? draw(judgePool, cfg.judge.adapter) : [cfg.judge])]
     : [cfg.judge];
   const primary = primaryChain[0];
-  // GATE-09 failover: never the flaked channel, a different adapter first, independent first, then the
-  // primary (unknown-vendor pin) or the configured judge so a single-seat fleet still retries.
+  // GATE-09 ranks distinct seats first, favoring independence and a different adapter. For a
+  // single-seat retry, J2 reuses the replacement and J4 keeps the base fallback.
   const failoverChain = (avoid: string): Seat[] => {
     const pool = judgePool.filter((c) => channelKey(c) !== avoid);
     const adapter = avoid.slice(0, avoid.indexOf(":"));
-    const fallback = configured?.vendor === "unknown" ? primary : judgeSeat;
+    const fallback = roleDeny || configured?.vendor === "unknown" ? primary : judgeSeat;
     return [...draw(pool.filter(independent), adapter), ...draw(pool, adapter), ...(fallback ? [fallback] : [])];
   };
   const stage = req.stage ?? { kind: "primary" };
@@ -278,13 +350,13 @@ function resolveJudge(req: JudgeSeatRequest): SeatResolution<BillingChannel | Se
   if (stage.kind === "primary") chain = primary ? [...primaryChain, ...failoverChain(channelKey(primary))] : [];
   else if (stage.kind === "failover") chain = failoverChain(stage.avoid);
   else {
-    // OBS-1151: one DISTINCT adjudicating seat, never the primary channel and no configured fallback.
+    // J2/J4 (OBS-1151): adjudicate with a distinct eligible seat and leave exhaustion to the gate.
     const pool = judgePool.filter((c) => channelKey(c) !== stage.avoid);
     const adapter = stage.avoid.slice(0, stage.avoid.indexOf(":"));
     chain = [...draw(pool.filter(independent), adapter), ...draw(pool, adapter)];
   }
   const ranked = dedupe(chain);
-  return { pick: ranked[0] ?? null, ranked, skips: [] };
+  return { pick: ranked[0] ?? null, ranked, skips: [], ...receipt };
 }
 
 /**
@@ -306,6 +378,7 @@ function skipRows<C extends Seat>(
   const { cfg, adapters, health } = view;
   if (!cfg || !adapters) return [];
   const configured = adapters.flatMap((a) => a.channels(cfg));
+  const matches = role === "review" ? reviewEntryMatcher(cfg) : (entry: string, c: Seat) => preferIndex(c, [entry]) === 0;
   const order = (c: Seat) => configured.findIndex((x) => channelKey(x) === channelKey(c));
   const before = (c: BillingChannel, i: number) => {
     if (!pick) return true;
@@ -317,7 +390,7 @@ function skipRows<C extends Seat>(
   const rows: SeatSkip[] = [];
   for (const [i, entry] of prefer.entries()) {
     if (pick && i > pickAt) break;
-    const matched = configured.filter((c) => preferIndex(c, [entry]) === 0);
+    const matched = configured.filter((c) => matches(entry, c));
     if (!matched.length) {
       if (!pick || i < pickAt) rows.push({ entry, reason: "not-configured", detail: `no configured channel matches ${entry}` });
       continue;
@@ -364,8 +437,9 @@ export function deadPreferences(
   const configured = adapters.flatMap((a) => a.channels(cfg));
   const out: DeadPreference[] = [];
   for (const role of ["review", "consult"] as const) {
+    const matches = role === "review" ? reviewEntryMatcher(cfg) : (entry: string, c: Seat) => preferIndex(c, [entry]) === 0;
     for (const entry of cfg[role].prefer ?? []) {
-      const verdicts = configured.filter((c) => preferIndex(c, [entry]) === 0)
+      const verdicts = configured.filter((c) => matches(entry, c))
         .map((c) => disallowedBy(observedSeat(health, c.adapter, c.model), cfg.routing, role));
       if (verdicts.length && verdicts.every((d) => d !== null)) out.push({ role, entry, disallowed: verdicts[0]! });
     }

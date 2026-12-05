@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { parseArgs } from "node:util";
-import { allAdapters, discoverChannels, doctorAgeMs, formatDoctorAgeForInit, INIT_DOCTOR_REUSE_MS, initDoctorReuse, modelAuthExclusions, PREFERENCE_ROLES, readDoctor, rolePools } from "../../adapters/registry.js";
+import { allAdapters, discoverChannelIdentities, discoverChannels, doctorAgeMs, formatDoctorAgeForInit, INIT_DOCTOR_REUSE_MS, initDoctorReuse, modelAuthExclusions, PREFERENCE_ROLES, readDoctor, rolePools } from "../../adapters/registry.js";
 import { catalogModelAdvisory, catalogTierRanking, declaredModelWindow, fleetUnclassifiedModels } from "../../adapters/model-lints.js";
 import { CATALOG_REFRESH_TIMEOUT_MS, formatCatalogRefreshLegs, type CatalogFetcher, type CatalogModelEvidence, type CatalogReadResult, readCachedCatalog, refreshCatalogCommand } from "../../adapters/catalog-remote.js";
 import { CLAUDE_ALIAS_IDENTITY_STAMPS, type ClaudeAlias, readClaudeAliasIdentity } from "../../adapters/claude-code.js";
@@ -402,28 +402,30 @@ function pickSeat(values: PickValues, cwd: string, adapters: WorkerAdapter[], gl
   } else {
     if (!health) return refuse(missing);
     const pools = rolePools(cfg, adapters, health);
+    // Queue row 624(b): contextual draws resolve the writer before applying role policy.
+    const authorChannels = discoverChannelIdentities(cfg, adapters, health);
     seats = [...pools.judge, ...pools.review];
     known = [...seats, ...adapters.flatMap((a) => a.channels(cfg))];
-    const author = [...pools.worker, ...known].find((c) => channelKey(c) === values.author);
+    const author = [...authorChannels, ...known].find((c) => channelKey(c) === values.author);
     if (!author) return refuse(`unknown-author — --author ${values.author} names no configured channel (expected <adapter:model>)`);
     const authors = [channelKey(author)];
     if (role === "review") {
       // The review gate's first round: its floor for a task with no routing hints, review.prefer, no
       // rotation history and no exclusions beyond the --exclude-vendor values.
       const { floor } = gateReviewerFloor({}, cfg, author, pools.review);
-      const r = resolveSeats({ role, pool: pools.review, prefer: cfg.review.prefer ?? [], author, authors, floor, excludeVendors, cfg, adapters, health });
+      const r = resolveSeats({ role, pool: pools.review, authorChannels, prefer: cfg.review.prefer ?? [], author, authors, floor, excludeVendors, cfg, adapters, health });
       skips = sayAll(r.skips);
       if (!r.pick) return refuse(`no-eligible-reviewer — no cross-vendor reviewer at the ${floor} floor for author ${authors[0]}`);
       pick = r.pick;
     } else {
       // The run's primary judge (run-gates): the configured judge, then an independent automatic pick,
       // then the same-vendor fallback, annotated as not independent exactly as the run annotates it.
-      const r = resolveSeats({ role, cfg, pool: pools.judge, authorPool: pools.review, health, authors });
+      const r = resolveSeats({ role, cfg, pool: pools.judge, authorChannels, health, authors });
       if (r.disallowed) return refuse(`judge ${channelKey(cfg.judge)} is disallowed by routing.${r.disallowed.by} (${r.disallowed.entry})`);
       if (!r.pick) return refuse("no judge with a known vendor is available");
       pick = r.pick;
       const seat = seats.find((c) => channelKey(c) === channelKey(r.pick!));
-      independent = !!seat && isIndependentJudge(seat, carriedAuthorVendors(seats, authors), authors);
+      independent = !!seat && isIndependentJudge(seat, carriedAuthorVendors(authorChannels, authors), authors);
     }
   }
   const { adapter, model, vendor, channel } = { ...pick, ...known.find((c) => channelKey(c) === channelKey(pick)) } as Partial<BillingChannel>;

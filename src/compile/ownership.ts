@@ -1,18 +1,21 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, extname, join, posix } from "node:path";
+import { followerGlobMembers, type CompileFollower } from "../config/config.js";
 import { filesGlob } from "../graph/files-glob.js";
 import type { Task } from "../graph/schema.js";
-import { collateralHits } from "./collateral.js";
+import { collateralHits, filesOverlap } from "./collateral.js";
 
 export type OwnershipCorroboration =
   | { kind: "direct-import"; source: string }
   | { kind: "command-entry-spawn"; source: string; entry: "src/cli/index.ts" };
 
 export type OwnershipFinding =
+  | { code: "unowned-follower"; taskId: string; when: string; missing: string[]; detail: string }
   | { code: "unowned-test"; test: string; taskIds: string[]; corroboration?: OwnershipCorroboration; detail: string }
   | { code: "unowned-shape-oracle"; taskId: string; source: string; oracle: string; detail: string }
   | { code: "test-path-outside-allowlist"; taskId: string; test: string; path: string; detail: string }
   | { code: "unordered-context-write"; taskId: string; ownerTaskId: string; path: string; detail: string }
+  | { code: "unowned-earlier-suite"; taskId: string; earlierTaskId: string; source: string; test: string; detail: string }
   | { code: "unowned-source-of-owned-test"; taskId: string; test: string; source: string; corroboration?: OwnershipCorroboration; detail: string };
 
 export const SHAPE_ORACLES = [
@@ -188,30 +191,87 @@ function repositoryPaths(text: string): string[] {
   return [...paths].sort();
 }
 
-function dependencyOrdered(a: Task, b: Task, byId: ReadonlyMap<string, Task>): boolean {
-  const reaches = (from: Task, target: string): boolean => {
-    const seen = new Set<string>();
-    const pending = [...from.deps];
-    while (pending.length > 0) {
-      const id = pending.pop()!;
-      if (id === target) return true;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      pending.push(...(byId.get(id)?.deps ?? []));
-    }
-    return false;
-  };
-  return reaches(a, b.id) || reaches(b, a.id);
+function* dependencies(task: Task, byId: ReadonlyMap<string, Task>): Generator<string> {
+  const seen = new Set<string>();
+  const pending = [...task.deps];
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    yield id;
+    pending.push(...(byId.get(id)?.deps ?? []));
+  }
 }
 
-/**
- * Cross-task ownership evidence. Findings are data: this checker never throws or changes the graph;
- * the compile seam promotes only a corroborated unowned-test finding and reports every other shape.
- */
-export function ownershipFindings(tasks: readonly Task[], repoRoot: string): OwnershipFinding[] {
+function dependencyOrdered(a: Task, b: Task, byId: ReadonlyMap<string, Task>): boolean {
+  for (const id of dependencies(a, byId)) if (id === b.id) return true;
+  for (const id of dependencies(b, byId)) if (id === a.id) return true;
+  return false;
+}
+
+const underTests = (path: string): boolean => path.replace(/^\.\//, "").startsWith("tests/");
+
+// Queue row 634 (W1): use the graph's filesOverlap evidence. A literal controls a
+// containment hit, and either test-rooted operand confines an intersection to tests/.
+function sharedSource(earlier: Task, later: Task): string | undefined {
+  const witnesses = filesOverlap(earlier.files, later.files).flatMap((hit) => {
+    const [member, container] = hit.split(" ⊂ ");
+    if (container !== undefined) return underTests(member) ? [] : [member];
+    const operands = hit.split(" ∩ ");
+    if (operands.some(underTests)) return [];
+    // Identical patterns are returned before brace expansion. Ask the same overlap
+    // rules for their members so a brace list entirely under tests/ can be excluded.
+    if (operands.length === 1 && hit.includes("{")) {
+      const members = filesOverlap([hit], ["**"]);
+      if (members.length > 0 && members.every((part) => part.split(" ∩ ").some(underTests))) return [];
+    }
+    return [hit];
+  });
+  return witnesses.find((hit) => !/[*?[\]{}]/.test(hit)) ?? witnesses[0];
+}
+
+function earlierSuiteFindings(tasks: readonly Task[], byId: ReadonlyMap<string, Task>): OwnershipFinding[] {
+  const suitesById = new Map<string, Set<string>>();
+  for (const task of tasks) {
+    const suites = new Set(task.acceptance.flatMap((item) =>
+      typeof item !== "string" && item.oracle === "test" && item.landing ? [item.landing] : []));
+    if (suites.size > 0) suitesById.set(task.id, suites);
+  }
+
+  const findings: OwnershipFinding[] = [];
+  if (suitesById.size === 0) return findings;
+  for (const later of tasks) {
+    if (later.files.length === 0) continue;
+    const owns = filesGlob(later.files.map(normalize));
+    for (const id of dependencies(later, byId)) {
+      const suites = suitesById.get(id);
+      if (!suites || id === later.id) continue;
+      const earlier = byId.get(id)!;
+      const source = sharedSource(earlier, later);
+      if (source === undefined) continue;
+      for (const test of suites) {
+        if (owns(normalize(test))) continue;
+        findings.push({
+          code: "unowned-earlier-suite",
+          taskId: later.id,
+          earlierTaskId: id,
+          source,
+          test,
+          detail: `${later.id} depends on ${id} and both declare ${source}, but ${later.id}.files[] does not own ${id}'s suite ${test}`,
+        });
+      }
+    }
+  }
+  return findings;
+}
+
+function repositoryOwnershipFindings(
+  tasks: readonly Task[],
+  byId: ReadonlyMap<string, Task>,
+  repoRoot: string,
+): OwnershipFinding[] {
   const sources = testSources(repoRoot);
   const sourceByPath = new Map(sources.map((source) => [source.path, source]));
-  const byId = new Map(tasks.map((task) => [task.id, task]));
   const indexed = tasks.map((task) => {
     const files = task.files.map(normalize);
     const context = task.context.map(normalize);
@@ -341,12 +401,69 @@ export function ownershipFindings(tasks: readonly Task[], repoRoot: string): Own
       }
     }
   }
+  return findings;
+}
+
+const globSegment = /[*?[\]{}]/;
+
+function followerPrefix(member: string): string {
+  const segments = member.split("/");
+  const firstGlob = segments.findIndex((part) => globSegment.test(part));
+  return segments.slice(0, firstGlob < 0 ? -1 : firstGlob).join("/");
+}
+
+function followerFindings(tasks: readonly Task[], rows: readonly CompileFollower[]): OwnershipFinding[] {
+  if (rows.length === 0) return [];
+  const followers = rows.map(({ when, own }) => ({
+    when,
+    own: [...new Set(own)].sort(),
+    matches: globSegment.test(when) ? filesGlob(when) : (path: string) => path === when,
+    prefixes: followerGlobMembers(when)!.map(followerPrefix),
+  }));
+  const findings: OwnershipFinding[] = [];
+  for (const task of tasks) {
+    // W2 M1–M2: an unrestricted scope or any member without safe directory analysis reaches
+    // every row. Check safety across the entire scope before making any M3 or M4 miss.
+    const members = task.files.flatMap((entry) => followerGlobMembers(entry.replace(/^\.\//, "")) ?? [""]);
+    const scope = members.map((member) => ({ member, prefix: followerPrefix(member) }));
+    const uncertain = scope.length === 0 || scope.some(({ prefix }) => prefix === "");
+    const owns = task.files.length ? filesGlob(task.files) : () => false;
+    for (const { when, own, matches, prefixes } of followers) {
+      // W2 M3: a safe literal is matched against the row. M4: a safe glob can intersect
+      // any row member with a comparable directory prefix, comparing whole segments.
+      const reaches = uncertain || scope.some(({ member, prefix }) => globSegment.test(member)
+        ? prefixes.some((other) => other === "" || prefix === other
+          || prefix.startsWith(`${other}/`) || other.startsWith(`${prefix}/`))
+        : matches(member));
+      if (!reaches) continue;
+      const missing = own.filter((path) => !owns(path));
+      if (missing.length > 0) findings.push({
+        code: "unowned-follower", taskId: task.id, when, missing,
+        detail: `${task.id} can touch follower glob ${when} but does not own ${missing.join(", ")}`,
+      });
+    }
+  }
+  return findings;
+}
+
+/** Cross-task ownership evidence. Findings describe the graph without changing it. */
+export function ownershipFindings(
+  tasks: readonly Task[],
+  repoRoot?: string,
+  followers: readonly CompileFollower[] = [],
+): OwnershipFinding[] {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const findings = repoRoot ? repositoryOwnershipFindings(tasks, byId, repoRoot) : [];
+  findings.push(...earlierSuiteFindings(tasks, byId));
+  findings.push(...followerFindings(tasks, followers));
   const target = (f: OwnershipFinding): string => {
     switch (f.code) {
       case "unowned-test": return f.test;
+      case "unowned-follower": return f.when;
       case "unowned-shape-oracle": return f.oracle;
       case "test-path-outside-allowlist": return f.test;
       case "unordered-context-write": return f.path;
+      case "unowned-earlier-suite":
       case "unowned-source-of-owned-test": return f.test;
     }
   };
@@ -363,5 +480,5 @@ export function renderOwnershipFinding(finding: OwnershipFinding): string {
 
 export function blocksCompile(finding: OwnershipFinding): boolean {
   return (finding.code === "unowned-test" && finding.corroboration !== undefined)
-    || finding.code === "unowned-shape-oracle";
+    || finding.code === "unowned-shape-oracle" || finding.code === "unowned-follower";
 }

@@ -1,5 +1,5 @@
 import { type AuthHealth, channelKey, channelsFromConfig } from "../adapters/types.js";
-import { DENY_SCOPES, denyEntriesAt, type TickmarkrConfig } from "../config/config.js";
+import { DENY_SCOPES, ROLE_DENY_ROLES, denyEntriesAt, type TickmarkrConfig } from "../config/config.js";
 import { validateGraph } from "../graph/schema.js";
 import { route, RoutingError } from "./router.js";
 
@@ -170,20 +170,23 @@ export function exclusionCollector(
   const routing = "routing" in routingOrCfg ? routingOrCfg.routing : routingOrCfg;
   const out: ExclusionScope[] = [];
   const { allow } = routing ?? {};
+  const addDeny = (path: string, entries: readonly string[] | undefined) => {
+    for (const entry of entries ?? []) {
+      if (entryMatchesChannel(entry, c, true)) out.push({ scope: path, path, configPath: path, entry, by: "deny" });
+    }
+  };
   for (const scope of DENY_SCOPES) {
     // Lists under workers apply only to worker seats; flat deny lists cover every role.
     if (scope.path[2] === "workers" && role !== "worker") continue;
-    for (const entry of denyEntriesAt(routing, scope) ?? []) {
-      if (entryMatchesChannel(entry, c, true)) {
-        out.push({
-          scope: scope.dotted,
-          path: scope.dotted,
-          configPath: scope.dotted,
-          entry,
-          by: "deny",
-        });
-      }
-    }
+    addDeny(scope.dotted, denyEntriesAt(routing, scope));
+  }
+
+  // Queue row 624(b): read role deny lists only for the matching seat role.
+  for (const denyRole of ROLE_DENY_ROLES) {
+    if (role !== denyRole) continue;
+    const block = routing?.deny?.[denyRole];
+    addDeny(`routing.deny.${denyRole}.adapters`, block?.adapters);
+    addDeny(`routing.deny.${denyRole}.models`, block?.models);
   }
 
   if (allow) {

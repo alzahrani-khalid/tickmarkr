@@ -638,7 +638,7 @@ consult: { prefer: ["grok:grok-4.5"] }
     expect(idx).toBeGreaterThan(-1);
     const tail = out.slice(idx);
     expect(tail).toContain("routing.map.chore.prefer 'grok' names uninstalled adapter 'grok'");
-    expect(tail).toContain("review.prefer 'grok:grok-4.5' names uninstalled adapter 'grok'");
+    expect(tail).toContain("review.prefer 'grok:grok-4.5' matches no installed configured channel");
     expect(tail).toContain("consult.prefer 'grok:grok-4.5' names uninstalled adapter 'grok'");
     // advisory: dead entries are named but never steer — T1 still routes to the static pick, nothing unroutable
     expect(out).toMatch(/T1.*claude-code:haiku/);
@@ -1405,13 +1405,11 @@ routing: { deny: { workers: { adapters: [${(opts.deniedWorkers ?? ["rv", "rc"]).
     }
     // v2.6.8 T1: a review-pool-demotion journaled by T0's review is only a SOFT preference in the resumed run
     // (daemon demotedReviewers, never an exclusion), so for never-dispatched T1 of two frontier identities both
-    // stay eligible and the demoted seat ranks last — even over prefer
+    // stay eligible and the listed seat ranks first, even when demoted.
     const dispatchedT0: [string, Record<string, unknown>, string] = ["task-dispatch", { attempt: 0, assignment: { adapter: "aw", model: "author-1" } }, "T0"];
     const demoted = await scenario({ "rev-a": "frontier", "rev-b": "frontier" }, {}, [dispatchedT0, ["review-pool-demotion", { gate: "review", reviewer: "rv:rev-b", reviewerTier: "frontier" }, "T0"]], {}, { prefer: ["rv:rev-b"] });
     expect(demoted).not.toContain("exactly one eligible cross-vendor review seat");
-    expect(demoted).toContain("    review: rv:rev-a");
-    // The task's review line (the seat pools block's review line lists review.prefer's strict order, rows 362 and 367 R5).
-    expect(demoted).not.toContain("    review: rv:rev-b");
+    expect(demoted).toContain("    review: rv:rev-b");
     // D-858 parity, one regression per production input (run-gates floor and pick, daemon.ts excludeReviewers):
     // (1) floor = this task's reviewers ∪ excludeReviewers — excludeReviewers starts empty at resume, so a replayed
     // demoted frontier seat never lifts the mid author's floor: the mid seat stays eligible beside both frontier ones
@@ -1432,7 +1430,7 @@ routing: { deny: { workers: { adapters: [${(opts.deniedWorkers ?? ["rv", "rc"]).
     }
     // v2.6.8 T1: the base engine's launch-caused demotion — its trigger a launch failure, or its pair counting one
     // beside a single non-silent real no-verdict — is never replayed, so prefer seats it in the matching run's
-    // preview; a real one-strike no-verdict demotion (silent) is replayed soft: still eligible, ranked last over prefer
+    // preview. A real one-strike no-verdict demotion ranks behind the other listed seat.
     const demotion = (data: Record<string, unknown>): [string, Record<string, unknown>, string] => ["review-pool-demotion", { reviewer: "rv:rev-b", seatAuthoredBytes: 0, ...data }, "T0"];
     const launch = strike({ cause: "seat-launch-failed" });
     for (const journal of [
@@ -1440,7 +1438,7 @@ routing: { deny: { workers: { adapters: [${(opts.deniedWorkers ?? ["rv", "rc"]).
       [strike({ cause: "truncated" }), launch, demotion({ cause: "seat-launch-failed", causes: ["truncated", "seat-launch-failed"] })],
       [launch, strike({ cause: "truncated" }), demotion({ cause: "truncated", seatAuthoredBytes: 12, causes: ["seat-launch-failed", "truncated"] })],
     ]) {
-      const kept = await scenario({ "rev-a": "frontier", "rev-b": "frontier" }, {}, [dispatchedT0, ...journal], {}, { prefer: ["rv:rev-b"] });
+      const kept = await scenario({ "rev-a": "frontier", "rev-b": "frontier" }, {}, [dispatchedT0, ...journal], {}, { prefer: ["rv:rev-b", "rv:rev-a"] });
       expect(kept).toContain("    review: rv:rev-b");
       expect(kept).not.toContain("exactly one eligible cross-vendor review seat");
     }
@@ -1448,7 +1446,7 @@ routing: { deny: { workers: { adapters: [${(opts.deniedWorkers ?? ["rv", "rc"]).
       [strike({ cause: "silent" }), demotion({ cause: "silent" })],
       [launch, strike({ cause: "truncated" }), demotion({ cause: "truncated", causes: ["seat-launch-failed", "truncated"] })],
     ]) {
-      const soft = await scenario({ "rev-a": "frontier", "rev-b": "frontier" }, {}, [dispatchedT0, ...journal], {}, { prefer: ["rv:rev-b"] });
+      const soft = await scenario({ "rev-a": "frontier", "rev-b": "frontier" }, {}, [dispatchedT0, ...journal], {}, { prefer: ["rv:rev-b", "rv:rev-a"] });
       expect(soft).not.toContain("exactly one eligible cross-vendor review seat");
       expect(soft).toContain("    review: rv:rev-a");
       expect(soft).not.toContain("    review: rv:rev-b");

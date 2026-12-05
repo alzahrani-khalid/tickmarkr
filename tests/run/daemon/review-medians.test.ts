@@ -27,13 +27,13 @@ function reviewRepo(ids: string[]) {
     files: [`${id}.txt`], gates: ["build", "test", "lint", "evidence", "scope", "review"],
   })), {
     tasks: Object.fromEntries(ids.map((id) => [id, [{ shell: `echo work > ${id}.txt && ${COMMIT} ${id}`, result: { ok: true, summary: id } }]])),
-  }, "concurrency: 1\ngates: { build: 'true', test: 'true', lint: 'true' }\nreview: { required: true, prefer: [seat-b, seat-a] }\n");
+  }, "concurrency: 1\ngates: { build: 'true', test: 'true', lint: 'true' }\nreview: { required: true }\n");
   const fakeChannels = fake.channels.bind(fake);
   fake.channels = (cfg) => {
     const [author, other] = fakeChannels(cfg);
     return [author!, { ...other!, tier: "cheap" }];
   };
-  return { repo, adapters: [fake, new Reviewer(scriptPath, "seat-a"), new Reviewer(scriptPath, "seat-b")] };
+  return { repo, adapters: [fake, new Reviewer(scriptPath, "seat-b"), new Reviewer(scriptPath, "seat-a")] };
 }
 
 test("a review time the daemon journals in its own run orders its next review pick", async () => {
@@ -47,7 +47,7 @@ test("a review time the daemon journals in its own run orders its next review pi
   }
   prior.append("run-end");
 
-  // A starts with median zero and outranks the preferred B. Its live sample makes its median exceed B's.
+  // A starts with median zero and outranks B. Its live sample makes its median exceed B's.
   const runId = "run-live-medians";
   const launched: string[] = [];
   const transport = vi.spyOn(llm, "runLlmDetailed").mockImplementation(async (adapter, model, prompt) => {

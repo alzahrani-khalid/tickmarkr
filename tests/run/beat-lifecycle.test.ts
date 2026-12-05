@@ -611,7 +611,7 @@ test("production dispatch refuses complete generation replacements during status
   } finally { await rig.close(); }
 }, 120_000);
 
-test("test: stop and start rollback wait through a Linux argv teardown ([comm] beside the same birth, group and cwd) after their own SIGTERM, while a different birth after the signal still refuses with the owner retained", async () => {
+test("test: stop waits through a Linux argv teardown ([comm] beside the same birth, group and cwd) after its own SIGTERM, while a different birth after the signal still refuses with the owner retained", async () => {
   // Stop: the first two identity reads after our SIGTERM are the teardown form (twin: a different birth).
   for (const flip of ["teardown", "birth"] as const) {
     const rig = boundaryRig();
@@ -643,33 +643,66 @@ test("test: stop and start rollback wait through a Linux argv teardown ([comm] b
       }
     } finally { await rig.close(); }
   }
+}, 120_000);
 
-  // Start rollback: an overrun start retires its own child; the first two reads after that SIGTERM are the teardown form.
+test("test: the start rollback fixture determinism holds the child through both checked teardown identity reads before it publishes the exit", async () => {
+  // Queue row 630: hold the real beat child at its first sleep, then control exit at the identity
+  // boundary. A longer test timeout cannot order the teardown reads ahead of a real SIGTERM exit.
   const overrun = mkRepo();
-  let launchedAt: number | undefined, lastSeen: ProcessIdentity | undefined, altered = 0;
+  const beatPath = supervisionBeatPath(overrun, "overseer");
+  const base = deps();
+  let child: ChildProcess | undefined;
+  let childIdentity: ProcessIdentity;
+  let launchedAt: number | undefined;
+  let beatSeen = false;
+  let exitObserved = false;
+  let altered = 0;
   let lastIdentityRead: ReturnType<BeatLifecycleDeps["identity"]> | undefined;
-  const kills: Array<[number, string]> = [];
+  const kills: Array<[number, NodeJS.Signals]> = [];
   const late = deps({
+    spawn: (command, args, options) => {
+      if (!Array.isArray(options.stdio)) throw new Error("expected beat log descriptors");
+      child = base.spawn(command, args, { ...options, stdio: [...options.stdio, "ipc"] });
+      childIdentity = { birth: `held-birth-${child.pid}`, command: [command, ...args].join(" "), cwd: overrun, pgid: child.pid! };
+      return child;
+    },
     now: () => {
       launchedAt ??= Date.now();
-      return launchedAt + (existsSync(supervisionBeatPath(overrun, "overseer")) ? 60_001 : 0);
+      return launchedAt + (beatSeen ? 60_001 : 0);
     },
     identity: (pid) => {
-      if (kills.length > 0 && lastSeen && altered < 2) { altered++; return lastIdentityRead = { ...lastSeen, command: "[node]" }; }
-      const id = table.identity(pid);
-      if (typeof id === "object") lastSeen = id;
-      return lastIdentityRead = id;
+      if (!child || pid !== child.pid) return base.identity(pid);
+      if (child.exitCode !== null || child.signalCode !== null) return lastIdentityRead = "DEAD";
+      if (kills.length === 0) {
+        // Latch at the identity read before production checks the records, even if the beat
+        // arrives between an earlier read-back and its deadline check.
+        beatSeen ||= owner(overrun, "overseer").pid === pid && existsSync(beatPath) && beatRecord(overrun, "overseer").pid === pid;
+        return lastIdentityRead = childIdentity;
+      }
+      altered++;
+      return lastIdentityRead = { ...childIdentity, command: "[node]" };
     },
-    kill: (pid, signal) => { kills.push([pid, signal]); process.kill(pid, signal); },
+    kill: (pid, signal) => { kills.push([pid, signal]); },
+    sleep: async (ms) => {
+      if (altered === 2 && !exitObserved) {
+        const [pid, signal] = kills[0]!;
+        child!.ref();
+        const exited = once(child!, "exit");
+        cleanupKill(pid, signal);
+        await exited;
+        exitObserved = true;
+      } else {
+        await base.sleep(ms);
+      }
+    },
   });
   const overran = await run(overrun, ["start", "overseer", "--seat", "s"], late);
   expect(altered, JSON.stringify({ kills, lastIdentityRead })).toBe(2);
   expect(overran).toMatchObject({ code: 1, out: expect.stringContaining("startup overran 60000 ms") });
   expect(overran.out).toMatch(/rolled back/);
   expect(overran.out).not.toContain("not proven");
-  const child = spawned.at(-1)!;
-  await until(() => child.exitCode !== null || child.signalCode !== null);
-  expect(kills).toEqual([[child.pid, "SIGTERM"]]);
+  expect(exitObserved).toBe(true);
+  expect(kills).toEqual([[child!.pid, "SIGTERM"]]);
   expect(existsSync(beatOwnerPath(overrun, "overseer"))).toBe(false);
 }, 120_000);
 
