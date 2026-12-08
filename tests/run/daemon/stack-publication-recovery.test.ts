@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { graphDefinitionHash, loadGraph } from "../../../src/graph/graph.js";
@@ -679,17 +679,18 @@ test("an intent at the expected parent rebuilds with budget or records one spent
 
 test("a marker-only failed ref rename at E refuses live abandon and restart reconciliation. Reset E or independent S or other contradictory reconciliation rows refuse without a second CAS or false completion", async () => {
   {
-    // Marker-only: Git writes the marked reflog entry, then its real lock rename fails (immutable ref file).
+    // Block the prepared ref rename while leaving the separate reflog directory writable.
     const w = await world("run-marker-only");
     const keys = w.round("a");
-    const loose = join(w.repo, ".git", "refs", "heads", w.runId);
+    const refDir = join(w.repo, ".git", "refs", "heads");
+    const mode = statSync(refDir).mode & 0o7777;
     let live;
     try {
       live = await w.locked(() => publishStack(w.target(keys), {
-        afterIntent() { execFileSync("chflags", ["uchg", loose]); },
+        afterIntent() { chmodSync(refDir, mode & ~0o222); },
       }));
     } finally {
-      execFileSync("chflags", ["nouchg", loose]);
+      chmodSync(refDir, mode);
     }
     // Commit was sent and its acknowledgement never came: uncertain, so the live abandon is refused.
     expect(live).toMatchObject({ kind: "uncertain", code: "ack-lost" });
