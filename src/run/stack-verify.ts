@@ -659,6 +659,18 @@ export type StackBuildOutcome =
   | { ok: true; from: string; commit: string; members: StackConstruction[] }
   | Extract<MergeOutcome, { ok: false }>;
 
+function stackCommitIdentity(repo: string): string {
+  // Like mergeTask in merge.ts, use Git's integration identity when it is available.
+  // A host without one still needs to construct the engine's candidate commit.
+  return (["AUTHOR", "COMMITTER"] as const).map(role => {
+    const ident = gitSync(repo, ["var", `GIT_${role}_IDENT`]);
+    const fields = ident.status === 0 ? /^(.+) <([^<>]+)> \d+ [+-]\d{4}$/u.exec(ident.stdout.trim()) : null;
+    const name = fields?.[1] ?? "tickmarkr";
+    const email = fields?.[2] ?? "tickmarkr@localhost";
+    return `GIT_${role}_NAME=${shq(name)} GIT_${role}_EMAIL=${shq(email)}`;
+  }).join(" ");
+}
+
 // The builder can construct an ordered chain of objects. A publishable stack close admits one member.
 export async function buildChain(repo: string, options: {
   branch: string;
@@ -671,10 +683,13 @@ export async function buildChain(repo: string, options: {
     const infra = (step: MergeStep, message: string): StackBuildOutcome => ({ ok: false, infra: { step, message } });
     let step: MergeStep = "ancestry";
     try {
+      let identity: string | undefined;
       const git = (cmd: string) => shGit(`git --no-replace-objects ${cmd}`, repo);
       const run = async (next: MergeStep, cmd: string) => {
         step = next;
-        return await seam?.(next) ?? await git(cmd);
+        return await seam?.(next) ?? await (next === "commit-tree"
+          ? shGit(`${identity ??= stackCommitIdentity(repo)} git --no-replace-objects ${cmd}`, repo)
+          : git(cmd));
       };
       const failure = (r: { code: number; stderr: string; stdout: string }) =>
         infra(step, (r.stderr || r.stdout).trim() || `exit ${r.code}`);

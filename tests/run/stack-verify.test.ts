@@ -482,6 +482,41 @@ test("candidate construction keeps ordered parents across two members and moves 
   expect(git(repo, "rev-parse", "HEAD")).toBe(members[1]!.gated);
 });
 
+test("stack candidate commits preserve configured Git identities and use an internal identity when Git has none", async () => {
+  const repo = makeRepo({ tracked: "base" });
+  const expected = git(repo, "rev-parse", "HEAD");
+  git(repo, "branch", "integration", expected);
+  git(repo, "checkout", "-qb", "task", expected);
+  writeFileSync(join(repo, "tracked"), "task");
+  git(repo, "commit", "-qam", "task");
+  const members = [{ branch: "task", gated: git(repo, "rev-parse", "HEAD"), message: "candidate" }];
+
+  vi.stubEnv("GIT_CONFIG_GLOBAL", "/dev/null");
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  vi.stubEnv("GIT_AUTHOR_NAME", undefined);
+  vi.stubEnv("GIT_AUTHOR_EMAIL", undefined);
+  vi.stubEnv("GIT_COMMITTER_NAME", undefined);
+  vi.stubEnv("GIT_COMMITTER_EMAIL", undefined);
+  git(repo, "config", "author.name", "Configured Author");
+  git(repo, "config", "author.email", "author@example.test");
+  git(repo, "config", "committer.name", "Configured Committer");
+  git(repo, "config", "committer.email", "committer@example.test");
+  const identity = async () => {
+    const result = await buildChain(repo, { branch: "integration", expected, members });
+    if (!result.ok) throw new Error(JSON.stringify(result));
+    return git(repo, "show", "-s", "--format=%an <%ae>%n%cn <%ce>", result.commit);
+  };
+  expect(await identity()).toBe("Configured Author <author@example.test>\nConfigured Committer <committer@example.test>");
+
+  for (const key of ["user.name", "user.email", "author.name", "author.email", "committer.name", "committer.email"]) {
+    git(repo, "config", "--unset", key);
+  }
+  git(repo, "config", "user.useConfigOnly", "true");
+  vi.stubEnv("GIT_AUTHOR_NAME", "");
+  vi.stubEnv("GIT_COMMITTER_NAME", "");
+  expect(await identity()).toBe("tickmarkr <tickmarkr@localhost>\ntickmarkr <tickmarkr@localhost>");
+});
+
 test("candidate construction distinguishes conflict moved head ancestry refusal and step failure. Scratch and verify-only checks reject symbolic same-OID refs", async () => {
   const repo = makeRepo({ tracked: "base" });
   const base = git(repo, "rev-parse", "HEAD");

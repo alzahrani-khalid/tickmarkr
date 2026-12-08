@@ -127,7 +127,8 @@ function gitEnv(): NodeJS.ProcessEnv {
   }
   return {
     ...env, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1",
-    GIT_NO_LAZY_FETCH: "1", GIT_COMMITTER_NAME: "tickmarkr", GIT_COMMITTER_EMAIL: "tickmarkr@localhost",
+    GIT_NO_LAZY_FETCH: "1", GIT_AUTHOR_NAME: "tickmarkr", GIT_AUTHOR_EMAIL: "tickmarkr@localhost",
+    GIT_COMMITTER_NAME: "tickmarkr", GIT_COMMITTER_EMAIL: "tickmarkr@localhost",
   };
 }
 
