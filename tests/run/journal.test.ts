@@ -1,20 +1,28 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test, vi } from "vitest";
 import { channelKey } from "../../src/adapters/types.js";
 import { buildDossierPrompt, type Dossier } from "../../src/run/consult.js";
-import { ATTEMPT_CAP_RELEASE, appendProfileDiscount, engagementComparable, formatJournalNarration, gateResultJournalData, Journal, newRunId, outstandingReviewFindings, parseRunId, readAllTelemetry, readProfileDiscounts, recordedGraphDefinitionHash, REVIEW_UPHELD_RELEASE, structuredFindings, TelemetryRowSchema } from "../../src/run/journal.js";
+import { ATTEMPT_CAP_RELEASE, appendProfileDiscount, engagementComparable, formatJournalNarration, gateResultJournalData, Journal, newRunId, outstandingReviewFindings, parseRunId, readJournalSnapshot, readJournalStrict, readAllTelemetry, readProfileDiscounts, recordedGraphDefinitionHash, REVIEW_UPHELD_RELEASE, structuredFindings, TelemetryRowSchema } from "../../src/run/journal.js";
 import { foldPairIntegrity, type DecisionEventWrite } from "../../src/run/protocol.js";
 import { MASK, redactSecrets } from "../../src/run/redact.js";
-import { makeRepo, quietGitInit } from "../helpers/tmprepo.js";
+import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
+import { integrationAnchor, runDaemon } from "../../src/run/daemon.js";
+import { createStackProofProducer, type StackProofOpening } from "../../src/run/stack-proof.js";
+import { EXACT_CANDIDATE_WITNESS, sha256 } from "../../src/run/verification-checkout.js";
+import { COMMIT, makeRepo, quietGitInit, setupRepo, T } from "../helpers/tmprepo.js";
 
 // Queue row 194 (D-2102): the stale-reader seam — the allocator's ticket mkdir (a 16-digit leaf) is the
 // instant between its read and its claim; `beforeTicket` runs there once, so other processes can overtake
 // a paused reader.
-const pause = vi.hoisted(() => ({ beforeTicket: undefined as (() => void) | undefined }));
+const pause = vi.hoisted(() => ({
+  beforeTicket: undefined as (() => void) | undefined,
+  publicationCut: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const mkdirSync = ((path: Parameters<typeof actual.mkdirSync>[0], options?: Parameters<typeof actual.mkdirSync>[1]) => {
@@ -22,7 +30,17 @@ vi.mock("node:fs", async (importOriginal) => {
     if (run && /^\d{16}$/.test(basename(String(path)))) { pause.beforeTicket = undefined; run(); }
     return actual.mkdirSync(path, options);
   }) as typeof actual.mkdirSync;
-  return { ...actual, mkdirSync, default: { ...actual, mkdirSync } };
+  const appendFileSync: typeof actual.appendFileSync = (path, body, options) => {
+    const cut = pause.publicationCut;
+    if (!cut || path !== cut.path || !actual.existsSync(`${path}.append.stage`)) {
+      return actual.appendFileSync(path, body, options);
+    }
+    pause.publicationCut = undefined;
+    const bytes = Buffer.from(body);
+    actual.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...actual, mkdirSync, appendFileSync, default: { ...actual, mkdirSync, appendFileSync } };
 });
 
 // Phase 46 (RES-01/RES-02 derivation half): the verbatim vendored incident fixture — a line subset of
@@ -1103,3 +1121,258 @@ process.stdout.write(ids.join("\\n"));`;
     }
   }, 120_000);
 });
+
+const tsxLoader = createRequire(import.meta.url).resolve("tsx");
+// The child runs in a fixture checkout, where a runner's bare tsx preload cannot resolve.
+const approvalCliEnv = () => ({
+  ...process.env,
+  NODE_OPTIONS: process.env.NODE_OPTIONS?.replace(/(^|\s)--import[= ]tsx(?=\s|$)/g, () => ` --import ${JSON.stringify(tsxLoader)}`),
+});
+const approveInCli = (repo: string, runId: string) => spawnSync(
+  process.execPath,
+  ["--import", tsxLoader, join(import.meta.dirname, "..", "..", "src", "cli", "index.ts"),
+    "approve", runId, "T1", "--by", "operator"],
+  { cwd: repo, encoding: "utf8", env: approvalCliEnv(), timeout: 30_000 },
+);
+
+test("test: real CLI approval as first writer preserves the classified physical prefix across staged cuts. Cut F0/F5/F6/F7/F8-lifecycle/F9 at zero bytes or a proper prefix or after complete JSON without newline. F8 first start validates creation, origin graph/anchor and a legal initial prefix without admitting work. Cut real scope approval inside its first row or between rows or inside audit JSON or after complete audit JSON without newline in tests/cli/approve-scope-merge.test.ts. Cut real plain approve or waive at zero bytes or a proper prefix or complete JSON without newline in tests/cli/approve.test.ts. Apply those three cuts to non-amending recheck in tests/cli/approve-recheck.test.ts. Compare snapshots before repair to CLI-approval-first recovery and two resumes. Incomplete first rows confer zero authority until fresh approval. Match each complete scope approval to its one audit at the reserved position. Each complete valid single yields one decision retaining its full payload. A valid waiver yields exactly one owed item. Preserve original park positions. Unrelated synced spend remains readable. The locked-E rebuild stays eligible. Finalization stays eligible where applicable", async () => {
+  for (const family of ["leave", "join", "tip", "resume", "beat"] as const) {
+    const { repo } = setupRepo([T("T1"), T("T2")], { tasks: {} });
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    const base = git("rev-parse", "HEAD");
+    const tree = git("rev-parse", "HEAD^{tree}");
+    const graph = loadGraph(repo);
+    const graphDefinition = graphDefinitionHash(graph);
+    for (const cut of ["empty", "prefix", "json"] as const) {
+      const runId = `run-approval-first-${family}-${cut}`;
+      git("branch", runId, base);
+      const journal = Journal.create(repo, runId);
+      const path = join(journal.dir, "journal.jsonl");
+      writeFileSync(join(journal.dir, "graph.json"), JSON.stringify(graph));
+      journal.append("baseline-start", undefined, { baseRef: base });
+      journal.append("run-start", undefined, { baseRef: base, branch: runId, pid: process.pid, engagementKey: "first",
+        graphDefinitionHash: graphDefinition, integrationAnchor: "journal" });
+      journal.append("task-human", "T1", { kind: "human-gate", reason: "operator decision" });
+      journal.append("task-dispatch", "T2", { attempt: 1 });
+      journal.append("test-interrupted-retry-reserved", "T2", { commit: base, attempt: 1 });
+      const park = journal.newestBinding("T1")!;
+      const keys = { runId, engagementKey: "first", joinKey: "join", attempt: 1 };
+      const joinStack = () => journal.append("stack-join", "T2", {
+        ...keys, branch: `${runId}--T2`, subject: base, H: base, taskTree: tree, E: base,
+      });
+      if (family === "leave") joinStack();
+      const prefix = readFileSync(path);
+      const previous = journal.readSourced();
+      pause.publicationCut = { path, keep: (bytes) => cut === "empty" ? 0 : cut === "prefix" ? 25 : bytes.length - 1 };
+      expect(() => {
+        switch (family) {
+          case "leave": return journal.append("stack-leave", "T2", { ...keys, dispositionKey: "leave", disposition: "park" });
+          case "join": return joinStack();
+          case "tip": return journal.append("tip-verify-start", undefined, { tip: base, cmdHash: "cmd", gates: ["test"] });
+          case "resume": return journal.append("run-resume", undefined, {
+            pid: process.pid, graphDefinitionHash: graphDefinition, integrationAnchor: "journal",
+          });
+          case "beat": return journal.append("run-beat", undefined, {
+            pid: process.pid, predecessor: previous.lines.at(-1), engagementKey: "first", progressLine: park.line,
+          });
+        }
+      }).toThrow("publication cut");
+      const interrupted = readFileSync(path);
+      expect(readJournalSnapshot(path).unreadableLines).toEqual([]);
+      const approval = approveInCli(repo, runId);
+      expect(approval.status, approval.stderr).toBe(0);
+      const repaired = readJournalSnapshot(path);
+      expect(repaired.unreadableLines).toEqual([]);
+      expect(readFileSync(path).subarray(0, interrupted.length)).toEqual(interrupted);
+      expect(readFileSync(path).subarray(0, prefix.length)).toEqual(prefix);
+      expect(journal.readSourced().lines.slice(0, previous.lines.length)).toEqual(previous.lines);
+      expect(journal.newestBinding("T1")).toEqual(park);
+      expect(repaired.events.filter((row) => row.event === "task-approved")).toHaveLength(1);
+      expect(repaired.events.filter((row) => row.event === "test-interrupted-retry-reserved")).toHaveLength(1);
+      if (family === "leave") expect(repaired.events.at(-2)?.data.dispositionKey).toBe("leave");
+      if (family === "tip" && cut !== "json") expect(repaired.events.at(-2)).toMatchObject({
+        event: "tip-verify-cancelled", data: { reason: "publication-cut", publication: "tip-verify-start" },
+      });
+      if (family === "beat" || family === "resume" || family === "join") {
+        expect(repaired.events.some((row) => row.event === { beat: "run-beat", resume: "run-resume", join: "stack-join" }[family])).toBe(false);
+      }
+    }
+  }
+
+  stackPublicationCuts();
+
+  const initial = setupRepo([T("T1")], { tasks: {} });
+  const origin = loadGraph(initial.repo);
+  const originBase = execFileSync("git", ["rev-parse", "HEAD"], { cwd: initial.repo, encoding: "utf8" }).trim();
+  for (const cut of ["empty", "prefix", "json"] as const) {
+    const first = Journal.create(initial.repo, `run-first-start-${cut}`);
+    const source = join(first.dir, "journal.jsonl");
+    writeFileSync(join(first.dir, "graph.json"), JSON.stringify(origin));
+    first.append("baseline-start", undefined, { baseRef: originBase });
+    pause.publicationCut = { path: source, keep: (bytes) => cut === "empty" ? 0 : cut === "prefix" ? 30 : bytes.length - 1 };
+    expect(() => first.append("run-start", undefined, {
+      pid: process.pid, branch: first.runId, graphDefinitionHash: graphDefinitionHash(origin),
+      integrationAnchor: "journal", baseRef: originBase,
+    })).toThrow("publication cut");
+    expect(approveInCli(initial.repo, first.runId).status).toBe(1);
+    expect(readJournalStrict(source)?.map((row) => row.event)).toEqual(["baseline-start"]);
+  }
+
+  const { repo, fake } = setupRepo([T("T1", { humanGate: true,
+    files: ["work.txt"],
+    acceptance: [{ oracle: "command", command: "test -f work.txt" }],
+    gates: ["build", "test", "lint", "evidence", "scope", "acceptance"], })], {
+    tasks: { T1: [{ shell: `printf done > work.txt && ${COMMIT} work`, result: { ok: true, summary: "done" } }] },
+  }, "routing:\n  map:\n    implement:\n      pin: { via: fake, model: fake-1 }\n");
+  const runId = "run-approval-first-resumes";
+  await runDaemon(repo, { runId, adapters: [fake], approvalWindowMs: 0 });
+  const journal = Journal.open(repo, runId);
+  const path = join(journal.dir, "journal.jsonl");
+  const park = journal.newestBinding("T1");
+  expect(park).toBeDefined();
+  const preload = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const append = fs.appendFileSync;
+    fs.appendFileSync = (path, data, ...options) => {
+      if (typeof path === "string" && path.endsWith(${JSON.stringify(`/${runId}/journal.jsonl`)})
+        && fs.existsSync(path + ".append.stage")) {
+        append(path, Buffer.from(data).subarray(0, 20), ...options);
+        process.kill(process.pid, "SIGKILL");
+      }
+      return append(path, data, ...options);
+    };
+    syncBuiltinESMExports();
+  `;
+  const cut = spawnSync(process.execPath, ["--import", tsxLoader,
+    "--import", `data:text/javascript;base64,${Buffer.from(preload).toString("base64")}`,
+    join(import.meta.dirname, "..", "..", "src", "cli", "index.ts"), "approve", runId, "T1", "--by", "cut",
+  ], { cwd: repo, encoding: "utf8", env: approvalCliEnv(), timeout: 30_000 });
+  expect(cut.signal, cut.stderr).toBe("SIGKILL");
+  expect(journal.replayStatuses().get("T1")).toBe("human");
+  const approved = approveInCli(repo, runId);
+  expect(approved.status, approved.stderr).toBe(0);
+  for (let index = 0; index < 2; index++) {
+    const resumed = await runDaemon(repo, { runId, adapters: [fake], resume: true, approvalWindowMs: 0 });
+    expect(resumed.done).toEqual(["T1"]);
+    expect(readJournalStrict(path)?.filter((row) => row.event === "task-approved")).toHaveLength(1);
+  }
+}, 120_000);
+
+function stackPublicationCuts() {
+  const { repo } = setupRepo([T("T1"), T("T2")], { tasks: {} });
+  const checkoutAlias = `${repo}-alias`;
+  symlinkSync(repo, checkoutAlias, "dir");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const E = git("rev-parse", "HEAD");
+  git("checkout", "-qb", "stack-member");
+  writeFileSync(join(repo, "stack-member.txt"), "stack member");
+  git("add", "stack-member.txt");
+  git("commit", "-qm", "stack member");
+  const H = git("rev-parse", "HEAD");
+  const tree = git("rev-parse", "HEAD^{tree}");
+  const S = git("commit-tree", tree, "-p", E, "-p", H, "-m", "candidate");
+  const graph = loadGraph(repo);
+  for (const event of ["stack-intent", "stack-publish"] as const) {
+    for (const cut of ["empty", "prefix", "json"] as const) {
+      const runId = `run-${event}-${cut}`;
+      git("branch", runId, E);
+      const journal = Journal.create(checkoutAlias, runId);
+      const path = join(journal.dir, "journal.jsonl");
+      writeFileSync(join(journal.dir, "graph.json"), JSON.stringify(graph));
+      journal.append("baseline-start", undefined, { baseRef: E });
+      journal.append("run-start", undefined, {
+        branch: runId, baseRef: E, integrationAnchor: "journal", graphDefinitionHash: graphDefinitionHash(graph),
+        pid: process.pid, engagementKey: "engagement",
+      });
+      journal.append("task-human", "T1", { kind: "human-gate" });
+      journal.append("task-dispatch", "T2", { attempt: 1 });
+      const park = journal.newestBinding("T1");
+      const joined = { runId, engagementKey: "engagement", attempt: 1, joinKey: "join" };
+      const closed = { ...joined, closeKey: "close" };
+      const job = { ...closed, jobKey: "job" };
+      const subject = sha256("task diff");
+      const commands = { test: "true" };
+      journal.append("stack-join", "T2", { ...joined, branch: "stack-member", subject, H, taskTree: tree, E });
+      journal.append("stack-close", "T2", { ...closed, cap: 1, parents: [E, H], tree, S });
+      journal.append("stack-job-start", "T2", { ...job, engineVersion: "engine", commands });
+      const nonce = "test-execution";
+      const opening: StackProofOpening = { gate: "test", configuredCommand: "true", actualCommand: "true", role: "scripted",
+        invocationId: nonce, nonce, witness: { policy: EXACT_CANDIDATE_WITNESS, id: "open", rawS: S } };
+      journal.append("stack-invocation", "T2", { ...job, opening });
+      journal.append("stack-reservation", "T2", { ...job, reservationKey: "spent", invocationId: nonce });
+      const proofDir = join(journal.dir, "proof");
+      mkdirSync(proofDir);
+      const producer = createStackProofProducer(proofDir, { ...job, taskId: "T2", engineVersion: "engine", rawS: S });
+      const ticket = producer.authorize(opening);
+      const receipt = {
+        invocationId: nonce, nonce, subject: { runId, taskId: "T2", attempt: 1, gate: "test" as const, subjectCommit: S },
+        termination: { kind: "exit" as const, exitCode: 0, signal: null, timedOut: false },
+      };
+      producer.close(ticket, {
+        invocationId: nonce, openingWitnessId: "open", witness: { ...opening.witness, id: "close" },
+        completion: { outcome: "completed", confirmedStart: true, exitCode: 0, signal: null }, quiescent: true, receipt,
+      });
+      producer.seal(ticket, nonce, { verdict: { kind: "green" }, manifest: { kind: "not-required" } });
+      const artifact = (stream: string) => ({
+        path: `gate-evidence/${nonce}-${stream}.log`, availability: "expired", sha256: sha256("retained digest"),
+        retainedBytes: 0, droppedBytes: 0, truncated: false,
+      });
+      const evidenceReceipt = { ...receipt, availability: "expired", redaction: { material: false },
+        stdout: artifact("stdout"), stderr: artifact("stderr") };
+      const keys = { ...job, transactionKey: "transaction", executionKey: "execution", E, S };
+      journal.append("gate-result", "T2", {
+        ...job, branch: "stack-member", gate: "test", commit: subject, subjectHead: H, tree, measuredTree: tree,
+        E, S, executionKey: keys.executionKey, cmd: "true", fullSuite: true, testExecution: "executed", originRunRoot: journal.dir,
+        pass: true, exitCode: 0, fingerprints: [], nonce, evidenceReceipt, evidenceReceipts: [evidenceReceipt],
+      });
+      expect(journal.read().at(-1)).toMatchObject({ event: "stack-publication-incomplete",
+        data: { publication: "gate-result", executionKey: keys.executionKey } });
+      expect(() => journal.append("stack-intent", "T2", keys)).toThrow(/lost its journal binding/);
+      journal.append("stack-job-complete", "T2", { ...job, outcome: "green", execution: { executionKey: keys.executionKey, invocationId: nonce } });
+      if (event === "stack-publish") {
+        journal.append("stack-intent", "T2", keys);
+        git("update-ref", `refs/heads/${runId}`, S, E);
+      }
+      pause.publicationCut = { path, keep: (bytes) => cut === "empty" ? 0 : cut === "prefix" ? 32 : bytes.length - 1 };
+      expect(() => journal.append(event, "T2", keys)).toThrow("publication cut");
+      const bytes = readFileSync(path);
+      if (event === "stack-intent" && cut === "json") {
+        const foreign = join(repo, ".tickmarkr", "other-checkout");
+        mkdirSync(join(foreign, ".tickmarkr", "runs", runId), { recursive: true });
+        unlinkSync(checkoutAlias);
+        symlinkSync(foreign, checkoutAlias, "dir");
+        try {
+          const refused = approveInCli(repo, runId);
+          expect(refused.status).toBe(1);
+          expect(refused.stderr).toContain("cannot revalidate the staged publication");
+          const originalPath = join(repo, ".tickmarkr", "runs", runId, "journal.jsonl");
+          expect(readFileSync(originalPath)).toEqual(bytes);
+          expect(readJournalSnapshot(originalPath).events.some((row) => row.event === "task-approved")).toBe(false);
+        } finally {
+          unlinkSync(checkoutAlias);
+          symlinkSync(repo, checkoutAlias, "dir");
+        }
+      }
+      const observed = approveInCli(repo, runId);
+      expect(observed.status, observed.stderr).toBe(0);
+      expect(readFileSync(path).subarray(0, bytes.length)).toEqual(bytes);
+      expect(journal.newestBinding("T1")).toEqual(park);
+      expect(readJournalStrict(path)?.filter((row) => row.event === "stack-reservation")).toHaveLength(1);
+      if (event === "stack-intent" && cut !== "json") {
+        expect(journal.read().filter((row) => row.event === "stack-intent")).toEqual([]);
+        expect(git("rev-parse", runId)).toBe(E);
+        journal.append("stack-intent", "T2", keys);
+      }
+      if (event === "stack-intent") {
+        git("update-ref", `refs/heads/${runId}`, S, E);
+        journal.append("stack-publish", "T2", keys);
+      }
+      journal.append("merge", "T2", { ...keys, commit: S });
+      expect(integrationAnchor(journal.read())).toEqual({ anchor: S });
+      for (const name of ["stack-intent", "stack-publish", "merge"]) {
+        expect(journal.read().filter((row) => row.event === name)).toHaveLength(1);
+      }
+    }
+  }
+}

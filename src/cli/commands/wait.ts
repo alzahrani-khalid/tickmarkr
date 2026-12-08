@@ -4,15 +4,15 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { parseArgs } from "node:util";
 import { SEAT_MARKER_ENV } from "../../drivers/host-env.js";
-import { graphDefinitionHash, loadGraph, stateDirName } from "../../graph/graph.js";
+import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { decisionCommands, permittedDecisionVerbs } from "../../run/decision-verbs.js";
-import { effectiveEvents, engagementComparable, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, visibleControls, withPhysicalLine, type JournalEvent } from "../../run/journal.js";
+import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
 import { runLockOwner } from "../../run/lock.js";
 import { commandHelp, hasHelpFlag } from "../help.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, recordProjection, statusRunInputs } from "./status.js";
+import { daemonLiveness, recordProjection, statusRecord, statusRunInputs } from "./status.js";
 import { StatusSnapshotSchema, type StatusSnapshot } from "./status-snapshot.js";
 
 export type WaitOpts = { now?: () => number; sleep?: (ms: number) => Promise<void>; env?: NodeJS.ProcessEnv };
@@ -23,7 +23,16 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 
 /** An append-only cursor. A partial UTF-8 character or JSON row survives until the next read. */
 export class JournalTail {
-  readonly events: JournalEvent[] = [];
+  private readonly parsed: JournalEvent[] = [];
+  private snapshot?: JournalSnapshot;
+  private stage?: Buffer;
+  private chunks: Buffer[] = [];
+  get events(): JournalEvent[] { return this.snapshot?.events ?? this.parsed; }
+  get classifiedRaw(): string { return this.snapshot?.classifiedRaw ?? this.raw; }
+  get readable(): boolean {
+    return this.snapshot ? this.snapshot.unreadableLines.length === 0
+      : this.events.length === this.raw.split("\n").filter((line) => line.trim()).length;
+  }
   raw = "";
   private offset = 0;
   private completeLines = 0;
@@ -38,15 +47,18 @@ export class JournalTail {
   }
 
   get line(): number { return this.completeLines + (this.pending.length ? 1 : 0); }
-  get completeLineCount(): number { return this.completeLines; }
+  get completeLineCount(): number { return Math.min(this.completeLines, (this.snapshot?.pendingLine ?? Infinity) - 1); }
 
   read(): JournalEvent[] {
+    const before = journalPublicationMetadata(this.path);
     const stat = statSync(this.path);
     if (stat.ino !== this.identity.ino || stat.dev !== this.identity.dev || stat.size < this.offset) {
       throw new Error(`journal replaced or truncated: ${this.path}`);
     }
-    if (stat.size === this.offset) return [];
-    if (this.provisional) this.events.pop();
+    const grew = stat.size !== this.offset;
+    const priorComplete = this.completeLineCount;
+    if (!grew && (before === undefined ? this.stage === undefined : this.stage?.equals(before))) return [];
+    if (this.provisional) this.parsed.pop();
     this.provisional = false;
     const fresh: JournalEvent[] = [];
     const parse = (text: string, line: number, complete = true): boolean => {
@@ -54,7 +66,7 @@ export class JournalTail {
       if (!rows.length) return false;
       const row = rows[0]!;
       if (row && typeof row === "object") withPhysicalLine(row, line);
-      this.events.push(row);
+      this.parsed.push(row);
       if (complete) fresh.push(row);
       return true;
     };
@@ -63,7 +75,9 @@ export class JournalTail {
       const bytes = readSync(this.fd, buffer, 0, buffer.length, this.offset);
       if (!bytes) throw new Error(`journal ended during read: ${this.path}`);
       this.offset += bytes;
-      const text = this.decoder.write(buffer.subarray(0, bytes));
+      const chunk = buffer.subarray(0, bytes);
+      this.chunks.push(chunk);
+      const text = this.decoder.write(chunk);
       this.raw += text;
       const lines = (this.pending + text).split("\n");
       this.pending = lines.pop()!;
@@ -72,7 +86,15 @@ export class JournalTail {
     // Status can describe valid JSON without a newline, but only a completed physical
     // line can wake wait. Retain provisional evidence without consuming that wakeup.
     if (this.pending.length) this.provisional = parse(this.pending, this.completeLines + 1, false);
-    return fresh;
+    const after = journalPublicationMetadata(this.path);
+    if (fstatSync(this.fd).size > this.offset) return [...fresh, ...this.read()];
+    this.stage = after;
+    this.snapshot = classifyJournalCursor(this.path, () => Buffer.concat(this.chunks, this.offset), after,
+      this.provisional ? this.parsed.at(-1) : undefined);
+    return this.snapshot ? this.events.filter((row) => {
+      const line = physicalLine([row], 0);
+      return line > priorComplete && line <= this.completeLineCount;
+    }) : grew ? fresh : this.events.filter((row) => physicalLine([row], 0) > priorComplete);
   }
 }
 
@@ -130,17 +152,12 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
   const daemon = daemonLiveness(history).state;
   const source = join(cwd, stateDirName(cwd), "runs", runId, "journal.jsonl");
   const basis = createHash("sha256").update(tail.raw).digest("hex");
-  const readable = tail.events.length === tail.raw.split("\n").filter(line => line.trim()).length;
+  const readable = tail.readable;
   const fold = currentOwed(history, cwd);
-  // Match readRunRecord's engagement inputs, including the newest rehash audit.
-  // The exported status projection owns task states, phases and dependency blockers.
-  const comparable = engagementComparable(tail.events, graphDefinitionHash(loaded)).comparable;
-  let rehashAt: number | undefined;
-  if (comparable) for (let i = tail.events.length - 1; i >= 0; i--) {
-    if (tail.events[i]!.event === "graph-rehash") { rehashAt = i; break; }
-  }
-  const { graph, record, removed, operator: operatorFold } = statusRunInputs(loaded, { runId, raw: tail.raw, events: tail.events, comparable,
-    ...(rehashAt === undefined ? {} : { rehashAt }) }, source);
+  const original = statusRecord(runId, loaded, {
+    raw: tail.raw, classifiedRaw: tail.classifiedRaw, events: tail.events, unreadableLines: readable ? [] : [tail.line],
+  });
+  const { graph, record, removed, operator: operatorFold } = statusRunInputs(loaded, original, source);
   const events = record.events === tail.events ? history : effectiveEvents(record.events);
   const operator = operatorFold.snapshot({ graph, definitionGraph: loaded, sequence: tail.line, observedAt, readable,
     daemonDead: daemon === "dead", owed: { basis, fold }, basis });

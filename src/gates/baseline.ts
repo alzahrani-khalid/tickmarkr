@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { DEFAULT_EVIDENCE_QUOTA_BYTES, type TickmarkrConfig } from "../config/config.js";
 import type { AcceptanceItem } from "../graph/schema.js";
-import { dependencyLinkRefusal, gitSync, DEFAULT_SHELL_TIMEOUT_MS, describeCapacity, type RunCapacity, sameCapacity, sh, type ShellOptions, type ShResult } from "../run/git.js";
+import { dependencyLinkRefusal, gitSync, DEFAULT_SHELL_TIMEOUT_MS, describeCapacity, gateInvocationId, GateInvocationRefusal, type GateInvocationHook, type GateInvocationRole, type RunCapacity, sameCapacity, sh, type ShellOptions, type ShResult } from "../run/git.js";
 import { executionSignal } from "../run/execution-budget.js";
 import type { GateOutcome } from "../run/outcome.js";
 import type { GateResult } from "./types.js";
@@ -32,7 +32,7 @@ declare module "./types.js" {
   }
 }
 
-/** Evidence is observational: the command verdict never depends on this store. */
+/** Receipt storage is observational. An invocation hook can refuse execution. */
 export interface GateEvidenceOptions {
   artifactDir?: string;
   runId?: string;
@@ -41,6 +41,7 @@ export interface GateEvidenceOptions {
   subjectCommit?: string;
   quotaBytes?: number;
   env?: NodeJS.ProcessEnv;
+  invocationHook?: GateInvocationHook;
   /** Injectable storage boundary; mandatory manifest/reporter writes do not use it. */
   write?: (path: string, bytes: Buffer) => void;
 }
@@ -144,8 +145,11 @@ export function resolveEvidenceArtifact(root: string, ref: EvidenceArtifact): Ev
 }
 
 export function beginGateEvidence(cwd: string, gate: string, command: string, opts: GateEvidenceOptions = {}, nonce?: string) {
-  let invocationId = nonce ?? randomUUID();
-  let artifactId = /^[a-zA-Z0-9-]+$/.test(invocationId) ? invocationId : createHash("sha256").update(invocationId).digest("hex");
+  const invocationNonce = nonce ?? randomUUID();
+  let invocationId = invocationNonce;
+  let shellAttempt = 1;
+  const artifactKey = (id: string) => /^[a-zA-Z0-9-]+$/.test(id) ? id : createHash("sha256").update(id).digest("hex");
+  let artifactId = artifactKey(invocationId);
   let subjectCommit = opts.subjectCommit ?? null;
   if (!subjectCommit) {
     try {
@@ -161,15 +165,21 @@ export function beginGateEvidence(cwd: string, gate: string, command: string, op
   const history: GateEvidenceReceipt[] = [];
   return {
     root, history,
+    invocation(role: GateInvocationRole, configuredCommand = command): ShellOptions["gateInvocation"] {
+      const hook = opts.invocationHook;
+      return hook && { hook, nonce: invocationNonce, gate, role, configuredCommand };
+    },
     observe(receipt: ShellReceipt) {
       if (pendingId) {
         history.push(this.finish());
-        invocationId = pendingId; artifactId = pendingId; pendingId = undefined;
+        invocationId = pendingId; artifactId = artifactKey(pendingId); pendingId = undefined;
       }
       observed = receipt;
       // A shell-internal pre-spawn retry receives an id before it executes too. Keep the failed
       // attempt current until a later observation proves that the shell actually tried again.
-      if (receipt.outcome === "spawn-failed") pendingId = randomUUID();
+      if (receipt.outcome === "spawn-failed") {
+        pendingId = opts.invocationHook ? gateInvocationId(invocationNonce, ++shellAttempt) : randomUUID();
+      }
     },
     finish(stdout = "", stderr = ""): GateEvidenceReceipt {
       const termination: GateEvidenceReceipt["termination"] = {
@@ -1103,9 +1113,9 @@ const invalidCaptureEntry = (
 // asks the report to certify), never a sum of every summary line in stdout — tests that spawn
 // nested runners echo their own summaries through the filter and inflated a baseline by two files,
 // so any diff that changed the nested echo read as a deficit. Any other command keeps the stdout sum.
-const captureFileCount = async (cwd: string, cmd: string, raw: string): Promise<Pick<BaselineCommand, "fileCount" | "fileCountSource">> => {
+const captureFileCount = async (cwd: string, gate: string, cmd: string, raw: string, evidence?: GateEvidenceOptions): Promise<Pick<BaselineCommand, "fileCount" | "fileCountSource">> => {
   if (!isVitestTestCommand(cmd, cwd)) return { fileCount: runnerFileCount(raw) };
-  const fileCount = await manifestFileCount(cmd, cwd);
+  const fileCount = await manifestFileCount(cmd, cwd, evidence, gate);
   return fileCount === null ? { fileCount } : { fileCount, fileCountSource: "manifest" };
 };
 
@@ -1145,7 +1155,8 @@ async function runCapture(name: string, cmd: string, cwd: string, ceilingMs: num
   const evidence = beginGateEvidence(cwd, name, cmd, opts.evidence, nonce);
   const run = async (command: string) => {
     const result = await sh(command, cwd, ceilingMs, {
-      env, onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
+      env, gateInvocation: evidence.invocation("scripted"),
+      onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
     });
     return { result, receipt: evidence.finish(result.stdout, result.stderr) };
   };
@@ -1180,7 +1191,7 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
     if (timing.failed) failed.add(timing.file);
   }
   const listingBudget = remainingMs();
-  const manifest = listingBudget > 0 ? await captureTestManifest(cmd, cwd, { env, remainingMs: listingBudget }) : null;
+  const manifest = listingBudget > 0 ? await captureTestManifest(cmd, cwd, { env, remainingMs: listingBudget, evidence: opts.evidence, gate: name }) : null;
   const stranded = manifest?.filter(file => !Object.hasOwn(first.completed, file));
   const recovery = { rerunFiles: 0, droppedFiles: failed.size, firstPassStrandedFiles: stranded?.length ?? null };
   const count = manifest ? { fileCount: manifest.length, fileCountSource: "manifest" as const } : { fileCount: null };
@@ -1199,7 +1210,7 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
     recovery.rerunFiles = selected.length;
     invocation = await runCapture(name, cmd, cwd, timeout, opts, env, retry);
   } catch (error) {
-    if (executionSignal()?.aborted) throw error;
+    if (error instanceof GateInvocationRefusal || executionSignal()?.aborted) throw error;
     return { entry: invalid() };
   }
 
@@ -1295,7 +1306,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       );
       base.commands[name] = {
         ...invalidCaptureEntry(durationMs, "ceiling-kill"), partial: true, ...fileTiming(files, durationMs),
-        ...(r.capacity ? { capacity: r.capacity } : {}), ...await captureFileCount(cwd, cmd, raw),
+        ...(r.capacity ? { capacity: r.capacity } : {}), ...await captureFileCount(cwd, name, cmd, raw, opts.evidence),
       };
       continue;
     }
@@ -1312,7 +1323,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
         + `the measurement cannot distinguish a pre-existing failure from one caused by exhaustion. `
         + `First invalidating line: ${invalidatingLines[0]}`,
       );
-      base.commands[name] = { ...invalidCaptureEntry(durationMs, "resource-exhaustion", invalidatingLines), ...await captureFileCount(cwd, cmd, raw) };
+      base.commands[name] = { ...invalidCaptureEntry(durationMs, "resource-exhaustion", invalidatingLines), ...await captureFileCount(cwd, name, cmd, raw, opts.evidence) };
       continue;
     }
     if (env && report && r.code !== 0) {
@@ -1333,7 +1344,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     if (missingReport || runnerVerdict === "infra") {
       const reason = missingReport ? "has no valid invocation-bound report" : "carries runner-infrastructure evidence";
       console.error(`tickmarkr: baseline capture for "${name}" ${reason} — it recorded NO verdict; nothing is forgiven for this command`);
-      base.commands[name] = { ...invalidCaptureEntry(durationMs, "infra", withoutVitestEchoBlocks(combinedOutput).filter((line) => isInfraLine(line.replace(ANSI_RE, "")))), ...await captureFileCount(cwd, cmd, raw) };
+      base.commands[name] = { ...invalidCaptureEntry(durationMs, "infra", withoutVitestEchoBlocks(combinedOutput).filter((line) => isInfraLine(line.replace(ANSI_RE, "")))), ...await captureFileCount(cwd, name, cmd, raw, opts.evidence) };
       continue;
     }
     base.commands[name] = {
@@ -1346,7 +1357,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       missingCommand: missingConfiguredCommand(cmd, r),
       durationMs,
       ...fileTiming(files, durationMs),
-      ...await captureFileCount(cwd, cmd, raw),
+      ...await captureFileCount(cwd, name, cmd, raw, opts.evidence),
       ceilingMs: effectiveCeilingMs({ durationMs }),
       // T7: the world this measurement was taken in, so a later reader can ask whether its own world
       // is the same one. Recorded from THIS command's own shell result, never re-derived here.
@@ -1492,10 +1503,12 @@ async function compareToBaselineFresh(
     try {
       r = await sh(cmd, cwd, ceilingMs, {
         env: opts.evidence?.env,
+        gateInvocation: evidence.invocation("scripted"),
         onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
         ...(name === "build" ? { receiptAttribution: opts.taskBuildAttribution } : {}),
       });
     } catch (error) {
+      if (error instanceof GateInvocationRefusal) throw error;
       const evidenceReceipt = evidence.finish();
       // A launch refusal is infrastructure; cancellation and other thrown control flow still unwind.
       if (evidenceReceipt.termination.kind !== "not-started" || executionSignal()?.aborted) throw error;

@@ -2,6 +2,16 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.33.0 — candidate verification and recovery
+
+- Candidate verification records the exact invocation and keeps authenticated completion proof outside the run journal. Gate control can defer a full job separately from the gate result and account for a witnessed execution before repair.
+- Journal recovery classifies interrupted writes. Git ref transactions and scratch checkout recovery retain ownership evidence, and graph and approval locks stay exclusive during reclaim.
+- Resume records immutable spec identity, preserves kept parks and scope approvals across split recovery, and honors durable supersession decisions.
+- The stack configuration is in the public schema. A cancelled candidate cannot spawn after its authorization callback returns.
+- Fleet model speed now reads the mean output tokens per second from Artificial Analysis `performance_v3`. The speed column was empty before this fix. The nested legacy median remains a fallback until Artificial Analysis retires that field on 2026-12-10.
+- T17–T25 are deferred to 2.34.0.
+- Both owed T11 reviews were performed by agy (Gemini 4 Neon xhigh) through `tickmarkr verify`. The run journal cannot record those reviews yet and still shows two outstanding checks. OWED-REVIEW-RESEAT is tracked for 2.34.0.
+
 ## v2.32.0 — the review seat you rank, deny or readmit is the seat that runs, and every gate verdict stands on independent evidence
 
 - `review.prefer` is now a strict order: listed review seats rank in list order ahead of medians and rotation, and a demoted listed seat ranks after healthy listed seats but before every unlisted one. One review-entry matcher (exact `adapter:model`, then a known adapter id, then an exact model id) decides it everywhere: routing, plan lints and the fleet. With no `review.prefer`, the order is unchanged.

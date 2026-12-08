@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { approve } from "../../src/cli/commands/approve.js";
 import { loadConfig } from "../../src/config/config.js";
 import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
-import { Journal } from "../../src/run/journal.js";
+import { Journal, physicalLine, readJournalSnapshot } from "../../src/run/journal.js";
 import { integrationBranch } from "../../src/run/merge.js";
 import { setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -253,4 +253,56 @@ test("test: with two siblings sharing the requested path the grant is refused na
   expect(graph.tasks.find((t) => t.id === "T1")!.files).toEqual(["owned.txt", "needed.txt"]);
   expect(graph.tasks.find((t) => t.id === "T2")!.files).toEqual(["needed.txt"]);
   expect(graph.tasks.find((t) => t.id === "T3")!.files).toEqual(["third.txt", "extra.txt"]);
+});
+
+const publicationCut = vi.hoisted(() => ({
+  next: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    const cut = publicationCut.next;
+    if (!cut || path !== cut.path || !fs.existsSync(`${path}.append.stage`)) {
+      return fs.appendFileSync(path, body, options);
+    }
+    publicationCut.next = undefined;
+    const bytes = Buffer.from(body);
+    fs.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("a real scope approval becomes visible with its one audit at the reserved line", async () => {
+  for (const cut of ["approval-prefix", "between", "audit-prefix", "audit-json"] as const) {
+    const seed = seedScopeRun({ runId: `run-scope-cut-${cut}`, marked: true, requesterAt: "merge" });
+    doneMerged(seed);
+    parkRequester(seed);
+    const { journal, journalPath } = seed;
+    const park = journal.newestBinding("T1")!;
+    const prefix = readFileSync(journalPath);
+    publicationCut.next = { path: journalPath, keep: (bytes) => {
+      const first = bytes.indexOf(10) + 1;
+      if (cut === "approval-prefix") return first - 9;
+      if (cut === "between") return first;
+      return cut === "audit-prefix" ? first + 28 : bytes.length - 1;
+    } };
+    const args = [journal.runId, "T1", "--files", "needed.txt", "--by", "operator"];
+    await expect(approve(args, seed.repo)).rejects.toThrow("publication cut");
+    const interrupted = readJournalSnapshot(journalPath);
+    expect(interrupted.events.some((row) => row.event === "task-approved" || row.event === "graph-rehash")).toBe(false);
+    expect(interrupted.unreadableLines).toEqual([]);
+    expect(journal.newestBinding("T1")).toEqual(park);
+    if (cut === "approval-prefix") await approve(args, seed.repo);
+    else await expect(approve(args, seed.repo)).rejects.toThrow(/not parked|not a parked/);
+    const repaired = readJournalSnapshot(journalPath);
+    const decision = repaired.events.findIndex((row) => row.event === "task-approved");
+    const reserved = park.line + (cut === "approval-prefix" ? 2 : 1);
+    expect(physicalLine(repaired.events, decision)).toBe(reserved);
+    expect(physicalLine(repaired.events, decision + 1)).toBe(reserved + 1);
+    expect(repaired.events.filter((row) => row.event === "graph-rehash")).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({ approval: repaired.events[decision]?.ts, by: "operator" }) }),
+    ]);
+    expect(readFileSync(journalPath).subarray(0, prefix.length)).toEqual(prefix);
+  }
 });

@@ -49,7 +49,7 @@ test("Leg-2 (OBS-1052): a seat with no verdict on rounds 1 and 2 is absent from 
   const { repo, fake, scriptPath } = setupRepo(
     [T("T1", pin), T("T2", { deps: ["T1"], ...pin }), T("T3", { deps: ["T2"], ...pin })],
     { tasks: { T1: work("t1"), T2: work("t2"), T3: work("t3") } },
-    "review: { required: true, prefer: [seat-a, seat-b] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b] } } }\n",
+    "gates: { test: 'test -e .git' }\nreview: { required: true, prefer: [seat-a, seat-b] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b] } } }\n",
   );
   fake.channels = () => [{ adapter: "fake", model: "fake-1", vendor: fake.vendor, channel: "sub", tier: "frontier" },
     { adapter: "fake", model: "fake-2", vendor: "fake-b", channel: "api", tier: "cheap" }];
@@ -77,7 +77,7 @@ test("test: the daemon keeps every approval reason out of the released attempt's
       { shell: `echo one > t1.txt && ${COMMIT} first`, result: { ok: true, summary: "first" } },
       { shell: `echo two > t1.txt && ${COMMIT} second`, result: { ok: true, summary: "second" } },
     ] } },
-    "review: { required: true, prefer: [seat-a, seat-b, seat-c] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b, seat-c] } } }\n",
+    "gates: { test: 'test -e .git' }\nreview: { required: true, prefer: [seat-a, seat-b, seat-c] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b, seat-c] } } }\n",
   );
   fake.channels = () => [{ adapter: "fake", model: "fake-1", vendor: fake.vendor, channel: "sub", tier: "frontier" },
     { adapter: "fake", model: "fake-2", vendor: "fake-b", channel: "api", tier: "cheap" }];
@@ -267,7 +267,7 @@ test("test: a funded lint repair and a funded oracle acceptance repair each reco
       "review: { required: true, prefer: [seat-a] }\nrouting: { deny: { workers: { adapters: [seat-a] } } }\n"
         // Retain the interrupted attempt's checkout: a journal rewind cannot undo run-end cleanup.
         + (resumedBattery ? "visibility: { keepPanes: forever }\n" : "")
-        + (gate === "lint" ? "gates: { lint: 'test ! -f t1.txt || grep -q fixed t1.txt' }\n" : ""),
+        + (gate === "lint" ? "gates: { test: 'test -e .git', lint: 'test ! -f t1.txt || grep -q fixed t1.txt' }\n" : "gates: { test: 'test -e .git' }\n"),
     );
     fake.channels = () => [{ adapter: "fake", model: "fake-1", vendor: fake.vendor, channel: "sub", tier: "frontier" },
       { adapter: "fake", model: "fake-2", vendor: "fake-b", channel: "api", tier: "cheap" }];
@@ -350,7 +350,7 @@ test("test: the production daemon repair funded by a first material review findi
   const { repo, fake, scriptPath } = setupRepo(
     [T("T1", { ...pin, files: ["t1.txt"], gates: ["build", "test", "lint", "evidence", "scope", "review"] })],
     { tasks: { T1: [1, 2, 3, 4].map(attempt) } },
-    "review: { required: true, prefer: [seat-a] }\nrouting: { deny: { workers: { adapters: [seat-a] } } }\n",
+    "gates: { test: 'test -e .git' }\nreview: { required: true, prefer: [seat-a] }\nrouting: { deny: { workers: { adapters: [seat-a] } } }\n",
   );
   fake.channels = () => [{ adapter: "fake", model: "fake-1", vendor: fake.vendor, channel: "sub", tier: "frontier" },
     { adapter: "fake", model: "fake-2", vendor: "fake-b", channel: "api", tier: "cheap" }];

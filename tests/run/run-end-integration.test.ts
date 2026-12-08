@@ -1,6 +1,6 @@
 // 2.8.1 T1 (ANL-023 §7.1): run end verifies a fresh, witnessed checkout of its tip and closes on an identity check
 // after the last await. Every row runs through the production daemon (runDaemon + FakeAdapter + subprocess driver).
-import { execSync, spawnSync } from "node:child_process";
+import { execSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -93,9 +93,9 @@ function fixture(runId: string, { tasks = "merged", tip = "", commands = true, s
   return { repo, runId, branch, foreign, blob: blobSha, mark, fake };
 }
 
-async function close(fx: Fixture, { resume = false, narrate }: { resume?: boolean; narrate?: (e: JournalEvent) => void } = {}) {
+async function close(fx: Fixture, { resume = false, narrate, notify }: { resume?: boolean; narrate?: (e: JournalEvent) => void; notify?: () => Promise<void> } = {}) {
   const driver = new SubprocessDriver();
-  driver.notify = async () => {};
+  driver.notify = notify ?? (async () => {});
   const [orderFrom, addsFrom] = [order.length, tipAdds.length]; // this close's own records only
   const summary = await runDaemon(fx.repo, { adapters: [fx.fake], driver, runId: fx.runId, resume, approvalWindowMs: 0, narrate });
   const events = Journal.open(fx.repo, fx.runId).read();
@@ -504,3 +504,124 @@ test("test: through the production daemon the value leg's printed repair parsed 
 }, 600_000);
 
 const mainCommitOf = (repo: string) => sh("git rev-parse main", repo);
+
+test("a real CLI approval competes with production final close during dead-owner reclaim and is either included before the final sample or follows completed run-end and graph-lock release", async () => {
+  for (const winner of ["cli", "final"] as const) {
+    const fx = fixture(`run-close-reclaim-${winner}`, { tasks: "idle", commands: false });
+    const state = tickmarkrDir(fx.repo);
+    const approvalLock = join(state, "approval.lock");
+    const graphLock = join(state, "graph.lock");
+    const marks = makeTestTempDir("tickmarkr-final-reclaim-");
+    const dead = 2_147_483_000;
+    const deadBytes = JSON.stringify({ pid: dead, runId: fx.runId, startedAt: 1 });
+    let cli: ReturnType<typeof start> | undefined;
+    let completed = false;
+
+    const at = async (mark: string) => {
+      const until = Date.now() + 15000;
+      while (!existsSync(join(marks, mark))) {
+        if (Date.now() > until) throw new Error(`CLI never reached ${mark}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    function start() {
+      const proc = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        const [repo, runId, marks, winner] = process.argv.slice(1);
+        const approval = repo + "/.tickmarkr/approval.lock";
+        const graph = repo + "/.tickmarkr/graph.lock";
+        const journal = repo + "/.tickmarkr/runs/" + runId + "/journal.jsonl";
+        const unlink = fs.unlinkSync;
+        const open = fs.openSync;
+        const append = fs.appendFileSync;
+        const mark = (name) => fs.writeFileSync(marks + "/" + name, "");
+        let paused = false;
+        const pause = () => {
+          if (paused) return;
+          paused = true;
+          mark("paused");
+          const until = Date.now() + 20000;
+          const cell = new Int32Array(new SharedArrayBuffer(4));
+          while (!fs.existsSync(marks + "/go")) {
+            if (Date.now() > until) throw new Error("CLI pause expired");
+            Atomics.wait(cell, 0, 0, 5);
+          }
+          mark("attempted");
+        };
+        fs.openSync = (file, ...args) => {
+          if (winner === "final" && String(file).endsWith("/approval.lock.guard.0")) pause();
+          return open(file, ...args);
+        };
+        fs.unlinkSync = (file) => {
+          if (winner === "cli" && String(file).endsWith("/approval.lock") &&
+              JSON.parse(fs.readFileSync(approval, "utf8")).pid === ${dead}) pause();
+          return unlink(file);
+        };
+        fs.appendFileSync = (file, data, ...args) => {
+          if (String(file) === journal && String(data).includes('"event":"task-approved"')) {
+            if (fs.existsSync(graph)) mark("approved-with-graph");
+          }
+          return append(file, data, ...args);
+        };
+        syncBuiltinESMExports();
+        const { approve } = await import("./src/cli/commands/approve.ts");
+        console.log(await approve([runId, "T1", "--by", "race-operator"], repo));
+      `, fx.repo, fx.runId, marks, winner], { stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      proc.stdout.on("data", (bytes) => { output += bytes; });
+      proc.stderr.on("data", (bytes) => { output += bytes; });
+      const done = new Promise<{ status: number | null; output: string }>((resolve) => {
+        proc.once("close", (status) => { completed = true; resolve({ status, output }); });
+      });
+      return { proc, done };
+    }
+
+    let firstBoundary = true;
+    vi.spyOn(locks, "acquireApprovalSerialization").mockImplementation(async (root, id) => {
+      if (!firstBoundary) return realAcquire(root, id);
+      firstBoundary = false;
+      writeFileSync(approvalLock, deadBytes);
+      cli = start();
+      await at("paused");
+      expect(readFileSync(approvalLock, "utf8")).toBe(deadBytes);
+      const waiting = realAcquire(root, id);
+      if (winner === "final") await waiting;
+      writeFileSync(join(marks, "go"), "");
+      if (winner === "cli") await at("attempted");
+      return waiting;
+    });
+
+    try {
+      const result = await close(fx, {
+        notify: async () => {
+          if (winner !== "final" || !Journal.open(fx.repo, fx.runId).read().some((row) => row.event === "run-end")) return;
+          await at("attempted");
+          expect(existsSync(graphLock)).toBe(true);
+          expect(Journal.open(fx.repo, fx.runId).read().some((row) => row.event === "task-approved")).toBe(false);
+        },
+      });
+      expect(await cli!.done).toMatchObject({ status: 0, output: expect.stringContaining("approved T1") });
+      const history = Journal.open(fx.repo, fx.runId).read();
+      const approved = history.findIndex((row) => row.event === "task-approved");
+      const ended = history.findIndex((row) => row.event === "run-end");
+      expect(approved).toBeGreaterThan(-1);
+      expect(ended).toBeGreaterThan(-1);
+      if (winner === "cli") {
+        expect(approved).toBeLessThan(ended);
+        expect(existsSync(join(marks, "approved-with-graph"))).toBe(true);
+        const acted = history.slice(approved + 1, ended).some((row) => row.event === "task-dispatch" && row.taskId === "T1");
+        expect(acted || result.summary.outstandingApprovals?.includes("T1")).toBe(true);
+      } else {
+        expect(ended).toBeLessThan(approved);
+        expect(existsSync(join(marks, "approved-with-graph"))).toBe(false);
+      }
+      expect(existsSync(graphLock)).toBe(false);
+      expect(existsSync(approvalLock)).toBe(false);
+    } finally {
+      if (cli && !completed) cli.proc.kill("SIGKILL");
+      await cli?.done;
+    }
+  }
+}, 90000);

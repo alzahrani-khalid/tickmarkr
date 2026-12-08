@@ -659,7 +659,8 @@ echo 'Error: [vitest-worker]: Timeout calling "onTaskUpdate"'; exit 1
 
     // ---- unreadable history with NO readable force, live: a torn line, or a strict read that fails, proves nothing,
     // so the repair round on the unchanged subject neither replays the prior red nor reuses its cached verdict ----
-    for (const shape of ["torn line", "failed strict read", "row naming no event", "force row naming no gate", "force row naming no task",
+    for (const shape of ["torn line", "failed strict read", "row naming no event",
+      "candidate reservation beside a torn line", "force row naming no gate", "force row naming no task",
       // review 87x F1: a malformed result row or an unreadable line before it never masks a malformed force's identity
       "force row naming no gate after a result naming no gate", "force row naming no gate beside a torn line"] as const) {
       const runId = `run-fresh-force-unreadable-${shape.replace(/ /g, "-")}`;
@@ -674,8 +675,14 @@ echo 'Error: [vitest-worker]: Timeout calling "onTaskUpdate"'; exit 1
       let calls = 0;
       vi.spyOn(gateRunner, "runGates").mockImplementation(async (task: Task, ctx: GateContext) => {
         const done = await original(task, ctx);
-        if (++calls === 1 && shape === "torn line") {
+        if (++calls === 1 && (shape === "torn line" || shape === "candidate reservation beside a torn line")) {
           appendFileSync(join(Journal.open(repo, runId).dir, "journal.jsonl"), "{\"event\":\"gate-fresh-forced\",\"taskId\":\"T1\",\"data\":{\"gate\":\"te\n");
+        }
+        if (calls === 1 && shape === "candidate reservation beside a torn line") {
+          Journal.open(repo, runId).append("stack-reservation", "T1", {
+            runId, engagementKey: "engagement", joinKey: "join", closeKey: "close", attempt: 0,
+            jobKey: "job", reservationKey: "reservation", invocationId: "invocation",
+          });
         }
         if (calls === 1 && shape === "row naming no event") { // review 10f3f4e06080: no readable force remains recognizable
           const commit = tests(rows(repo, runId))[0]!.data.commit;
@@ -698,6 +705,13 @@ echo 'Error: [vitest-worker]: Timeout calling "onTaskUpdate"'; exit 1
       vi.restoreAllMocks();
       const all = rows(repo, runId);
       expect(of(all, "gate-replayed"), shape).toEqual([]);
+      if (shape === "candidate reservation beside a torn line") {
+        expect(calls, shape).toBe(1);
+        expect(of(all, "task-human").at(-1)?.data, shape).toMatchObject({
+          kind: "infra", reason: expect.stringContaining("unreadable journal line"),
+        });
+        continue;
+      }
       if (shape.startsWith("force row")) {
         // whose force it is cannot be established: the round parks infra, executing and reusing nothing
         expect(calls, shape).toBe(1);
@@ -1305,3 +1319,56 @@ describe("row 337 (D-2181 D3 D4, D-2184 add.46): review 7d5be6ffbe57 — no rece
     expect(pendingFreshForce([force(4), executed(5)], RUN, "T1", S)).toEqual({ kind: "none" });
   });
 });
+
+
+test("a genuine candidate can answer funded force on its approved task tree despite a different measured merge tree", async () => {
+  const { settleCandidateRound } = await import("../../src/run/candidate-round.js");
+  const { buildChain, readRawStackCommit } = await import("../../src/run/stack-verify.js");
+  const { makeRepo } = await import("../helpers/tmprepo.js");
+  const repo = makeRepo({ tracked: "base" });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const base = git("rev-parse", "HEAD");
+  git("branch", "integration");
+  git("checkout", "-qb", "task");
+  writeFileSync(join(repo, "tracked"), "task\n");
+  git("commit", "-qam", "task");
+  const H = git("rev-parse", "HEAD");
+  const taskTree = git("rev-parse", "HEAD^{tree}");
+  git("checkout", "integration");
+  writeFileSync(join(repo, "upstream"), "parallel integration change\n");
+  git("add", "upstream");
+  git("commit", "-m", "integration");
+  git("checkout", "task");
+  const E = git("rev-parse", "integration");
+  const built = await buildChain(repo, { branch: "integration", expected: E, members: [{ branch: "task", gated: H, message: "candidate" }] });
+  if (!built.ok) throw new Error(JSON.stringify(built));
+  const S = built.commit;
+  const measuredTree = readRawStackCommit(repo, S).tree;
+  const journal = Journal.create(repo, "run-20261206-000000-0000000000000001");
+  const keys = { runId: journal.runId, engagementKey: "first", joinKey: "join", attempt: 1 };
+  const subject = "a".repeat(64);
+  journal.append("run-start", undefined, { branch: "integration", baseRef: base, engagementKey: keys.engagementKey, commands: { test: "true" } });
+  journal.append("task-dispatch", "T1", { attempt: 1 });
+  journal.append("stack-join", "T1", { ...keys, branch: "task", H, E, taskTree, subject });
+  journal.append("stack-close", "T1", { ...keys, closeKey: "close", cap: 1, S, tree: measuredTree, parents: [E, H] });
+  const options = { repo, journal, subject,
+    job: { ...keys, taskId: "T1", closeKey: "close", rawS: S, engineVersion: "candidate-test" },
+    control: { kind: "full-test-deferred" as const, gatedHead: H, roundTree: taskTree },
+  };
+  const { physicalLine } = await import("../../src/run/journal.js");
+  journal.append("task-human", "T1", { kind: "gate-fail" });
+  journal.append("task-approved", "T1", { release: "review-upheld", park: journal.newestBinding("T1") });
+  const prefix = journal.read();
+  const index = prefix.findIndex(row => row.event === "task-approved");
+  const approvalLine = physicalLine(prefix, index);
+  journal.append("gate-fresh-forced", "T1", { gate: "test", attempt: 1, commit: subject, tree: taskTree,
+    reason: "operator-funded-test-red", approval: prefix[index]!.ts, approvalLine });
+  expect(measuredTree).not.toBe(taskTree);
+  const result = await settleCandidateRound({ ...options, approvalLine });
+  expect(result.kind, JSON.stringify(result)).toBe("green");
+  const read = readTestHistory(join(journal.dir, "journal.jsonl"));
+  if (!read.ok) throw new Error(read.error);
+  expect(pendingFreshForce(read.events, journal.runId, "T1", subject, read.unreadable, read.witnessed)).toEqual({ kind: "none" });
+  expect(read.events.find(row => row.event === "gate-result")?.data).toMatchObject({ tree: taskTree, measuredTree, subjectHead: H, S });
+
+}, 30_000);

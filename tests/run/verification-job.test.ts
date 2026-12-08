@@ -272,3 +272,47 @@ test("test: production task and integration-tip manifest callers record the clos
   expect(jobOf(result.reportPath).state).toBe("failed");
   expect(jobOf(result.reportPath).admittedAt).toBeDefined();
 }, 240_000);
+
+test("test: a failed closing check stops the manifested invocation sequence", async () => {
+  const manifestPhases = ["discovery", "first-pass"] as const;
+  for (const refusedPhase of manifestPhases) {
+    const f = await fixture();
+    const phases: string[] = [];
+    const outcome = await evaluateManifestedTest("vitest run", f.repo, {
+      artifactDir: f.artifacts,
+      overallCeilingMs: 60_000,
+      evidence: {
+        invocationHook: {
+          authorize: invocation => {
+            phases.push(invocation.role);
+            return readHolder(f.path)?.token;
+          },
+          checkOpening: (_invocation, token) => {
+            expect(token).toBeTruthy();
+          },
+          checkClosing: async (invocation, token) => {
+            await Promise.resolve();
+            expect(readHolder(f.path)?.token).toBe(token);
+            expect(f.rows().at(-1)?.phase).toBe(invocation.role);
+            return invocation.role !== refusedPhase;
+          },
+        },
+      },
+    });
+    const expectedPhases = manifestPhases.slice(0, manifestPhases.indexOf(refusedPhase) + 1);
+    expect(outcome, refusedPhase + ": " + outcome.details).toMatchObject({
+      pass: false, kind: "infra", meta: { retryable: false, invocationRefused: "closing" },
+    });
+    expect(outcome.evidenceReceipt?.termination).toMatchObject({
+      kind: "exit", exitCode: refusedPhase === "discovery" ? 0 : 1,
+    });
+    expect(outcome.details).toContain("closing refused");
+    expect(phases).toEqual(expectedPhases);
+    expect(f.rows().map(row => row.phase)).toEqual(expectedPhases);
+    expect(jobOf(outcome.reportPath)).toMatchObject({
+      state: "failed",
+      phases: expectedPhases.map(phase => ({ phase, state: phase === refusedPhase ? "failed" : "completed" })),
+    });
+    expect(existsSync(f.path)).toBe(false);
+  }
+}, 120_000);

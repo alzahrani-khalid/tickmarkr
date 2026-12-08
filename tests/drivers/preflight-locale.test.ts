@@ -103,6 +103,7 @@ test("test: a run started through the production run command under the C locale 
       T1: [{ shell: `echo one > one.txt && ${COMMIT} one`, result: { ok: true, summary: "one" } }],
       T2: [{ shell: `test -f one.txt && echo two > two.txt && ${COMMIT} two`, result: { ok: true, summary: "two" } }],
     } },
+    "gates: { test: 'test -f base.txt' }\n",
   );
   registry.writeDoctor(repo, {
     ...Object.fromEntries(registry.allAdapters().map(adapter => [adapter.id, { installed: false, authed: false, models: [] }])),
@@ -125,6 +126,7 @@ test("test: a run started through the production run command under the C locale 
   const runId = child.stdout.match(/run (run-\S+) finished/u)?.[1];
   expect(runId).toBeDefined();
   const events = journal.Journal.open(repo, runId!).read();
+  expect(events.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
   expect(events.filter(event => event.event === "task-dispatch").map(event => event.taskId)).toEqual(["T1", "T2"]);
   expect(events.filter(event => event.event === "merge").map(event => event.taskId)).toEqual(["T1", "T2"]);
   expect(loadGraph(repo).tasks.map(task => task.status)).toEqual(["done", "done"]);

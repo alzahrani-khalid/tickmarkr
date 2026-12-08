@@ -22,7 +22,7 @@ function setupRepo(...args: Parameters<typeof baseSetupRepo>) {
   return fixture;
 }
 
-const reviewCfg = `visibility:\n  llm: pane\n  keepPanes: run\nreview: { required: true, prefer: [seat-a, seat-b], timeoutMs: 5000 }\n`;
+const reviewCfg = `gates: { test: 'test -e .git' }\nvisibility:\n  llm: pane\n  keepPanes: run\nreview: { required: true, prefer: [seat-a, seat-b], timeoutMs: 5000 }\n`;
 const work = (id: string) => ({ shell: `echo ${id} > ${id}.txt && ${COMMIT} ${id}`, result: { ok: true, summary: id } });
 const rowsOf = (repo: string, runId: string) => Journal.open(repo, runId).read();
 const A = "seat-a:seat-a";

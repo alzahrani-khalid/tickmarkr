@@ -9,6 +9,7 @@ import { compile } from "../../src/cli/commands/compile.js";
 import { graphPath, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { runDaemon } from "../../src/run/daemon.js";
+import { Journal } from "../../src/run/journal.js";
 import { acquireRunLock, isPidLive, releaseRunLock, repositoryClaimPath } from "../../src/run/lock.js";
 import { COMMIT, makeRepo, makeTestTempDir, T } from "../helpers/tmprepo.js";
 
@@ -120,7 +121,7 @@ import(${JSON.stringify(LOCK_SRC)}).then(({ acquireRunLock }) => { acquireRunLoc
 // A fresh one-task graph whose worker copies the repository claim it runs under to `seen`.
 function daemonFixture(checkout: string, seen: string): FakeAdapter {
   saveGraph(checkout, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks: [T("T1")] }));
-  writeFileSync(join(tickmarkrDir(checkout), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n");
+  writeFileSync(join(tickmarkrDir(checkout), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\ngates: { test: 'test -f base.txt' }\n");
   const scriptPath = join(makeTestTempDir("tickmarkr-script-"), "s.json");
   writeFileSync(scriptPath, JSON.stringify({
     judge: { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] },
@@ -212,6 +213,8 @@ describe("repository run claim across a main checkout and its session worktrees 
       const runId = `run-session-${index}`;
       const summary = await runDaemon(W, { adapters: [daemonFixture(W, seen)], runId });
       expect(summary.done, name).toEqual(["T1"]);
+      const rows = Journal.open(W, runId).read();
+      expect(rows.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
       expect(JSON.parse(readFileSync(seen, "utf8")), name).toMatchObject({ pid: process.pid, runId, checkout: W });
       expect(existsSync(claim), name).toBe(false);
       expect(existsSync(lockOf(W)), name).toBe(false);

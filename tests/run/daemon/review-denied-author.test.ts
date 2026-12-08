@@ -16,7 +16,7 @@ test("test: a production run whose review-denied author works gets its diff revi
   })], {
     consult: { action: "human", notes: "operator decides" },
     tasks: { T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }] },
-  }, "visibility: { llm: pane }\nreview: { required: true }\nrouting: { deny: { review: { models: ['fake:fake-1'] } } }\n");
+  }, "gates:\n  test: 'test -e .git'\nvisibility: { llm: pane }\nreview: { required: true }\nrouting: { deny: { review: { models: ['fake:fake-1'] } } }\n");
   const launch = fake.headlessCommand.bind(fake);
   const reviews: { model: string; prompt: string }[] = [];
   let green = false;
@@ -39,8 +39,13 @@ test("test: a production run whose review-denied author works gets its diff revi
   const verdicts = () => journal.read().filter((e) => e.event === "gate-result" && e.data.gate === "review");
   const freshVerdicts = verdicts();
   expect(freshVerdicts[0]?.data).toMatchObject({ pass: false, reviewer: "fake:fake-2" });
+  expect(journal.read().find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: "test -e .git" });
   const freshDispatches = dispatches();
-  expect(freshDispatches[0]).toMatchObject({ adapter: "fake", model: "fake-1" });
+  // The material review funds one repair on the original author's seat before the park.
+  expect(freshDispatches).toMatchObject([
+    { adapter: "fake", model: "fake-1" },
+    { adapter: "fake", model: "fake-1" },
+  ]);
   await approve([runId, "T1", "--recheck"], repo);
   green = true;
   expect((await runDaemon(repo, { adapters: [fake], runId, resume: true, driver: new SubprocessDriver() })).done).toEqual(["T1"]);

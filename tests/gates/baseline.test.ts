@@ -1,3 +1,4 @@
+import { spawn, type SpawnOptions } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
@@ -6,7 +7,7 @@ import { type Baseline, captureBaseline, classifiedFileDurations, classifyFailur
 import { NO_EXPLORE_ENV, QUALITY_ENV } from "../../src/route/router.js";
 import { diagnosticAdmission } from "../../src/gates/run-gates.js";
 import { fileHangBudgetMs } from "../../src/gates/test-manifest.js";
-import { DEFAULT_SHELL_TIMEOUT_MS, sh, type ShellOptions, type ShResult } from "../../src/run/git.js";
+import { DEFAULT_SHELL_TIMEOUT_MS, FORK_CAP_ENV, resetSpawnForTests, runWithVerificationBudget, setSpawnForTests, sh, type AdmittedGateInvocation, type ShellOptions, type ShResult } from "../../src/run/git.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 // The ceiling a battery runs under is an ARGUMENT to the shell, and an argument is only observable at
@@ -1075,4 +1076,60 @@ test("baseline recaptures retain distinct evidence without changing forgiveness 
   expect(baselineIdentity(first)).toBe(baselineIdentity({ commands: first.commands }));
   expect(baselineIdentity(second)).toBe(baselineIdentity(first));
   expect(baselineIdentity(lost)).toBe(baselineIdentity(first));
+});
+
+test("test: the scripted hook receives the actual admitted invocation before shell spawn", async () => {
+  const repo = makeRepo({ "README.md": "fixture" });
+  const command = "printf ok";
+  const capacity = { forkCap: 2, cores: 8 };
+  const events: string[] = [];
+  const admitted: AdmittedGateInvocation[] = [];
+  const witness = { checkout: repo };
+  setSpawnForTests(((file: string, args: string[], options: SpawnOptions) => {
+    events.push("spawn");
+    const invocation = admitted.at(-1)!;
+    expect(file).toBe("bash");
+    expect(args).toEqual(["-lc", invocation.actualCommand]);
+    expect(options).toMatchObject({ cwd: invocation.cwd, env: invocation.env });
+    expect(options?.env).toEqual(invocation.env);
+    return spawn(file, args, options);
+  }) as typeof spawn);
+  try {
+    const rows = await runWithVerificationBudget(capacity, () => compareToBaseline(
+      repo, { lint: command, build: command }, { commands: {} }, ["lint", "build"], {
+        evidence: {
+          env: { ...process.env, [FORK_CAP_ENV]: "9", [QUALITY_ENV]: "fixture-routing", GATE_FIXTURE: "present" },
+          invocationHook: {
+            closeKey: "close", jobKey: "job",
+            authorize: async invocation => {
+              await Promise.resolve();
+              events.push("authorize");
+              admitted.push(invocation);
+              return witness;
+            },
+            checkOpening: (invocation, seen) => {
+              events.push("open");
+              expect(invocation).toBe(admitted.at(-1));
+              expect(seen).toBe(witness);
+            },
+            checkClosing: (invocation, seen) => {
+              events.push("close");
+              expect(invocation).toBe(admitted.at(-1));
+              expect(seen).toBe(witness);
+            },
+          },
+        },
+      },
+    ));
+    expect(rows.map(row => row.pass)).toEqual([true, true]);
+    expect(events).toEqual(["authorize", "open", "spawn", "close", "authorize", "open", "spawn", "close"]);
+    expect(admitted.map(invocation => invocation.gate)).toEqual(["lint", "build"]);
+    expect(new Set(admitted.map(invocation => invocation.invocationId)).size).toBe(2);
+    expect(rows.map(row => row.evidenceReceipt?.invocationId)).toEqual(admitted.map(invocation => invocation.invocationId));
+    for (const invocation of admitted) {
+      expect(invocation).toMatchObject({ cwd: repo, configuredCommand: command, actualCommand: command,
+        role: "scripted", closeKey: "close", jobKey: "job", capacity, env: { [FORK_CAP_ENV]: "2", GATE_FIXTURE: "present" } });
+      expect(invocation.env).not.toHaveProperty(QUALITY_ENV);
+    }
+  } finally { resetSpawnForTests(); }
 });

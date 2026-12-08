@@ -157,18 +157,19 @@ describe("approve --recheck on a reapFailure stall park (OBS-1202, zero-token)",
   const fake2 = { adapter: "fake", model: "fake-2", channel: "api" as const, tier: "frontier" as const };
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const reapFailure = "worker group 4242 cleanup unknown";
-  const seedPark = async (runId: string, recorded: boolean) => {
+  const seedPark = async (runId: string, recorded: boolean, publishes = false) => {
+    const commands: Record<string, string> = publishes ? { test: "test -e .git" } : {};
     const { repo, fake } = setupRepo([T("T1")], { tasks: { T1: [
       { shell: `echo redo > redo.txt && ${COMMIT} redo`, result: { ok: true, summary: "redone" } },
-    ] } });
+    ] } }, `gates: ${JSON.stringify(commands)}\n`);
     const base = await gitHead(repo);
     const wt = await new SubprocessDriver().worktree(repo, `tickmarkr/${runId}--T1`, base);
     writeFileSync(join(wt, "harvest.txt"), "finished before the park\n");
     git(wt, "add", "-A");
     git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "-qm", "finished work");
     const j = Journal.create(repo, runId);
-    j.append("run-start", undefined, { baseRef: base, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
-    writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+    j.append("run-start", undefined, { baseRef: base, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+    writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: publishes ? { test: { exitCode: 0, fingerprints: [] } } : {} }));
     const nonce = "5ea1ed00";
     const dispatchScript = join(j.dir, "T1-a0.sh");
     writeFileSync(`${dispatchScript}.${nonce}.pgid`, "4242\n");
@@ -198,7 +199,7 @@ describe("approve --recheck on a reapFailure stall park (OBS-1202, zero-token)",
     // an EMPTY re-verified census releases the harvested commits to the battery; no worker is funded
     {
       const runId = "run-reap-recheck-empty";
-      const { repo, fake, j, park, token } = await seedPark(runId, true);
+      const { repo, fake, j, park, token } = await seedPark(runId, true, true);
       expect(permittedDecisionVerbs(park)).toEqual(["approve", "recheck"]);
       // bound: a token naming no open park is refused, appending nothing
       await expect(approve([runId, "T1", "--recheck", "--park", `1@${park.ts}`], repo)).rejects.toThrow(/refusing stale decision/);
@@ -264,7 +265,7 @@ describe("approve --recheck on a reapFailure stall park (OBS-1202, zero-token)",
     // plain approve on the same park keeps its dispatch semantics: it funds a worker
     {
       const runId = "run-reap-plain";
-      const { repo, fake, j, token } = await seedPark(runId, true);
+      const { repo, fake, j, token } = await seedPark(runId, true, true);
       expect(await approve([runId, "T1", "--park", token], repo)).toMatch(/^approval disposition dispatch: /);
       const s = await resume(repo, fake, runId, []);
       expect(s.done).toEqual(["T1"]);
@@ -316,5 +317,46 @@ test("approve refuses the on red flag without recheck or with an unknown value a
     const text = readFileSync(join(process.cwd(), file), "utf8").replace(/\s+/g, " ");
     expect(text.split(sentence)).toHaveLength(2);
     expect(text).not.toMatch(/red recheck re-dispatches/i);
+  }
+});
+
+const publicationCut = vi.hoisted(() => ({
+  next: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    const cut = publicationCut.next;
+    if (!cut || path !== cut.path || !fs.existsSync(`${path}.append.stage`)) {
+      return fs.appendFileSync(path, body, options);
+    }
+    publicationCut.next = undefined;
+    const bytes = Buffer.from(body);
+    fs.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("non-amending CLI recheck keeps the original park and the complete single across all publication cuts", async () => {
+  for (const cut of ["empty", "prefix", "json"] as const) {
+    const { repo } = setupRepo([T("T1")], { tasks: {} });
+    const id = `run-recheck-cut-${cut}`;
+    const journal = scopeParkedRun(repo, id);
+    const path = join(journal.dir, "journal.jsonl");
+    const park = journal.newestBinding("T1");
+    const args = [id, "T1", "--recheck", "--by", "operator", "--review-rounds", "1", "--reason", "retain the verdict context"];
+    publicationCut.next = { path, keep: (bytes) => cut === "empty" ? 0 : cut === "prefix" ? 35 : bytes.length - 1 };
+    await expect(approve(args, repo)).rejects.toThrow("publication cut");
+    expect(journal.replayStatuses().get("T1")).toBe("human");
+    if (cut === "json") await expect(approve(args, repo)).rejects.toThrow(/not a parked human gate/);
+    else await approve(args, repo);
+    const rows = journal.read().filter((row) => row.event === "task-approved");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.data).toMatchObject({ by: "operator", reason: "retain the verdict context", via: "cli",
+      park, release: "recheck", reviewRoundCeiling: 1 });
+    expect(rows[0]?.data.amendment).toBeUndefined();
+    expect(journal.newestBinding("T1")).toEqual(park);
+    expect(journal.replayResumeState().get("T1")?.attempts).toBe(1);
   }
 });

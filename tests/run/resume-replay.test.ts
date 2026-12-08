@@ -7,10 +7,11 @@ import { channelKey } from "../../src/adapters/types.js";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import { canonicalizeLegacyName, formatOwnedName, parseOwnedName, type ExecutorDriver, type Slot, type SlotOpts } from "../../src/drivers/types.js";
+import { captureBaseline } from "../../src/gates/baseline.js";
 import { graphDefinitionHash, loadGraph, tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { runDaemon } from "../../src/run/daemon.js";
-import { gitHead } from "../../src/run/git.js";
+import { gitHead, runWithForkBudget } from "../../src/run/git.js";
 import * as journalModule from "../../src/run/journal.js";
 import { Journal, type JournalEvent } from "../../src/run/journal.js";
 import { authedModels, COMMIT, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
@@ -44,6 +45,8 @@ function independentJudges(repo: string, fake: FakeAdapter, scriptPath: string):
 // is inert, so the only exclusion mechanism in play is the replayed `tried` list + restored assignment.
 const fake1 = { adapter: "fake", model: "fake-1", channel: "sub" as const, tier: "frontier" as const };
 const fake2 = { adapter: "fake", model: "fake-2", channel: "api" as const, tier: "frontier" as const };
+const TEST_COMMANDS = { test: "test -f base.txt" };
+const TEST_CONFIG = `gates: ${JSON.stringify(TEST_COMMANDS)}\n`;
 const AUTH_FAIL = "echo 'Not logged in. Please run /login to authenticate.'; exit 1";
 
 // One-task repo + fake script whose step 0 commits a file and returns ok — the resumed dispatch completes
@@ -67,12 +70,20 @@ const setupResumeRepo = (judge: unknown = { pass: true, criteria: [{ criterion: 
 
 // Pre-write a journal: run-start (REAL baseRef, required by the resume path) + the given events, then
 // baseline.json next to the journal (daemon.ts reads it on resume). Mirrors fixture-resume.test.ts.
-const seedJournal = async (repo: string, runId: string, events: Array<{ event: string; taskId?: string; data?: object }>) => {
+const seedJournal = async (repo: string, runId: string, events: Array<{ event: string; taskId?: string; data?: object }>, publishes = true) => {
   const j = Journal.create(repo, runId);
   const baseRef = await gitHead(repo);
-  j.append("run-start", undefined, { baseRef, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+  const commands: Record<string, string> = publishes ? TEST_COMMANDS : {};
+  if (publishes) {
+    const config = join(tickmarkrDir(repo), "config.yaml");
+    writeFileSync(config, readFileSync(config, "utf8") + TEST_CONFIG);
+  }
+  j.append("run-start", undefined, { baseRef, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
   for (const e of events) j.append(e.event, e.taskId, e.data ?? {});
-  writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+  const baseline = publishes
+    ? { ...await runWithForkBudget(1, () => captureBaseline(repo, commands)), provenance: { baseRef, capturedAt: new Date().toISOString() } }
+    : { commands: {} };
+  writeFileSync(join(j.dir, "baseline.json"), JSON.stringify(baseline));
 };
 
 // Slice the re-read journal at run-resume: everything AFTER is post-resume (the daemon appends run-resume
@@ -267,7 +278,7 @@ describe("Phase 46 resume-replay (RES-01/RES-02 daemon oracles, zero tokens)", (
   // D-03 no-perturbation pin: GREEN on both sides by design — reddens only if a seed ever leaks onto the
   // fresh path. A resume:false run emits NO resume-restore, its first dispatch carries attempt 0.
   test("fresh-run path untouched (D-03): no resume-restore, first dispatch attempt 0", async () => {
-    const { repo, fake } = setupRepo([T("T1")], { tasks: { T1: [{ shell: `echo ok > ok.txt && ${COMMIT} ok`, result: { ok: true, summary: "ok" } }] } });
+    const { repo, fake } = setupRepo([T("T1")], { tasks: { T1: [{ shell: `echo ok > ok.txt && ${COMMIT} ok`, result: { ok: true, summary: "ok" } }] } }, TEST_CONFIG);
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-rr3" });
     expect(s.done).toEqual(["T1"]);
     const all = Journal.open(repo, "run-rr3").read();
@@ -310,7 +321,7 @@ describe("OBS-103 run-end narrator sweep across daemon instances (fake adapter, 
       // Replay a completed task so this oracle exercises only resume reconciliation → run-end.
       // Dispatch/gates/merge are covered above and only add child-process pressure to the suite.
       { event: "task-done", taskId: "T1", data: { attempts: 1, assignment: fake1 } },
-    ]);
+    ], false);
     const watchName = formatOwnedName({ role: "watch", taskId: "run", attempt: 0, runId });
     const orphanWorker = formatOwnedName({ role: "worker", taskId: "T1", attempt: 0, runId });
     // the prior (killed) daemon instance's leftovers: its narrator pane and its worker pane
@@ -370,7 +381,7 @@ describe("OBS-103 run-end narrator sweep across daemon instances (fake adapter, 
 describe("OBS-119 dead-channel exclusion resume (v1.71 T4, zero tokens)", () => {
   test("a channel excluded mid-run after a dead-channel failure is recorded in the journal as a typed exclusion event", async () => {
     const { repo } = setupResumeRepo();
-    writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n");
+    writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n" + TEST_CONFIG);
     const sdir = mkdtempSync(join(tmpdir(), "tickmarkr-de-"));
     const scriptPath = join(sdir, "s.json");
     writeFileSync(scriptPath, JSON.stringify({
@@ -770,7 +781,7 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
       const { repo, fake } = setupRepo([T("T1"), T("T2", { deps: ["T1"] })], { tasks: {
         T1: [{ shell: `echo done > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1 done" } }],
         T2: [{ shell: `echo done > t2.txt && ${COMMIT} t2`, result: { ok: true, summary: "t2 done" } }],
-      } });
+      } }, mode === "fresh" ? TEST_CONFIG : "");
       const base = await gitHead(repo);
       const host = new PaneHost();
       const t1 = formatOwnedName({ role: "worker", taskId: "T1", attempt: 0, runId });

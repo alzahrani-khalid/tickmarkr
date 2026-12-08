@@ -331,7 +331,7 @@ test("test: daemon runs dispatching a Codex worker over the headless transport, 
     const { repo, scriptPath, fake } = setupRepo(
       [T("T1", { ...(mode === "oversized" ? { goal: "x".repeat(950_000) } : {}), routingHints: { pin: { via: "codex", model: "gpt-6-sol" } } })],
       { tasks: { T1: [{ shell: `echo done > done.txt && ${COMMIT} done`, result: { ok: true, summary: "done" } }] } },
-      `visibility: { worker: ${mode === "headless" ? "print" : "interactive"} }\n`,
+      `gates: { test: 'test -f base.txt' }\nvisibility: { worker: ${mode === "headless" ? "print" : "interactive"} }\n`,
     );
     const runId = `run-grant-${mode}`;
     const result = await runDaemon(repo, { adapters: [new GrantSeat(scriptPath, path), fake], runId, ...(mode === "headless" ? {} : { driver: driver() }) });
@@ -350,6 +350,7 @@ test("test: daemon runs dispatching a Codex worker over the headless transport, 
     // 2.20.1 (D-2183): --no-daemon is a root option, so the headless forms begin with it and `exec` follows.
     expect(child.args.slice(0, mode === "interactive" ? 1 : 2)).toEqual(mode === "interactive" ? ["-a"] : ["--no-daemon", "exec"]);
     const events = Journal.open(repo, runId).read();
+    expect(events.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
     expect(events.some(e => e.event === "worker-mode-fallback")).toBe(mode === "oversized");
 
     vi.stubEnv("PATH", path);

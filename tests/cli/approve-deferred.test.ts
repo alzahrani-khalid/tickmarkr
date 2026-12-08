@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { approvalEnactment, approvalRunOwner, type ApprovalDisposition, type ApprovalStatus, approve } from "../../src/cli/commands/approve.js";
@@ -117,7 +117,7 @@ const twoGateRepo = (extraCfg = "") => setupRepo(
       B: [{ shell: `echo b > b.txt && ${COMMIT} b`, result: { ok: true, summary: "b" } }],
     },
   },
-  extraCfg,
+  `gates: { test: 'test -e .git' }\n${extraCfg}`,
 );
 
 
@@ -139,6 +139,13 @@ test("test: approve against a run whose repository lock is held by a live daemon
     ownerRunId,
   });
   expect(approvalBytes(repo, runId)).toHaveLength(1);
+
+  const journal = Journal.open(repo, runId);
+  journal.append("superseded", undefined, { by: ownerRunId });
+  const owner = readFileSync(lockPath(repo));
+  await expect(approve([runId, "T1", "--by", "operator"], repo)).rejects.toThrow(`superseded by ${ownerRunId}`);
+  expect(approvalBytes(repo, runId)).toHaveLength(1);
+  expect(readFileSync(lockPath(repo))).toEqual(owner);
 });
 
 test("test: approvalEnactment renders three distinct sentences from one owner object for a live owner of this run or a live owner of another run or no owner so every surface calling it agrees whereas an enactment that collapses the other-run case into no owner fails", () => {
@@ -252,6 +259,7 @@ async function bothParkScenario() {
         T4: [{ shell: `echo t4 > t4.txt && ${COMMIT} t4`, result: { ok: true, summary: "t4" } }],
       },
     },
+  "gates: { test: 'test -e .git' }\n",
   );
   const runId = "run-outstanding-parks";
   const approvedMidRun = new Set(["T1", "T3"]);

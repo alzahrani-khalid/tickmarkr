@@ -21,6 +21,7 @@ const HUMAN = { action: "human", notes: "needs the operator" };
 const NOTHING = { shell: "true", result: { ok: true, summary: "nothing landed" } }; // a trailer, no commit: evidence red
 const poolCfg = (channels: string[]) =>
   `routing:\n  map:\n    implement:\n      pool: { mode: ordered, channels: [${channels.join(", ")}] }\n`;
+const publishingPool = (channels: string[]) => poolCfg(channels) + "gates: { test: 'test -f base.txt' }\n";
 const ONE = "routing.map.implement.pool (ordered: fake:fake-1)";
 const key = (a: unknown) => `${(a as { adapter: string }).adapter}:${(a as { model: string }).model}`;
 
@@ -70,7 +71,7 @@ const runCell = async (runId: string, cell: Cell) => {
 
 const memo = <V>(make: () => Promise<V>) => { let p: Promise<V> | undefined; return () => (p ??= make()); };
 // The one-member pool whose kept re-dispatch lands green work: shared by the journal test and the done-task control.
-const onePoolDone = memo(() => runCell("run-ru-one", { steps: [SILENT, GREEN], extraCfg: poolCfg(["fake:fake-1"]) }));
+const onePoolDone = memo(() => runCell("run-ru-one", { steps: [SILENT, GREEN], extraCfg: publishingPool(["fake:fake-1"]) }));
 
 const trace = (rows: Row[]) => rows.map((e) => `${e.event}${e.event === "task-dispatch" ? `:${key(e.data.assignment)}`
   : e.event === "task-human" || e.event === "task-failed" ? `(${String(e.data.reason ?? e.data.error)})` : ""}`).join(" ");
@@ -114,13 +115,13 @@ describe("queue row 363: a consult reroute with no other eligible channel is jou
 
     // Reroute verdict naming the only adapter as excluded: the same, the row carrying excludeAdapter.
     const excluded = await runCell("run-ru-excluded", {
-      steps: [SILENT, GREEN], extraCfg: poolCfg(["fake:fake-1"]), consult: { ...REROUTE, excludeAdapter: "fake" },
+      steps: [SILENT, GREEN], extraCfg: publishingPool(["fake:fake-1"]), consult: { ...REROUTE, excludeAdapter: "fake" },
     });
     expectUnavailable(excluded.rows, excluded.all, ONE, "fake");
   }, 300_000);
 
   test("a pool with another eligible channel reroutes exactly as before and journals no unavailable reroute", async () => {
-    const two = await runCell("run-ru-control", { steps: [SILENT, GREEN], extraCfg: poolCfg(["fake:fake-1", "fake:fake-2"]) });
+    const two = await runCell("run-ru-control", { steps: [SILENT, GREEN], extraCfg: publishingPool(["fake:fake-1", "fake:fake-2"]) });
     const t = trace(two.rows);
     const verdict = two.rows.findIndex((e) => e.event === "consult-verdict" && e.data.action === "reroute");
     expect(verdict, t).toBeGreaterThanOrEqual(0);

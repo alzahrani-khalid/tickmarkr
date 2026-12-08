@@ -574,19 +574,23 @@ describe("T4 v1.50 brand pass — plan, run narration, report", () => {
     const src = (path: string) => readFileSync(join(import.meta.dirname, "../..", path), "utf8");
     const appends = (files: string[], event: string) => files.some((f) => src(f).includes(`append("${event}"`));
 
+    const splitPark = (event: string) => event === "graph-change-park-kept"
+      && src("src/run/daemon.ts").includes('journal.appendSplitBookkeeping("graph-change-park-kept",')
+      && src("src/run/journal.ts").includes("this.append(event, taskId, data, true)");
     for (const event of Object.keys(RAIL_ROWS)) {
       // Gate notes flow through the daemon's note callback into this same journal.
       const gateNote = ["review-no-verdict", "review-pool-demotion", "worktree-litter-cleared"].includes(event)
         && src("src/gates/run-gates.ts").includes(`name: "${event}"`)
         && src("src/run/daemon.ts").includes("journal.append(e.name, t.id, e.payload)");
-      expect(appends(RUN_OWNED, event) || gateNote, `${event} has no run-owned producer`).toBe(true);
+      expect(appends(RUN_OWNED, event) || gateNote || splitPark(event), `${event} has no run-owned producer`).toBe(true);
     }
     // the recorded instance this guard exists for: `task-approved` was a real journal event whose ONLY
     // producer was a separate CLI command, and it stayed off the rail until a run-owned producer existed.
     // Queue row 372 (D-2186): the daemon's graph-changed release is that producer, so the row is retained.
-    expect(appends(["src/cli/commands/approve.ts"], "task-approved")).toBe(true);
+    expect(src("src/cli/commands/approve.ts")).toContain("journal.appendApproval(");
+    expect(src("src/run/journal.ts")).toContain('this.append("task-approved", taskId, data, true)');
     expect(appends(RUN_OWNED, "task-approved")).toBe(true);
-    expect(appends(RUN_OWNED, "graph-change-park-kept")).toBe(true);
+    expect(splitPark("graph-change-park-kept")).toBe(true);
     expect(RAIL_ROWS["task-approved"]).toEqual({ label: "released", tone: "attention" });
   });
 

@@ -68,7 +68,7 @@ function fixture(options: { cap?: number; lateFinding?: boolean; reroute?: boole
   }, `review: { prefer: [seat-a, seat-b] }
 visibility: { llm: pane }
 routing: { deny: { workers: { adapters: [seat-a, seat-b] } } }
-${options.cap === undefined ? "" : `gates: { diffCap: ${options.cap} }`}
+gates: { test: "test -e .git"${options.cap === undefined ? "" : `, diffCap: ${options.cap}`} }
 ${options.outsideBytes ? "scope: { allowDeviations: [outside.txt] }" : ""}
 `);
   if (options.context) {

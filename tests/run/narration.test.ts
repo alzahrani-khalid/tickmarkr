@@ -12,6 +12,15 @@ import { resetHostLatencySampleForTests, setHostLatencySampleForTests } from "..
 beforeEach(() => { setHostLatencySampleForTests(async () => 20); });
 afterEach(() => { resetHostLatencySampleForTests(); });
 
+function normalizeEngagementIds(text: string): string {
+  const ids = new Map<string, number>();
+  return text.replace(/"engagementId":"([^"]*)"/g, (_match, id: string) => {
+    expect(id).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    if (!ids.has(id)) ids.set(id, ids.size);
+    return `"engagementId":"ENGAGEMENT-${ids.get(id)}"`;
+  });
+}
+
 // Narration regression: the `narrate` callback is an OBSERVATIONAL side-channel. Journal.append writes
 // to disk FIRST, then calls narrate inside a try/catch (src/run/journal.ts), so on-disk content is
 // independent of the sink by construction. These tests pin that contract so a future refactor cannot
@@ -83,7 +92,7 @@ describe("narration side-channel (fake adapter, zero tokens)", () => {
         // UUIDs differ between runs. Preserve their equality relationships so a mismatched
         // terminal or an invocation reused across rounds still changes the comparison.
         const invocations = new Map<string, number>();
-        return s
+        return normalizeEngagementIds(s)
         .replace(/"invocation":"([^"]*)"/g, (_match, invocation: string) => {
           expect(invocation).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
           if (!invocations.has(invocation)) invocations.set(invocation, invocations.size);
@@ -98,8 +107,7 @@ describe("narration side-channel (fake adapter, zero tokens)", () => {
       const onFile = maskTs(readFileSync(join(tickmarkrDir(on.repo), "runs", "run-byte", "journal.jsonl"), "utf8").split(on.repo).join("<repo>"));
       const offFile = maskTs(readFileSync(join(tickmarkrDir(off.repo), "runs", "run-byte", "journal.jsonl"), "utf8").split(off.repo).join("<repo>"));
       expect(onFile).toBe(offFile); // byte-identical except the unavoidable clock
-      // count parity: the narration stream saw exactly as many events as were written
-      expect(narrated.length).toBe(Journal.open(on.repo, "run-byte").read().length);
+      expect(narrated).toEqual(Journal.open(on.repo, "run-byte").read());
     } finally {
       restore();
     }
@@ -248,3 +256,28 @@ test("The actual daemon/driver narrator opens right with no focus, retains canon
     } finally { await first.close(); await peer.close(); }
   }
 }, 120000);
+
+test("first-occurrence engagement ID normalization preserves full journal-to-narrator parity", async () => {
+  const { repo, fake } = setupRepo([T("T1", { humanGate: true })], { tasks: {} });
+  const runId = "run-narr-engagement";
+  const seen: JournalEvent[] = [];
+  const options = { runId, adapters: [fake], approvalWindowMs: 0, narrate: (row: JournalEvent) => seen.push(row) };
+  await runDaemon(repo, options);
+  await runDaemon(repo, { ...options, resume: true });
+  const journal = Journal.open(repo, runId);
+  const rows = journal.read();
+  expect(seen).toEqual(rows);
+  const stream = normalizeEngagementIds(JSON.stringify(rows));
+  expect(stream).toBe(normalizeEngagementIds(JSON.stringify(seen)));
+  expect(stream.match(/ENGAGEMENT-\d+/g)).toEqual(["ENGAGEMENT-0", "ENGAGEMENT-1"]);
+  const lifecycle = rows.filter((row) => row.data.engagementId !== undefined);
+  const [start, resume] = lifecycle;
+  const linked = (engagementId: unknown) => ({ ...resume, data: { ...resume!.data, engagementId } });
+  const first = start!.data.engagementId;
+  expect(normalizeEngagementIds(JSON.stringify([start, resume, linked(first)])).match(/ENGAGEMENT-\d+/g))
+    .toEqual(["ENGAGEMENT-0", "ENGAGEMENT-1", "ENGAGEMENT-0"]);
+  expect(normalizeEngagementIds(JSON.stringify([start, linked(first), resume]))).not.toBe(
+    normalizeEngagementIds(JSON.stringify([start, resume, linked(first)])),
+  );
+  expect(normalizeEngagementIds(JSON.stringify([start, linked(undefined)]))).not.toContain("ENGAGEMENT-1");
+}, 120_000);

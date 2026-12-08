@@ -457,7 +457,7 @@ describe("C — each failed review round has its lawful exit (production daemon,
     };
     return { driver, delivered };
   }
-  const reviewCfg = (seats: string[]) => `${PANE}review: { required: true, prefer: [${seats.join(", ")}], timeoutMs: 5000 }\n`;
+  const reviewCfg = (seats: string[]) => `${PANE}gates:\n  test: 'test -e .git'\nreview: { required: true, prefer: [${seats.join(", ")}], timeoutMs: 5000 }\n`;
 
   test("runDaemon preserves launch-failure eligibility live and after resume for a checkout-proof timeout and an ordinary launch failure alike and no-verdict never becomes a passing review", async () => {
     // ---- live: a seat that failed to launch (and on its one relaunch) is seated again on the task's next
@@ -513,6 +513,7 @@ describe("C — each failed review round has its lawful exit (production daemon,
       await approve([runId, "T1", "--recheck", "--by", "op"], repo);
       const last = await runDaemon(repo, { adapters, runId, resume: true, driver });
       rows = rowsOf(repo, runId);
+      expect(rows.find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: "test -e .git" });
       // never struck: the released seat is still seated and its real verdict lands
       expect(of(rows, "review-pool-demotion"), name).toEqual([]);
       expect(last.done, name).toEqual(["T1"]);
@@ -552,6 +553,7 @@ describe("C — each failed review round has its lawful exit (production daemon,
       vi.restoreAllMocks();
       expect(done.done, String(n)).toEqual(["T1"]);
       const rows = rowsOf(repo, runId);
+      expect(rows.find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: "test -e .git" });
       const final = gateRows(rows, "review").at(-1)!;
       expect(final.data, String(n)).toMatchObject({ pass: true });
       expect(seats.map((id) => `${id}:${id}`), String(n)).toContain(final.data.reviewer);

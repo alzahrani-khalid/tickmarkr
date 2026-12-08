@@ -33,6 +33,7 @@ function liveApprovalRepo(b: WorkerBarrier) {
       A: [{ shell: `echo a > a.txt && ${COMMIT} a`, result: { ok: true, summary: "a" } }],
       B: [{ shell: `${b.hold} && echo b > b.txt && ${COMMIT} b`, result: { ok: true, summary: "b" } }],
     } },
+  "gates: { test: 'test -e .git' }\n",
   );
 }
 
@@ -230,7 +231,7 @@ test("each live release encoding reaches its production path, including a worker
 test("test: the daemon's worker slot request carries the assignment's adapter id in its agent field so the orca driver's hook table applies to it whereas a slot request without the agent field fails", async () => {
   const { repo, fake } = setupRepo([T("T1")], { tasks: {
     T1: [{ shell: `echo slot > slot.txt && ${COMMIT} slot`, result: { ok: true, summary: "slot" } }],
-  } });
+  } }, "gates: { test: 'test -e .git' }\n");
   const inner = new SubprocessDriver();
   const agents: Array<string | undefined> = [];
   const driver: ExecutorDriver = {
@@ -341,7 +342,9 @@ test("test: a run whose loop drains with a parked task blocking every remaining 
           const expiredAt = events.findIndex((e) => e.event === "approval-window-expired");
           expect(expiredAt).toBeGreaterThan(windowAt);
           expect(verifyAt).toBeGreaterThan(expiredAt);
-          expect(Date.parse(events[expiredAt]!.ts) - Date.parse(events[windowAt]!.ts)).toBeGreaterThanOrEqual(windowMs);
+          expect(events[windowAt]!.data.windowMs).toBe(windowMs);
+          // The deadline is set before the journal stamps the window-start row.
+          expect(Date.parse(events[expiredAt]!.ts) - Date.parse(events[windowAt]!.ts)).toBeGreaterThanOrEqual(windowMs - 10);
           expect(summary.human).toEqual(["A"]);
         }
       }

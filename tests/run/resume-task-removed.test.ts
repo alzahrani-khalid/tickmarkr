@@ -115,7 +115,7 @@ describe("row 581: resume --graph-changed removes a task by the closed removal t
     expect(s.done).toEqual(["T1"]);
     const ev = events(repo, "run-none");
     expect(ev.filter((e) => e.event === "task-removed")).toHaveLength(0);
-    expect(ev.filter((e) => e.event === "graph-rehash").map((e) => e.data)).toEqual([{ from: STALE_HASH, to: loadedHash }]);
+    expect(ev.filter((e) => e.event === "graph-rehash").map((e) => e.data)).toMatchObject([{ from: STALE_HASH, to: loadedHash }]);
   });
 });
 
@@ -235,6 +235,6 @@ describe("row 581 repair: removal table cells, ordering and artifact preservatio
     await runDaemon(repo, { adapters: [fake], runId: "run-legacy", resume: true, graphChanged: true });
     const tail = launchRows(events(repo, "run-legacy"));
     expect(tail.map((e) => e.event).slice(0, 2)).toEqual(["task-removed", "graph-rehash"]);
-    expect(tail[1]!.data).toEqual({ from: loadedHash, to: loadedHash });
+    expect(tail[1]!.data).toMatchObject({ from: loadedHash, to: loadedHash });
   });
 });

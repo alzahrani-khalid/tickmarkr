@@ -51,7 +51,7 @@ class ReviewDriver extends SubprocessDriver {
 test("a resume readmitting a review seat the no-verdict strikes retired gives that live seat a fresh review in the resumed session", async () => {
   const { repo, fake, scriptPath } = setupRepo([T("T1")], {
     tasks: { T1: [{ shell: `echo work > work.txt && ${COMMIT} work`, result: { ok: true, summary: "work" } }] },
-  }, `review: { required: true, prefer: [seat-a], timeoutMs: 5000 }
+  }, `gates:\n  test: 'test -e .git'\nreview: { required: true, prefer: [seat-a], timeoutMs: 5000 }
 visibility: { llm: pane }
 routing: { deny: { workers: { adapters: [seat-a] } } }
 `);
@@ -62,6 +62,7 @@ routing: { deny: { workers: { adapters: [seat-a] } } }
   expect((await runDaemon(repo, options)).human).toEqual(["T1"]);
 
   const journal = Journal.open(repo, runId);
+  expect(journal.read().find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: "test -e .git" });
   strike(journal, seat);
   strike(journal, seat);
   expect(retiredSeats(replayedReviewNoVerdicts(journal.read()))).toContain(seat);
@@ -80,11 +81,11 @@ routing: { deny: { workers: { adapters: [seat-a] } } }
   expect(rows.filter((row) => row.event === "channel-readmit").map((row) => row.data)).toEqual([{ channel: seat }]);
   expect(rows.some((row) => row.event === "review-seat-readmit")).toBe(false);
   expect(rows.find((row) => row.event === "run-resume")?.data.excludedChannels).toBeUndefined();
-  expect(rows).toContainEqual(expect.objectContaining({
-    event: "gate-result",
-    taskId: "T1",
-    data: expect.objectContaining({ gate: "review", reviewer: seat, pass: true }),
-  }));
+  const readmitAt = rows.findIndex((row) => row.event === "channel-readmit" && row.data.channel === seat);
+  const verdictAt = rows.findIndex((row) => row.event === "gate-result" && row.taskId === "T1"
+    && row.data.gate === "review" && row.data.reviewer === seat && row.data.pass === true);
+  expect(verdictAt).toBeGreaterThan(readmitAt);
+  expect(retiredSeats(replayedReviewNoVerdicts(journal.read()))).not.toContain(seat);
 }, 120_000);
 
 test("strikes before an operator readmit stay cleared for a later session while strikes after it count again", () => {

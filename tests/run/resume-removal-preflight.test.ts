@@ -123,7 +123,7 @@ test("a resume interrupted between its removal rows and its rehash row completes
     expect(rows.filter((row) => row.event === "task-removed").map((row) => [row.taskId, row.data.graph])).toEqual([
       ["T2", to], ["T3", to],
     ]);
-    expect(rows.filter((row) => row.event === "graph-rehash").map((row) => row.data)).toEqual([
+    expect(rows.filter((row) => row.event === "graph-rehash").map((row) => row.data)).toMatchObject([
       { from: graphDefinitionHash(original), to },
     ]);
     expect(rows.slice(launchAt, launchAt + (allRemovalsWritten ? 2 : 3)).map((row) => row.event)).toEqual(

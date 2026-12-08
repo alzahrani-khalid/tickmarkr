@@ -1,5 +1,5 @@
 import type { JournalEvent } from "./journal.js";
-import { executedFullTest } from "./recovery.js";
+import { executedFullTest, type CandidateTestEvidence } from "./recovery.js";
 
 /**
  * Row 418 (D-2187 add.84, add.100): the proof a seatless review INFRA park must carry before a
@@ -30,7 +30,7 @@ const lastIndex = <T>(xs: readonly T[], f: (x: T) => boolean): number => {
   return -1;
 };
 
-export function waiveProof(events: readonly Row[], taskId: string, enabledGates: readonly string[]): WaiveProof {
+export function waiveProof(events: readonly Row[], taskId: string, enabledGates: readonly string[], witnessed?: CandidateTestEvidence): WaiveProof {
   const parkAt = lastIndex(events, (e) => e.taskId === taskId && e.event === "task-human");
   if (parkAt < 0 || events[parkAt]!.data.kind !== "infra") return { ok: false, missing: "park", reason: "no infra park on the task" };
   // The lifecycle boundary: an earlier park, approval or dispatch ends the rows this park can read, so an
@@ -49,7 +49,7 @@ export function waiveProof(events: readonly Row[], taskId: string, enabledGates:
 
   // The test gate is mandatory, so it is always owed here whatever `enabledGates` says.
   const tests = rows.filter((d) => d.gate === "test");
-  const green = lastIndex(tests, (d) => passed(d) && executedFullTest(d));
+  const green = lastIndex(tests, (d) => passed(d) && executedFullTest(d, witnessed));
   if (green < 0) return { ok: false, missing: "test", reason: "no executed full test passed on the parked subject" };
   // The later-row check: a red, skipped, infra or owed test row after the green on the subject undoes it.
   if (tests.slice(green + 1).some((d) => !passed(d))) {

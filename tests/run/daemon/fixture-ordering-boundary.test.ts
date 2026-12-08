@@ -81,13 +81,14 @@ test("production fixture child prints the first task worker-launch and both barr
     expect(loaded.proof.deadlineMs).toBe(60_000);
     const rows = Journal.open(loaded.repo, loaded.proof.runId).read();
     expect(rows.some((e) => e.event === "worker-launch" && e.taskId === "T1")).toBe(true);
+    expect(rows.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
     expect(orderingOracle(loaded.proof, rows), loaded.proof.violations.join("\n")).toEqual([]);
   } finally {
     rmSync(loaded.repo, { recursive: true, force: true });
   }
 }, 180_000);
 
-test("production owned fixture children retain all eight release-close-merge ordering oracles versus early hand release", async () => {
+test("Cite the retained ordering/locale/claim/board/digest assertions in the newly runnable positives.", async () => {
   const repos: string[] = [];
   try {
     const proofs: OrderingProof[] = [];
@@ -98,6 +99,7 @@ test("production owned fixture children retain all eight release-close-merge ord
       expect(ownedFailures(run, `${member.fixture}-${member.first}`), run.out.slice(-2_000)).toEqual([]);
       expect(run.out).not.toContain("DIAGNOSTIC_EXPIRED");
       const rows = Journal.open(loaded.repo, loaded.proof.runId).read();
+      expect(rows.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
       expect(orderingOracle(loaded.proof, rows), loaded.proof.violations.join("\n")).toEqual([]);
       expect(loaded.proof.deadlineMs).toBe(60_000);
       expect(loaded.proof.hand).toBe(false);

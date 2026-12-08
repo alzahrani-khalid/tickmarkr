@@ -11,7 +11,9 @@ import { runGates, testCommandForFiles } from "../../src/gates/run-gates.js";
 import type { GateResult } from "../../src/gates/types.js";
 import { discoverTestManifest, evaluateManifestedTest, fileHangBudgetMs, isVitestTestCommand, MIN_FILE_HANG_BUDGET_MS, readTestReport, resetHangBudgetFloorForTests, resetHangClocksForTests, resetSleepEvidenceForTests, setHangBudgetFloorForTests, setHangClocksForTests, setSleepEvidenceForTests, singleForkRetryCommand, verifyManifestReport } from "../../src/gates/test-manifest.js";
 import { TEST_REPORTER_SOURCE } from "../../src/gates/test-reporter.js";
-import { preserveWorktree, resetSpawnForTests, setSpawnForTests, shGitOk, VERIFICATION_PROTOCOL } from "../../src/run/git.js";
+import { preserveWorktree, resetSpawnForTests, setSpawnForTests, shGitOk, VERIFICATION_PROTOCOL, type AdmittedGateInvocation } from "../../src/run/git.js";
+import { readHolder, REPOSITORY_LEASE_TOKEN_ENV, repositoryLeasePath } from "../../src/run/lease.js";
+import { VERIFICATION_JOB_TOKEN_ENV } from "../../src/run/verification-job.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { verifyIntegrationTip } from "../../src/run/merge.js";
@@ -1514,3 +1516,53 @@ test("test: production verification continues exactly the rediscovered stranded 
   expect((await evaluateManifestedTest("vitest run", disabled.repo, { artifactDir: disabled.artifacts, allowStrandedRecovery: false })).pass).toBe(false);
   expect(disabled.runs()).toHaveLength(1);
 }, 240_000); // row 478: measured 22,748 ms (spec), 23,905 ms (worker); ten times, rounded up to 10 s
+
+test("test: manifest discovery first pass and continuation have distinct identities under one held lease", async () => {
+  const f = strandedFixture();
+  const command = "vitest run";
+  const leasePath = await repositoryLeasePath(f.repo);
+  const admitted: AdmittedGateInvocation[] = [];
+  const closed: string[] = [];
+  const outcome = await evaluateManifestedTest(command, f.repo, {
+    artifactDir: f.artifacts,
+    overallCeilingMs: 60_000,
+    evidence: {
+      invocationHook: {
+        closeKey: "close", jobKey: "job",
+        authorize: invocation => {
+          expect(closed).toEqual(admitted.map(prior => prior.invocationId));
+          const token = readHolder(leasePath)?.token;
+          expect(token).toBeTruthy();
+          expect(invocation.env[REPOSITORY_LEASE_TOKEN_ENV]).toBe(token);
+          admitted.push(invocation);
+          return token;
+        },
+        checkOpening: (invocation, token) => {
+          expect(readHolder(leasePath)?.token).toBe(token);
+          expect(invocation).toBe(admitted.at(-1));
+        },
+        checkClosing: (invocation, token) => {
+          expect(readHolder(leasePath)?.token).toBe(token);
+          closed.push(invocation.invocationId);
+        },
+      },
+    },
+  });
+  expect(outcome.pass, outcome.details).toBe(true);
+  expect(admitted.map(invocation => invocation.role)).toEqual(["discovery", "first-pass", "continuation-discovery", "continuation"]);
+  expect(new Set(admitted.map(invocation => invocation.invocationId)).size).toBe(4);
+  expect(new Set(admitted.map(invocation => invocation.nonce)).size).toBe(4);
+  expect(new Set(admitted.map(invocation => invocation.env[REPOSITORY_LEASE_TOKEN_ENV])).size).toBe(1);
+  expect(new Set(admitted.map(invocation => invocation.verificationJobId)).size).toBe(1);
+  expect(closed).toEqual(outcome.evidenceReceipts?.map(receipt => receipt.invocationId));
+  expect(admitted.slice(2).map(invocation => invocation.parentNonce)).toEqual([admitted[1]!.nonce, admitted[1]!.nonce]);
+  expect(f.runs().map(run => run.nonce)).toEqual([admitted[1]!.nonce, admitted[3]!.nonce]);
+  expect(readHolder(leasePath)).toBeUndefined();
+  for (const invocation of admitted) {
+    expect(invocation).toMatchObject({ gate: "test", closeKey: "close", jobKey: "job", configuredCommand: command,
+      verificationJobId: invocation.env[VERIFICATION_JOB_TOKEN_ENV] });
+    expect(invocation.verificationJobId).toBeTruthy();
+    expect(invocation.env.TICKMARKR_TEST_NONCE).toBe(invocation.nonce);
+    expect(invocation.actualCommand).not.toBe(command);
+  }
+}, 120_000);

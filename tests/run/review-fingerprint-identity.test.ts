@@ -210,7 +210,7 @@ test("test: the production daemon's next review brief names a new material raise
     routingHints: { pin: { via: "fake", model: "fake-1" } }, files: ["t1.txt"],
     acceptance: [{ oracle: "command", command: "true" }],
     gates: ["build", "test", "lint", "evidence", "scope", "review"],
-  })], { tasks: { T1: attempts } });
+  })], { tasks: { T1: attempts } }, "gates: { test: 'test -e .git' }\n");
   const briefs: string[] = [];
   const ids: string[][] = [];
   const anchorBody = "untrusted working directory accepted here";

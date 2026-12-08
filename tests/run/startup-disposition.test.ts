@@ -7,9 +7,10 @@ import { setStartupBannersForTests } from "../../src/adapters/startup-banners.js
 import { shq, type Assignment } from "../../src/adapters/types.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import type { Slot } from "../../src/drivers/types.js";
+import { captureBaseline } from "../../src/gates/baseline.js";
 import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
 import { runDaemon } from "../../src/run/daemon.js";
-import { gitHead } from "../../src/run/git.js";
+import { gitHead, runWithForkBudget } from "../../src/run/git.js";
 import { interruptedAttempt, Journal, type JournalEvent } from "../../src/run/journal.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -36,13 +37,14 @@ test("a banner-matched startup failure reaps the attempt uncharged and skips its
   const { repo, fake } = setupRepo([task("T1"), task("T2", ["T1"])], {
     tasks: { T1: [noTrailer, failedLaunch(), finish("T1")], T2: [noTrailer, finish("T2")] },
     consult: { action: "retry", notes: "retry this window" },
-  });
+  }, "gates: { test: 'test -f base.txt' }\n");
   setStartupBannersForTests(fake, banners);
   const runId = "run-suspect-streak";
   const summary = await runDaemon(repo, { adapters: [fake], runId });
   expect(summary.done).toEqual(["T1", "T2"]);
   const j = Journal.open(repo, runId);
   const rows = j.read();
+  expect(rows.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
   expect(dispatches(rows)).toEqual([
     ["T1", 0, "fake-1"], ["T1", 1, "fake-1"], ["T1", 1, "fake-2"],
     ["T2", 0, "fake-1"], ["T2", 1, "fake-2"],
@@ -69,7 +71,7 @@ test("a banner-matched startup failure reaps the attempt uncharged and skips its
 test("a banner-matched failure carrying quota text settles once task-local, while a decoded-only auth failure keeps the run-wide exclusion and no suspect row", async () => {
   const mixed = setupRepo([task("T1")], { tasks: { T1: [
     failedLaunch(banner + "\nRate limit exceeded\nProvider is currently at capacity"), finish("T1"),
-  ] } });
+  ] } }, "gates: { test: 'test -f base.txt' }\n");
   setStartupBannersForTests(mixed.fake, banners);
   const runId = "run-suspect-quota";
   const summary = await runDaemon(mixed.repo, { runId, adapters: [mixed.fake] });
@@ -108,15 +110,18 @@ test("a task whose only eligible channel turns suspect parks reroute-exhausted w
 }, 60_000);
 
 async function resumeFixture(runId: string) {
-  const { repo, fake } = setupRepo([task("T1"), task("T2", ["T1"])], { tasks: { T1: [finish("T1")], T2: [finish("T2")] } });
+  const commands = { test: "test -f base.txt" };
+  const { repo, fake } = setupRepo([task("T1"), task("T2", ["T1"])], { tasks: { T1: [finish("T1")], T2: [finish("T2")] } }, `gates: ${JSON.stringify(commands)}\n`);
   const j = Journal.create(repo, runId);
   const base = await gitHead(repo);
-  j.append("run-start", undefined, { baseRef: base, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
-  writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+  j.append("run-start", undefined, { baseRef: base, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+  const baseline = { ...await runWithForkBudget(1, () => captureBaseline(repo, commands)), provenance: { baseRef: base, capturedAt: new Date().toISOString() } };
+  expect(baseline.commands.test).toMatchObject({ exitCode: 0, fingerprints: [] });
+  writeFileSync(join(j.dir, "baseline.json"), JSON.stringify(baseline));
   return { repo, fake, base, j };
 }
 
-test("a resumed run replays a suspect row as a task-local skip refunding only its bound dispatch, and a later task still dispatches that channel", async () => {
+test("Cite fresh and seeded startup success fixtures that furnish matching command provenance and retain the retry and refund assertions.", async () => {
   for (const laterCharge of [false, true]) {
     const runId = "run-bound-refund";
     const { repo, fake, j } = await resumeFixture(runId);
@@ -141,6 +146,7 @@ test("a resumed run replays a suspect row as a task-local skip refunding only it
     const summary = await runDaemon(repo, { runId, resume: true, adapters: [fake] });
     expect(summary.done).toEqual(["T1", "T2"]);
     const all = j.read();
+    expect(all.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
     const resumed = all.slice(all.findIndex(e => e.event === "run-resume") + 1);
     expect(rowsOf(resumed, "resume-restore")[0]!.data.attempts).toBe(attempts);
     expect(dispatches(resumed)).toEqual([["T1", attempts, "fake-2"], ["T2", 0, "fake-1"]]);

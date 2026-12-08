@@ -1,13 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, closeSync, constants, existsSync, fsyncSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { channelKey, shq, TokenUsageSchema, type Assignment } from "../adapters/types.js";
 import type { TickmarkrConfig } from "../config/config.js";
 import { graphDefinitionHash, stateDirName, taskContentDigest, taskDefinitionFingerprint, tickmarkrDir } from "../graph/graph.js";
-import { GATE_NAMES, TIERS, type GateName, type RunGraph, type Task, type TaskStatus } from "../graph/schema.js";
+import { GATE_NAMES, TIERS, validateGraph, type GateName, type RunGraph, type Task, type TaskStatus } from "../graph/schema.js";
 import { channelRouteIdentity, modelProvider } from "../route/preference.js";
 import { buildProfile, classify, type ProfileDiscount, type RoutingProfile } from "../route/profile.js";
 import {
@@ -18,8 +18,12 @@ import {
   type JournalSourceRow,
   type TrackedJournalRow,
 } from "./protocol.js";
-import { PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER } from "./git.js";
+import { gitSync, rawGitBytes, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER } from "./git.js";
 import { assertGitTrust, protectedGitEnv, trustedCommonDir } from "./git-trust.js";
+import { engagementFields, foldEngagementSpec, graphSpecIdentity } from "./engagement-spec.js";
+import { isPidLive, ownsApprovalSerialization, withApprovalRecoveryLock } from "./lock.js";
+import { createStackProofReader } from "./stack-proof.js";
+import { StackEventSchema, foldStack } from "./stack.js";
 import { normalizeGateOutcome } from "./outcome.js";
 import { redactSecrets } from "./redact.js";
 
@@ -1865,7 +1869,7 @@ export function engagementReleased(events: JournalEvent[]): boolean {
 
 /** The run's own graph.json — copied by the daemon at a fresh start only (resume never re-snapshots), so it holds
  * the definitions the run STARTED on, not those of a later --graph-changed engagement (row 339, D-2181). */
-function snapshotDefinitions(runDir: string): Map<string, string> {
+export function snapshotDefinitions(runDir: string): Map<string, string> {
   const path = join(runDir, "graph.json");
   if (!existsSync(path)) return new Map();
   const snapshot = JSON.parse(readFileSync(path, "utf8")) as { tasks?: Task[] };
@@ -1977,6 +1981,16 @@ function replayWithLapses(graph: RunGraph, events: JournalEvent[], release: bool
   return { graph: result, lapses, survived };
 }
 
+export function hasAdjacentScopeAudit(events: JournalEvent[], approval: JournalEvent): boolean {
+  const index = events.indexOf(approval);
+  const audit = index >= 0 ? events[index + 1] : undefined;
+  const amendment = ScopeAmendmentSchema.safeParse(approval.data.amendment);
+  return amendment.success && audit?.event === "graph-rehash" && audit.data.source === "approval"
+    && audit.taskId === approval.taskId && audit.data.approval === approval.ts && audit.ts === approval.ts && audit.data.by === approval.data.by
+    && audit.data.from === amendment.data.from && audit.data.to === amendment.data.to
+    && physicalLine(events, index) + 1 === physicalLine(events, index + 1);
+}
+
 /** Plan the audit against one snapshot, so resume can validate its projected identity before any append. */
 function planScopeAmendments(graph: RunGraph, events: JournalEvent[], definitions: ReadonlyMap<string, string>,
   auditReplay: boolean, release: boolean): { graph: RunGraph; rows: JournalEvent[] } {
@@ -2085,32 +2099,115 @@ function classifyRemovals(events: JournalEvent[], snapshot: ReadonlyMap<string, 
 }
 
 type GraphRehash = { from: string | null; to: string };
-type RemovalTransition = { target: string; published?: { line: number; rehash: GraphRehash } };
+type RemovalTransition = { target: string; releaseKey?: string; published?: { line: number; rehash: GraphRehash } };
 
 /** The rehash publishes the new identity. The split checkpoint consumes it, even across run-resume. */
 export function pendingRemovalTransition(events: readonly JournalEvent[]): RemovalTransition | undefined {
   return removalTransitions(events).pending;
 }
 
-function removalTransitions(events: readonly JournalEvent[]): { pending?: RemovalTransition; published: Set<number> } {
+function removalTransitions(events: readonly JournalEvent[]): { pending?: RemovalTransition; published: Set<number>; kept: Map<number, number> } {
   let pending: RemovalTransition | undefined;
   const published = new Set<number>();
+  const kept = new Map<number, number>();
   for (const [index, row] of events.entries()) {
-    if (row.event === TASK_REMOVED_EVENT && typeof row.data.graph === "string") {
+    if (!row.data || typeof row.data !== "object") continue;
+    if (!pending?.published && row.event === TASK_REMOVED_EVENT && typeof row.data.graph === "string") {
       pending = { target: row.data.graph };
-    } else if (pending && !pending.published && row.event === "graph-rehash" && row.data.to === pending.target) {
+    } else if (!pending?.published && row.event === "graph-rehash" && row.data.resumeAudit === true && typeof row.data.releaseKey === "string"
+      && typeof row.data.releaseTarget === "string" && pending?.releaseKey !== row.data.releaseKey) {
+      pending = { target: row.data.releaseTarget, releaseKey: row.data.releaseKey };
+    }
+    if (pending && !pending.published && row.event === "graph-rehash" && row.data.to === pending.target
+        && (pending.releaseKey === undefined || row.data.releaseComplete === true)) {
       pending.published = { line: physicalLine(events, index),
         rehash: { from: typeof row.data.from === "string" ? row.data.from : null, to: pending.target } };
       published.add(index);
+    } else if (pending?.published && row.event === "graph-change-park-kept"
+      && row.data.rehashLine === pending.published.line && row.data.releaseKey === pending.releaseKey
+      && typeof row.data.park === "number" && row.data.park < pending.published.line
+      && typeof row.data.reason === "string") {
+      kept.set(index, pending.published.line);
     } else if (pending?.published && (
-      (row.event === REMOVAL_SPLIT_COMPLETE && row.data.rehashLine === pending.published.line)
+      (row.event === REMOVAL_SPLIT_COMPLETE && row.data.rehashLine === pending.published.line
+        && row.data.releaseKey === pending.releaseKey)
       // A non-fatal run-end also proves the split ran on engines that predate the checkpoint.
-      || (row.event === "run-end" && row.data.fatal !== true)
+      || (pending.releaseKey === undefined && row.event === "run-end" && row.data.fatal !== true)
     )) {
       pending = undefined;
     }
   }
-  return { pending, published };
+  return { pending, published, kept };
+}
+
+/** Still-open held parks, keyed by task and valued by the physical line of the release audit. */
+export function heldSplitParks(events: readonly JournalEvent[]): Map<string, number> {
+  const { kept } = removalTransitions(events);
+  const held = new Map<string, number>();
+  if (kept.size === 0) return held;
+  const effective = effectiveDecisions(events);
+  const open = new Map<string, number>();
+  for (const [index, row] of events.entries()) {
+    const id = row.taskId;
+    if (!id) continue;
+    const line = physicalLine(events, index);
+    const releaseLine = kept.get(index);
+    if (row.event === "task-human") {
+      open.set(id, line);
+      held.delete(id);
+    } else if (ENACTS_DECISIONS.has(row.event) || row.event === "task-failed" || row.event === TASK_REMOVED_EVENT
+      || row.event === "task-approved" && effective.has(line) && approvalAction(id, row).authority !== "inert") {
+      open.delete(id);
+      held.delete(id);
+    } else if (releaseLine !== undefined && open.get(id) === row.data.park) {
+      held.set(id, releaseLine);
+    }
+  }
+  return held;
+}
+
+/** Verify a materialized prefix by undoing its grants, then prove every successor from the release. */
+function replaySplitScopeSuccessors(graph: RunGraph, events: JournalEvent[], split: RemovalTransition): RunGraph | undefined {
+  const publication = events.findIndex((_, index) => physicalLine(events, index) === split.published!.line);
+  const effective = effectiveDecisions(events);
+  const hashes = [split.target];
+  const links: { taskId: string; amendment: z.infer<typeof ScopeAmendmentSchema> }[] = [];
+  const sameFiles = (left: string[], right: string[]) => JSON.stringify(left) === JSON.stringify(right);
+  for (let index = publication + 1; index < events.length; index++) {
+    const row = events[index]!;
+    if (row.event === "graph-rehash" || row.event === TASK_REMOVED_EVENT || row.event === SCOPE_LAPSE_EVENT) return;
+    if (row.event !== "task-approved" || row.data.amendment === undefined) continue;
+    const parsed = ScopeAmendmentSchema.safeParse(row.data.amendment);
+    if (!parsed.success || !row.taskId || row.data.via !== "cli" || typeof row.data.by !== "string" || !row.data.by.trim()
+      || approvalAction(row.taskId, row).authority === "inert" || !effective.has(physicalLine(events, index))
+      || !hasAdjacentScopeAudit(events, row)) return;
+    const audit = events[index + 1]!;
+    const amendment = parsed.data;
+    const originalFiles = [...new Set(amendment.beforeFiles)];
+    if (audit.data.replay !== undefined || audit.data.resumeAudit !== undefined
+      || recordedBinding(row.data.park)?.line !== amendment.parkLine
+      || amendment.from !== hashes.at(-1) || hashes.includes(amendment.to)
+      || amendment.files.length <= originalFiles.length
+      || !sameFiles(amendment.files, [...new Set(amendment.files)])
+      || !sameFiles(originalFiles, amendment.files.slice(0, originalFiles.length))) return;
+    hashes.push(amendment.to);
+    links.push({ taskId: row.taskId, amendment });
+    index++;
+  }
+  const prefix = hashes.indexOf(graphDefinitionHash(graph));
+  if (prefix < 0) return;
+  let result = graph;
+  const apply = ({ taskId, amendment }: typeof links[number], reverse: boolean): boolean => {
+    const task = result.tasks.find((candidate) => candidate.id === taskId);
+    const before = reverse ? amendment.files : amendment.beforeFiles;
+    const after = reverse ? amendment.beforeFiles : amendment.files;
+    if (!task || taskDefinitionFingerprint(task) !== amendment.definition || !sameFiles(task.files, before)) return false;
+    result = { ...result, tasks: result.tasks.map((candidate) => candidate === task ? { ...task, files: after } : candidate) };
+    return graphDefinitionHash(result) === (reverse ? amendment.from : amendment.to);
+  };
+  for (const link of links.slice(0, prefix).reverse()) if (!apply(link, true)) return;
+  for (const link of links) if (!apply(link, false)) return;
+  return result;
 }
 
 /** Row 581: classify, replay and compare in memory before the daemon can publish any rows. */
@@ -2124,6 +2221,17 @@ export function planResumeGraph(graph: RunGraph, journal: Pick<Journal, "dir" | 
     if (loadedIds.has(id)) throw refuse(`task ${id} was removed and cannot return to the loaded graph`);
   }
   const pending = pendingRemovalTransition(events);
+  if (pending?.published && events.some((row, index) => physicalLine(events, index) > pending.published!.line
+    && (row.event === "graph-rehash" || row.event === TASK_REMOVED_EVENT || row.event === SCOPE_LAPSE_EVENT
+      || row.event === "task-approved" && row.data.amendment !== undefined))) {
+    const projected = replaySplitScopeSuccessors(graph, events, pending);
+    const loadedHash = graphDefinitionHash(projected ?? graph);
+    const comparison = engagementComparable(events, loadedHash);
+    if (!projected || !comparison.comparable) {
+      throw refuse(`an interrupted removal names graph ${pending.target}, but the loaded graph resolves to ${loadedHash} — restore the graph named by the removal rows or a validated scope approval revision and resume`);
+    }
+    return { graph: projected, rows: [], comparison, loadedHash, needsRemovalRehash: false, release: true };
+  }
   const release = graphChanged || pending !== undefined;
   const definitions = release ? snapshotDefinitions(journal.dir) : new Map<string, string>();
   const removal = release ? classifyRemovals(events, definitions, loadedIds) : undefined;
@@ -2246,22 +2354,326 @@ export function parseJournalText(raw: string): JournalEvent[] {
   return out;
 }
 
-// The tracked compatibility boundary additionally retains physical source identity. Keep it separate
-// from readJsonl so the daemon's hot raw replay path pays no schema or wrapper-allocation cost.
-function readJsonlSource(path: string): JournalSourceRow[] {
-  if (!existsSync(path)) return [];
-  const out: JournalSourceRow[] = [];
-  for (const [sourceIndex, line] of readFileSync(path, "utf8").split("\n").entries()) {
-    if (!line.trim()) continue;
+const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
+const digestBytes = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
+
+function optionalBytes(path: string): Buffer | undefined {
+  try { return readFileSync(path); } catch (error) { if (!missing(error)) throw error; }
+}
+
+function removeFile(path: string): void {
+  try { unlinkSync(path); } catch (error) { if (!missing(error)) throw error; }
+}
+
+function syncPath(path: string): void {
+  const fd = openSync(path, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function publishMetadata(path: string, value: object): void {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    const fd = openSync(temporary, "wx", 0o600);
     try {
-      const raw = JSON.parse(line);
-      if (raw && typeof raw === "object") SOURCE_LINE.set(raw, sourceIndex + 1);
-      out.push({ sourceIndex, raw });
-    } catch {
-      // torn trailing write after a crash — ignore; everything before it is intact
+      writeFileSync(fd, JSON.stringify(value));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(temporary, path);
+    syncPath(dirname(path));
+  } finally { removeFile(temporary); }
+}
+
+const ownerSchema = z.object({ pid: z.number().int().positive(), token: z.uuid() });
+const appendPause = new Int32Array(new SharedArrayBuffer(4));
+
+function linkOwner(path: string, temporary: string): boolean {
+  try { linkSync(temporary, path); return true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
+}
+
+function readOwner(path: string): z.infer<typeof ownerSchema> | undefined {
+  const bytes = optionalBytes(path);
+  return bytes === undefined ? undefined : ownerSchema.parse(JSON.parse(bytes.toString("utf8")));
+}
+
+/** Reclaimers serialize on the dead owner's unique token. A dead reclaimer leaves its
+ * generation in place, so contenders can move forward without an unlink race. */
+function reclaimAppendOwner(path: string, token: string, temporary: string): void {
+  for (let generation = 0; ; generation++) {
+    const marker = `${path}.reclaim.${token}.${generation}`;
+    if (linkOwner(marker, temporary)) {
+      try {
+        if (readOwner(path)?.token === token) removeFile(path);
+      } finally { removeFile(marker); }
+      return;
+    }
+    const owner = readOwner(marker);
+    if (!owner || isPidLive(owner.pid)) return;
+  }
+}
+
+function withAppendLock<T>(journalPath: string, operation: () => T): T {
+  const path = `${journalPath}.append.lock`;
+  const owner = { pid: process.pid, token: randomUUID() };
+  const temporary = `${path}.${owner.token}.tmp`;
+  writeFileSync(temporary, JSON.stringify(owner), { flag: "wx", mode: 0o600 });
+  try {
+    while (!linkOwner(path, temporary)) {
+      const current = readOwner(path);
+      if (!current) continue;
+      if (current.pid === process.pid) throw new Error(`recursive journal append at ${journalPath}`);
+      if (!isPidLive(current.pid)) reclaimAppendOwner(path, current.token, temporary);
+      Atomics.wait(appendPause, 0, 0, 5);
+    }
+    try { return operation(); }
+    finally { removeFile(path); }
+  } finally { removeFile(temporary); }
+}
+
+const splitPath = (path: string, offset: number): string => `${path}.split.${offset}`;
+const splitBookkeepingKinds = ["graph-change-park-kept", REMOVAL_SPLIT_COMPLETE] as const;
+const splitBookkeepingSchema = z.strictObject({
+  runId: z.string(),
+  line: z.number().int().positive(),
+  predecessor: z.string(),
+  row: z.string(),
+});
+const stagePath = (path: string): string => `${path}.append.stage`;
+const fencePath = (path: string, offset: number): string => `${path}.fence.${offset}`;
+const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+const stageSchema = z.strictObject({
+  version: z.literal(1),
+  runId: z.string(),
+  offset: z.number().int().nonnegative(),
+  line: z.number().int().positive(),
+  predecessor: sha256Schema,
+  payload: sha256Schema,
+  family: z.enum(["approval", "lifecycle", "graph", "beat", "tip", "stack", "admission", "intent", "continuation"]),
+  rows: z.array(z.string().min(1)).min(1).max(2),
+  repeat: z.literal(true).optional(),
+});
+type PublicationStage = z.infer<typeof stageSchema>;
+
+const fenceSchema = z.strictObject({
+  runId: z.string(),
+  line: z.number().int().positive(),
+  predecessor: sha256Schema,
+  fragment: sha256Schema,
+  known: z.boolean(),
+  observation: z.string().optional(),
+});
+type Fence = z.infer<typeof fenceSchema>;
+
+function decodeMetadata<T>(schema: z.ZodType<T>, bytes?: Buffer): T | undefined {
+  if (bytes === undefined) return undefined;
+  try { return schema.parse(JSON.parse(bytes.toString("utf8"))); } catch { return undefined; }
+}
+
+const rowSchema = z.looseObject({
+  ts: z.iso.datetime(),
+  event: z.string().min(1),
+  taskId: z.string().min(1).optional(),
+  data: z.record(z.string(), z.unknown()),
+});
+
+const runIdAt = (path: string): string => basename(dirname(path));
+const approvalCheckout = (path: string): string => join(dirname(path), "..", "..", "..");
+
+class ApprovalPublicationPending extends Error {}
+
+const stagedBytes = (stage: PublicationStage): Buffer => Buffer.from(stage.rows.join("\n") + "\n");
+const lineAt = (prefix: Buffer): number => {
+  let line = 1;
+  for (const byte of prefix) if (byte === 10) line++;
+  return line;
+};
+
+function stageMatches(path: string, bytes: Buffer, stage: PublicationStage): boolean {
+  if (stage.runId !== runIdAt(path) || stage.offset > bytes.length || (stage.repeat && stage.family !== "continuation")) return false;
+  const prefix = bytes.subarray(0, stage.offset);
+  return (prefix.length === 0 || prefix.at(-1) === 10) && lineAt(prefix) === stage.line
+    && digestBytes(prefix) === stage.predecessor && digestBytes(stagedBytes(stage)) === stage.payload
+    && stage.rows.every((line) => !line.includes("\n") && decodeMetadata(rowSchema, Buffer.from(line)) !== undefined);
+}
+
+function splitBookkeepingProof(path: string, prefix: Buffer, fragment: Buffer) {
+  const proof = decodeMetadata(splitBookkeepingSchema, optionalBytes(splitPath(path, prefix.length)));
+  if (!proof || proof.runId !== runIdAt(path) || proof.line !== lineAt(prefix)
+      || proof.predecessor !== digestBytes(prefix)) return;
+  const staged = Buffer.from(proof.row);
+  if (!staged.subarray(0, fragment.length).equals(fragment)) return;
+  const row = decodeMetadata(rowSchema, staged);
+  if (!row || !splitBookkeepingKinds.some((kind) => kind === row.event)) return;
+  return { row, complete: staged.equals(fragment) };
+}
+
+export interface JournalSnapshot {
+  raw: string;
+  /** Projection input with withheld physical slots blanked. */
+  classifiedRaw: string;
+  events: JournalEvent[];
+  sourceRows: JournalSourceRow[];
+  unreadableLines: number[];
+  pendingLine?: number;
+}
+
+/** A read-only snapshot. A staged pair is exposed only after its writer syncs it and retires
+ * the stage. Recognized fragments occupy their original slots, including after fencing. */
+function classifyJournal(path: string, bytes: Buffer, stageBytes?: Buffer, forAppend = false): JournalSnapshot {
+  const raw = bytes.toString("utf8");
+  const lines = raw.split("\n");
+  let projected = false;
+  const sourceRows: JournalSourceRow[] = [];
+  const unreadableLines: number[] = [];
+  const stage = decodeMetadata(stageSchema, stageBytes);
+  const anchored = stage !== undefined && stageMatches(path, bytes, stage);
+  const ambiguousFrom = stageBytes !== undefined && !anchored && stage && stage.offset <= bytes.length
+    ? stage.offset : undefined;
+  const tail = anchored ? bytes.subarray(stage.offset) : undefined;
+  const knownTail = tail !== undefined && stagedBytes(stage!).subarray(0, tail.length).equals(tail);
+  const metadataNames = new Set(readdirSync(dirname(path)));
+  const matchingFence = (offset: number, fragment: Buffer, line: number): Fence | undefined => {
+    const name = fencePath(path, offset);
+    if (!metadataNames.has(basename(name))) return;
+    const fence = decodeMetadata(fenceSchema, optionalBytes(name));
+    if (fence?.runId === runIdAt(path) && fence.line === line
+      && fence.predecessor === digestBytes(bytes.subarray(0, offset))
+      && fence.fragment === digestBytes(fragment)) return fence;
+  };
+  let offset = 0;
+  let sourceIndex = 0;
+  while (offset < bytes.length) {
+    const lf = bytes.indexOf(10, offset);
+    const fragment = bytes.subarray(offset, lf < 0 ? bytes.length : lf);
+    const line = sourceIndex + 1;
+    const hide = (known: boolean) => {
+      lines[sourceIndex] = "";
+      projected = true;
+      if (!known) unreadableLines.push(line);
+    };
+    const fence = matchingFence(offset, fragment, line);
+    if (ambiguousFrom !== undefined && offset + fragment.length >= ambiguousFrom) {
+      hide(false);
+    } else if (fence) {
+      hide(fence.known);
+      if (fence.observation) {
+        const observation = decodeMetadata(rowSchema, Buffer.from(fence.observation));
+        if (observation) {
+          SOURCE_LINE.set(observation, line);
+          sourceRows.push({ sourceIndex, raw: observation });
+          lines[sourceIndex] = fence.observation;
+        }
+      }
+    } else if (anchored && offset >= stage.offset) {
+      hide(knownTail);
+      const observation = offset === stage.offset && knownTail && (tail!.length < stagedBytes(stage).length - 1
+        || stage.family === "admission" && tail!.length === stagedBytes(stage).length - 1)
+        ? cutObservation(stage) : undefined;
+      if (observation) {
+        SOURCE_LINE.set(observation, line);
+        sourceRows.push({ sourceIndex, raw: observation });
+        lines[sourceIndex] = JSON.stringify(observation);
+      }
+    } else if (lines[sourceIndex]!.trim()) {
+      if (metadataNames.has(basename(splitPath(path, offset)))
+          && splitBookkeepingProof(path, bytes.subarray(0, offset), fragment)?.complete) {
+        hide(false);
+        offset = lf < 0 ? bytes.length : lf + 1;
+        sourceIndex++;
+        continue;
+      }
+      try {
+        const row: unknown = JSON.parse(lines[sourceIndex]!);
+        if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("not a journal object");
+        if ((lf < 0 || stageBytes && !stage) && isUnstagedPublication(row as JournalEvent)) {
+          if (stageBytes) { lines[sourceIndex] = ""; projected = true; }
+          throw new Error("unproved publication");
+        }
+        SOURCE_LINE.set(row, line);
+        sourceRows.push({ sourceIndex, raw: row });
+      } catch {
+        unreadableLines.push(line);
+      }
+    }
+    offset = lf < 0 ? bytes.length : lf + 1;
+    sourceIndex++;
+  }
+  if (stageBytes && !anchored && unreadableLines.length === 0) unreadableLines.push(sourceIndex + 1);
+  const observation = anchored && tail!.length === 0 ? cutObservation(stage) : undefined;
+  if (observation && anchored) {
+    SOURCE_LINE.set(observation, stage.line);
+    sourceRows.push({ sourceIndex: stage.line - 1, raw: observation });
+    lines[stage.line - 1] = JSON.stringify(observation);
+    projected = true;
+  }
+  if (!forAppend) {
+    // A result body is useful to the stack fold before its completion arrives, but a task
+    // projection cannot adopt it as a verdict until the same job durably settles it.
+    const completions = new Map<string, { data: Record<string, unknown>; taskId?: string }>();
+    for (let index = sourceRows.length - 1; index >= 0; index--) {
+      const source = sourceRows[index]!;
+      const event = source.raw as JournalEvent;
+      if (event.event === "stack-job-complete" && typeof event.data?.jobKey === "string") {
+        completions.set(event.data.jobKey, event);
+      } else if (event.event === "gate-result" && typeof event.data?.jobKey === "string"
+        && typeof event.data.executionKey === "string") {
+        const completion = completions.get(event.data.jobKey);
+        const execution = completion?.data.execution as { executionKey?: unknown } | undefined;
+        if (completion?.taskId === event.taskId && execution?.executionKey === event.data.executionKey
+          && ["runId", "engagementKey", "attempt", "joinKey", "closeKey"].every((key) => completion?.data[key] === event.data[key])) continue;
+        const observation = stackCutObservation(event, { publication: event.event, position: source.sourceIndex + 1 });
+        SOURCE_LINE.set(observation, source.sourceIndex + 1);
+        source.raw = observation;
+        lines[source.sourceIndex] = JSON.stringify(observation);
+        projected = true;
+      }
     }
   }
-  return out;
+  return { raw, classifiedRaw: projected ? lines.join("\n") : raw, sourceRows, unreadableLines,
+    events: sourceRows.map(({ raw: row }) => row as JournalEvent), ...(anchored ? { pendingLine: stage.line } : {}) };
+}
+
+/** An append-only reader supplies its own byte cursor. Only publications with metadata
+ * need the full classified fold when the cursor's bytes or stage change. */
+export function journalPublicationMetadata(path: string): Buffer | undefined {
+  const metadata = stagePath(path);
+  return statSync(metadata, { throwIfNoEntry: false }) === undefined ? undefined : optionalBytes(metadata);
+}
+
+export function classifyJournalCursor(path: string, bytes: () => Buffer, stage: Buffer | undefined,
+  unframed?: JournalEvent): JournalSnapshot | undefined {
+  if (stage === undefined && !isUnstagedPublication(unframed)
+    && !readdirSync(dirname(path)).some((name) => name.startsWith(`${basename(path)}.fence.`) || name.startsWith(`${basename(path)}.split.`))) return;
+  return classifyJournal(path, bytes(), stage);
+}
+
+export function readJournalSnapshot(path: string, allowMissing = false): JournalSnapshot {
+  for (;;) {
+    const before = optionalBytes(stagePath(path));
+    try {
+      const start = statSync(path);
+      if (!start.isFile()) throw new Error(`unreadable journal: ${path} is not a regular file`);
+      // Node accepts numeric open flags here, though the readFileSync typings only list strings.
+      const bytes = readFileSync(path, { flag: (constants.O_RDONLY | constants.O_NONBLOCK) as unknown as string });
+      const after = optionalBytes(stagePath(path));
+      const current = statSync(path);
+      if (start.ino === current.ino && start.dev === current.dev && current.size >= bytes.length
+        && (before === undefined ? after === undefined : after?.equals(before))) {
+        const snapshot = classifyJournal(path, bytes, after);
+        if (current.size === bytes.length || after !== undefined) return snapshot;
+        // Growth behind a complete ordinary prefix does not invalidate that sample.
+        // A stage could have appeared and retired around the read of a split pair.
+        const last = snapshot.events.at(-1);
+        if (bytes.at(-1) === 10 && !(last?.event === "task-approved" && last.data?.amendment !== undefined)) return snapshot;
+      }
+    } catch (error) {
+      if ((allowMissing || before !== undefined) && missing(error)) {
+        if (existsSync(dirname(path))) return classifyJournal(path, Buffer.alloc(0), before);
+        return { raw: "", classifiedRaw: "", sourceRows: [], unreadableLines: [], events: [] };
+      }
+      throw error;
+    }
+  }
 }
 
 // Cross-run telemetry for Phase-12 profile derivation: the last K runs' rows, each
@@ -2309,7 +2721,7 @@ export function readPriorRunEvidence(
     .slice(-PRIOR_JOURNAL_RUN_WINDOW);
   const folded = foldPriorEvidence(runIds.map((runId) => ({
     runId,
-    events: readJsonl(join(dir, runId, "journal.jsonl")) as JournalEvent[],
+    events: readJournalSnapshot(join(dir, runId, "journal.jsonl"), true).events,
   })));
   const current = new Map(tasks.map((task) => [task.id, taskContentDigest(task)]));
   return {
@@ -2337,17 +2749,13 @@ export interface ReviewNoVerdictHistory {
   counts: Map<string, number>;
 }
 
-// Unlike readJsonl, one unparseable row voids the whole journal: it may have been the missing event.
-function readJournalStrict(path: string): JournalEvent[] | undefined {
+// Unknown bytes can own a missing event and consume an unreadable history slot.
+export function readJournalStrict(path: string): JournalEvent[] | undefined {
   try {
-    return readFileSync(path, "utf8").split("\n").filter((line) => line.trim()).map((line) => {
-      const row = JSON.parse(line) as JournalEvent | null;
-      if (!row || typeof row !== "object" || typeof row.event !== "string") throw new Error("not a journal row");
-      return row;
-    });
-  } catch {
-    return undefined;
-  }
+    const { events, unreadableLines } = readJournalSnapshot(path);
+    if (!unreadableLines.length && events.every((row) => typeof row.event === "string")) return events;
+  } catch { /* unreadable journal */ }
+  return undefined;
 }
 
 export function readReviewNoVerdictHistory(repoRoot: string, window = REVIEW_NO_VERDICT_RUN_WINDOW): ReviewNoVerdictHistory {
@@ -2551,6 +2959,489 @@ export function loadRoutingProfile(repoRoot: string, cfg: TickmarkrConfig, opts:
   return rows.length ? buildProfile(rows, { halfLifeRuns: cfg.routing.learnedTuning?.halfLifeRuns, discounts }) : undefined; // cold ⇒ undefined ⇒ v1.5 dead-code path
 }
 
+const lastIndexWhere = <T>(items: readonly T[], match: (item: T) => boolean): number => {
+  for (let index = items.length - 1; index >= 0; index--) if (match(items[index]!)) return index;
+  return -1;
+};
+const lastWhere = <T>(items: readonly T[], match: (item: T) => boolean): T | undefined =>
+  items[lastIndexWhere(items, match)];
+
+function stackCutObservation(row: JournalEvent, position: Record<string, unknown>): JournalEvent {
+  const keys = ["runId", "engagementKey", "attempt", "joinKey", "closeKey", "jobKey", "executionKey",
+    "dispositionKey", "disposition", "approval", "S"];
+  return { ts: row.ts, event: "stack-publication-incomplete", taskId: row.taskId, data: {
+    ...position, ...Object.fromEntries(keys.filter((key) => key in row.data).map((key) => [key, row.data[key]])),
+  } };
+}
+
+function cutObservation(stage: PublicationStage): JournalEvent | undefined {
+  const row = JSON.parse(stage.rows[0]!) as JournalEvent;
+  const position = { publication: row.event, position: stage.line, predecessor: stage.predecessor };
+  if (stage.family === "lifecycle" && row.event === "run-start" && engagementFields(row.data)) {
+    return { ts: row.ts, event: "run-start-cut", data: { ...position, supersedes: row.data.supersedes } };
+  }
+  if (stage.family === "tip") {
+    const { tip = row.data.commandFreeTip, cmdHash, key = row.data.tipCloseKey } = row.data;
+    return { ts: row.ts, event: "tip-verify-cancelled", data: { ...position, reason: "publication-cut", tip, cmdHash, key } };
+  }
+  if (stage.family === "stack" || stage.family === "admission") return stackCutObservation(row, position);
+}
+
+const tipPublication = new Set(["tip-verify-start", "tip-verify", "tip-verify-cached",
+  "tip-verify-cancelled", "tip-verify-failed", "tip-identity-close", "run-end"]);
+const tipCommands = new Set(["build", "test", "lint"]);
+
+// Keep raw-object admission independent of the verification command runner.
+function rawCommitAt(path: string, oid: string) {
+  const repo = join(dirname(path), "..", "..", "..");
+  const validOid = (id: string) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id) && id.length === oid.length;
+  try {
+    if (!validOid(oid) || rawGitBytes(repo, ["cat-file", "-t", oid]).toString() !== "commit\n") return;
+    const bytes = rawGitBytes(repo, ["cat-file", "commit", oid]);
+    const end = bytes.indexOf("\n\n");
+    if (end < 0) return;
+    const [first, ...headers] = bytes.subarray(0, end).toString().split("\n");
+    const tree = first?.startsWith("tree ") ? first.slice(5) : "";
+    const parents = headers.filter((header) => header.startsWith("parent ")).map((header) => header.slice(7));
+    if (![tree, ...parents].every(validOid) || headers.slice(0, parents.length).some((header) => !header.startsWith("parent "))
+      || headers.some((header) => header.startsWith("tree "))
+      || rawGitBytes(repo, ["cat-file", "-t", tree]).toString() !== "tree\n") return;
+    return { tree, parents };
+  } catch { return undefined; }
+}
+
+function regularRefAt(path: string, branch: string, expected: string): boolean {
+  const repo = join(dirname(path), "..", "..", "..");
+  const ref = `refs/heads/${branch}`;
+  const symbolic = gitSync(repo, ["symbolic-ref", "--quiet", ref]);
+  if (symbolic.status !== 1) return false;
+  const exact = gitSync(repo, ["show-ref", "--verify", "--hash", ref]);
+  return exact.status === 0 && exact.stdout.trim() === expected;
+}
+
+function stackOrigin(runDir: string, recorded: unknown): string {
+  if (typeof recorded !== "string" || !isAbsolute(recorded) || recorded === runDir) return runDir;
+  // Keep the receipt's original paths when another process opens the same run through an alias.
+  try {
+    if (realpathSync.native(recorded) === realpathSync.native(runDir)) return recorded;
+  } catch { /* The recorded directory cannot be verified. */ }
+  return runDir;
+}
+
+function publicationFamily(path: string, prefix: JournalEvent[], rows: JournalEvent[], recovering = false): PublicationStage["family"] | undefined {
+  prefix = prefix.filter((entry) => typeof entry.event === "string" && entry.data && typeof entry.data === "object");
+  const row = rows[0]!;
+  const { event, data, taskId } = row;
+  const runId = runIdAt(path);
+  if (data.runId !== undefined && data.runId !== runId) return;
+  const rowLine = physicalLine(rows, 0);
+  const engagementAt = lastIndexWhere(prefix, (prior) => prior.event === "run-start" || prior.event === "run-resume");
+  const engagement = prefix[engagementAt];
+  const current = prefix.slice(engagementAt + 1);
+  const open = engagement !== undefined && !current.some((prior) => prior.event === "run-end");
+  if (event === "task-approved" && (data.via === "cli" || data.via === "resume" && data.rehashLine !== undefined) && taskId) {
+    if (data.via === "resume") {
+      const release = pendingRemovalTransition(prefix);
+      const park = recordedBinding(data.park);
+      if (release?.releaseKey !== data.releaseKey || release?.published?.line !== data.rehashLine
+        || data.by !== "resume --graph-changed" || !park
+        || park.line >= Number(data.rehashLine)) return;
+    }
+    if (typeof data.by !== "string" || !data.by.trim() || approvalAction(taskId, row).authority === "inert"
+      || !effectiveDecisions([...prefix, row]).has(rowLine)) return;
+    if (data.amendment === undefined) return rows.length === 1 ? "approval" : undefined;
+    const amendment = ScopeAmendmentSchema.safeParse(data.amendment);
+    const audit = rows[1];
+    if (amendment.success && audit?.event === "graph-rehash" && audit.ts === row.ts && audit.taskId === taskId
+      && audit.data.approval === row.ts && audit.data.by === data.by && audit.data.source === "approval"
+      && audit.data.from === amendment.data.from && audit.data.to === amendment.data.to
+      && recordedBinding(data.park)?.line === amendment.data.parkLine
+      && recordedGraphDefinitionHash(prefix) === amendment.data.from
+      && recordedGraphDefinitionHash([...prefix, ...rows]) === amendment.data.to) return "approval";
+    return;
+  }
+
+  const lifecycle = event === "run-start" || event === "run-resume";
+  if (lifecycle && data.engagementId !== undefined && !foldEngagementSpec([...prefix, row])) return;
+  if (event === "run-start" && engagement === undefined && !taskId && data.integrationAnchor === "journal"
+    && typeof data.baseRef === "string" && typeof data.branch === "string"
+    && Number.isSafeInteger(data.pid) && Number(data.pid) > 0
+    && prefix.every((prior) => ["exit-cause", "lock-reclaimed", "baseline-start", "baseline-warning", "driver-capability-absent", "watch-placement-failed",
+      "herdr-app-boardless", "herdr-app-cleanup-unconfirmed"].includes(prior.event))) {
+    try {
+      const snapshot = JSON.parse(readFileSync(join(dirname(path), "graph.json"), "utf8")) as RunGraph;
+      const graph = data.engagementId === undefined ? snapshot : validateGraph(snapshot);
+      if (graphDefinitionHash(graph) === data.graphDefinitionHash
+        && (data.engagementId === undefined || (JSON.stringify(graphSpecIdentity(graph)) === JSON.stringify({
+          specPath: data.specPath, specVersion: data.specVersion,
+        }) && (!recovering || regularRefAt(path, data.branch, data.baseRef))))
+        && rawCommitAt(path, data.baseRef)
+        && prefix.some((prior) => prior.event === "baseline-start" && prior.data.baseRef === data.baseRef)) return "lifecycle";
+    } catch { /* An unproven origin cannot authorize a repair. */ }
+  }
+  if (event === "run-resume" && engagement && !taskId && Number.isSafeInteger(data.pid) && Number(data.pid) > 0
+    && (data.integrationAnchor === "journal" || data.integrationAnchor === "legacy-ref")
+    && typeof data.graphDefinitionHash === "string" && recordedGraphDefinitionHash(prefix) === data.graphDefinitionHash) {
+    const start = prefix.find((prior) => prior.event === "run-start");
+    const expected = lastWhere(prefix, (prior) => prior.event === "merge")?.data.commit ?? start?.data.baseRef;
+    if (data.integrationAnchor === "legacy-ref" || (typeof expected === "string" && typeof start?.data.branch === "string"
+      && regularRefAt(path, start.data.branch, expected))) return "lifecycle";
+  }
+
+  if (event === "graph-rehash" && engagement && typeof data.to === "string" && /^[a-f0-9]{16}$/.test(data.to)
+    && (data.source !== "approval" || data.replay === true || data.resumeAudit === true)
+    && (data.resumeAudit !== true || typeof data.auditTarget === "string" && /^[a-f0-9]{16}$/.test(data.auditTarget)
+      && (data.releaseKey === undefined || data.releaseTarget === data.auditTarget
+        && (data.releaseComplete !== true || data.to === data.releaseTarget)))
+    && (data.from === (recordedGraphDefinitionHash(prefix) ?? null) || pendingRemovalTransition(prefix)?.target === data.to)
+    && recordedGraphDefinitionHash([...prefix, row]) === data.to) return "graph";
+
+  if (event === "run-beat" && open && !taskId && Number.isSafeInteger(data.pid) && Number(data.pid) > 0
+    && data.pid === engagement.data.pid
+    && data.predecessor === rowLine - 1 && data.engagementKey === (engagement.data.engagementKey ?? engagement.ts)
+    && Number.isSafeInteger(data.progressLine) && Number(data.progressLine) > physicalLine(prefix, engagementAt)
+    && current.some((prior, i) => physicalLine(prefix, engagementAt + i + 1) === data.progressLine
+      && !["run-beat", "run-end"].includes(prior.event))
+    && !current.some((prior) => prior.event === "run-beat" && Number(prior.data.progressLine) >= Number(data.progressLine))) return "beat";
+
+  if (tipPublication.has(event) && open && !taskId) {
+    const started = lastIndexWhere(current, (prior) => prior.event === "tip-verify-start");
+    const cycle = started < 0 ? undefined : current[started];
+    const after = current.slice(started + 1);
+    const bound = cycle && data.tip === cycle.data.tip && data.cmdHash === cycle.data.cmdHash;
+    const gates = cycle?.data.gates;
+    const cancelled = after.some((prior) => prior.event === "tip-verify-cancelled");
+    const closed = after.find((prior) => prior.event === "tip-identity-close");
+    const red = after.some((prior) => prior.event === "tip-verify-failed");
+    const green = Array.isArray(gates) && gates.length > 0 && gates.every((gate) => after.some((prior) =>
+      prior.event === "tip-verify" && prior.data.gate === gate && prior.data.pass === true
+        && prior.data.tip === cycle?.data.tip && prior.data.cmdHash === cycle?.data.cmdHash));
+    if (event === "run-end") {
+      const matched = closed !== undefined && data.tipCloseKey === closed.data.key
+        && (["passed", "failed"].includes(String(closed.data.disposition))
+          ? data.tipVerify === closed.data.disposition : data.tipVerify === undefined);
+      const commandFree = !cycle && data.tipVerify === undefined && typeof data.commandFreeTip === "string"
+        && typeof data.branch === "string" && data.branch === (engagement.data.branch ?? prefix.find((prior) => prior.event === "run-start")?.data.branch)
+        && ["complete", "outstanding"].includes(String(data.approvalDisposition))
+        && regularRefAt(path, data.branch, data.commandFreeTip);
+      if (data.runId === runId && ["done", "failed", "human", "blocked", "pending"].every((key) => Array.isArray(data[key]))
+        && (data.fatal === true || matched || commandFree || (cycle !== undefined && data.tipVerify === "failed" && red))) return "tip";
+    } else if (event === "tip-verify-start" && typeof data.cmdHash === "string" && Array.isArray(data.gates)
+      && (typeof data.tip === "string" || data.identityFailure === true && data.gates.length === 0)
+      && data.gates.every((gate) => tipCommands.has(gate))) return "tip";
+    else if (event === "tip-identity-close" && !closed && typeof data.key === "string" && typeof data.tip === "string"
+      && typeof data.branch === "string" && regularRefAt(path, data.branch, data.tip)
+      && (data.commandFree === true ? data.disposition === "no-commands"
+        : bound && (cancelled ? data.disposition === "incomplete"
+          : data.disposition === "passed" ? green && !red : data.disposition === "failed" && red))) return "tip";
+    else if (cycle && !closed && !cancelled) {
+      if (event === "tip-verify-cancelled") return "tip";
+      if (bound && event === "tip-verify-cached" && cycle.data.cached === true
+        && !after.some((prior) => prior.event === "tip-verify-cached" || prior.event === "tip-verify")) return "tip";
+      if (bound && event === "tip-verify-failed" && data.gate === "integration") return "tip";
+      if (bound && (event === "tip-verify" || event === "tip-verify-failed") && Array.isArray(gates)
+        && gates.includes(data.gate) && !after.some((prior) => ["tip-verify", "tip-verify-failed"].includes(prior.event)
+          && prior.data.gate === data.gate) && (event !== "tip-verify" || data.pass === true)) return "tip";
+    }
+  }
+
+  if (event === "task-human" && taskId && typeof data.dispositionKey === "string") {
+    const leave = lastWhere(prefix, (prior) => prior.event === "stack-leave" && prior.taskId === taskId);
+    if (!leave || leave.data.disposition !== "park"
+      || ["runId", "engagementKey", "attempt", "joinKey", "dispositionKey"].some((key) => data[key] !== leave.data[key])) return;
+    const approval = recordedBinding(data.approval);
+    if (data.approval !== undefined && (!approval || !effectiveDecisions(prefix).has(approval.line)
+      || !prefix.some((prior, index) => prior.event === "task-approved" && prior.taskId === taskId
+        && physicalLine(prefix, index) === approval.line && prior.ts === approval.ts))) return;
+    return "stack";
+  }
+
+  // T9: a stack publication's original task-done is bound to its exact transaction. It continues a
+  // published (not yet merged) transaction exactly once, so a cut write is rolled forward, never torn.
+  if (event === "task-done" && taskId && typeof data.transactionKey === "string") {
+    const published = prefix.find((prior) => prior.event === "stack-publish" && prior.taskId === taskId
+      && prior.data.transactionKey === data.transactionKey);
+    // It must be the exact original completion payload the intent synced, plus its binding keys.
+    const intent = prefix.find((prior) => prior.event === "stack-intent" && prior.taskId === taskId
+      && prior.data.transactionKey === data.transactionKey);
+    const completion = intent?.data.completion;
+    const expected = completion && typeof completion === "object" && !Array.isArray(completion) ? { ...(completion as Record<string, unknown>), runId, transactionKey: data.transactionKey,
+      executionKey: published?.data.executionKey, E: published?.data.E, S: published?.data.S } : undefined;
+    if (!published || !intent || !expected || prefix.indexOf(intent) > prefix.indexOf(published)
+      || Object.keys(data).length !== Object.keys(expected).length
+      || Object.entries(expected).some(([name, value]) => JSON.stringify(data[name]) !== JSON.stringify(value))
+      || prefix.some((prior) => (prior.event === "task-done" || prior.event === "merge") && prior.data.transactionKey === data.transactionKey)) return;
+    return "continuation";
+  }
+  const parsed = StackEventSchema.safeParse(row);
+  if (!parsed.success || parsed.data.data.runId !== runId) return;
+  const next = parsed.data;
+  // T9: a stack merge naming its source E follows its transaction's bound task-done.
+  if (next.event === "merge" && next.data.from !== undefined && (!prefix.some((prior) => prior.event === "task-done"
+    && prior.taskId === next.taskId && prior.data.transactionKey === next.data.transactionKey)
+    || prefix.some((prior) => prior.event === "merge" && prior.data.transactionKey === next.data.transactionKey))) return;
+  // Claims and reservations remain unprovable when torn, even when their spelling is recognizable.
+  if (next.event === "stack-reservation") return;
+  if (next.event === "stack-intent" && (!open || next.data.engagementKey !== (engagement.data.engagementKey ?? engagement.ts)
+    || prefix.some((prior) => prior.event === "stack-intent"
+      && !prefix.some((settled) => (settled.event === "merge" && settled.data.transactionKey === prior.data.transactionKey)
+        // R286: a synced keyed abandon for the same join and transaction settles the unmerged intent.
+        || (settled.event === "stack-leave" && settled.data.disposition === "abandon" && settled.taskId === prior.taskId
+          && settled.data.transactionKey === prior.data.transactionKey && settled.data.joinKey === prior.data.joinKey
+          && settled.data.E === prior.data.E))))) return;
+  if (next.event === "stack-join") {
+    const dispatch = lastWhere(current, (prior) => prior.taskId === next.taskId && prior.event === "task-dispatch");
+    if (!open || !dispatch || dispatch.data.attempt !== next.data.attempt
+      || next.data.engagementKey !== (engagement.data.engagementKey ?? engagement.ts)) return;
+  }
+  // R286: a keyed abandon names its transaction; its job is the one its intent bound.
+  // Any leave of a member holding an intent is folded against that intent's job, so a plain leave is refused.
+  const jobKey = "jobKey" in next.data ? next.data.jobKey : next.event === "stack-leave"
+    ? lastWhere(prefix, (prior) => prior.event === "stack-intent" && prior.taskId === next.taskId
+      && prior.data.joinKey === next.data.joinKey
+      && (next.data.transactionKey === undefined || prior.data.transactionKey === next.data.transactionKey))?.data.jobKey : undefined;
+  const job = (next.event === "stack-job-start" ? next : lastWhere(prefix, (prior) => prior.event === "stack-job-start"
+    && prior.taskId === next.taskId && prior.data.joinKey === next.data.joinKey && prior.data.jobKey === jobKey));
+  const jobData = job?.data;
+  const runDir = dirname(path);
+  const result = next.event === "gate-result" ? row : job && lastWhere(prefix, (prior) =>
+    prior.event === "gate-result" && prior.taskId === next.taskId
+    && (["runId", "engagementKey", "attempt", "joinKey", "closeKey", "jobKey"] as const)
+      .every((key) => prior.data[key] === job.data[key]));
+  const originRunRoot = stackOrigin(runDir, result?.data.originRunRoot);
+  const reader = createStackProofReader(join(runDir, "proof"));
+  const inputs = {
+    runId, originRunRoot, engineVersion: String(jobData?.engineVersion ?? ""),
+    commands: (jobData?.commands ?? {}) as import("./stack.js").StackFoldInputs["commands"],
+    readRawCommit: (oid: string) => rawCommitAt(path, oid),
+    readCompletion: reader.read,
+  };
+  const integration = prefix.find((prior) => prior.event === "run-start")?.data.branch;
+  if ((next.event === "stack-intent" || next.event === "stack-publish" || next.event === "merge")
+    && (typeof integration !== "string" || !regularRefAt(path, integration, next.event === "stack-intent" ? next.data.E : next.data.S))) return;
+  const candidate = foldStack([...prefix, row], inputs);
+  const joined = candidate.active.get(next.taskId);
+  const activeJoin = joined?.data.joinKey === next.data.joinKey && joined.data.attempt === next.data.attempt
+    && joined.data.engagementKey === next.data.engagementKey;
+  if (next.event !== "stack-publish" && next.event !== "merge" && next.event !== "stack-intent"
+    && next.event !== "stack-leave" && (!open || !activeJoin
+      || next.data.engagementKey !== (engagement.data.engagementKey ?? engagement.ts))) return;
+  switch (next.event) {
+    case "stack-intent":
+      return candidate.intents.get(next.data.transactionKey)?.ts === row.ts ? "intent" : undefined;
+    case "stack-publish":
+      return candidate.publications.get(next.data.transactionKey)?.ts === row.ts ? "continuation" : undefined;
+    case "merge":
+      return candidate.merges.get(next.data.transactionKey)?.ts === row.ts ? "continuation" : undefined;
+    case "stack-join":
+      return !prefix.some((prior) => prior.event === "stack-join" && prior.data.joinKey === next.data.joinKey) ? "admission" : undefined;
+    case "stack-leave":
+      return candidate.leaves.get(next.data.dispositionKey)?.ts === row.ts
+        && !prefix.some((prior) => prior.event === "stack-publication-incomplete"
+          && prior.data.publication === "stack-leave" && prior.taskId === next.taskId
+          && (prior.data.dispositionKey === next.data.dispositionKey || prior.data.joinKey === next.data.joinKey)
+          && (prior.data.dispositionKey !== next.data.dispositionKey || prior.data.joinKey !== next.data.joinKey
+            || prior.data.disposition !== next.data.disposition))
+        ? "stack" : undefined;
+    case "stack-close": {
+      const raw = inputs.readRawCommit(next.data.S);
+      if (joined?.data.joinKey === next.data.joinKey && joined.data.attempt === next.data.attempt
+        && joined.data.engagementKey === next.data.engagementKey && next.data.S !== joined.data.E && next.data.S !== joined.data.H
+        && raw?.tree === next.data.tree && raw.parents.join() === next.data.parents.join()
+        && next.data.parents[0] === joined.data.E && next.data.parents[1] === joined.data.H
+        && !prefix.some((prior) => prior.data.closeKey === next.data.closeKey)) return "admission";
+      return;
+    }
+    default: {
+      const prior = lastWhere(prefix, (entry) => entry.taskId === next.taskId &&
+        (entry.event === "stack-close" || entry.event === "stack-leave" || entry.event === "stack-join"));
+      if (!prior || prior.event !== "stack-close" || prior.data.closeKey !== next.data.closeKey
+        || prior.data.joinKey !== next.data.joinKey || prior.data.attempt !== next.data.attempt
+        || prior.data.engagementKey !== next.data.engagementKey) return;
+      if (next.event === "stack-job-start") {
+        const scratch = typeof prior.data.S === "string" ? inputs.readRawCommit(prior.data.S) : undefined;
+        if (scratch && scratch.tree === prior.data.tree && joined && scratch.parents[0] === joined.data.E
+          && scratch.parents[1] === joined.data.H && scratch.parents.length === 2
+          && !prefix.some((entry) => entry.data.jobKey === next.data.jobKey)) return "admission";
+        return;
+      }
+      const activeJob = lastWhere(prefix, (entry) => entry.taskId === next.taskId && entry.event === "stack-job-start");
+      if (activeJob?.data.jobKey !== next.data.jobKey || activeJob.data.closeKey !== next.data.closeKey
+        || prefix.some((entry) => entry.event === "stack-job-complete" && entry.data.jobKey === next.data.jobKey)) return;
+      if (next.event === "stack-invocation") {
+        const opening = next.data.opening;
+        const invocations = prefix.filter((entry) => entry.event === "stack-invocation").flatMap((entry) => {
+          const parsed = StackEventSchema.safeParse(entry);
+          return parsed.success && parsed.data.event === "stack-invocation" ? [parsed.data] : [];
+        });
+        const jobInvocations = invocations.filter((entry) => entry.data.jobKey === next.data.jobKey);
+        const previous = jobInvocations.at(-1)?.data.opening;
+        const gates = (["build", "test", "lint"] as const).filter((gate) => inputs.commands[gate] !== undefined);
+        const phases = jobInvocations.map((entry) => entry.data.opening).filter((entry) => entry.gate === opening.gate);
+        if (opening.witness.rawS !== prior.data.S || opening.invocationId !== opening.nonce
+          || inputs.commands[opening.gate] !== opening.configuredCommand
+          || (previous?.gate !== opening.gate && gates[gates.indexOf(previous?.gate as typeof opening.gate) + 1] !== opening.gate)
+          || invocations.some(({ data: { opening: old } }) => old.invocationId === opening.invocationId || old.witness.id === opening.witness.id)
+          || prefix.some((entry) => entry.event === "gate-result" && entry.data.jobKey === next.data.jobKey)) return;
+        if (opening.role === "scripted") {
+          if (!phases.length && !opening.parentNonce && !opening.nonce.endsWith("-listing")
+            && opening.actualCommand === opening.configuredCommand) return "admission";
+        } else if (opening.gate === "test"
+          && opening.role === ["discovery", "first-pass", "continuation-discovery", "continuation"][phases.length]) {
+          if (phases.length === 0 && !opening.parentNonce && opening.nonce.endsWith("-listing")) return "admission";
+          if (phases.length === 1 && !opening.parentNonce && phases[0]?.nonce === opening.nonce + "-listing") return "admission";
+          if (phases.length >= 2 && opening.parentNonce === phases[1]?.nonce
+            && prefix.some((entry) => entry.event === "stack-reservation" && entry.data.jobKey === next.data.jobKey)
+            && (phases.length === 2 ? opening.nonce.endsWith("-listing") : phases[2]?.nonce === opening.nonce + "-listing")) return "admission";
+        }
+      } else if (next.event === "gate-result") {
+        const { data: test } = next;
+        const reservation = lastWhere(prefix, (entry) => entry.event === "stack-reservation" && entry.taskId === next.taskId
+          && entry.data.jobKey === test.jobKey && entry.data.closeKey === test.closeKey && entry.data.joinKey === test.joinKey);
+        if (reservation && joined && test.S === prior.data.S && test.measuredTree === prior.data.tree
+          && test.E === joined.data.E && test.branch === joined.data.branch && test.commit === joined.data.subject
+          && test.subjectHead === joined.data.H && test.tree === joined.data.taskTree && test.cmd === inputs.commands.test
+          && test.originRunRoot === originRunRoot
+          && !prefix.some((entry) => entry.data.executionKey === test.executionKey
+            || entry.event === "gate-result" && entry.data.jobKey === test.jobKey)) return "stack";
+      } else if (next.event === "stack-job-complete") {
+        const execution = next.data.execution;
+        if (execution ? candidate.executions.has(execution.executionKey)
+          : ["unproved", "cancelled"].includes(next.data.outcome)) return "stack";
+      }
+    }
+  }
+}
+
+function writeStage(path: string, prefix: Buffer, rows: string[], family: PublicationStage["family"], repeat?: true): void {
+  const stage: PublicationStage = { version: 1, runId: runIdAt(path), offset: prefix.length, line: lineAt(prefix),
+    predecessor: digestBytes(prefix), payload: digestBytes(Buffer.from(rows.join("\n") + "\n")), family, rows, ...(repeat ? { repeat } : {}) };
+  publishMetadata(stagePath(path), stage);
+}
+
+function appendSynced(path: string, bytes: Buffer | string): void {
+  appendFileSync(path, bytes);
+  syncPath(path);
+}
+
+function persistFence(path: string, stage: PublicationStage, fragment: Buffer, known: boolean): void {
+  const observation = cutObservation(stage);
+  publishMetadata(fencePath(path, stage.offset), { runId: stage.runId, line: stage.line, predecessor: stage.predecessor,
+    fragment: digestBytes(fragment), known,
+    ...(observation ? { observation: JSON.stringify(observation) } : {}),
+  } satisfies Fence);
+}
+
+type ValidateResumeAudit = (prefix: JournalEvent[], audit: JournalEvent) => void;
+
+function finishPublication(path: string, frameTail: boolean, validateAudit?: ValidateResumeAudit): JournalEvent | undefined {
+  let recovered: JournalEvent | undefined;
+  const metadata = optionalBytes(stagePath(path));
+  if (metadata !== undefined) {
+    const stage = decodeMetadata(stageSchema, metadata);
+    const bytes = optionalBytes(path) ?? Buffer.alloc(0);
+    if (!stage || !stageMatches(path, bytes, stage)) throw new Error(`unprovable publication stage at ${path}`);
+    const written = bytes.subarray(stage.offset);
+    const expected = stagedBytes(stage);
+    const ends = written.at(-1) === 10;
+    const frozenFragment = ends ? written.subarray(0, -1) : written;
+    const fence = decodeMetadata(fenceSchema, optionalBytes(fencePath(path, stage.offset)));
+    const fenced = fence?.runId === stage.runId && fence.line === stage.line && fence.predecessor === stage.predecessor
+      && fence.fragment === digestBytes(frozenFragment);
+    if (!fenced && !expected.subarray(0, written.length).equals(written)) {
+      throw new Error(`journal bytes disagree with their publication stage at ${path}:${stage.line}`);
+    }
+    const audit = stage.family === "graph" ? JSON.parse(stage.rows[0]!) as JournalEvent : undefined;
+    if (audit?.data.resumeAudit === true && (!validateAudit || !ownsApprovalSerialization(approvalCheckout(path), stage.runId))) {
+      throw new Error(`resume graph audit pending at ${path}:${stage.line} — run tickmarkr resume ${stage.runId}`);
+    }
+    const completeApproval = !fenced && stage.family === "approval" && written.length >= Buffer.byteLength(stage.rows[0]!);
+    if (!fenced && stage.family === "approval" && !ownsApprovalSerialization(approvalCheckout(path))) {
+      throw new ApprovalPublicationPending();
+    }
+    if (!fenced && !stage.repeat) {
+      const prefix = classifyJournal(path, bytes.subarray(0, stage.offset), undefined, true);
+      const rows = stage.rows.map((line, index) => withPhysicalLine(JSON.parse(line) as JournalEvent, stage.line + index));
+      if (audit?.data.resumeAudit === true) {
+        if (prefix.unreadableLines.length) throw new Error(`refusing to recover graph audit at ${path}: physical slot(s) ${prefix.unreadableLines.join(", ")} (unverified). Stop writers and restore verified journal bytes, then run \`tickmarkr resume ${stage.runId}\`.`);
+        validateAudit!(prefix.events, rows[0]!);
+      }
+      if (publicationFamily(path, prefix.events, rows, true) !== stage.family) {
+        throw new Error(`journal cannot revalidate the staged publication at ${path}:${stage.line}`);
+      }
+    }
+    if (!fenced && (written.equals(expected)
+      || stage.family === "graph" || stage.repeat
+      || completeApproval
+      || (stage.rows.length === 1 && written.length === expected.length - 1
+        && (!["lifecycle", "beat", "admission"].includes(stage.family)
+          || stage.family === "lifecycle" && engagementFields(JSON.parse(stage.rows[0]!).data) !== undefined)))) {
+      if (written.length < expected.length) appendSynced(path, expected.subarray(written.length));
+      else syncPath(path);
+      recovered = JSON.parse(stage.rows[0]!) as JournalEvent;
+    } else {
+      if (!fenced) persistFence(path, stage, frozenFragment, true);
+      if (!fenced || !ends) appendSynced(path, "\n");
+      else syncPath(path);
+      if (stage.family === "continuation") {
+        const framed = readFileSync(path);
+        writeStage(path, framed, stage.rows, stage.family, true);
+        appendSynced(path, expected);
+        recovered = JSON.parse(stage.rows[0]!) as JournalEvent;
+      }
+    }
+    removeFile(stagePath(path));
+    syncPath(dirname(path));
+  }
+
+  if (!frameTail) return recovered;
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK); }
+  catch (error) { if (missing(error)) return recovered; throw error; }
+  let needsFrame = false;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`unwritable journal: ${path} is not a regular file`);
+    if (stat.size) {
+      const tail = Buffer.alloc(1);
+      needsFrame = readSync(fd, tail, 0, 1, stat.size - 1) === 1 && tail[0] !== 10;
+    }
+  } finally { closeSync(fd); }
+  if (needsFrame) {
+    const bytes = readFileSync(path);
+    const offset = bytes.lastIndexOf(10) + 1;
+    const fragment = bytes.subarray(offset);
+    if (isUnstagedPublication(parseJournalText(fragment.toString("utf8"))[0])) {
+      publishMetadata(fencePath(path, offset), { runId: runIdAt(path), line: lineAt(bytes.subarray(0, offset)),
+        predecessor: digestBytes(bytes.subarray(0, offset)), fragment: digestBytes(fragment), known: false } satisfies Fence);
+    }
+    appendSynced(path, "\n");
+  }
+  return recovered;
+}
+
+function isUnstagedPublication(row?: JournalEvent): boolean {
+  if (!row || typeof row.event !== "string" || !row.data) return false;
+  return row.event.startsWith("stack-") || row.data.executionKey !== undefined || row.data.dispositionKey !== undefined
+    || row.event === "test-interrupted-recheck-claimed" || row.event === "test-interrupted-retry-reserved"
+    || row.event === "run-beat" || (row.event === "task-approved" && (row.data.via === "cli" || row.data.rehashLine !== undefined))
+    || (row.event === "run-start" && row.data.integrationAnchor === "journal")
+    || (row.event === "run-resume" && row.data.integrationAnchor !== undefined)
+    || (row.event === "run-end" && row.data.runId !== undefined) || row.event === "graph-rehash"
+    || tipPublication.has(row.event) && row.event !== "run-end";
+}
+
+function mayStage(row: JournalEvent): boolean {
+  return row.event === "task-approved" && (row.data.via === "cli" || row.data.rehashLine !== undefined) || tipPublication.has(row.event)
+    || ["run-start", "run-resume", "run-beat", "graph-rehash"].includes(row.event)
+    || row.event.startsWith("stack-") || row.data.executionKey !== undefined || row.data.dispositionKey !== undefined;
+}
+
+const hasJournal = (dir: string): boolean => {
+  const path = join(dir, "journal.jsonl");
+  return existsSync(path) || existsSync(stagePath(path));
+};
+
 export class Journal {
   private constructor(
     public readonly dir: string,
@@ -2561,7 +3452,7 @@ export class Journal {
   static create(repoRoot: string, runId: string, narrate?: (event: JournalEvent) => void): Journal {
     const id = parseRunId(runId);
     const dir = join(runsDir(repoRoot), id);
-    if (existsSync(join(dir, "journal.jsonl"))) throw new Error(`journal already exists for ${id}`);
+    if (hasJournal(dir)) throw new Error(`journal already exists for ${id}`);
     mkdirSync(dir, { recursive: true });
     return new Journal(dir, id, narrate);
   }
@@ -2569,8 +3460,32 @@ export class Journal {
   static open(repoRoot: string, runId: string, narrate?: (event: JournalEvent) => void): Journal {
     const id = parseRunId(runId);
     const dir = join(runsDir(repoRoot), id);
-    if (!existsSync(join(dir, "journal.jsonl"))) throw new Error(`no journal for ${id} at ${dir}`);
+    if (!hasJournal(dir)) throw new Error(`no journal for ${id} at ${dir}`);
     return new Journal(dir, id, narrate);
+  }
+
+  static openForResume(repoRoot: string, id: string, narrate?: (event: JournalEvent) => void): Journal {
+    id = parseRunId(id);
+    const journal = new Journal(join(runsDir(repoRoot), id), id, narrate);
+    if (!hasJournal(journal.dir)) throw journal.initialStartRefusal();
+    return journal;
+  }
+
+  initialStartRefusal(cause?: unknown): Error {
+    const snapshot = readJournalSnapshot(this.journalPath, true);
+    const cut = snapshot.events.find((row) => row.event === "run-start-cut");
+    const position = cut?.data.position ?? snapshot.pendingLine ?? snapshot.unreadableLines[0];
+    const slot = typeof position === "number" ? ` at physical slot ${position}` : "";
+    let predecessor = "";
+    if (cause === undefined && typeof cut?.data.supersedes === "string") {
+      try { predecessor = ` To continue the predecessor, run \`tickmarkr resume ${parseRunId(cut.data.supersedes)}\`.`; }
+      catch { /* A malformed predecessor cannot name a recovery command. */ }
+    }
+    const missing = existsSync(this.journalPath) ? "has no run-start event that can admit work"
+      : `has no journal for ${this.runId}`;
+    return new Error(`refusing to resume ${this.runId}: ${this.journalPath}${slot} ${missing}. `
+      + "Repeat the original `tickmarkr run` invocation with its original options at concurrency one (`--concurrency 1`) to create a fresh run ID."
+      + predecessor, { cause });
   }
 
   // withJournal: journal.jsonl appears at first append, after Journal.create mkdirs — a caller that
@@ -2580,7 +3495,7 @@ export class Journal {
   static latestRunId(repoRoot: string, opts: { withJournal?: boolean } = {}): string | null {
     if (!existsSync(runsDir(repoRoot))) return null;
     const ids = readdirSync(runsDir(repoRoot))
-      .filter((d) => d.startsWith("run-") && (!opts.withJournal || existsSync(join(runsDir(repoRoot), d, "journal.jsonl"))))
+      .filter((d) => d.startsWith("run-") && (!opts.withJournal || hasJournal(join(runsDir(repoRoot), d))))
       .sort();
     return ids.at(-1) ?? null;
   }
@@ -2589,79 +3504,297 @@ export class Journal {
     return join(this.dir, "journal.jsonl");
   }
 
+  /** Validate the original start without depending on the current value of its integration ref. */
+  supersessionStart(predecessorId?: string): JournalEvent | undefined {
+    const path = this.journalPath;
+    const bytes = optionalBytes(path);
+    if (!bytes?.includes('"supersedes"')) return;
+    const stageBytes = optionalBytes(stagePath(path));
+    const snapshot = classifyJournal(path, bytes, stageBytes, true);
+    const at = snapshot.events.findIndex((row) => row.event === "run-start");
+    let start: JournalEvent | undefined = snapshot.events[at];
+    let prefix = snapshot.events.slice(0, at);
+    const stage = decodeMetadata(stageSchema, stageBytes);
+    if (!start && stage?.family === "lifecycle" && stage.rows.length === 1
+        && stageMatches(path, bytes, stage) && bytes.subarray(stage.offset).equals(stagedBytes(stage))) {
+      if (optionalBytes(fencePath(path, stage.offset))) return;
+      start = JSON.parse(stage.rows[0]!) as JournalEvent;
+      prefix = snapshot.events;
+    }
+    if (start?.event !== "run-start" || !start.data || !engagementFields(start.data)
+        || !rowSchema.shape.ts.safeParse(start.ts).success
+        || typeof start.data.supersedes !== "string" || start.data.supersedes === this.runId
+        || predecessorId !== undefined && start.data.supersedes !== predecessorId
+        || typeof start.data.branch !== "string" || !start.data.branch.endsWith(this.runId)) return;
+    try { if (parseRunId(start.data.supersedes) !== start.data.supersedes) return; }
+    catch { return; }
+    // A stage can remain after the journal sync. A reader of a complete matching staged start
+    // establishes durability itself before treating it as authority. No successor append lock is taken.
+    const policy = start.data.effectivePolicy as { config?: { integrationBranchPrefix?: unknown } } | undefined;
+    const branchPrefix = policy?.config?.integrationBranchPrefix;
+    if (typeof branchPrefix === "string" && start.data.branch !== branchPrefix + this.runId) return;
+    const startLine = at === -1 ? stage!.line : physicalLine(snapshot.events, at);
+    if (snapshot.unreadableLines.some((line) => line <= startLine)
+        || publicationFamily(path, prefix, [start]) !== "lifecycle") return;
+    if (at === -1) syncPath(path);
+    return start;
+  }
+
+  successor(): { runId: string; start?: JournalEvent } | undefined {
+    const runs = dirname(this.dir);
+    const entries = readdirSync(runs, { withFileTypes: true });
+    let successor: { runId: string; start: JournalEvent } | undefined;
+    for (const entry of entries.sort((a, b) => b.name.localeCompare(a.name))) {
+      const { name } = entry;
+      if (!entry.isDirectory()
+          || name === this.runId || !/^run-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) continue;
+      const start = new Journal(join(runs, name), name).supersessionStart(this.runId);
+      if (start && (!successor || start.ts > successor.start.ts)) {
+        successor = { runId: name, start };
+      }
+    }
+    if (successor) return successor;
+    const path = this.journalPath;
+    const bytes = optionalBytes(path);
+    if (!bytes) return;
+    // Legacy authority requires a complete physical row too.
+    const complete = bytes.subarray(0, bytes.lastIndexOf(10) + 1);
+    const reverse = classifyJournal(path, complete, optionalBytes(stagePath(path))).events
+      .reverse().find((row) => row.event === "superseded" && typeof row.data?.by === "string");
+    if (reverse) return { runId: reverse.data.by as string };
+  }
+
+  assertApprovalAllowed(): void {
+    const successor = this.successor();
+    if (successor) throw new Error(`refusing to approve in ${this.runId}: superseded by ${successor.runId}`);
+  }
+
+  /** Sample after the successor has released its own append boundary. */
+  supersessionReport(successorId: string, repairReverse = false): { decisions: string; repair?: string } {
+    return withAppendLock(this.journalPath, () => {
+      const bytes = readFileSync(this.journalPath);
+      const stage = optionalBytes(stagePath(this.journalPath));
+      const snapshot = classifyJournal(this.journalPath, bytes, stage);
+      const staged = decodeMetadata(stageSchema, stage);
+      if (staged?.family === "approval" && stageMatches(this.journalPath, bytes, staged)
+          && bytes.subarray(staged.offset).equals(stagedBytes(staged))
+          && !optionalBytes(fencePath(this.journalPath, staged.offset))) {
+        const rows = staged.rows.map((line, index) =>
+          withPhysicalLine(JSON.parse(line) as JournalEvent, staged.line + index));
+        if (publicationFamily(this.journalPath, snapshot.events, rows) === "approval") {
+          syncPath(this.journalPath);
+          snapshot.events.push(...rows);
+        }
+      }
+      const approvals = new Map(snapshot.events.map((row, index) => [physicalLine(snapshot.events, index), row]));
+      const decisionsView = snapshot.events.filter((row, index) => {
+        if (row.event !== "task-approved" || row.data?.via !== "cli" || row.data.amendment === undefined) return true;
+        const audit = approvals.get(physicalLine(snapshot.events, index) + 1);
+        return audit?.event === "graph-rehash" && audit.taskId === row.taskId && audit.data?.approval === row.ts;
+      });
+      const { open } = foldDecisions(decisionsView);
+      const decisions = open.flatMap(({ taskId, line, stale }) => {
+        const row = approvals.get(line)!;
+        return stale === undefined && approvalAction(taskId, row).authority !== "inert"
+          ? [`${taskId} ${String(row.data.release ?? "approve")} (journal line ${line})`] : [];
+      });
+      const report = decisions.length ? `; accepted but unenacted decisions: ${decisions.join(", ")}` : "";
+      return { decisions: report, ...(repairReverse ? { repair: this.repairReverseLocked(successorId, bytes, stage) } : {}) };
+    });
+  }
+
+  repairSupersessionReverse(successorId: string): string | undefined {
+    return withAppendLock(this.journalPath, () => this.repairReverseLocked(successorId,
+      readFileSync(this.journalPath), optionalBytes(stagePath(this.journalPath))));
+  }
+
+  private repairReverseLocked(successorId: string, bytes: Buffer, stage?: Buffer): string | undefined {
+    const offset = bytes.lastIndexOf(10) + 1;
+    const prefix = bytes.subarray(0, offset);
+    const complete = classifyJournal(this.journalPath, prefix, stage);
+    const matches = (row?: JournalEvent) => row?.event === "superseded" && row.data?.by === successorId;
+    const line = complete.events.findIndex(matches);
+    const reverseSlot = line === -1 ? undefined : physicalLine(complete.events, line);
+    const invalidRow = complete.events.findIndex((row) => typeof row.event !== "string" || !row.data || typeof row.data !== "object");
+    const damaged = Math.min(complete.unreadableLines[0] ?? Infinity,
+      invalidRow === -1 ? Infinity : physicalLine(complete.events, invalidRow));
+    const earlierCut = Number.isFinite(damaged) && (reverseSlot === undefined || damaged < reverseSlot) ? damaged : undefined;
+    if (reverseSlot !== undefined && earlierCut === undefined) return;
+
+    const fragment = bytes.subarray(offset).toString("utf8");
+    const matched = matches(decodeMetadata(rowSchema, bytes.subarray(offset)));
+    const timestamp = /^\{"ts":"([^"]+)"/.exec(fragment)?.[1];
+    const canonical = JSON.stringify({ ts: timestamp ?? new Date().toISOString(), event: "superseded", data: { by: successorId } });
+    const attribution = canonical.slice(0, -2);
+    const slot = earlierCut ?? complete.pendingLine;
+    if (slot !== undefined || stage || fragment && !matched &&
+        !(rowSchema.shape.ts.safeParse(timestamp).success && fragment.startsWith(attribution) && canonical.startsWith(fragment))) {
+      return `Predecessor journal ${this.journalPath}, physical slot ${slot ?? lineAt(prefix)}. `
+        + `Stop writers, restore verified journal bytes preserving complete rows and positions, then retry \`tickmarkr resume ${this.runId}\`.`;
+    }
+    appendSynced(this.journalPath, (matched ? "" : canonical.slice(fragment.length)) + "\n");
+  }
+
   // The object overload is the T32 write boundary: all new decision writes validate as one closed
   // union member before persistence. The tuple overload is retained solely for the current producer
   // corpus; T38/T40 own migrating those call sites, so this task neither dual-writes nor changes their
   // emitted bytes.
   append(decision: DecisionEventWrite): void;
-  append(event: string, taskId?: string, data?: Record<string, unknown>): void;
+  append(event: string, taskId?: string, data?: Record<string, unknown>, requiresApproval?: boolean): void;
   append(
     eventOrDecision: string | DecisionEventWrite,
     taskId?: string,
     data: Record<string, unknown> = {},
+    requiresApproval = false,
   ): void {
-    const decisionRow: DecisionEvent | undefined = typeof eventOrDecision === "string"
-      ? undefined
-      : DecisionEventSchema.parse({ ...eventOrDecision, ts: new Date().toISOString() });
-    const event = decisionRow?.event ?? eventOrDecision as string;
-    const rowTaskId = decisionRow && "taskId" in decisionRow ? decisionRow.taskId : taskId;
-    const inputData = decisionRow?.data ?? data;
-    // OBS-738: terminal and resume records reduce the journal that precedes them. Neither re-derives
-    // recovery facts from task-human prose: preserved refs come from preservedRefsByTask, and the
-    // upheld brief comes from the established prompt/replay reducer.
-    const priorEvents = event === "run-end" || event === "resume-restore" ? this.read() : [];
-    const reducedData = event === "run-end"
-      ? (() => {
-          const preservedRefs = [...preservedRefsByTask(priorEvents)].flatMap(([preservedTaskId, refs]) =>
-            refs.map(({ ref, diffCommand }) => ({ taskId: preservedTaskId, ref, diffCommand })));
-          const reduced = preservedRefs.length > 0 ? { ...inputData, preservedRefs } : inputData;
-          // C1: the terminal record carries the owed-check fold as of this append, revalidated from
-          // each discharge's artifact — a reopened journal re-reduces, it never copies a prior total.
-          // Canonical (validated) rows are strict and keep their schema; the live producer is the tuple.
-          // A fatal record folds over itself, so its own owedChecks already read unknown with the crash.
-          const folded = !decisionRow && data.fatal === true ? [...priorEvents, { ts: new Date().toISOString(), event, data }] : priorEvents;
-          return decisionRow ? reduced : { ...reduced, owedChecks: foldOwedChecks(folded, join(this.dir, "..", "..", "..")) };
-        })()
-      : event === "resume-restore" && rowTaskId && restoresUpheldFeedback(effectiveEvents(priorEvents), rowTaskId)
+    const appendLocked = () => withAppendLock(this.journalPath, () => {
+      if ((requiresApproval || data.resumeAudit === true) && !ownsApprovalSerialization(approvalCheckout(this.journalPath), this.runId)) {
+        throw new Error(`approval serialization lost for ${this.runId}`);
+      }
+      const recovered = finishPublication(this.journalPath, true);
+      const decisionRow: DecisionEvent | undefined = typeof eventOrDecision === "string"
+        ? undefined
+        : DecisionEventSchema.parse({ ...eventOrDecision, ts: new Date().toISOString() });
+      const event = decisionRow?.event ?? eventOrDecision as string;
+      const rowTaskId = decisionRow && "taskId" in decisionRow ? decisionRow.taskId : taskId;
+      const inputData: Record<string, unknown> = decisionRow?.data ?? data;
+      // A retry of the same fatal close or ref continuation may have just completed its first write.
+      if (recovered?.event === event && recovered.taskId === rowTaskId
+        && ((event === "run-end" && inputData.fatal === true && recovered.data.fatal === true
+          && recovered.data.error === JSON.parse(redactSecrets(JSON.stringify(inputData.error ?? ""))))
+          || (inputData.transactionKey !== undefined && inputData.transactionKey === recovered.data.transactionKey))) {
+        return { lines: [], event, evidence: undefined };
+      }
+      // OBS-738: terminal and resume records reduce the journal that precedes them. Neither re-derives
+      // recovery facts from task-human prose: preserved refs come from preservedRefsByTask, and the
+      // upheld brief comes from the established prompt/replay reducer.
+      const priorEvents = event === "run-end" || event === "resume-restore" ? this.read() : [];
+      const reducedData = event === "run-end"
+        ? (() => {
+            const preservedRefs = [...preservedRefsByTask(priorEvents)].flatMap(([preservedTaskId, refs]) =>
+              refs.map(({ ref, diffCommand }) => ({ taskId: preservedTaskId, ref, diffCommand })));
+            const reduced = preservedRefs.length > 0 ? { ...inputData, preservedRefs } : inputData;
+            // C1: the terminal record carries the owed-check fold as of this append, revalidated from
+            // each discharge's artifact — a reopened journal re-reduces, it never copies a prior total.
+            // Canonical (validated) rows are strict and keep their schema; the live producer is the tuple.
+            // A fatal record folds over itself, so its own owedChecks already read unknown with the crash.
+            const folded = !decisionRow && data.fatal === true ? [...priorEvents, { ts: new Date().toISOString(), event, data }] : priorEvents;
+            return decisionRow ? reduced : { ...reduced, owedChecks: foldOwedChecks(folded, join(this.dir, "..", "..", "..")) };
+          })()
+        : event === "resume-restore" && rowTaskId && restoresUpheldFeedback(effectiveEvents(priorEvents), rowTaskId)
+          ? {
+              ...inputData,
+              upheldFeedbackRestoredFor: rowTaskId,
+              summary: `upheld feedback restored for ${rowTaskId}`,
+            }
+          : inputData;
+      const evidence = judgePersistence.getStore();
+      const failed = evidence?.invocations.filter((invocation) => invocation.transcript !== undefined) ?? [];
+      let persistedData: Record<string, unknown> = event === "judge-retry" && failed.length > 0
         ? {
-            ...inputData,
-            upheldFeedbackRestoredFor: rowTaskId,
-            summary: `upheld feedback restored for ${rowTaskId}`,
+            ...reducedData,
+            transcript: failed[0]!.transcript,
+            ...(failed[1] ? { retryTranscript: failed[1].transcript } : {}),
           }
-        : inputData;
-    const evidence = judgePersistence.getStore();
-    const failed = evidence?.invocations.filter((invocation) => invocation.transcript !== undefined) ?? [];
-    let persistedData: Record<string, unknown> = event === "judge-retry" && failed.length > 0
-      ? {
-          ...reducedData,
-          transcript: failed[0]!.transcript,
-          ...(failed[1] ? { retryTranscript: failed[1].transcript } : {}),
+        : reducedData;
+      // Queue row 626 R1–R4: persist only the eligible comparison record. The observed
+      // judgment remains available to the daemon through its in-round gate result.
+      if (event === "gate-result" && persistedData.gate === "acceptance" && "judgment" in persistedData) {
+        const judgment = durableJudgment(persistedData);
+        persistedData = { ...persistedData };
+        if (judgment) persistedData.judgment = judgment;
+        else delete persistedData.judgment;
+      }
+      const row: JournalEvent = decisionRow
+        ? { ...decisionRow, data: persistedData }
+        : { ts: new Date().toISOString(), event, ...(taskId ? { taskId } : {}), data: persistedData };
+      // T3 secret redaction: only the persisted bytes are masked — the caller's data stays untouched in
+      // memory. The narrator receives the persisted (masked) row so a pane sink never shows a credential.
+      const rows = [row];
+      if (event === "task-approved" && row.data.amendment !== undefined) {
+        const amendment = ScopeAmendmentSchema.parse(row.data.amendment);
+        // Publish permission and its graph audit in one append. Otherwise a live sweep can read
+        // permission between the two writes, race the CLI's rehash, and audit the revision twice.
+        rows.push({ ts: row.ts, event: "graph-rehash", taskId: row.taskId, data: {
+          from: amendment.from, to: amendment.to, approval: row.ts, by: row.data.by, source: "approval",
+        } });
+      }
+      const lines = rows.map((entry) => redactSecrets(JSON.stringify(entry)));
+      let staged = false;
+      if (mayStage(row)) {
+        const prefix = optionalBytes(this.journalPath) ?? Buffer.alloc(0);
+        const nextLine = lineAt(prefix);
+        const emitted = lines.map((line, index) => withPhysicalLine(JSON.parse(line) as JournalEvent, nextLine + index));
+        const before = classifyJournal(this.journalPath, prefix, undefined, true);
+        if (row.data.resumeAudit === true || row.data.rehashLine !== undefined && event === "task-approved") {
+          this.assertReadableSplit(before);
         }
-      : reducedData;
-    // Queue row 626 R1–R4: persist only the eligible comparison record. The observed
-    // judgment remains available to the daemon through its in-round gate result.
-    if (event === "gate-result" && persistedData.gate === "acceptance" && "judgment" in persistedData) {
-      const judgment = durableJudgment(persistedData);
-      persistedData = { ...persistedData };
-      if (judgment) persistedData.judgment = judgment;
-      else delete persistedData.judgment;
-    }
-    const row: JournalEvent = decisionRow
-      ? { ...decisionRow, data: persistedData }
-      : { ts: new Date().toISOString(), event, ...(taskId ? { taskId } : {}), data: persistedData };
-    // T3 secret redaction: only the persisted bytes are masked — the caller's data stays untouched in
-    // memory. The narrator receives the persisted (masked) row so a pane sink never shows a credential.
-    const rows = [row];
-    if (event === "task-approved" && row.data.amendment !== undefined) {
-      const amendment = ScopeAmendmentSchema.parse(row.data.amendment);
-      // Publish permission and its graph audit in one append. Otherwise a live sweep can read
-      // permission between the two writes, race the CLI's rehash, and audit the revision twice.
-      rows.push({ ts: row.ts, event: "graph-rehash", taskId: row.taskId, data: {
-        from: amendment.from, to: amendment.to, approval: row.ts, by: row.data.by, source: "approval",
-      } });
-    }
-    const lines = rows.map((entry) => redactSecrets(JSON.stringify(entry)));
-    appendFileSync(this.journalPath, lines.join("\n") + "\n");
+        const prior = before.events;
+        if (requiresApproval && foldDecisions(prior).open.some((decision) => decision.taskId === taskId && decision.stale === undefined)) {
+          throw new Error(`an approval for ${taskId} was already published in ${this.runId}`);
+        }
+        const requireCreatedAnchor = event === "run-start" && row.data.supersedes !== undefined && row.data.engagementId !== undefined;
+        const family = publicationFamily(this.journalPath, prior, emitted, requireCreatedAnchor);
+        if (family !== undefined && (family !== "beat" || row.data.pid === process.pid)) {
+          if (prefix.length > 0) syncPath(this.journalPath);
+          if (family === "lifecycle" && event === "run-start" && row.data.engagementId !== undefined) {
+            syncPath(join(this.dir, "graph.json"));
+          }
+          if (family === "approval" && row.data.via === "cli" && requiresApproval) this.assertApprovalAllowed();
+          writeStage(this.journalPath, prefix, lines, family);
+          staged = true;
+        } else if (row.data.engagementId !== undefined && (event === "run-start" || event === "run-resume")
+          || row.data.resumeAudit === true || requiresApproval || (row.event === "task-approved" && row.data.via === "cli" && ownsApprovalSerialization(approvalCheckout(this.journalPath), this.runId))
+          || ["stack-intent", "stack-publish", "stack-join", "stack-close", "stack-job-start", "stack-invocation",
+            "stack-job-complete", "stack-leave", "tip-identity-close", "run-beat"].includes(row.event)
+          || (row.event === "merge" && row.data.transactionKey !== undefined)
+          || (row.event === "task-done" && row.data.transactionKey !== undefined)
+          || (row.event === "task-human" && row.data.dispositionKey !== undefined)
+          || (row.event === "gate-result" && row.data.executionKey !== undefined)) {
+          throw new Error(`${row.event} lost its journal binding at ${this.journalPath}`);
+        }
+      }
+      const payload = lines.join("\n") + "\n";
+      if (event === "graph-change-park-kept" || event === REMOVAL_SPLIT_COMPLETE) {
+        if (requiresApproval) {
+          const prefix = optionalBytes(this.journalPath) ?? Buffer.alloc(0);
+          const snapshot = classifyJournal(this.journalPath, prefix);
+          this.assertReadableSplit(snapshot);
+          const split = pendingRemovalTransition(snapshot.events);
+          if (!split?.published || split.published.line !== row.data.rehashLine || split.releaseKey !== row.data.releaseKey) {
+            throw new Error(`split bookkeeping lost its journal binding at ${this.journalPath}`);
+          }
+          const proof = splitPath(this.journalPath, prefix.length);
+          if (prefix.length > 0) syncPath(this.journalPath);
+          publishMetadata(proof, { runId: this.runId, line: lineAt(prefix),
+            predecessor: digestBytes(prefix), row: lines[0]! });
+          appendSynced(this.journalPath, payload);
+          removeFile(proof);
+          syncPath(this.dir);
+          return { lines, event, evidence };
+        }
+      }
+      if (staged || ["stack-reservation", "test-interrupted-retry-reserved", "test-interrupted-recheck-claimed"].includes(event)) {
+        appendSynced(this.journalPath, payload);
+      } else {
+        appendFileSync(this.journalPath, payload);
+      }
+      if (staged) {
+        removeFile(stagePath(this.journalPath));
+        syncPath(this.dir);
+      }
+      return { lines, event, evidence };
+    });
+    const { lines, event, evidence } = (() => {
+      let recoverApproval = false;
+      for (;;) {
+        try { return recoverApproval ? withApprovalRecoveryLock(approvalCheckout(this.journalPath), this.runId, appendLocked) : appendLocked(); }
+        catch (error) {
+          if (!(error instanceof ApprovalPublicationPending)) throw error;
+          recoverApproval = true;
+        }
+      }
+    })();
     for (const line of lines) {
       try {
         this.narrate?.(JSON.parse(line) as JournalEvent);
@@ -2691,17 +3824,92 @@ export class Journal {
     }
   }
 
+  appendApproval(taskId: string, data: Record<string, unknown>): void {
+    this.append("task-approved", taskId, data, true);
+  }
+
+  appendSplitBookkeeping(event: typeof splitBookkeepingKinds[number], taskId: string | undefined,
+    data: Record<string, unknown>): void {
+    this.append(event, taskId, data, true);
+  }
+
+  assertReadableSplit(snapshot = readJournalSnapshot(this.journalPath)): JournalEvent[] {
+    const malformed = snapshot.events.flatMap((row, index) => typeof row.event !== "string"
+      || !row.data || typeof row.data !== "object"
+      || row.event === "stack-reservation" && !StackEventSchema.safeParse(row).success
+      || ["test-interrupted-retry-reserved", "test-interrupted-recheck-claimed"].includes(row.event)
+        && (typeof row.taskId !== "string" || !row.taskId || typeof row.data.commit !== "string" || !row.data.commit
+          || row.event === "test-interrupted-retry-reserved" && (!Number.isSafeInteger(row.data.attempt) || Number(row.data.attempt) < 0)) ? [physicalLine(snapshot.events, index)] : []);
+    if (snapshot.unreadableLines.length === 0 && malformed.length === 0) return snapshot.events;
+    const bytes = Buffer.from(snapshot.raw);
+    const unreadable = new Set([...snapshot.unreadableLines, ...malformed]);
+    const slots: string[] = [];
+    let offset = 0;
+    for (const [index, line] of snapshot.raw.split("\n").entries()) {
+      const physical = index + 1;
+      if (unreadable.has(physical)) {
+        const prefix = bytes.subarray(0, offset);
+        const proof = splitBookkeepingProof(this.journalPath, prefix, Buffer.from(line));
+        const event = proof?.row.event;
+        const release = pendingRemovalTransition(snapshot.events.filter((entry, at) => physicalLine(snapshot.events, at) < physical));
+        const verified = proof && !proof.complete && line.includes(`"event":"${event}"`)
+          && release?.published?.line === proof.row.data.rehashLine && release?.releaseKey === proof.row.data.releaseKey;
+        slots.push(verified
+          ? `physical slot ${physical} (${event}). Stop writers, back up the journal, and blank only this slot with whitespace preserving subsequent offsets. Delimit an unterminated final slot with a newline and preserve every complete row.`
+          : `physical slot ${physical} (unverified). Stop writers and restore verified journal bytes before resuming.`);
+      }
+      offset += Buffer.byteLength(line) + 1;
+    }
+    throw new Error(`refusing to resume ${this.runId}: ${this.journalPath}, ${slots.join(" ")} Then run \`tickmarkr resume ${this.runId}\`.`);
+  }
+
   phaseStart(taskId: string, phase: TaskPhase, data: Record<string, unknown> = {}): void {
     this.append("phase-start", taskId, { ...data, phase });
   }
 
+  hasPendingPublication(): boolean { return journalPublicationMetadata(this.journalPath) !== undefined; }
+
+  private recoverSplitBookkeeping(): void {
+    const path = this.journalPath;
+    for (const name of readdirSync(this.dir)) {
+      const match = /^journal\.jsonl\.split\.(\d+)$/.exec(name);
+      if (!match) continue;
+      const offset = Number(match[1]);
+      const bytes = optionalBytes(path);
+      if (!bytes || offset >= bytes.length) continue;
+      const newline = bytes.indexOf(10, offset);
+      const prefix = bytes.subarray(0, offset);
+      const fragment = bytes.subarray(offset, newline === -1 ? bytes.length : newline);
+      const proof = splitBookkeepingProof(path, prefix, fragment);
+      if (!proof?.complete) continue;
+      const snapshot = classifyJournal(path, prefix);
+      const pending = pendingRemovalTransition(this.assertReadableSplit(snapshot));
+      if (!pending?.published || pending.published.line !== proof.row.data.rehashLine
+          || pending.releaseKey !== proof.row.data.releaseKey) continue;
+      if (newline === -1) appendSynced(path, "\n");
+      else syncPath(path);
+      removeFile(splitPath(path, offset));
+      syncPath(this.dir);
+    }
+  }
+
+  /** Call while holding approval serialization, with append serialization acquired last. */
+  recoverPublications(validateAudit?: ValidateResumeAudit, cliApproval = false): void {
+    withAppendLock(this.journalPath, () => {
+      if (!ownsApprovalSerialization(approvalCheckout(this.journalPath), this.runId)) throw new Error(`approval serialization lost for ${this.runId}`);
+      if (cliApproval) this.assertApprovalAllowed();
+      finishPublication(this.journalPath, false, validateAudit);
+      if (validateAudit) this.recoverSplitBookkeeping();
+    });
+  }
+
   read(): JournalEvent[] {
-    return readJsonl(this.journalPath) as JournalEvent[];
+    return readJournalSnapshot(this.journalPath, true).events;
   }
 
   /** Parsed rows paired with their physical 1-based journal lines (OBS-1178 bindings name lines). */
   readSourced(): { events: JournalEvent[]; lines: number[] } {
-    const rows = readJsonlSource(this.journalPath);
+    const rows = readJournalSnapshot(this.journalPath, true).sourceRows;
     return { events: rows.map((row) => row.raw as JournalEvent), lines: rows.map((row) => row.sourceIndex + 1) };
   }
 
@@ -2716,7 +3924,7 @@ export class Journal {
   }
 
   readTracked(): TrackedJournalRow[] {
-    return trackJournalRows(this.runId, readJsonlSource(this.journalPath));
+    return trackJournalRows(this.runId, readJournalSnapshot(this.journalPath, true).sourceRows);
   }
 
   replayStatuses(): Map<string, TaskStatus> {

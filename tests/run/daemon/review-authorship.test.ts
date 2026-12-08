@@ -47,9 +47,10 @@ const git = (repo: string, ...args: string[]) => execFileSync("git", args, { cwd
 // A real preserved openai attempt, followed by an operator-funded repair. The reset and
 // fresh daemon prove ownership is lifetime journal evidence, independent of attempt/tried budgets.
 async function repairFixture(carryOnly = false, missing: false | "channel" | "assignment" = false) {
+  const commands: Record<string, string> = missing ? {} : { test: "test -e .git" };
   const made = setupRepo([T("T1", { files: ["work.txt", "fix.txt"], gates: ["build", "test", "lint", "evidence", "scope", "review"] })], {
     tasks: { T1: [{ shell: carryOnly ? "test -f work.txt" : `echo fix > fix.txt && ${COMMIT} fix`, result: { ok: true, summary: "repaired" } }] },
-  }, "review: { required: false }\nrouting: { deny: { workers: { adapters: [third-review] } } }\n");
+  }, `gates: ${JSON.stringify(commands)}\nreview: { required: false }\nrouting: { deny: { workers: { adapters: [third-review] } } }\n`);
   twoVendors(made.fake);
   const runId = "run-author-repair";
   const baseRef = git(made.repo, "rev-parse", "HEAD");
@@ -62,7 +63,7 @@ async function repairFixture(carryOnly = false, missing: false | "channel" | "as
     env: { ...process.env, GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z" } });
   const original = git(wt, "rev-parse", "HEAD");
   const journal = Journal.create(made.repo, runId);
-  journal.append("run-start", undefined, { baseRef, branch, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(made.repo)) });
+  journal.append("run-start", undefined, { baseRef, branch, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(made.repo)) });
   journal.append("task-dispatch", "T1", { attempt: 0, ...(missing === "assignment" ? {} : {
     assignment: { adapter: missing === "channel" ? "vanished" : "fake", model: "fake-1", channel: "sub", tier: "frontier" },
   }) });
@@ -70,7 +71,7 @@ async function repairFixture(carryOnly = false, missing: false | "channel" | "as
   journal.phaseStart("T1", "gates");
   journal.append("gate-result", "T1", { gate: "review", pass: false, details: "request changes: work.txt needs correction" });
   journal.append("task-human", "T1", { kind: "gate-fail", reason: "review needs correction" });
-  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify(await captureBaseline(made.repo, {})));
+  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify(await captureBaseline(made.repo, commands)));
   await approve([runId, "T1", "--uphold", "--review-rounds", "1"], made.repo);
   return { ...made, runId, journal, wt, original };
 }
@@ -134,7 +135,7 @@ test("test: a failover attempt that committed nothing leaves its vendor eligible
   const f = setupRepo([T("T1", { gates: ["build", "test", "lint", "evidence", "scope", "review"] })], { tasks: { T1: [
     { shell: "echo 'usage limit reached for this model'; exit 1" },
     { shell: `echo work > work.txt && ${COMMIT} work`, result: { ok: true, summary: "done" } },
-  ] } });
+  ] } }, "gates: { test: 'test -e .git' }\n");
   twoVendors(f.fake);
   expect((await runDaemon(f.repo, { adapters: [f.fake], runId: "run-no-patch" })).done).toEqual(["T1"]);
   const rows = Journal.open(f.repo, "run-no-patch").read();

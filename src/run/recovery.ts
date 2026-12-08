@@ -1,6 +1,11 @@
-import { readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { foldStack, StackEventSchema, type StackFold, type StackFoldInputs } from "./stack.js";
+import { createStackProofReader } from "./stack-proof.js";
+import { readRawStackCommit } from "./stack-verify.js";
 import type { GateResult } from "../gates/types.js";
-import type { JournalEvent } from "./journal.js";
+import { physicalLine, readJournalSnapshot, type JournalEvent } from "./journal.js";
 
 export type FailureDisposition = "infrastructure" | "behavioral" | "interrupted" | "unknown";
 export type VerificationRetryCause = "infrastructure" | "host-starved";
@@ -105,7 +110,15 @@ const startedTestInvocation = (r: unknown): boolean => record(r) && typeof r.inv
  * neither does a reuse, a journal replay copy (`replayedFromAttempt`, which carries copied receipts) or
  * a selected screen. A full job that ran and THEN left dirt keeps its receipts on the dirty refusal: it
  * executed, so it qualifies. A resume's `replayMeasurement` re-observation is a fresh invocation and does. */
-export function executedFullTest(data: Record<string, unknown>): boolean {
+export const keyedTest = (data: Record<string, unknown>): boolean =>
+  ["jobKey", "joinKey", "closeKey", "executionKey", "measuredTree", "S"].some(key => Object.hasOwn(data, key));
+
+export type CandidateTestEvidence = (data: Record<string, unknown>) => boolean | undefined;
+
+export function executedFullTest(data: Record<string, unknown>, witnessed?: CandidateTestEvidence): boolean {
+  if (data.gate !== "test") return false;
+  const candidate = witnessed?.(data);
+  if (candidate !== undefined || keyedTest(data)) return candidate === true;
   return data.gate === "test" && typeof data.pass === "boolean" && data.skipped !== true && data.reused !== true
     && data.replayedFromAttempt === undefined
     && (data.selectedTests === undefined || data.fullSuite === true)
@@ -115,9 +128,10 @@ export function executedFullTest(data: Record<string, unknown>): boolean {
 /** The last executed full test row on the subject (row 337, D-2181 D2). */
 export function lastExecutedTest(
   events: readonly Pick<JournalEvent, "event" | "taskId" | "data">[], taskId: string, subject: string,
+  witnessed?: CandidateTestEvidence,
 ): Pick<JournalEvent, "event" | "taskId" | "data"> | undefined {
   return events.filter((e) => e.taskId === taskId && e.event === "gate-result" && record(e.data)
-    && e.data.commit === subject && executedFullTest(e.data)).at(-1);
+    && e.data.commit === subject && executedFullTest(e.data, witnessed)).at(-1);
 }
 
 export type InterruptedRetryState =
@@ -156,6 +170,7 @@ function accountingRefusal(events: readonly Pick<JournalEvent, "event" | "taskId
  * approval, a restart or another round. Missing subject or malformed accounting proves nothing. */
 export function interruptedRetryState(
   events: readonly Pick<JournalEvent, "event" | "taskId" | "data">[], taskId: string, subject: unknown,
+  witnessed?: CandidateTestEvidence,
 ): InterruptedRetryState {
   if (typeof subject !== "string" || !subject) return { kind: "unprovable", reason: "missing subject" };
   const reason = accountingRefusal(events, taskId);
@@ -165,7 +180,7 @@ export function interruptedRetryState(
   if (!mine) return { kind: "unreserved" };
   const attempt = mine.data.attempt as number;
   const by = own.slice(own.indexOf(mine) + 1)
-    .find((e) => e.event === "gate-result" && e.data.commit === subject && executedFullTest(e.data));
+    .find((e) => e.event === "gate-result" && e.data.commit === subject && executedFullTest(e.data, witnessed));
   return by ? { kind: "consumed", attempt, by } : { kind: "reserved", attempt };
 }
 
@@ -175,7 +190,7 @@ export function interruptedObservations(
   events: readonly Pick<JournalEvent, "event" | "taskId" | "data">[], taskId: string, subject?: string,
 ): { attempt: unknown; interruptions: { kind: string; wallMs: number; monoMs: number }[] }[] {
   return events.filter((e) => e.taskId === taskId && e.event === "gate-result" && record(e.data)
-    && e.data.gate === "test" && (subject === undefined || e.data.commit === subject) && e.data.reused !== true
+    && e.data.gate === "test" && !keyedTest(e.data) && (subject === undefined || e.data.commit === subject) && e.data.reused !== true
     && isInterruptedResult({ pass: e.data.pass, meta: e.data }))
     .map((e) => ({
       attempt: e.data.attempt,
@@ -188,19 +203,74 @@ export function interruptedObservations(
  * a line it cannot parse; a dropped reservation would then read as an unused allowance, so here every
  * unparseable or non-object line is counted, by its physical 1-based line. Never throws: a failed read is
  * its own result. */
-export function readAccountingJournal(path: string):
-  { ok: true; events: JournalEvent[]; unreadable: number; unreadableLines: number[] } | { ok: false; error: string } {
-  try {
-    const events: JournalEvent[] = [];
-    const unreadableLines: number[] = [];
-    for (const [i, line] of readFileSync(path, "utf8").split("\n").entries()) {
-      if (!line.trim()) continue;
-      try {
-        const row: unknown = JSON.parse(line);
-        if (record(row)) events.push(row as unknown as JournalEvent); else unreadableLines.push(i + 1);
-      } catch { unreadableLines.push(i + 1); }
+/** Re-read proof from the trusted run directory, never from paths selected by a result row. */
+export function readCandidateHistory(path: string, events: readonly JournalEvent[]): StackFold | undefined {
+  const start = events.find(row => row.event === "stack-job-start");
+  const runStart = events.find(row => row.event === "run-start");
+  const commands = runStart?.data?.commands;
+  if (!start || !record(commands) || typeof commands.test !== "string" || typeof start.data?.engineVersion !== "string") return;
+  const runDir = dirname(resolve(path));
+  const runId = basename(runDir);
+  const repo = join(runDir, "..", "..", "..");
+  let origin = runDir;
+  for (const row of events) {
+    const root = row.data?.originRunRoot;
+    if (row.event !== "gate-result" || !keyedTest(row.data) || typeof root !== "string") continue;
+    try {
+      if (realpathSync(root) === realpathSync(runDir)) { origin = root; break; }
+    } catch { /* An unreadable origin proves nothing. */ }
+  }
+  return foldStack(events, {
+    runId, engineVersion: start.data.engineVersion, originRunRoot: origin,
+    commands: Object.fromEntries(["build", "test", "lint"].filter(gate => commands[gate] !== undefined)
+      .map(gate => [gate, commands[gate]])) as StackFoldInputs["commands"],
+    readRawCommit: oid => readRawStackCommit(repo, oid),
+    readCompletion: createStackProofReader(join(runDir, "proof")).read,
+  });
+}
+
+export function witnessedCandidateTest(events: readonly JournalEvent[], fold?: StackFold): CandidateTestEvidence {
+  const verified = new Set<Record<string, unknown>>();
+  const used = new Set<string>();
+  const registrations = new Set(events.flatMap(row => {
+    if (row.event !== "stack-invocation" || !record(row.data?.opening)) return [];
+    return [row.data.opening.invocationId, row.data.opening.nonce];
+  }));
+  for (const row of events) {
+    if (row.event !== "gate-result" || typeof row.data?.executionKey !== "string") continue;
+    const execution = fold?.executions.get(row.data.executionKey);
+    if (!execution || used.has(execution.executionKey) || row.taskId !== execution.job.taskId) continue;
+    const parsed = StackEventSchema.safeParse(row);
+    if (parsed.success && parsed.data.event === "gate-result" && isDeepStrictEqual(parsed.data, execution.row)) {
+      verified.add(row.data);
+      used.add(execution.executionKey);
     }
-    return { ok: true, events, unreadable: unreadableLines.length, unreadableLines };
+  }
+  return data => {
+    if (verified.has(data)) return true;
+    if (keyedTest(data)) return false;
+    if (registrations.has(data.nonce) && data.nonce !== undefined) return false;
+    const receipts = [data.evidenceReceipt, ...(Array.isArray(data.evidenceReceipts) ? data.evidenceReceipts : [])];
+    return receipts.some(receipt => record(receipt) && (registrations.has(receipt.invocationId)
+      || receipt.nonce !== undefined && registrations.has(receipt.nonce)))
+      ? false : undefined;
+  };
+}
+
+export function readAccountingJournal(path: string):
+  { ok: true; events: JournalEvent[]; unreadable: number; unreadableLines: number[]; path?: string;
+    candidate?: StackFold; witnessed?: CandidateTestEvidence } | { ok: false; error: string } {
+  try {
+    const { events, unreadableLines } = readJournalSnapshot(path);
+    for (const [index, row] of events.entries()) {
+      // Complete legacy claims and reservations are diagnosed by accountingRefusal.
+      if (row.event === "stack-reservation" && !StackEventSchema.safeParse(row).success) {
+        unreadableLines.push(physicalLine(events, index));
+      }
+    }
+    const candidate = unreadableLines.length ? undefined : readCandidateHistory(path, events);
+    return { ok: true, path, events, unreadable: unreadableLines.length, unreadableLines: unreadableLines.sort((a, b) => a - b),
+      candidate, witnessed: witnessedCandidateTest(events, candidate) };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -224,10 +294,27 @@ export interface InterruptedLedger {
  * read; undefined when it reads whole. The one validation boundary every resumed or approved task passes. */
 export function refusedLedger(read: ReturnType<typeof readAccountingJournal>, taskId: string): InterruptedLedger | undefined {
   const reason = !read.ok ? `unreadable accounting: ${read.error}`
-    : read.unreadable ? `${read.unreadable} unreadable journal line(s); a dropped reservation would read as an unused allowance`
+    : read.unreadable ? `${read.unreadable} unreadable journal line(s) in ${read.path ?? "the journal"} at physical slot(s) ${read.unreadableLines.join(", ")}; a dropped reservation would read as an unused allowance.`
+      + (read.path ? ` Stop writers. Restore verified journal bytes, preserving every complete row and its physical position. Then run \`tickmarkr resume ${basename(dirname(read.path))}\`.` : "")
     : accountingRefusal(read.events, taskId);
   return reason === undefined ? undefined
     : { state: { kind: "unprovable", reason }, observations: read.ok ? interruptedObservations(read.events, taskId) : [], last: undefined, involved: true };
+}
+
+/** Reservations survive an omitted result or a retired member. An unreadable join cannot
+ * allocate its spend to some other subject of the same task. */
+export function candidateReservations(events: readonly JournalEvent[], taskId: string, subject: string): JournalEvent[] {
+  const subjects = new Map<unknown, unknown>();
+  const spend: JournalEvent[] = [];
+  for (const row of events) {
+    if (row.taskId !== taskId) continue;
+    if (row.event === "stack-join") subjects.set(row.data.joinKey, row.data.subject);
+    if (row.event === "stack-reservation") {
+      const owner = subjects.get(row.data.joinKey);
+      if (owner === subject || typeof owner !== "string") spend.push(row);
+    }
+  }
+  return spend;
 }
 
 /** Row 337 (D-2181 D2): the one accounting fold every daemon caller reads. A failed read or any
@@ -235,9 +322,12 @@ export function refusedLedger(read: ReturnType<typeof readAccountingJournal>, ta
  * involved, never "nothing to account for". */
 export function interruptedLedger(read: ReturnType<typeof readAccountingJournal>, taskId: string, subject: string): InterruptedLedger {
   const events = read.ok ? read.events : [];
-  const state = refusedLedger(read, taskId)?.state ?? interruptedRetryState(events, taskId, subject);
+  const refused = refusedLedger(read, taskId);
+  if (refused) return refused;
+  const witnessed = read.ok ? read.witnessed : undefined;
+  const state = interruptedRetryState(events, taskId, subject, witnessed);
   const observations = interruptedObservations(events, taskId, subject);
-  const involved = state.kind === "unprovable" || observations.length > 0 || events.some((e) => e.taskId === taskId
+  const involved = state.kind === "unprovable" || observations.length > 0 || candidateReservations(events, taskId, subject).length > 0 || events.some((e) => e.taskId === taskId
     && (e.event === INTERRUPTED_RETRY_EVENT || e.event === INTERRUPTED_RECHECK_EVENT) && e.data.commit === subject);
-  return { state, observations, last: lastExecutedTest(events, taskId, subject), involved };
+  return { state, observations, last: lastExecutedTest(events, taskId, subject, witnessed), involved };
 }

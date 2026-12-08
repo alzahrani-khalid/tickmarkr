@@ -806,6 +806,7 @@ test("test: a signal-killed oracle red neither increments the run loop's gate-fa
       { shell: `echo three > marker.txt && ${COMMIT} three`, result: { ok: true, summary: "three" } },
       { shell: `echo pass > marker.txt && ${COMMIT} pass`, result: { ok: true, summary: "pass" } },
     ] } },
+  "gates: { test: 'test -e .git' }\n",
   );
   const assertionSummary = await runDaemon(assertion.repo, { adapters: [assertion.fake], runId: "run-oracle-assertion-quality" });
   expect(assertionSummary.done).toEqual(["T1"]);

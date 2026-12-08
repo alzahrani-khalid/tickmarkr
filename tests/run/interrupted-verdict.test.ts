@@ -5,6 +5,7 @@
 // verifier wrote it, BEFORE runGates' cache write — so the cache refusal is the production one too.
 // The run-end tip verification is not a gate execution: the scripted command answers it green, uncounted.
 import { execFileSync } from "node:child_process";
+import { acquireApprovalSerialization } from "../../src/run/lock.js";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse, stringify } from "yaml";
@@ -40,6 +41,26 @@ type Outcome = "interrupted" | "green" | "red" | "infra" | "starved" | "diag" | 
   | "same";
 
 afterEach(() => vi.restoreAllMocks());
+
+test("strict interruption accounting preserves the refusal reason for complete legacy rows and locates a malformed candidate reservation", () => {
+  const path = join(makeTestTempDir("accounting-refusal-"), "journal.jsonl");
+  const subject = "subject";
+  const cases = [
+    [{ event: INTERRUPTED_RECHECK_EVENT, data: { commit: subject } }, "malformed journal row or task identity", []],
+    [{ event: INTERRUPTED_RECHECK_EVENT, taskId: "T1", data: { commit: 42 } }, "malformed journal row or task identity", []],
+    [{ event: INTERRUPTED_RETRY_EVENT, taskId: "T1", data: { commit: subject, attempt: -1 } }, "malformed interruption retry reservation", []],
+    [{ event: INTERRUPTED_RETRY_EVENT, taskId: "T1", data: { commit: 42, attempt: 1 } }, "malformed interruption retry reservation", []],
+    [{ event: "stack-reservation", taskId: "T1", data: {} }, `in ${path} at physical slot(s) 2`, [2]],
+  ] as const;
+  for (const [row, reason, slots] of cases) {
+    const ts = "2026-12-06T00:00:00.000Z";
+    writeFileSync(path, [JSON.stringify({ event: "progress", ts, data: {} }), JSON.stringify({ ...row, ts }), ""].join("\n"));
+    const read = recoveryModule.readAccountingJournal(path);
+    expect(interruptedLedger(read, "T1", subject).state).toMatchObject({ kind: "unprovable", reason: expect.stringContaining(reason) });
+    expect(read).toMatchObject({ ok: true, unreadableLines: slots });
+  }
+});
+
 const rows = (repo: string, runId: string) => Journal.open(repo, runId).read();
 const of = (evs: JournalEvent[], event: string) => evs.filter((e) => e.event === event && e.taskId === "T1");
 const testRows = (evs: JournalEvent[]) => of(evs, "gate-result").filter((e) => e.data.gate === "test");
@@ -686,7 +707,7 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
       "after-enactment-green-provisioning", "torn-claim", "unowned-claim", "empty-claim", "blank-claim", "numeric-claim",
       "torn-history-claim", "after-enactment-green-torn-claim", "torn-history-unowned-claim", "after-enactment-infra-torn-history-numeric-claim",
       "after-enactment-infra-torn-history-torn-claim", "after-enactment-green-subjectless-history", "after-enactment-green-malformed-reservation",
-      "after-enactment-green-interrupted-pass", "approved-malformed-reservation"] as const) {
+      "after-enactment-green-interrupted-pass", "approved-malformed-reservation", "approved-negative-attempt-reservation"] as const) {
       const legacyId = `run-interrupted-legacy-recheck-${cut}`;
       const r = planned(["infra", "infra", "infra"]);
       await runDaemon(r.repo, { adapters: [r.fake], runId: legacyId });
@@ -734,6 +755,10 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
       if (cut.endsWith("malformed-reservation")) {
         kept.splice(claimedAt, 0, JSON.stringify({ event: INTERRUPTED_RETRY_EVENT, ts: parsed[claimedAt]!.ts, taskId: "T1", data: { commit: 42 } }));
       }
+      if (cut === "approved-negative-attempt-reservation") {
+        kept.splice(claimedAt, 0, JSON.stringify({ event: INTERRUPTED_RETRY_EVENT, ts: parsed[claimedAt]!.ts,
+          taskId: "T1", data: { commit: parsed[claimedAt]!.data.commit, attempt: -1 } }));
+      }
       writeFileSync(file, `${kept.join("\n")}\n`);
       execFileSync("git", ["update-ref", `refs/heads/tickmarkr/${legacyId}`, tip], { cwd: r.repo });
       if (cut === "after-enactment-green-provisioning") r.failBuild();
@@ -751,7 +776,7 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
       expect(of(after, "gate-result"), cut).toEqual([]);
       expect(of(after, INTERRUPTED_RECHECK_EVENT), cut).toEqual([]);
       expect(of(after, "recheck-battery"), cut).toHaveLength(cut === "after-claim" || cut === "after-launch" ? 1 : 0);
-      expect(reservations(all), cut).toHaveLength(cut.endsWith("malformed-reservation") ? 1 : 0); // never reset or refilled
+      expect(reservations(all), cut).toHaveLength(cut.endsWith("reservation") ? 1 : 0); // never reset or refilled
       noRepair(after, cut);
       expect(of(after, "worker-launch"), cut).toEqual([]);
       if (cut === "after-enactment-green") {
@@ -1021,3 +1046,140 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
     }
   }, 600_000);
 });
+
+const publicationCut = vi.hoisted(() => ({
+  next: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    const cut = publicationCut.next;
+    if (!cut || path !== cut.path || !fs.existsSync(`${path}.append.stage`)) {
+      return fs.appendFileSync(path, body, options);
+    }
+    publicationCut.next = undefined;
+    const bytes = Buffer.from(body);
+    fs.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("test: recognized publication cuts permit strict accounting for unrelated work and torn claims and reservations stay unprovable. Keep pre-F10 missing-audit replay in tests/run/scope-request.test.ts", async () => {
+  const { repo } = setupRepo([T("T1"), T("T2")], { tasks: {} });
+  const journal = Journal.create(repo, "run-cut-accounting");
+  const path = join(journal.dir, "journal.jsonl");
+  journal.append(INTERRUPTED_RETRY_EVENT, "T2", { commit: "subject", attempt: 2 });
+  journal.append("task-human", "T1", { kind: "human-gate" });
+  const park = journal.newestBinding("T1");
+  publicationCut.next = { path, keep: () => 29 };
+  expect(() => journal.append("task-approved", "T1", { by: "op", via: "cli", park })).toThrow("publication cut");
+  let ledger = recoveryModule.readAccountingJournal(path);
+  expect(ledger.ok && ledger.unreadableLines).toEqual([]);
+  expect(ledger.ok && interruptedRetryState(ledger.events, "T2", "subject")).toMatchObject({ kind: "reserved", attempt: 2 });
+  journal.append("progress");
+  expect(journal.read().at(-1)?.event).toBe("progress");
+  expect(journal.replayStatuses().get("T1")).toBe("human");
+  expect(journal.newestBinding("T1")).toEqual(park);
+  const serialization = await acquireApprovalSerialization(repo, journal.runId);
+  try { journal.recoverPublications(); } finally { serialization.release(); }
+  journal.append("progress");
+  expect(recoveryModule.readAccountingJournal(path)).toMatchObject({ ok: true, unreadable: 0 });
+  for (const event of [INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT]) {
+    appendFileSync(path, `{"event":"${event}","taskId":"T1","data":`);
+    ledger = recoveryModule.readAccountingJournal(path);
+    expect(ledger.ok && ledger.unreadable).toBeGreaterThan(0);
+    journal.append("progress");
+  }
+  appendFileSync(path, JSON.stringify({ event: INTERRUPTED_RECHECK_EVENT, taskId: "T1", data: { commit: "subject" } }));
+  expect(recoveryModule.readAccountingJournal(path)).toMatchObject({ ok: true, unreadable: 3 });
+  journal.append("progress");
+  expect(recoveryModule.readAccountingJournal(path)).toMatchObject({ ok: true, unreadable: 3 });
+});
+
+
+test("force/interrupted ledgers agree on copied wrong-parent wrong-tree or unjoined rows. Each accepts witnessed manifest execution historically after leave or merge. A torn claim or reservation outside a pending split names the journal path and physical slot. Tell the operator to stop writers. Direct verified journal-byte restoration preserving complete rows and positions. Print the exact `tickmarkr resume <run-id>` command for that run. A new approval buys no retry for an unprovable slot", async () => {
+  const { settleCandidateRound } = await import("../../src/run/candidate-round.js");
+  const { buildChain, readRawStackCommit } = await import("../../src/run/stack-verify.js");
+  const { makeRepo } = await import("../helpers/tmprepo.js");
+  const repo = makeRepo({ tracked: "base", "vitest.mjs": `
+import { writeFileSync } from "node:fs";
+const file = "tests/one.test.js";
+if (process.argv.includes("list")) console.log(JSON.stringify([{ file }]));
+else writeFileSync(process.env.TICKMARKR_TEST_REPORT, JSON.stringify({
+  nonce: process.env.TICKMARKR_TEST_NONCE, requested: [file], started: { [file]: 1 },
+  completed: { [file]: { at: 2, status: "passed", tests: { passed: 1, failed: 0, skipped: 0 } } },
+  scheduling: { [file]: { pool: "forks", singleFork: false } },
+  fileDurations: { [file]: { file, project: "fixture", durationMs: 1 } },
+  certificate: { at: 3, exitCode: 0, errors: 0, diagnostics: [] },
+}));
+` });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const base = git("rev-parse", "HEAD");
+  git("branch", "integration");
+  git("checkout", "-qb", "task");
+  writeFileSync(join(repo, "tracked"), "task\n");
+  git("commit", "-qam", "task");
+  const H = git("rev-parse", "HEAD");
+  const taskTree = git("rev-parse", "HEAD^{tree}");
+  const E = git("rev-parse", "integration");
+  const built = await buildChain(repo, { branch: "integration", expected: E, members: [{ branch: "task", gated: H, message: "candidate" }] });
+  if (!built.ok) throw new Error(JSON.stringify(built));
+  const S = built.commit;
+  const measuredTree = readRawStackCommit(repo, S).tree;
+  const journal = Journal.create(repo, "run-20261206-000000-0000000000000001");
+  const keys = { runId: journal.runId, engagementKey: "first", joinKey: "join", attempt: 1 };
+  const subject = "a".repeat(64);
+  journal.append("run-start", undefined, { branch: "integration", baseRef: base, engagementKey: keys.engagementKey, commands: { test: "node ./vitest.mjs run" } });
+  journal.append("task-dispatch", "T1", { attempt: 1 });
+  journal.append("stack-join", "T1", { ...keys, branch: "task", H, E, taskTree, subject });
+  journal.append("stack-close", "T1", { ...keys, closeKey: "close", cap: 1, S, tree: measuredTree, parents: [E, H] });
+  const options = { repo, journal, subject,
+    job: { ...keys, taskId: "T1", closeKey: "close", rawS: S, engineVersion: "candidate-test" },
+    control: { kind: "full-test-deferred" as const, gatedHead: H, roundTree: taskTree },
+  };
+  const { pendingFreshForce } = await import("../../src/run/daemon.js");
+  const path = join(journal.dir, "journal.jsonl");
+  journal.append("gate-fresh-forced", "T1", { gate: "test", attempt: 1, commit: subject, reason: "no-commit-out-of-scope-red" });
+  journal.append(INTERRUPTED_RETRY_EVENT, "T1", { commit: subject, attempt: 1 });
+  const result = await settleCandidateRound(options);
+  expect(result.kind, "details" in result ? result.details : undefined).toBe("green");
+  journal.append("stack-leave", "T1", { ...keys, dispositionKey: "leave", disposition: "park" });
+  const read = recoveryModule.readAccountingJournal(path);
+  if (!read.ok) throw new Error(read.error);
+  expect(interruptedLedger(read, "T1", subject).state.kind).toBe("consumed");
+  expect(pendingFreshForce(read.events, journal.runId, "T1", subject, 0, read.witnessed).kind).toBe("none");
+  const testRow = read.events.find(row => row.event === "gate-result")!;
+  for (const mutate of [
+    (event: JournalEvent) => event === testRow ? { ...event, data: { ...event.data, tree: measuredTree + "bad" } } : event,
+    (event: JournalEvent) => event.event === "stack-close" ? { ...event, data: { ...event.data, parents: [H, E] } } : event,
+    (event: JournalEvent) => event.event === "stack-join" ? { ...event, data: { ...event.data, joinKey: "other" } } : event,
+  ]) {
+    const events = read.events.map(mutate);
+    const witnessed = recoveryModule.witnessedCandidateTest(events, recoveryModule.readCandidateHistory(path, events));
+    expect(interruptedLedger({ ...read, events, witnessed }, "T1", subject).state.kind).toBe("reserved");
+    expect(pendingFreshForce(events, journal.runId, "T1", subject, 0, witnessed).kind).toBe("pending");
+  }
+  const copy = { ...testRow, data: { ...testRow.data }, ts: "later" };
+  const events = [...read.events, copy];
+  const witnessed = recoveryModule.witnessedCandidateTest(events, recoveryModule.readCandidateHistory(path, events));
+  expect(executedFullTest(testRow.data, witnessed)).toBe(true);
+  expect(executedFullTest(copy.data, witnessed)).toBe(false);
+
+  const bytes = readFileSync(path);
+  const physicalSlot = bytes.toString().split("\n").length;
+  for (const event of [INTERRUPTED_RECHECK_EVENT, "stack-reservation"]) {
+    appendFileSync(path, `{"event":"${event}","data":`);
+    const torn = recoveryModule.readAccountingJournal(path);
+    const refusal = interruptedLedger(torn, "T1", subject);
+    expect(refusal.state).toMatchObject({ kind: "unprovable", reason: expect.stringContaining(path) });
+    if (refusal.state.kind !== "unprovable") throw new Error("torn slot incorrectly admitted");
+    expect(refusal.state.reason).toContain(`physical slot(s) ${physicalSlot}`);
+    expect(refusal.state.reason).toContain("Stop writers");
+    expect(refusal.state.reason).toContain("preserving every complete row and its physical position");
+    expect(refusal.state.reason).toContain(`tickmarkr resume ${journal.runId}`);
+    expect((await settleCandidateRound({ ...options, approvalLine: physicalSlot })).kind).toBe("unproved");
+    writeFileSync(path, bytes);
+  }
+
+}, 30_000);

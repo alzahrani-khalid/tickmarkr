@@ -6,10 +6,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
+import { captureBaseline } from "../../src/gates/baseline.js";
 import { graphDefinitionHash, loadGraph, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph, type Task } from "../../src/graph/schema.js";
 import { runDaemon } from "../../src/run/daemon.js";
-import { gitHead } from "../../src/run/git.js";
+import { gitHead, runWithForkBudget } from "../../src/run/git.js";
 import { Journal, physicalLine, type JournalEvent } from "../../src/run/journal.js";
 import { decideSplitRelease, PARK_KEPT_EVENT, parkDefinition, splitReleaseReads, type TaskWorkRead } from "../../src/run/split-release.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
@@ -34,19 +35,23 @@ async function keptScenario() {
     T("Z1", { files: ["Z1.txt"], acceptance: OK }),
   ];
   const ids = [...Object.keys(PARKS), "Z1"];
+  const commands = { test: "test -f base.txt" };
   const { repo, scriptPath } = setupRepo(tasks, {
     tasks: Object.fromEntries(ids.map((id) => [id, [{ shell: `echo ${id} > ${id}.txt && ${COMMIT} ${id}`, result: { ok: true, summary: id } }]])),
-  });
+  }, `gates: ${JSON.stringify(commands)}\n`);
   const runId = "run-split-kept";
   const journal = Journal.create(repo, runId);
-  journal.append("run-start", undefined, { baseRef: await gitHead(repo), branch: `tickmarkr/${runId}`, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+  const baseRef = await gitHead(repo);
+  journal.append("run-start", undefined, { baseRef: baseRef, branch: `tickmarkr/${runId}`, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
   const graph = loadGraph(repo);
   for (const [id, p] of Object.entries(PARKS)) {
     if (p.dispatched) journal.append("task-dispatch", id, { assignment: SEAT, attempt: 0 });
     journal.append("task-human", id, { kind: p.kind, reason: p.reason, definition: parkDefinition(graph.tasks.find((t) => t.id === id)!) });
   }
   journal.append("run-end", undefined, { done: [], failed: [], human: Object.keys(PARKS), blocked: [], pending: ["Z1"] });
-  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+  const baseline = { ...await runWithForkBudget(1, () => captureBaseline(repo, commands)), provenance: { baseRef, capturedAt: new Date().toISOString() } };
+  expect(baseline.commands.test).toMatchObject({ exitCode: 0, fingerprints: [] });
+  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify(baseline));
   const seeded = journal.read();
   const lines = Object.fromEntries(Object.keys(PARKS).map((id) =>
     [id, physicalLine(seeded, seeded.map((e) => e.event === "task-human" && e.taskId === id).lastIndexOf(true))]));

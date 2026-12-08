@@ -101,7 +101,9 @@ async function adjudicated(opts: {
   const { repo, scriptPath } = setupRepo([T("T1")], {
     tasks: { T1: [write({ "a.txt": "A", "b.txt": "new" }, "a0"), write({ "a.txt": "A2" }, "a1")] }, consult: { action: "retry", notes: "fix it" },
   });
+  const commands = { test: "test -e .git" };
   writeFileSync(join(tickmarkrDir(repo), "config.yaml"), [
+    `gates: ${JSON.stringify(commands)}`,
     "concurrency: 1",
     "routing:", "  escalateTier: \"off\"", "  floors: { implement: cheap }",
     "judge: { adapter: judge-a, model: judge-a }",
@@ -114,10 +116,10 @@ async function adjudicated(opts: {
   const key = gates.judgmentSubjectKey(loadGraph(repo).tasks[0]!, "done");
   const commit = priorCommit(repo, { "a.txt": "A", "b.txt": "old" });
   const journal = Journal.create(repo, opts.runId);
-  journal.append("run-start", undefined, { baseRef: await git.gitHead(repo), commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+  journal.append("run-start", undefined, { baseRef: await git.gitHead(repo), commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
   journal.append("gate-result", "T1", { gate: "acceptance", pass: true, details: "✓ c1: a.txt holds A",
     judgment: { commit, judge: "judge-z:judge-z", criteria: [{ id: "c1", key, met: true, paths: ["a.txt"] }] } });
-  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: { test: { exitCode: 0, fingerprints: [] } } }));
   opts.before?.(repo);
   const task = (dir: string) => dir.endsWith(`${opts.runId}--T1`);
   const witnessReads: Adjudicated["witnessReads"] = [];

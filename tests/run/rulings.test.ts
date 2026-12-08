@@ -81,7 +81,7 @@ test("rulings recorded through approve on one decision and a later one appear ve
       T1: [1, 2, 3].map((n) => ({ shell: `echo ${n} > t1.txt && ${COMMIT} t1-${n}`, result: { ok: true, summary: `t1-${n}` } })),
       T2: [{ shell: `echo t2 > t2.txt && ${COMMIT} t2`, result: { ok: true, summary: "t2" } }],
     } },
-    "review: { required: true, prefer: [seat-a, seat-b] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b] } } }\n",
+    "gates: { test: 'test -e .git' }\nreview: { required: true, prefer: [seat-a, seat-b] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b] } } }\n",
   );
   let green = false;
   const { briefs, list } = seats(scriptPath, () => green, ["seat-a"]);
@@ -147,7 +147,7 @@ test("a refused decision a non approval row and another run with the same task i
       T1: [{ shell: `echo t1 > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }],
       T2: [{ shell: `echo t2 > t2.txt && ${COMMIT} t2`, result: { ok: true, summary: "t2" } }],
     } },
-    "review: { required: true, prefer: [seat-a, seat-b] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b] } } }\n",
+    "gates: { test: 'test -e .git' }\nreview: { required: true, prefer: [seat-a, seat-b] }\nrouting: { deny: { workers: { adapters: [seat-a, seat-b] } } }\n",
   );
   const { briefs, list } = seats(scriptPath, () => true);
   const adapters = [fake, ...list];

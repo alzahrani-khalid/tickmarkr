@@ -1,10 +1,11 @@
+import { join } from "node:path";
 // T7: journal + telemetry identical with vs without the attention-only notify sink
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { ExecutorDriver } from "../../src/drivers/types.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { gitHead, worktreePath } from "../../src/run/git.js";
-import { Journal, type JournalEvent, type TelemetryRow } from "../../src/run/journal.js";
+import { Journal, readJournalSnapshot, type JournalEvent, type TelemetryRow } from "../../src/run/journal.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
 // Hold measured host input constant when comparing the observational sinks byte for byte.
@@ -70,9 +71,18 @@ function maskMeasured<T>(obj: T): T {
 }
 
 function normJournal(events: JournalEvent[], repo: string, runId: string, baseRef: string, taskId = "T1") {
+  const engagements = new Map<string, number>();
   const invocations = new Map<string, number>();
+  const closes = new Map<unknown, number>();
   return events.map((e, i) => {
     let row = { ...e, ts: String(i) };
+    const engagementId = row.data.engagementId;
+    if (engagementId !== undefined) {
+      expect(engagementId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+      if (typeof engagementId !== "string") throw new Error("invalid engagement ID");
+      if (!engagements.has(engagementId)) engagements.set(engagementId, engagements.size);
+      row = { ...row, data: { ...row.data, engagementId: `ENGAGEMENT-${engagements.get(engagementId)}` } };
+    }
     if (row.event === "build-receipt") {
       // Canonicalize random identities, retaining start/terminal correlation and distinct rounds.
       const attribution = row.data.attribution as { invocation: string };
@@ -82,6 +92,21 @@ function normJournal(events: JournalEvent[], repo: string, runId: string, baseRe
       row = { ...row, data: { ...row.data, attribution: {
         ...attribution, invocation: `INVOCATION-${invocations.get(attribution.invocation)}`,
       } } };
+    }
+    if (row.event === "tip-identity-close") {
+      expect(row.data.tip).toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+      expect(row.data.key).toMatch(/^[0-9a-f-]{36}$/);
+      closes.set(row.data.key, closes.size);
+      row = { ...row, data: { ...row.data, key: `CLOSE-${closes.get(row.data.key)}`, tip: "<TIP>" } };
+    }
+    if (row.event === "run-end" && row.data.tipCloseKey !== undefined) {
+      expect(closes.has(row.data.tipCloseKey)).toBe(true);
+      row = { ...row, data: { ...row.data, tipCloseKey: `CLOSE-${closes.get(row.data.tipCloseKey)}` } };
+    }
+    if (row.event === "run-end" && row.data.commandFreeTip !== undefined) {
+      const merge = events.slice(0, i).reverse().find((event) => event.event === "merge");
+      expect(row.data.commandFreeTip).toBe(merge?.data.commit ?? baseRef);
+      row = { ...row, data: { ...row.data, commandFreeTip: "<TIP>" } };
     }
     if (row.event === "worker-launch") {
       // Focus needs the recorded ownership. Prove the actual launch identity
@@ -270,4 +295,53 @@ describe("T7 notification tiers", () => {
       log.mockRestore();
     }
   });
+});
+
+const append = Journal.prototype.append;
+const notifyCut = vi.hoisted(() => ({ path: undefined as string | undefined }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    if (path === notifyCut.path && fs.existsSync(`${path}.append.stage`)) {
+      notifyCut.path = undefined;
+      fs.appendFileSync(path, Buffer.from(body).subarray(0, 24), options);
+      throw new Error("publication cut");
+    }
+    fs.appendFileSync(path, body, options);
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("run-end notification decodes a classified tip cut before posting the fatal close", async () => {
+  const { repo, fake } = setupRepo([T("T1", { humanGate: true })], { tasks: {} });
+  const runId = "run-notified-publication-cut";
+  const driver = new SubprocessDriver();
+  const posts = vi.fn();
+  driver.postSync = posts;
+  const original = new Error("publication cut");
+  const broken = vi.spyOn(Journal.prototype, "append").mockImplementation(function (this: Journal, ...args: unknown[]) {
+    const data = args[2] as Record<string, unknown> | undefined;
+    if (args[0] === "run-end" && data?.commandFreeTip !== undefined) {
+      notifyCut.path = join(this.dir, "journal.jsonl");
+    }
+    try {
+      return append.apply(this, args as [string, string | undefined, Record<string, unknown>]);
+    } catch (error) {
+      if (error instanceof Error && error.message === original.message) throw original;
+      throw error;
+    }
+  });
+  try {
+    await expect(runDaemon(repo, { adapters: [fake], driver, runId, approvalWindowMs: 0 })).rejects.toBe(original);
+    const result = readJournalSnapshot(join(Journal.open(repo, runId).dir, "journal.jsonl"));
+    expect(result.unreadableLines).toEqual([]);
+    expect(result.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event: "tip-verify-cancelled", data: expect.objectContaining({
+        reason: "publication-cut", publication: "run-end",
+      }) }),
+    ]));
+    expect(posts.mock.calls.filter(([post]) => post.kind === "run-end")).toEqual([
+      [expect.objectContaining({ text: expect.stringContaining("NOT GREEN") })],
+    ]);
+  } finally { broken.mockRestore(); }
 });

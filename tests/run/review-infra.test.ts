@@ -147,7 +147,7 @@ describe("review infrastructure recovery", () => {
     const { repo, scriptPath } = setupRepo([
       T("T1", { acceptance: [{ oracle: "command", command: "true" }] }),
       T("T2", { deps: ["T1"], acceptance: [{ oracle: "command", command: "true" }] }),
-    ], { tasks: { T1: [work("T1")], T2: [work("T2")] } }, config);
+    ], { tasks: { T1: [work("T1")], T2: [work("T2")] } }, config + "gates: { test: 'test -e .git' }\n");
     const author = new Author(scriptPath);
     const silent = new Seat(scriptPath, "seat-a", "silent");
     const truncated = new Seat(scriptPath, "seat-b", "truncated");
@@ -173,8 +173,9 @@ describe("review infrastructure recovery", () => {
   // as the task's only reviewer evidence; on resume it must hold the floor exactly like a review gate-result.
   test("test: on resume, a task whose only review evidence is a review-no-verdict row naming a frontier seat holds a frontier floor with cause prior-reviewer under a cheap author and review.floor worker, seating the frontier seat over the preferred mid seat, so a resume that seats mid after a journaled frontier no-verdict fails", async () => {
     // implement's default advisory floor is mid — lowered so the cheap fake channel authors and the mid seat stays a reviewer
+    const commands = { test: "test -e .git" };
     const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("T1")] } },
-      `concurrency: 1\nrouting:\n  escalateTier: "off"\n  floors: { implement: cheap }\nreview: { required: true, prefer: [seat-b, seat-a], timeoutMs: 1000 }\n`);
+      `gates: ${JSON.stringify(commands)}\nconcurrency: 1\nrouting:\n  escalateTier: "off"\n  floors: { implement: cheap }\nreview: { required: true, prefer: [seat-b, seat-a], timeoutMs: 1000 }\n`);
     class CheapAuthor extends FakeAdapter {
       override channels(): BillingChannel[] { return [{ ...super.channels()[0]!, tier: "cheap" }, { ...super.channels()[1]!, tier: "cheap" }]; }
     }
@@ -182,9 +183,9 @@ describe("review infrastructure recovery", () => {
     const seatB = new Seat(scriptPath, "seat-b", "good", "mid");
     const runId = "run-noverdict-resume";
     const journal = Journal.create(repo, runId);
-    journal.append("run-start", undefined, { baseRef: await gitHead(repo), commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+    journal.append("run-start", undefined, { baseRef: await gitHead(repo), commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
     journal.append("review-no-verdict", "T1", { reviewer: "seat-a:seat-a", reviewerTier: "frontier", noVerdict: true, infra: true, cause: "empty-output", bytes: 0, seatAuthoredBytes: 0 });
-    writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+    writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: { test: { exitCode: 0, fingerprints: [] } } }));
     const result = await runDaemon(repo, { adapters: [new CheapAuthor(scriptPath), seatA, seatB], runId, resume: true });
     expect(result.done).toEqual(["T1"]);
     expect([seatA.calls, seatB.calls]).toEqual([["T1"], []]);

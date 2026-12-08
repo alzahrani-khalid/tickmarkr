@@ -168,7 +168,7 @@ afterEach(() => {
 
 test("test: the production daemon whose only otherwise-eligible cross-vendor review seat has no recorded model-auth verdict records a review result naming that seat and the doctor command as the cause and no waive, while that seat with a recorded verdict reviews the task, so missing probe data blamed on the diversity rule fails", async () => {
   for (const probed of [false, true]) {
-    const f = fixture("T31");
+    const f = fixture("T31", probed ? "gates: { test: 'test -e .git' }\n" : "");
     doctor(f.repo, probed);
     const seat = new ReviewSeat(f.scriptPath);
     const runId = `run-probe-${probed}`;

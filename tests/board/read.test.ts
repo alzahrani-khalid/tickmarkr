@@ -1,9 +1,11 @@
 // Queue rows 331 and 332: src/board/read.ts against the frozen reference's io and release goldens (tests/fixtures/board,
 // read-only), plus the rules the reference cannot show: the git-file worktree walk, the lock and input validation.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { acquireApprovalSerialization } from "../../src/run/lock.js";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import { Journal } from "../../src/run/journal.js";
 import { readRelease, readRunBoard, stateRoots } from "../../src/board/read.js";
 
 const fixtures = join(import.meta.dirname, "../fixtures/board");
@@ -449,4 +451,45 @@ test("the snapshot names the spec its graph records: the first spec path's file 
     liveRun(join(tmp, ".tickmarkr"), JSON.stringify(spec === undefined ? base : { ...base, spec }));
     expect((readRunBoard(tmp, [], [], T0 + 90) as { spec: unknown }).spec, JSON.stringify(spec)).toBe(want);
   }
+});
+
+const publicationCut = vi.hoisted(() => ({
+  next: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    const cut = publicationCut.next;
+    if (!cut || path !== cut.path || !fs.existsSync(`${path}.append.stage`)) {
+      return fs.appendFileSync(path, body, options);
+    }
+    publicationCut.next = undefined;
+    const bytes = Buffer.from(body);
+    fs.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("test: a repaired publication cut preserves the physical park token and a readable board", async () => {
+  const cwd = temp();
+  const runId = "run-board-cut";
+  const journal = Journal.create(cwd, runId);
+  put(join(journal.dir, "graph.json"), JSON.stringify({ tasks: [{ id: "T1", deps: [], title: "Await decision" }] }));
+  journal.append("run-start", undefined, { runId });
+  journal.append("task-human", "T1", { kind: "human-gate", reason: "requires operator" });
+  const park = journal.newestBinding("T1")!;
+  const path = join(journal.dir, "journal.jsonl");
+  publicationCut.next = { path, keep: () => 30 };
+  expect(() => journal.append("task-approved", "T1", { by: "op", via: "cli", park })).toThrow("publication cut");
+  const board = () => readRunBoard(cwd, [], [], Date.now() / 1000);
+  const cut = board();
+  expect(cut).toMatchObject({ runId, needsYou: [expect.objectContaining({ cmd: expect.stringContaining(`--park ${park.line}@${park.ts}`) })] });
+  const bytes = readFileSync(path);
+  const serialization = await acquireApprovalSerialization(cwd, journal.runId);
+  try { journal.recoverPublications(); } finally { serialization.release(); }
+  journal.append("progress");
+  expect(readFileSync(path).subarray(0, bytes.length)).toEqual(bytes);
+  expect(board()).toMatchObject({ runId, needsYou: "needsYou" in cut ? cut.needsYou : [] });
+  expect(journal.newestBinding("T1")).toEqual(park);
 });

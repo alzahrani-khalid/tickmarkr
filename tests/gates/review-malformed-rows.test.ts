@@ -101,7 +101,9 @@ class Author extends FakeAdapter {
   override channels(): BillingChannel[] { return [super.channels()[0]!, { ...super.channels()[1]!, tier: "cheap" }]; }
 }
 const work = (id: string) => ({ shell: `echo work >> ${id}.txt && ${COMMIT} ${id}`, result: { ok: true, summary: id } });
+const testCommand = "test -e .git";
 const cfg = "concurrency: 1\nreview: { required: true, prefer: [seat-a, seat-b], timeoutMs: 5000 }\n";
+const publishingCfg = `${cfg}gates: { test: "${testCommand}" }\n`;
 const daemonTask = (id: string, extra = {}) => T(id, { acceptance: [{ oracle: "command", command: "true" }], ...extra });
 
 describe("malformed review deliveries (D-1085, D-2158)", () => {
@@ -134,14 +136,42 @@ describe("malformed review deliveries (D-1085, D-2158)", () => {
     }
   });
 
+  test("Cite runnable provenance in the changed malformed-review and approved retry fixtures.", async () => {
+    const taskId = "T1";
+    const runId = "run-approved-malformed-retry";
+    const { repo, scriptPath } = setupRepo([daemonTask(taskId, { humanGate: true })],
+      { tasks: { [taskId]: [work(taskId)] } }, publishingCfg);
+    const seat = new Seat(scriptPath, "seat-a", (_id, turn) => turn === 0 ? { findings: [malformed] } : approved);
+    const adapters = [new Author(scriptPath), seat];
+
+    expect((await runDaemon(repo, { adapters, runId })).human).toEqual([taskId]);
+    const journal = Journal.open(repo, runId);
+    const beforeApproval = journal.read();
+    expect(beforeApproval.find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: testCommand });
+
+    await approve([runId, taskId, "--by", "operator"], repo);
+    expect((await runDaemon(repo, { adapters, runId, resume: true })).done).toEqual([taskId]);
+    const resumed = journal.read().slice(beforeApproval.length);
+    const testRow = resumed.filter((row) => row.event === "gate-result" && row.data.gate === "test").at(-1)?.data;
+    expect(testRow).toMatchObject({ pass: true, testExecution: "executed", selectionDecision: { scope: "full" },
+      commit: expect.stringMatching(/^[0-9a-f]{64}$/), tree: expect.stringMatching(/^[0-9a-f]{40}$/) });
+    expect(resumed.filter((row) => row.event === "review-no-verdict").map((row) => row.data.cause))
+      .toEqual(["malformed-verdict"]);
+    expect(seat.calls.map((call) => call.task)).toEqual([taskId, taskId]);
+    expect(resumed.some((row) => row.event === "merge" && row.taskId === taskId)).toBe(true);
+  }, 90_000);
+
   test("test: the production daemon whose only review seat answers every round with malformed rows asks that seat once more on the same subject, funds no repair, launches no second worker and parks infrastructure, while the same seat answering one valid material funds a repair, so a malformed verdict that spends a review round or a repair fails", async () => {
     for (const bad of [true, false]) {
-      const { repo, scriptPath } = setupRepo([daemonTask("T1")], { tasks: { T1: [work("T1"), work("T1-repair")] } }, cfg);
+      const { repo, scriptPath } = setupRepo([daemonTask("T1")], { tasks: { T1: [work("T1"), work("T1-repair")] } }, bad ? cfg : publishingCfg);
       const seat = new Seat(scriptPath, "seat-a", (_id, turn) => bad ? { findings: [malformed] }
         : turn === 0 ? { findings: [material] } : approved);
       const runId = `run-malformed-${bad}`;
       const result = await runDaemon(repo, { runId, adapters: [new Author(scriptPath), seat] });
       const rows = Journal.open(repo, runId).read();
+      const commands = rows.find((row) => row.event === "run-start")?.data.commands;
+      if (bad) expect(commands).not.toHaveProperty("test");
+      else expect(commands).toMatchObject({ test: testCommand });
       const reviews = rows.filter((r) => r.event === "gate-result" && r.data.gate === "review");
       if (bad) {
         expect(result.human).toEqual(["T1"]);
@@ -243,7 +273,7 @@ describe("malformed review deliveries (D-1085, D-2158)", () => {
     for (const delivers of [false, true]) {
       const tasks = [daemonTask("T1"), daemonTask("T2", { deps: ["T1"] }),
         daemonTask("T3", { deps: ["T2"], humanGate: true })];
-      const { repo, scriptPath } = setupRepo(tasks, { tasks: { T1: [work("T1")], T2: [work("T2")], T3: [work("T3")] } }, cfg);
+      const { repo, scriptPath } = setupRepo(tasks, { tasks: { T1: [work("T1")], T2: [work("T2")], T3: [work("T3")] } }, publishingCfg);
       const a = new Seat(scriptPath, "seat-a", (id, turn) => id === "T1" && (!delivers || turn === 0) ? { findings: [malformed] } : approved);
       const b = new Seat(scriptPath, "seat-b", () => approved);
       const adapters = [new Author(scriptPath), a, ...(delivers ? [] : [b])];
@@ -253,6 +283,7 @@ describe("malformed review deliveries (D-1085, D-2158)", () => {
       expect(first.human).toEqual(["T3"]);
       expect(a.calls.map((c) => c.task)).toEqual(delivers ? ["T1", "T1", "T2"] : ["T1", "T1"]);
       let rows = Journal.open(repo, runId).read();
+      expect(rows.find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: testCommand });
       const notes = rows.filter((r) => r.event === "review-no-verdict" && r.data.reviewer === "seat-a:seat-a");
       expect(notes).toHaveLength(delivers ? 1 : 2);
       expect(notes.every((r) => r.data.unparseable === true && r.data.cause === "malformed-verdict" && r.data.noVerdict !== true)).toBe(true);

@@ -1,14 +1,14 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { type ApprovalDisposition, approve, newestPark, parkToken, permittedDecisionVerbs, readJournalEvents } from "../../src/cli/commands/approve.js";
 import { status } from "../../src/cli/commands/status.js";
 import { graphDefinitionHash, loadGraph, taskDefinitionFingerprint, tickmarkrDir } from "../../src/graph/graph.js";
 import { outstandingApprovals, pendingDaemonApprovalActions, runDaemon } from "../../src/run/daemon.js";
 import { gitHead } from "../../src/run/git.js";
 import {
-  activeRetryBan, APPROVAL_REFUSED, foldOwedChecks, owedCriteria, owedSubject, type OwedCheck, applyScopeAmendments, bindingToken, effectiveDecisions, foldDecisions, identicalGateFailures, journaledFailureBrief, Journal, normalizeGateFailure, PARK_KINDS,
+  activeRetryBan, APPROVAL_REFUSED, readJournalSnapshot, foldOwedChecks, owedCriteria, owedSubject, type OwedCheck, applyScopeAmendments, bindingToken, effectiveDecisions, foldDecisions, identicalGateFailures, journaledFailureBrief, Journal, normalizeGateFailure, PARK_KINDS,
   parseBindingToken, pendingApprovalActions, pendingRechecks, recordedGraphDefinitionHash, repairReachSinceApproval, repairsSinceApproval, reviewRoundsSinceApproval,
   staleApprovals, type DecisionBinding,
 } from "../../src/run/journal.js";
@@ -37,11 +37,14 @@ describe("tickmarkr approve — fail-closed human gate approval (GATE-08, zero-t
         consult: { action: "human", notes: "operator must decide" },
         tasks: { T1: [{ shell: `echo approved > approved.txt && ${COMMIT} approved`, result: { ok: true, summary: "implemented" } }] },
       },
+      "gates:\n  test: 'test -e .git'\n",
     );
     const runId = "run-gate-satisfied";
     const first = await runDaemon(repo, { adapters: [fake], runId });
     expect(first.human).toEqual(["T1"]);
 
+    expect(Journal.open(repo, runId).read().find((row) => row.event === "run-start")?.data.commands)
+      .toMatchObject({ test: "test -e .git" });
     await approve([runId, "T1", "--waive", "--by", "operator"], repo);
     const beforeResume = Journal.open(repo, runId).read();
     const dispatchesBefore = beforeResume.filter((e) => e.event === "task-dispatch" && e.taskId === "T1").length;
@@ -71,10 +74,12 @@ describe("tickmarkr approve — fail-closed human gate approval (GATE-08, zero-t
         consult: { action: "human", notes: "operator must decide" },
         tasks: { T1: [{ shell: `echo approved > approved.txt && ${COMMIT} approved`, result: { ok: true, summary: "implemented" } }] },
       },
+      "gates:\n  test: 'test -e .git'\n",
     );
     const runId = "run-owed-waive";
     expect((await runDaemon(repo, { adapters: [fake], runId })).human).toEqual(["T1"]);
     const parked = Journal.open(repo, runId).read();
+    expect(parked.find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: "test -e .git" });
 
     const out = await approve([runId, "T1", "--waive", "--by", "operator", "--reason", "D-1 accepts the judge red"], repo);
     const rows = Journal.open(repo, runId).read().slice(parked.length);
@@ -231,6 +236,7 @@ describe("tickmarkr approve — fail-closed human gate approval (GATE-08, zero-t
     const { repo, fake } = setupRepo(
       [T("T1", { humanGate: true })],
       { tasks: { T1: [{ shell: `echo ok > ok.txt && ${COMMIT} ok`, result: { ok: true, summary: "t1" } }] } },
+      "gates:\n  test: 'test -e .git'\n",
     );
     const s1 = await runDaemon(repo, { adapters: [fake], runId: "run-e2e" });
     expect(s1.human).toEqual(["T1"]);
@@ -775,3 +781,84 @@ describe("tickmarkr approve — reason-only scope refusal beside the command tab
     expect(j.read().filter((e) => e.event === "task-approved")).toEqual([]);
   });
 });
+
+const publicationCut = vi.hoisted(() => ({
+  next: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    const cut = publicationCut.next;
+    if (!cut || path !== cut.path || !fs.existsSync(`${path}.append.stage`)) {
+      return fs.appendFileSync(path, body, options);
+    }
+    publicationCut.next = undefined;
+    const bytes = Buffer.from(body);
+    fs.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("a real plain approval and waiver publish a complete single once and keep their full payload", async () => {
+  for (const waive of [false, true]) {
+    for (const cut of ["empty", "prefix", "json"] as const) {
+      const { repo } = setupRepo([T("T1")], { tasks: {} });
+      const runId = `run-single-${waive}-${cut}`;
+      const journal = Journal.create(repo, runId);
+      if (waive) journal.append("gate-result", "T1", { gate: "scope", pass: false });
+      journal.append("task-human", "T1", { kind: waive ? "gate-fail" : "human-gate", reason: "review requested" });
+      const park = journal.newestBinding("T1");
+      const path = join(journal.dir, "journal.jsonl");
+      const before = readFileSync(path);
+      const args = [runId, "T1", "--by", "operator", "--reason", "keep this reason", ...(waive ? ["--waive"] : [])];
+      publicationCut.next = { path, keep: (bytes) => cut === "empty" ? 0 : cut === "prefix" ? 24 : bytes.length - 1 };
+      await expect(approve(args, repo)).rejects.toThrow("publication cut");
+      expect(journal.read().filter((row) => row.event === "task-approved")).toEqual([]);
+      expect(readJournalSnapshot(path).unreadableLines).toEqual([]);
+      expect(journal.newestBinding("T1")).toEqual(park);
+      const written = readFileSync(path);
+      if (cut === "json") {
+        await expect(approve(args, repo)).rejects.toThrow(/not a parked human gate/);
+        expect(readFileSync(path)).toEqual(Buffer.concat([written, Buffer.from("\n")]));
+      } else {
+        await expect(approve(args, repo)).resolves.toContain("approval disposition");
+      }
+      const events = journal.read();
+      const decisions = events.filter((row) => row.event === "task-approved");
+      expect(decisions).toHaveLength(1);
+      expect(decisions[0]?.data).toMatchObject({ by: "operator", reason: "keep this reason", park });
+      expect(readFileSync(path).subarray(0, before.length)).toEqual(before);
+      expect(journal.newestBinding("T1")).toEqual(park);
+      if (waive) expect(events.flatMap((row) => row.data.obligation ? [row.data.obligation] : [])).toHaveLength(1);
+    }
+  }
+});
+
+test("approval lock crash release or qualified reclaim preserves caller contention wait and refusal semantics", async () => {
+  const { repo } = setupRepo([T("T1")], { tasks: {} });
+  const runId = "run-approval-crash";
+  const journal = Journal.create(repo, runId);
+  journal.append("task-human", "T1", { kind: "human-gate", reason: "operator decision needed" });
+  const path = join(tickmarkrDir(repo), "approval.lock");
+  const bytes = Buffer.from([0x80, 3]);
+  writeFileSync(path, bytes);
+  await expect(approve([runId, "T1"], repo)).rejects.toThrow(/approval.lock holds an unreadable\/garbage payload/);
+  expect(readFileSync(path)).toEqual(bytes);
+  expect(countApproved(repo, runId)).toBe(0);
+
+  writeFileSync(path, JSON.stringify({ pid: 2_147_483_000, runId, startedAt: Date.now() }));
+  const owner = await acquireApprovalSerialization(repo, runId);
+  const ownerBytes = readFileSync(path);
+  expect(owner.contended).toBe(true);
+  const waiting = approve([runId, "T1"], repo);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(countApproved(repo, runId)).toBe(0);
+    expect(readFileSync(path)).toEqual(ownerBytes);
+  } finally { owner.release(); }
+  await expect(waiting).resolves.toContain("approval disposition");
+  owner.release();
+  expect(countApproved(repo, runId)).toBe(1);
+  expect(existsSync(path)).toBe(false);
+}, 15000);

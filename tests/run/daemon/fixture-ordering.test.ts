@@ -43,7 +43,7 @@ describe("fixture ordering by events (fake adapter, zero tokens)", () => {
       const { repo, fake } = setupRepo([T("T1"), T("T2")], { tasks: {
         [first]: [{ shell: `echo ${first} > ${first}.txt && ${COMMIT} ${first}`, result: { ok: true, summary: first } }],
         [held]: [{ shell: `${b.hold} && echo ${held} > ${held}.txt && ${COMMIT} ${held}`, result: { ok: true, summary: held } }],
-      } }, "visibility:\n  keepPanes: run\n");
+      } }, "visibility:\n  keepPanes: run\ngates: { test: 'test -f base.txt' }\n");
       const inner = new SubprocessDriver();
       const ops: { kind: string; name: string }[] = [];
       const driver = {
@@ -82,7 +82,7 @@ describe("fixture ordering by events (fake adapter, zero tokens)", () => {
     const { repo, fake } = setupRepo([T("A", { humanGate: true }), T("B")], { tasks: {
       A: [{ shell: `echo a > a.txt && ${COMMIT} a`, result: { ok: true, summary: "a" } }],
       B: [{ shell: `${b.hold} && echo b > b.txt && ${COMMIT} b`, result: { ok: true, summary: "b" } }],
-    } });
+    } }, "gates: { test: 'test -f base.txt' }\n");
     const s = await runDaemon(repo, { adapters: [fake], runId, approvalWindowMs: 1, concurrency: 2,
       narrate: releaseOn(b, "task-dispatch", "A", (e) => {
         if (e.event === "task-dispatch" && e.taskId === "B") {
@@ -126,7 +126,7 @@ describe("fixture ordering by events (fake adapter, zero tokens)", () => {
             [first]: [{ shell: dump("run3522-T2-a0.out") }, { shell: ok(first), result: { ok: true, summary: first } }],
             [held]: [{ shell: dump("run3522-T2-a2.out") }, { shell: `${b.hold} && ${ok(held)}`, result: { ok: true, summary: held } }],
           },
-        });
+        }, "gates: { test: 'test -f base.txt' }\n");
         const s = await runDaemon(repo, { adapters: [fake], runId, narrate: releaseOn(b, schedule.on, first) }).finally(() => releaseAll(b));
         const rows = events(repo, runId);
         const tree = await shOk(`git ls-tree -r --name-only ${s.branch}`, repo);

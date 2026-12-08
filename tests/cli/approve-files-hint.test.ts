@@ -35,7 +35,7 @@ function seed(hint: string[] | null = [hinted], kind = "gate-fail", files = [own
   return { repo, journal, graph };
 }
 
-async function daemonPark(runId: string) {
+async function daemonPark(runId: string, publishes = false) {
   const fixture = setupRepo([T("T1", {
     complexity: 8, files: [owned], acceptance: [{ oracle: "command", command: "true" }],
     routingHints: { pin: { via: "fake", model: "fake-1" } },
@@ -44,7 +44,7 @@ async function daemonPark(runId: string) {
     // This summary names a repair without claiming an out-of-scope refusal. The existing
     // repair-disposition route for an explicit scope refusal remains a scope-request.
     tasks: { T1: [{ shell: `echo v >> ${owned} && ${COMMIT} v`, result: { ok: false, summary: `Repair ${hinted}` } }] },
-  });
+  }, publishes ? "gates: { test: 'test -e .git' }\n" : "");
   mkdirSync(join(fixture.repo, "src"));
   mkdirSync(join(fixture.repo, "tests"));
   writeFileSync(join(fixture.repo, owned), "initial\n");
@@ -153,7 +153,7 @@ test("test: a hinted path with any character outside the grantable allowlist, a 
 });
 
 test("test: an uphold granted with hinted files funds the next attempt under the amended files, whose scope gate passes the hinted file it edits, and the journal replays that amendment and audits its graph rehash exactly as a scope-request grant's, so an amendment the daemon never applies fails", async () => {
-  const { repo, journal, graph, scriptPath } = await daemonPark("run-hint-resume");
+  const { repo, journal, graph, scriptPath } = await daemonPark("run-hint-resume", true);
   await approve([journal.runId, "T1", "--uphold", "--files", hinted], repo);
   const approval = approvals(journal)[0]!;
   const amended = loadGraph(repo);

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -19,9 +19,10 @@ import * as registry from "../../src/adapters/registry.js";
 import { suggestOverlay } from "../../src/adapters/model-lints.js";
 import { DEFAULT_CONFIG, ConfigError, loadConfig } from "../../src/config/config.js";
 import type { AuthHealth, WorkerAdapter } from "../../src/adapters/types.js";
+import { captureBaseline } from "../../src/gates/baseline.js";
 import { graphDefinitionHash, loadGraph, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
-import { gitHead } from "../../src/run/git.js";
+import { gitHead, runWithForkBudget } from "../../src/run/git.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { Journal } from "../../src/run/journal.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
@@ -184,11 +185,11 @@ describe("tickmarkr plan (dry-run, no dispatch)", () => {
 describe("tickmarkr resume", () => {
   afterEach(() => { delete process.env.TICKMARKR_FAKE_SCRIPT; }); // no fake-adapter leak into sibling suites
 
-  const dispatchFailedRun = async (runId: string) => {
+  const dispatchFailedRun = async (runId: string, retries = false) => {
     const { repo, fake, scriptPath } = setupRepo(
       [T("T1")],
       { tasks: { T1: [{ shell: `echo retried > retried.txt && ${COMMIT} retried`, result: { ok: true, summary: "retried" } }] } },
-      "driver: subprocess\n",
+      `driver: subprocess\n${retries ? "gates: { test: 'test -f base.txt' }\n" : ""}`,
     );
     writeDoctor(repo, FAKE_ONLY_DOCTOR);
     process.env.TICKMARKR_FAKE_SCRIPT = scriptPath;
@@ -226,38 +227,44 @@ describe("tickmarkr resume", () => {
     await expect(resume([], repo)).rejects.toThrow(/usage: tickmarkr resume/);
   });
 
-  test("happy path: continues a prior run from its journal via the fake adapter (zero tokens)", async () => {
+  test("Cite the seeded split and CLI resume provenance. Trace retained approvals, held parks and nonpublication controls.", async () => {
+    const commands = { test: "test -f base.txt" };
     const { repo, scriptPath } = setupRepo(
       [T("T1"), T("T2", { deps: ["T1"] })],
       { tasks: {
         T1: [{ shell: "echo SHOULD-NOT-RUN && exit 1", result: { ok: false, summary: "must not run" } }],
         T2: [{ shell: `echo two > t2.txt && ${COMMIT} t2`, result: { ok: true, summary: "t2" } }],
       } },
+      `gates: ${JSON.stringify(commands)}\n`,
     );
     writeDoctor(repo, FAKE_ONLY_DOCTOR);
     process.env.TICKMARKR_FAKE_SCRIPT = scriptPath; // registry prepends FakeAdapter for the real CLI entry
     // hand-craft a prior interrupted run: T1 done, baseline saved, run-start journaled
     const j = Journal.create(repo, "run-x");
     const baseRef = await gitHead(repo);
-    j.append("run-start", undefined, { baseRef, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+    j.append("run-start", undefined, { baseRef, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
     j.append("task-dispatch", "T1");
     j.append("task-done", "T1");
-    writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+    const baseline = { ...await runWithForkBudget(1, () => captureBaseline(repo, commands)), provenance: { baseRef, capturedAt: new Date().toISOString() } };
+    expect(baseline.commands.test).toMatchObject({ exitCode: 0, fingerprints: [] });
+    writeFileSync(join(j.dir, "baseline.json"), JSON.stringify(baseline));
 
     const { out } = await resume(["run-x"], repo);
+    expect(j.read().find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
     expect(out).toMatch(/resumed run-x/); // resume.ts formats the summary the operator sees
     expect(out).toMatch(/done: 2/); // T1 replayed done + T2 dispatched through the CLI entry → both done
   });
 
   test("test: a resume invoked with the retry option re-attempts a task that failed at dispatch with a fresh dispatch", async () => {
     const runId = "run-retry-dispatch";
-    const repo = await dispatchFailedRun(runId);
+    const repo = await dispatchFailedRun(runId, true);
 
     const { out, code } = await resume([runId, "--retry-failed"], repo);
 
     expect(code).toBe(0);
     expect(out).toMatch(/done: 1/);
     const events = Journal.open(repo, runId).read();
+    expect(events.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
     const resumeIdx = events.findIndex((e) => e.event === "run-resume");
     const dispatches = events.slice(resumeIdx + 1).filter((e) => e.event === "task-dispatch" && e.taskId === "T1");
     expect(dispatches).toHaveLength(1);
@@ -285,6 +292,7 @@ describe("tickmarkr run (flag branches, fake adapter, zero tokens)", () => {
     const { repo, scriptPath } = setupRepo(
       [T("T1")],
       { tasks: { T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }] } },
+      "gates: { test: 'test -f base.txt' }\n",
     );
     writeDoctor(repo, FAKE_ONLY_DOCTOR);
     process.env.TICKMARKR_FAKE_SCRIPT = scriptPath;
@@ -304,6 +312,7 @@ describe("tickmarkr run --supersedes", () => {
     const { repo, scriptPath } = setupRepo(
       [T("T1")],
       { tasks: { T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }] } },
+      "gates: { test: 'test -f base.txt' }\n",
     );
     writeDoctor(repo, FAKE_ONLY_DOCTOR);
     process.env.TICKMARKR_FAKE_SCRIPT = scriptPath;
@@ -352,6 +361,372 @@ describe("tickmarkr run --supersedes", () => {
     j.append("superseded", undefined, { by: "run-y" });
     await expect(resume(["run-x"], repo)).rejects.toThrow(/superseded by run-y/);
   });
+});
+
+describe("durable supersession", () => {
+  const predecessor = "run-predecessor";
+  const children = new Map<ChildProcess, Promise<unknown>>();
+  afterEach(async () => {
+    for (const child of children.keys()) child.kill("SIGKILL");
+    await Promise.all(children.values());
+    children.clear();
+  });
+
+  function world(scope = false) {
+    const { repo: checkout, scriptPath } = setupRepo([T("T1", { files: ["t1.txt"] })], {
+      tasks: { T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }] },
+    }, "gates: { test: 'test -f base.txt' }\n");
+    const repo = realpathSync(checkout);
+    writeDoctor(repo, FAKE_ONLY_DOCTOR);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    const E = git("rev-parse", "HEAD");
+    git("update-ref", "--create-reflog", "-m", "base", `refs/heads/${predecessor}`, E);
+    const prior = Journal.create(repo, predecessor);
+    const graphHash = graphDefinitionHash(loadGraph(repo));
+    prior.append("run-start", undefined, { branch: predecessor, baseRef: E, graphDefinitionHash: graphHash, commands: { test: "test -f base.txt" } });
+    prior.append("task-human", "T1", scope
+      ? { kind: "scope-request", paths: ["extra.txt"], graphDefinitionHash: graphHash }
+      : { kind: "infra", reason: "parked for operator review" });
+    prior.append("run-end", undefined, { human: ["T1"] });
+    const park = prior.newestBinding("T1")!;
+    const path = join(prior.dir, "journal.jsonl");
+    const calls = [predecessor, "T1", "--park", `${park.line}@${park.ts}`, ...(scope ? ["--files", "extra.txt"] : [])];
+    const preload = join(tickmarkrDir(repo), "supersession-cut.cjs");
+    // These hooks stop real CLI processes at fs boundaries. Rendezvous files are outside the journals.
+    writeFileSync(preload, String.raw`
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const { syncBuiltinESMExports } = require("node:module");
+      const { CUT, SIGNALS, PREDECESSOR } = process.env;
+      const { appendFileSync, closeSync, fsyncSync, openSync, renameSync, unlinkSync } = fs;
+      function stop(point) {
+        if (CUT.split(",").includes(point) && ["start-sync", "before-warning"].includes(point)) process.kill(process.pid, "SIGKILL");
+        if (!CUT.split(",").includes(point)) return;
+        const signal = path.join(SIGNALS, point);
+        fs.writeFileSync(signal, "");
+        const until = Date.now() + 30000;
+        while (!fs.existsSync(signal + ".go")) {
+          if (Date.now() > until) throw new Error("timed out at " + point);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+      }
+      let startPath, approvalWritten = false;
+      fs.appendFileSync = (file, bytes, ...args) => {
+        const body = String(bytes);
+        if (body.includes('"event":"run-start"') && body.includes('"supersedes":')) {
+          if (CUT === "incomplete-start") {
+            appendFileSync(file, body.slice(0, -2), ...args);
+            process.kill(process.pid, "SIGKILL");
+          }
+          startPath = file;
+        }
+        if (file === PREDECESSOR && body.includes('"event":"task-approved"')) {
+          approvalWritten = true;
+          if (CUT === "approval-prefix" || CUT === "approval-pair") {
+            appendFileSync(file, body.slice(0, CUT === "approval-prefix" ? body.indexOf('"park"') : body.indexOf("\n") + 1), ...args);
+            const fd = openSync(file, "r");
+            try { fsyncSync(fd); } finally { closeSync(fd); }
+            process.kill(process.pid, "SIGKILL");
+          }
+        }
+        if (file === PREDECESSOR && CUT === "reverse-prefix" && body.includes('"event":"superseded"')) {
+          appendFileSync(file, body.slice(0, -3), ...args);
+          const fd = openSync(file, "r");
+          try { fsyncSync(fd); } finally { closeSync(fd); }
+          process.kill(process.pid, "SIGKILL");
+        }
+        return appendFileSync(file, bytes, ...args);
+      };
+      let startFd, predecessorFd;
+      fs.openSync = (file, ...args) => {
+        const fd = openSync(file, ...args);
+        if (file === startPath && args[0] === "r") startFd = fd;
+        if (file === PREDECESSOR && args[0] === "r") predecessorFd = fd;
+        return fd;
+      };
+      fs.fsyncSync = (fd) => {
+        const result = fsyncSync(fd);
+        if (fd === startFd) {
+          startFd = undefined;
+          stop("start-sync");
+        }
+        if (fd === predecessorFd) {
+          predecessorFd = undefined;
+          if (CUT === "count-sync") appendFileSync(path.join(SIGNALS, "sync-count"), "x");
+          stop("preliminary");
+        }
+        return result;
+      };
+      fs.renameSync = (from, to) => {
+        if (to === PREDECESSOR + ".append.stage") stop("admitted");
+        return renameSync(from, to);
+      };
+      fs.unlinkSync = (file) => {
+        const result = unlinkSync(file);
+        if (startPath && file === startPath + ".append.lock") {
+          startPath = undefined;
+          stop("start-released");
+        }
+        if (approvalWritten && file === PREDECESSOR + ".append.lock") stop("projection");
+        return result;
+      };
+      const write = process.stderr.write.bind(process.stderr);
+      process.stderr.write = (value, ...args) => {
+        if (String(value).includes("accepted but unenacted decisions")) stop("before-warning");
+        return write(value, ...args);
+      };
+      syncBuiltinESMExports();
+    `);
+    let sequence = 0;
+    function cli(args: string[], cut = "") {
+      const signals = mkdirSync(join(tickmarkrDir(repo), `signals-${++sequence}`), { recursive: true })!;
+      const child = spawn(process.execPath, [...(cut ? ["--require", preload] : []), entry, ...args], {
+        cwd: repo, timeout: 60_000, killSignal: "SIGKILL",
+        env: { ...process.env, TICKMARKR_FAKE_SCRIPT: scriptPath, CUT: cut, SIGNALS: signals, PREDECESSOR: path },
+      });
+      let stdout = "", stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (data: string) => { stdout += data; });
+      child.stderr.setEncoding("utf8").on("data", (data: string) => { stderr += data; });
+      const done = new Promise<{ code: number | null; signal: string | null; stdout: string; stderr: string; syncs: number }>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code, signal) => {
+          const counter = join(signals, "sync-count");
+          resolve({ code, signal, stdout, stderr, syncs: existsSync(counter) ? readFileSync(counter).length : 0 });
+        });
+      });
+      children.set(child, done);
+      return {
+        done,
+        async at(point: string) {
+          await expect.poll(() => existsSync(join(signals, point)), { timeout: 20_000 }).toBe(true);
+        },
+        go(point: string) { writeFileSync(join(signals, point + ".go"), ""); },
+      };
+    }
+    const start = (cut = "", related = true) => cli(["run", ...(related ? ["--supersedes", predecessor] : []), "--driver", "subprocess"], cut);
+    const approve = (cut = "") => cli(["approve", ...calls], cut);
+    const resume = (runId = predecessor, cut = "") => cli(["resume", runId, "--driver", "subprocess"], cut).done;
+    const successor = () => {
+      const id = readdirSync(dirname(prior.dir)).find((id) => id !== predecessor)!;
+      return { id, path: join(dirname(prior.dir), id, "journal.jsonl") };
+    };
+    const ref = () => git("rev-parse", `refs/heads/${predecessor}`);
+    const reflog = () => readFileSync(join(repo, ".git", "logs", "refs", "heads", predecessor));
+    const approvalRows = () => prior.read().filter((row) => ["task-approved", "graph-rehash"].includes(row.event));
+    return { repo, git, E, prior, path, start, approve, resume, successor, ref, reflog, approvalRows };
+  }
+
+  function assertRefusal(result: Awaited<ReturnType<ReturnType<typeof world>["resume"]>>, id: string) {
+    expect(result.code, result.stderr).toBe(1);
+    expect(result.stderr).toContain(`superseded by ${id}`);
+  }
+
+  test("the real successor is killed after full start sync before the reverse append. Repeat at a proper-prefix cut containing the complete matching event and successor fields. On both cuts two real predecessor approvals refuse naming the successor without appending an approval or scope audit", async () => {
+    for (const cut of ["start-sync", "reverse-prefix"]) {
+      const w = world(true);
+      const crashed = await w.start(cut).done;
+      expect(crashed.signal, cut + "\n" + crashed.stdout + crashed.stderr).toBe("SIGKILL");
+      const before = readFileSync(w.path);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assertRefusal(await w.approve().done, w.successor().id);
+        expect(readFileSync(w.path)).toEqual(before);
+        expect(w.approvalRows()).toEqual([]);
+      }
+    }
+  }, 90_000);
+
+  test("use two real predecessor resumes per reverse-row case. Exercise the missing row at a clean boundary. Cut a proper prefix after both complete matching fields. Leave valid matching JSON without its newline. Cut before the event or before the successor field is complete. Include an unattributable cut. Both resumes name the successor. Both refuse before admission or spend. The integration ref and reflog receive zero writes. A missing or attributable row yields one synced reverse row at its original slot. Early or unattributable cuts preserve bytes on both resumes. Check the predecessor journal, physical slot and verified-restoration instruction alongside the exact resume command. Preserve the original bytes of earlier complete rows at their original positions", async () => {
+    for (const cut of ["missing", "prefix", "json", "before-event", "before-successor", "foreign", "earlier"]) {
+      const w = world();
+      expect((await w.start("start-sync").done).signal).toBe("SIGKILL");
+      const { id } = w.successor();
+      const earlier = readFileSync(w.path, "utf8");
+      const slot = earlier.split("\n").length;
+      const row = JSON.stringify({ ts: new Date().toISOString(), event: "superseded", data: { by: id } });
+      const fragments = {
+        missing: "", prefix: row.slice(0, -2), json: row,
+        "before-event": row.slice(0, row.indexOf('"event"')),
+        "before-successor": row.slice(0, row.indexOf(id) + 4),
+        foreign: '{"unrelated":', earlier: `{"torn":\n${earlier.split("\n")[0]}\n`,
+      };
+      writeFileSync(w.path, earlier + fragments[cut as keyof typeof fragments]);
+      let expected = readFileSync(w.path);
+      const log = w.reflog();
+      const canRepair = ["missing", "prefix", "json"].includes(cut);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await w.resume(predecessor, "count-sync");
+        assertRefusal(result, id);
+        expect(result.syncs).toBe(canRepair && attempt === 0 ? 1 : 0);
+        if (canRepair && attempt === 0) expected = readFileSync(w.path);
+        if (!canRepair) {
+          expect(result.stderr).toContain(w.path);
+          expect(result.stderr).toContain(`physical slot ${slot}`);
+          expect(result.stderr).toContain("Stop writers, restore verified journal bytes preserving complete rows and positions");
+          expect(result.stderr).toContain(`tickmarkr resume ${predecessor}`);
+        }
+        expect(readFileSync(w.path)).toEqual(expected);
+        expect(readFileSync(w.path, "utf8").startsWith(earlier)).toBe(true);
+        if (canRepair) {
+          const [added, rest] = readFileSync(w.path, "utf8").slice(earlier.length).split("\n");
+          expect(rest).toBe("");
+          expect(JSON.parse(added!)).toMatchObject({ event: "superseded", data: { by: id } });
+          if (cut !== "missing") expect(added).toBe(row);
+        }
+        expect(w.prior.read().some((row) => /^(run-resume|task-dispatch|worker-launch|stack-reservation)$/.test(row.event))).toBe(false);
+        expect(w.ref()).toBe(w.E);
+        expect(w.reflog()).toEqual(log);
+      }
+    }
+  }, 180_000);
+
+  test("an incomplete successor start or a complete unrelated start leaves the original park token actionable through real predecessor approve followed by ordinary resume. A legacy complete reverse row still makes both predecessor commands name its successor on refusal", async () => {
+    for (const related of [true, false]) {
+      const w = world();
+      const started = await w.start(related ? "incomplete-start" : "", related).done;
+      if (related) expect(started.signal).toBe("SIGKILL");
+      else {
+        expect([0, 2], started.stderr + started.stdout).toContain(started.code);
+        // Reset only the graph projection so the original park still has work to release.
+        const graph = loadGraph(w.repo);
+        saveGraph(w.repo, { ...graph, tasks: graph.tasks.map((task) => ({ ...task, status: "pending" })) });
+      }
+      const approved = await w.approve().done;
+      expect(approved.code, approved.stderr).toBe(0);
+      const resumed = await w.resume();
+      expect([0, 2], resumed.stderr + resumed.stdout).toContain(resumed.code);
+      expect(w.prior.read().some((row) => row.event === "run-resume")).toBe(true);
+      expect(w.prior.read().some((row) => row.event === "task-dispatch" && row.taskId === "T1")).toBe(true);
+    }
+    const w = world();
+    w.prior.append("superseded", undefined, { by: "run-legacy" });
+    assertRefusal(await w.approve().done, "run-legacy");
+    assertRefusal(await w.resume(), "run-legacy");
+    expect(w.approvalRows()).toEqual([]);
+  }, 90_000);
+
+  test("use the real CLI to race predecessor approval against successor sync. A prior accepted but unenacted approval appears once in successor output naming both runs. Pause after the preliminary check to let the successor win. Approval refuses naming the successor before any new F10 staging. Pause after final in-lock admission to let the successor sync its start. That effective approval appears once in the warning naming both runs after the append settles. A committed CLI approval that sees the successor before returning names it and reports its recorded disposition. Two predecessor resumes per arm refuse naming the successor without enactment or spend. Repeat for scope approval. Hold idle projection until the authoritative successor releases graph ownership. The predecessor cannot save the amendment even at the same definition hash. Kill the real successor after start sync before sampling or after sampling before warning. For each cut exercise successor resume before reverse repair. Repeat after a predecessor refusal repairs the reverse row. On each predecessor refusal require both run IDs and each effective accepted but unenacted decision exactly once. Check the same report on each successor resume. In the missing-ref case require the report before refusal. Verify zero predecessor enactments. Check zero predecessor spend. Check zero predecessor integration writes", async () => {
+    function checkReport(stderr: string, id: string, decision: string) {
+      const reports = stderr.split("\n").filter((line) => line.includes("accepted but unenacted decisions"));
+      expect(reports).toHaveLength(1);
+      expect(reports[0]!.split(predecessor)).toHaveLength(2);
+      expect(reports[0]!.split(id)).toHaveLength(2);
+      expect(reports[0]).toContain(`superseded by ${id}`);
+      expect(reports[0]!.split(decision)).toHaveLength(2);
+    }
+    async function refuseTwice(w: ReturnType<typeof world>, id: string, log: Buffer, decision?: string) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await w.resume();
+        assertRefusal(result, id);
+        if (decision) checkReport(result.stderr, id, decision);
+        else expect(result.stderr).not.toContain("accepted but unenacted decisions");
+        expect(w.prior.read().some((row) => /^(run-resume|task-dispatch|worker-launch|stack-reservation|scope-lapse|merge)$/.test(row.event))).toBe(false);
+        expect(w.ref()).toBe(w.E);
+        expect(w.reflog()).toEqual(log);
+      }
+    }
+
+    for (const scope of [false, true]) {
+      const decision = `T1 ${scope ? "scope-request" : "approve"} (journal line 4)`;
+      {
+        const w = world(scope);
+        const log = w.reflog();
+        const before = readFileSync(w.path);
+        const approval = w.approve("preliminary");
+        await approval.at("preliminary");
+        const successor = w.start("start-released");
+        await successor.at("start-released");
+        const id = w.successor().id;
+        approval.go("preliminary");
+        assertRefusal(await approval.done, id);
+        expect(readFileSync(w.path)).toEqual(before);
+        expect(w.approvalRows()).toEqual([]);
+        expect(existsSync(w.path + ".append.stage")).toBe(false);
+        successor.go("start-released");
+        const result = await successor.done;
+        expect([0, 2], result.stderr + result.stdout).toContain(result.code);
+        await refuseTwice(w, id, log);
+      }
+      {
+        const w = world(scope);
+        const log = w.reflog();
+        const graph = readFileSync(join(tickmarkrDir(w.repo), "graph.json"));
+        const approval = w.approve("admitted,projection");
+        await approval.at("admitted");
+        const successor = w.start(scope ? "start-released,before-warning" : "start-released");
+        await successor.at("start-released");
+        const id = w.successor().id;
+        successor.go("start-released");
+        approval.go("admitted");
+        await approval.at("projection");
+        if (scope) expect((await successor.done).signal).toBe("SIGKILL");
+        approval.go("projection");
+        const result = await approval.done;
+        expect(result.code, result.stderr + result.stdout).toBe(0);
+        expect(result.stdout).toContain(`superseded by ${id}`);
+        expect(result.stdout).toContain("approval disposition dispatch");
+        expect(result.stdout).toContain('"status":"recorded-no-owner"');
+        if (scope) {
+          expect(readFileSync(join(tickmarkrDir(w.repo), "graph.json"))).toEqual(graph);
+          expect(existsSync(join(tickmarkrDir(w.repo), "graph.lock"))).toBe(false);
+        }
+        expect(w.approvalRows().map((row) => row.event)).toEqual(scope ? ["task-approved", "graph-rehash"] : ["task-approved"]);
+        if (scope) {
+          checkReport((await w.resume(id)).stderr, id, decision);
+        } else {
+          const started = await successor.done;
+          expect([0, 2], started.stderr + started.stdout).toContain(started.code);
+          checkReport(started.stderr, id, decision);
+        }
+        await refuseTwice(w, id, log, decision);
+      }
+      for (const cut of ["start-sync", "before-warning"]) {
+        const w = world(scope);
+        const log = w.reflog();
+        const approved = await w.approve().done;
+        expect(approved.code, approved.stderr).toBe(0);
+        const crashed = await w.start(cut).done;
+      expect(crashed.signal, cut + "\n" + crashed.stdout + crashed.stderr).toBe("SIGKILL");
+        const { id, path } = w.successor();
+        expect(w.prior.read().filter((row) => row.event === "superseded")).toEqual([]);
+        const start = readFileSync(path, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line))
+          .find((row) => row.event === "run-start");
+        const ref = `refs/heads/${start.data.branch}`;
+        if (cut === "before-warning") w.git("update-ref", "-d", ref);
+        const first = await w.resume(id);
+        checkReport(first.stderr, id, decision);
+        expect(w.prior.read().filter((row) => row.event === "superseded")).toEqual([]);
+        if (cut === "before-warning") {
+          expect(first.code).toBe(1);
+          expect(first.stderr.indexOf("accepted but unenacted decisions")).toBeLessThan(first.stderr.indexOf("does not hold its last published tip"));
+          w.git("update-ref", ref, start.data.baseRef);
+        }
+        await refuseTwice(w, id, log, decision);
+        expect(w.prior.read().filter((row) => row.event === "superseded")).toHaveLength(1);
+        checkReport((await w.resume(id)).stderr, id, decision);
+      }
+    }
+
+    for (const [cut, scope] of [["approval-prefix", false], ["approval-pair", true]] as const) {
+      const w = world(scope);
+      expect((await w.approve(cut).done).signal).toBe("SIGKILL");
+      const before = readFileSync(w.path);
+      const log = w.reflog();
+      const started = await w.start("start-sync").done;
+      expect(started.signal, started.stderr).toBe("SIGKILL");
+      const id = w.successor().id;
+      expect((await w.resume(id)).stderr).not.toContain("accepted but unenacted decisions");
+      await refuseTwice(w, id, log);
+      expect(readFileSync(w.path)).toEqual(before);
+      expect(w.approvalRows()).toEqual([]);
+    }
+
+    const prior = world();
+    expect((await prior.approve().done).code).toBe(0);
+    const started = await prior.start().done;
+    expect([0, 2], started.stderr + started.stdout).toContain(started.code);
+    checkReport(started.stderr, prior.successor().id, "T1 approve (journal line 4)");
+  }, 240_000);
+
 });
 
 describe("tickmarkr status + report", () => {

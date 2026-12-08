@@ -12,7 +12,7 @@ import * as snapshots from "../../src/cli/commands/status-snapshot.js";
 import { graphDefinitionHash, saveGraph, stateDirName } from "../../src/graph/graph.js";
 import { validateGraph, type RunGraph } from "../../src/graph/schema.js";
 import { decisionCommands } from "../../src/run/decision-verbs.js";
-import { effectiveEvents, owedCriteria, owedSubject, parseJournalText, rangePatch, rangePatches, type JournalEvent, type OwedCheck } from "../../src/run/journal.js";
+import { Journal, readJournalSnapshot, effectiveEvents, owedCriteria, owedSubject, parseJournalText, rangePatch, rangePatches, type JournalEvent, type OwedCheck } from "../../src/run/journal.js";
 import { acquireRunLock, releaseRunLock } from "../../src/run/lock.js";
 import { readOperatorState } from "../../src/run/operator-state.js";
 import { createLiveStore } from "../../src/tui/cockpit/live-store.js";
@@ -240,4 +240,74 @@ test("test: status with the json flag and no run named prints the newest run's s
   const empty = makeRepo({ "keep.txt": "x" });
   saveGraph(empty, g);
   expect(() => statusSnapshot(empty)).toThrow(/no runs yet/u);
+});
+
+const publicationCut = vi.hoisted(() => ({
+  next: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    const cut = publicationCut.next;
+    if (!cut || path !== cut.path || !fs.existsSync(`${path}.append.stage`)) {
+      return fs.appendFileSync(path, body, options);
+    }
+    publicationCut.next = undefined;
+    const bytes = Buffer.from(body);
+    fs.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("test: status JSON agrees with watch on decision visibility across the F10 complete-approval/audit-prefix cut. Use one classified physical snapshot per sample as authority for JSON, the shared cockpit projection and watch decisions. Retain raw offsets. Compare views before repair versus after repair in tests/cli/status-watch.test.ts. The park position stays stable. Both surfaces withhold the unfinished pair. Both show the same validated decision after repair. Watch emits the next decision notification once from its physical position. Preserve the unknown-fragment unreadable slot. Keep validated wait readability in tests/cli/wait.test.ts. Keep decoded known-cut notification in tests/run/notify-identity.test.ts", async () => {
+  const cwd = makeRepo({ "keep.txt": "x" });
+  const runId = "run-paired-status-cut";
+  const g = graph([T("T1", { files: ["owned.txt"] }), T("T2")]);
+  saveGraph(cwd, g);
+  seed(cwd, runId, [start(g)]);
+  const journal = Journal.open(cwd, runId);
+  appendFileSync(path(cwd, runId), '{"unknown fragment"\n');
+  journal.append("task-human", "T1", { kind: "scope-request", paths: ["needed.txt"], graphDefinitionHash: graphDefinitionHash(g) });
+  const park = journal.newestBinding("T1")!;
+  const files = ["owned.txt", "needed.txt"];
+  const projected = { ...g, tasks: g.tasks.map((task) => task.id === "T1" ? { ...task, files } : task) };
+  publicationCut.next = { path: path(cwd, runId), keep: (bytes) => bytes.indexOf(10) + 23 };
+  expect(() => journal.append("task-approved", "T1", { via: "cli", by: "op", park, release: "scope-request",
+    amendment: { from: graphDefinitionHash(g), to: graphDefinitionHash(projected), parkLine: park.line, beforeFiles: ["owned.txt"], files },
+  })).toThrow("publication cut");
+  const before = await read(cwd, runId);
+  expect(before.parks[0]?.token).toBe(`${park.line}@${park.ts}`);
+  expect(before.tasks[0]?.state).toBe("human");
+  expect(readJournalSnapshot(path(cwd, runId)).unreadableLines).toEqual([2]);
+  const sample = readRunRecord(cwd, g, runId);
+  expect(recordProjection(sample, g).rows.get("T1")?.state).toBe("human");
+  const interrupted = readFileSync(path(cwd, runId));
+  // The next ordinary writer encounters the lock left by the exited approval owner.
+  const lockPath = join(cwd, stateDirName(cwd), "approval.lock");
+  execFileSync(process.execPath, ["-e", `
+    const [path, runId] = process.argv.slice(1);
+    require("node:fs").writeFileSync(path, JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }));
+  `, lockPath, runId]);
+
+  let tick = 0;
+  const watched = await status([runId, "--watch", "--events"], cwd, {
+    iterations: 3,
+    sleep: async () => {
+      if (++tick !== 1) return;
+      journal.append("task-human", "T2", { kind: "human-gate", reason: "second operator decision" });
+      const after = await read(cwd, runId);
+      expect(after.parks.map((entry) => entry.taskId)).toEqual(["T2"]);
+      expect(after.tasks[0]?.state).toBe("pending");
+      expect(recordProjection(readRunRecord(cwd, g, runId), projected).rows.get("T1")?.state).toBe("pending");
+      expect(journal.newestBinding("T1")).toEqual(park);
+      const repaired = readJournalSnapshot(path(cwd, runId));
+      expect(repaired.unreadableLines).toEqual([2]);
+      expect(repaired.sourceRows.slice(-3).map(({ sourceIndex, raw }) => [sourceIndex, (raw as JournalEvent).event]))
+        .toEqual([[park.line, "task-approved"], [park.line + 1, "graph-rehash"], [park.line + 2, "task-human"]]);
+      expect(readFileSync(path(cwd, runId)).subarray(0, interrupted.length)).toEqual(interrupted);
+    },
+  });
+  const decisions = watched.trim().split("\n").map((line) => JSON.parse(line));
+  expect(decisions.map((decision) => [decision.taskId, decision.sequence])).toEqual([["T1", 3], ["T2", 6]]);
 });

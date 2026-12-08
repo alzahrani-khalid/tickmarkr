@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -26,7 +26,10 @@ import {
   bindingToken,
   effectiveEvents,
   formatJournalNarration,
-  parseJournalText,
+  readJournalSnapshot,
+  hasAdjacentScopeAudit,
+  replayScopeAmendments,
+  type JournalSnapshot,
   physicalLine,
   type JournalEvent,
   engagementComparable,
@@ -208,7 +211,7 @@ export const decisionEventsFromJournal = (
   runId: string,
   stateDir = ".tickmarkr",
 ): DecisionEvent[] => events.flatMap<DecisionEvent>((event, index): DecisionEvent[] => {
-  const sequence = index + 1;
+  const sequence = physicalLine(events, index);
   const base = {
     version: 1 as const,
     sequence,
@@ -1061,6 +1064,10 @@ const statusEngagement = (events: JournalEvent[], loadedHash: string): StatusEng
 type RunRecord = {
   runId: string;
   raw: string;
+  classifiedRaw?: string;
+  unreadableLines?: number[];
+  pendingLine?: number;
+  projectedGraph?: RunGraph;
   events: JournalEvent[];
   comparable: boolean;
   rehashAt?: number;
@@ -1072,15 +1079,18 @@ type RunRecord = {
 const canReadRunLockOwner = (cwd: string): boolean =>
   existsSync(join(cwd, stateDirName(cwd), ".gitignore"));
 
-const readRunJournalRaw = (cwd: string, runId: string, allowMissingJournal: boolean): string => {
+const selectedStatusRun = (cwd: string, namedRunId?: string) => {
+  const explicit = namedRunId === undefined ? undefined : parseRunId(namedRunId);
+  const locked = explicit === undefined && canReadRunLockOwner(cwd) ? runLockRunId(cwd) : undefined;
+  return { runId: explicit ?? locked ?? Journal.latestRunId(cwd, { withJournal: true }), locked };
+};
+
+const readStatusJournal = (cwd: string, runId: string, allowMissingJournal: boolean) => {
   const dir = join(cwd, stateDirName(cwd), "runs", runId);
   try {
-    return readFileSync(join(dir, "journal.jsonl"), "utf8");
+    return readJournalSnapshot(join(dir, "journal.jsonl"), allowMissingJournal);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      if (allowMissingJournal) return "";
-      throw new Error(`no journal for ${runId} at ${dir}`);
-    }
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`no journal for ${runId} at ${dir}`);
     throw error;
   }
 };
@@ -1098,25 +1108,29 @@ const readRunJournalRaw = (cwd: string, runId: string, allowMissingJournal: bool
  * empty snapshot for that run rather than borrowing the previous run's journal.
  */
 export const readRunRecord = (cwd: string, graph: RunGraph, namedRunId?: string): RunRecord | undefined => {
-  const explicitRunId = namedRunId === undefined ? undefined : parseRunId(namedRunId);
-  const lockedRunId = explicitRunId === undefined && canReadRunLockOwner(cwd)
-    ? runLockRunId(cwd)
-    : undefined;
-  const runId = explicitRunId ?? lockedRunId ?? Journal.latestRunId(cwd, { withJournal: true });
+  const { runId, locked } = selectedStatusRun(cwd, namedRunId);
   if (!runId) return undefined;
-  const raw = readRunJournalRaw(cwd, runId, lockedRunId === runId);
-  const events = parseJournalText(raw);
-  // The resume comparator is the fail-closed baseline; a matching graph-rehash is the daemon's
-  // append-only audit that authorizes this status replay after stop-amend-resume.
-  const engagement = statusEngagement(events, graphDefinitionHash(graph));
-  return {
-    runId,
-    raw,
-    events,
-    comparable: engagement.comparable,
-    ...(engagement.rehashAt === undefined ? {} : { rehashAt: engagement.rehashAt }),
-  };
+  return statusRecord(runId, graph, readStatusJournal(cwd, runId, locked === runId));
 };
+
+export function statusRecord(runId: string, graph: RunGraph,
+  { raw, classifiedRaw, events, unreadableLines, pendingLine }: Pick<JournalSnapshot, "raw" | "classifiedRaw" | "events" | "unreadableLines" | "pendingLine">,
+): RunRecord {
+  let engagement = statusEngagement(events, graphDefinitionHash(graph));
+  let projectedGraph: RunGraph | undefined;
+  if (!engagement.comparable && effectiveEvents(events).some((row) =>
+    row.event === "task-approved" && hasAdjacentScopeAudit(events, row))) {
+    try {
+      const projected = replayScopeAmendments(graph, events);
+      const comparison = statusEngagement(events, graphDefinitionHash(projected));
+      if (comparison.comparable) {
+        engagement = comparison;
+        projectedGraph = projected;
+      }
+    } catch { /* The loaded graph still owns an unauditable definition. */ }
+  }
+  return { runId, raw, classifiedRaw, unreadableLines, pendingLine, events, projectedGraph, ...engagement };
+}
 
 /**
  * The cockpit fold over those same bytes — the journal-backed task authority both forms read.
@@ -1128,7 +1142,7 @@ export const readRunRecord = (cwd: string, graph: RunGraph, namedRunId?: string)
 const recordTaskRows = (record: RunRecord, graph: RunGraph, isDaemonAlive?: (pid: number) => boolean): Map<string, TaskRow> =>
   record.comparable && record.events.some((event) => event.event === "run-start")
     ? new Map(deriveRunCockpitData(
-      { fileName: `${record.runId}.journal.jsonl`, raw: record.raw },
+      { fileName: `${record.runId}.journal.jsonl`, raw: record.classifiedRaw ?? record.raw },
       "status",
       { graph, isDaemonAlive },
     ).taskRows.map((row) => [row.taskId, row]))
@@ -1206,6 +1220,7 @@ const readDegradedCapture = ({ ts, data }: JournalEvent) => DegradedCaptureSchem
 /** Row 581: compare the loaded definition first, then give every status renderer the same remaining work.
  * The operator fold keeps the original lifecycle and run-end evidence for the JSON verdict. */
 export const statusRunInputs = (graph: RunGraph, record: RunRecord, source = "journal.jsonl") => {
+  graph = record.projectedGraph ?? graph;
   const malformedWarnings = new Set<number>();
   const operator = foldOperatorState(effectiveEvents(record.events).flatMap((event, index, events) => {
     const line = physicalLine(events, index);
@@ -1226,7 +1241,7 @@ export const statusRunInputs = (graph: RunGraph, record: RunRecord, source = "jo
   let rehashAt: number | undefined;
   // The shared cockpit task reader takes JSONL. Blank the excluded rows so retained park tokens,
   // refusals and other evidence references still name their physical journal lines.
-  const lines = record.raw.split("\n");
+  const lines = (record.classifiedRaw ?? record.raw).split("\n");
   for (const [index, event] of record.events.entries()) {
     const line = physicalLine(record.events, index);
     if (malformedWarnings.has(line) || (event.taskId && removedIds.has(event.taskId))) {
@@ -1247,7 +1262,7 @@ export const statusRunInputs = (graph: RunGraph, record: RunRecord, source = "jo
     if (index === record.rehashAt) rehashAt = events.length;
     events.push(row);
   }
-  return { graph: { ...graph, tasks }, record: { ...record, raw: lines.join("\n"), events, rehashAt }, removed, operator };
+  return { graph: { ...graph, tasks }, record: { ...record, classifiedRaw: lines.join("\n"), events, rehashAt }, removed, operator };
 };
 
 const removedLines = (removed: readonly RemovedTask[]): string[] =>
@@ -1333,9 +1348,10 @@ const renderFrame = (
   workerLiveness = new Map<string, WorkerLiveness>(),
   journalRowsOnly = false,
   namedRunId?: string,
+  observed?: { graph: RunGraph; record: RunRecord | undefined },
 ): RenderedFrame => {
-  const loaded = loadGraph(cwd);
-  const original = readRunRecord(cwd, loaded, namedRunId);
+  const loaded = observed?.graph ?? loadGraph(cwd);
+  const original = observed ? observed.record : readRunRecord(cwd, loaded, namedRunId);
   const inputs = original && statusRunInputs(loaded, original);
   const record = inputs?.record;
   const runId = record?.runId;
@@ -1906,8 +1922,6 @@ export async function status(argv: string[], cwd = process.cwd(), opts: StatusOp
   const sleep = opts.sleep ?? defaultSleep;
   const now = opts.now ?? Date.now;
   const bounded = Number.isFinite(iterations);
-  // Bounded snapshots and printed twins never import Ink. Public interactive watch
-  // selects its run once through the same launcher as manual UI.
   if (!bounded && !eventStream && !argv.includes("--plain") && process.stdin.isTTY === true && process.stdout.isTTY === true) {
     const { ui } = await import("./ui.js");
     const result = await ui([...(namedRunId ? [namedRunId] : []), "--view", "run"], {}, cwd);
@@ -1979,24 +1993,20 @@ export async function status(argv: string[], cwd = process.cwd(), opts: StatusOp
   };
   let decisionRunId: string | undefined;
   let journalCursor = 0;
-  const consumeDecisionEvents = (): DecisionEvent[] => {
-    // A named run is followed, never re-resolved: --watch <runId> keeps reporting that run even as
-    // newer runs start. The no-argument form tracks the live lock first, then latest journal.
-    const explicitRunId = namedRunId === undefined ? undefined : parseRunId(namedRunId);
-    const lockedRunId = explicitRunId === undefined && canReadRunLockOwner(cwd)
-      ? runLockRunId(cwd)
-      : undefined;
-    const runId = explicitRunId ?? lockedRunId ?? Journal.latestRunId(cwd, { withJournal: true });
+  const consumeDecisionEvents = (runId: string | null | undefined, snapshot?: Pick<JournalSnapshot, "events" | "pendingLine">): DecisionEvent[] => {
     if (!runId) return [];
     if (decisionRunId !== runId) {
       decisionRunId = runId;
       journalCursor = 0;
     }
-    const journalEvents = parseJournalText(readRunJournalRaw(cwd, runId, lockedRunId === runId));
-    if (journalEvents.length < journalCursor) journalCursor = 0;
+    const events = snapshot?.events ?? [];
+    const journalEvents = snapshot?.pendingLine === undefined ? events
+      : events.filter((_, index) => physicalLine(events, index) < snapshot.pendingLine!);
+    const newestLine = journalEvents.length ? physicalLine(journalEvents, journalEvents.length - 1) : 0;
+    if (newestLine < journalCursor) journalCursor = 0;
     const fresh = decisionEventsFromJournal(journalEvents, runId, stateDirName(cwd))
       .filter((event) => event.sequence > journalCursor);
-    journalCursor = journalEvents.length;
+    journalCursor = newestLine;
     if (webhookUrl) {
       for (const event of fresh) {
         if (event.tier === "decision") postWebhookFireAndForget(postWebhook, webhookUrl, event);
@@ -2082,7 +2092,17 @@ export async function status(argv: string[], cwd = process.cwd(), opts: StatusOp
     for (let i = 0; i < iterations; i++) {
       if (boardObservation?.stopRequested()) break;
       const nowMs = now();
-      const decisionEvents = eventStream || webhookUrl ? consumeDecisionEvents() : [];
+      let observed: { graph: RunGraph; record: RunRecord | undefined } | undefined;
+      let decisionEvents: DecisionEvent[] = [];
+      if (eventStream) {
+        const { runId, locked } = selectedStatusRun(cwd, namedRunId);
+        if (runId) decisionEvents = consumeDecisionEvents(runId, readStatusJournal(cwd, runId, locked === runId));
+      } else if (webhookUrl) {
+        const graph = loadGraph(cwd);
+        const record = readRunRecord(cwd, graph, namedRunId);
+        observed = { graph, record };
+        decisionEvents = consumeDecisionEvents(record?.runId, record);
+      }
       let frame: RenderedFrame | undefined;
       if (eventStream) {
         for (const event of decisionEvents) {
@@ -2092,7 +2112,7 @@ export async function status(argv: string[], cwd = process.cwd(), opts: StatusOp
         }
         if (decisionEvents.length === 0) process.stderr.write("status: keepalive\n");
       } else {
-        frame = renderFrame(cwd, binaryVersion, nowMs, i, workerLiveness, true, namedRunId);
+        frame = renderFrame(cwd, binaryVersion, nowMs, i, workerLiveness, true, namedRunId, observed);
         if (tty) {
           updateTitle(frame.hotPhase, nowMs);
           process.stdout.write(`\x1b[2J\x1b[H${frame.content}\n${legend(` watching · refresh ${FRAME_MS / 1000}s · ^C to quit`)}`);

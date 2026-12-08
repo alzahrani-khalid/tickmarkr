@@ -451,6 +451,8 @@ export function repositoryFollowers(overlay: unknown): CompileFollower[] {
   return result.data.followers;
 }
 
+const DEFAULT_STACK_MAX = 1;
+
 export const TickmarkrConfigSchema = z.object({
   // Opt-in recovery experiment. The original run snapshot owns this across resumes.
   executionPolicy: ExecutionPolicySchema.optional(),
@@ -548,6 +550,13 @@ export const TickmarkrConfigSchema = z.object({
     tipTest: z.string(),
     lint: z.string(),
     diffCap: z.number().int().positive(),
+    stack: z.object({
+      max: z.literal(DEFAULT_STACK_MAX, {
+        error: ({ input }) => typeof input === "number" && Number.isInteger(input) && input > 1
+          ? `unsupported stack size ${input}; only 1 is supported`
+          : "stack size must be a positive integer",
+      }).default(DEFAULT_STACK_MAX),
+    }).default({ max: DEFAULT_STACK_MAX }),
     // Queue row 575: globs naming recorded JSON fixtures; only the closed data fixture class rule admits a path.
     dataFixtures: z.array(z.string().min(1)),
     // OBS-1140: per-run gate-evidence byte quota; the oldest artifacts are evicted (and tombstoned)
@@ -612,6 +621,7 @@ export const TickmarkrConfigSchema = z.object({
     workersPerTab: z.number().int().positive(),
   }),
 });
+
 export type TickmarkrConfig = z.infer<typeof TickmarkrConfigSchema> & {
   // W2: repository-only metadata is validated separately from the merged settings schema.
   compile?: { followers: CompileFollower[] };
@@ -837,7 +847,7 @@ export const DEFAULT_CONFIG: TickmarkrConfig = {
     },
   },
   pricing: { cheap: 0.1, mid: 0.5, frontier: 2.5 },
-  gates: { diffCap: DEFAULT_DIFF_CAP, evidenceQuotaBytes: DEFAULT_EVIDENCE_QUOTA_BYTES },
+  gates: { diffCap: DEFAULT_DIFF_CAP, evidenceQuotaBytes: DEFAULT_EVIDENCE_QUOTA_BYTES, stack: { max: DEFAULT_STACK_MAX } },
   judge: { adapter: "claude-code", model: "fable" },
   // R3: no `policy` floor — the neutral floor leaves the compiler's per-task assignment standing, so
   // the path-keyed rule is reachable out of the box rather than raised to full by construction.
@@ -869,9 +879,11 @@ function deepMerge<T>(base: T, over: unknown, path: string[] = []): T {
   }
   for (const [k, v] of Object.entries(over as Record<string, unknown>)) {
     if (v === null) {
-      // T19: null is a declared multi-vendor state only at tiers.<adapter>.vendor. Every other null
-      // remains the v1.1 overlay tombstone (for example a stale tiers model id).
-      if (path.length === 2 && path[0] === "tiers" && k === "vendor") out[k] = null;
+      // Stack admission must validate explicitly supplied sizes, including null, before using the default.
+      // T19 also preserves the declared multi-vendor null at tiers.<adapter>.vendor.
+      const stackValue = path[0] === "gates" &&
+        ((path.length === 1 && k === "stack") || (path.length === 2 && path[1] === "stack" && k === "max"));
+      if (stackValue || (path.length === 2 && path[0] === "tiers" && k === "vendor")) out[k] = null;
       else delete out[k];
       continue;
     }

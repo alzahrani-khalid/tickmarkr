@@ -17,11 +17,13 @@ export function artificialAnalysisFacts(catalog: unknown, scoredOnly = false): (
     const row = record(raw), score = record(row?.evaluations)?.artificial_analysis_intelligence_index;
     if (!row || typeof row.slug !== "string" || !row.slug || (scoredOnly && !finite(score))) return [];
     const prices = record(row.pricing);
+    const meanSpeed = record(row.performance_v3)?.mean_output_tokens_per_second;
+    const speed = finite(meanSpeed) ? meanSpeed : record(row.performance)?.median_output_tokens_per_second;
     return [[row.slug, {
       ...(finite(score) ? { score } : {}),
       ...(finite(prices?.price_1m_input_tokens) ? { priceIn: prices.price_1m_input_tokens } : {}),
       ...(finite(prices?.price_1m_output_tokens) ? { priceOut: prices.price_1m_output_tokens } : {}),
-      ...(finite(row.median_output_tokens_per_second) ? { speed: row.median_output_tokens_per_second } : {}),
+      ...(finite(speed) ? { speed } : {}),
       // The fleet historically falls back to the slug; the probe records only a sourced display name.
       ...(typeof row.name === "string" || scoredOnly
         ? { name: (typeof row.name === "string" ? row.name : row.slug).replace(/\s*\(.*$/, "") } : {}),

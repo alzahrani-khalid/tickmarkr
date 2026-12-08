@@ -127,6 +127,8 @@ function launchDriver(refuse: (seat: string, n: number, task: string) => Error |
   };
   return { driver, launches, seated };
 }
+const publishingReviewCfg = (seats: string[]) => reviewCfg(seats) + "gates: { test: 'test -e .git' }\n";
+
 const refused = () => new Error("pane create refused");
 const proofTimeout = () => Object.assign(new Error("checkout proof absent (names no checkout)"), { launchCause: "checkout-proof-timeout" });
 const otherDetail = () => Object.assign(new Error("orca terminal create: runtime busy"), { launchCause: "runtime-busy" });
@@ -135,7 +137,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
   test("production runDaemon dispatches the closed launch retry table as A A before B or park versus skipping A or looping A", async () => {
     // A fails once, A's relaunch delivers: A,A on the same candidate, one same-seat review-infra-retry naming A, and A's verdict decides.
     {
-      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("a0")] } }, reviewCfg(["seat-a", "seat-b"]));
+      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("a0")] } }, publishingReviewCfg(["seat-a", "seat-b"]));
       const { driver, launches } = launchDriver((seat, n) => seat === "seat-a" && n === 1 ? refused() : undefined);
       const s = await runDaemon(repo, { adapters: [new Author(scriptPath), new Seat(scriptPath, "seat-a"), new Seat(scriptPath, "seat-b")], runId: "run-once", driver });
       expect(s.done).toEqual(["T1"]);
@@ -150,7 +152,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
     }
     // A fails twice, B eligible: A,A,B — A's entitlement is spent, never an A loop.
     {
-      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("b0")] } }, reviewCfg(["seat-a", "seat-b"]));
+      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("b0")] } }, publishingReviewCfg(["seat-a", "seat-b"]));
       const { driver, launches } = launchDriver((seat) => seat === "seat-a" ? refused() : undefined);
       const s = await runDaemon(repo, { adapters: [new Author(scriptPath), new Seat(scriptPath, "seat-a"), new Seat(scriptPath, "seat-b")], runId: "run-twice-b", driver });
       expect(s.done).toEqual(["T1"]);
@@ -161,7 +163,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
     // Then recheck and resume on the same candidate replay the spent episode bound: one ordinary launch, no relaunch,
     // no strike — and once A can launch, its real verdict decides.
     {
-      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("c0")] } }, reviewCfg(["seat-a"]));
+      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("c0")] } }, publishingReviewCfg(["seat-a"]));
       let released = false;
       const { driver, launches } = launchDriver((seat) => seat === "seat-a" && !released ? refused() : undefined);
       const adapters = [new Author(scriptPath), new Seat(scriptPath, "seat-a")];
@@ -187,7 +189,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
     }
     // Zero launch failures: ordinary dispatch, no retry row.
     {
-      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("d0")] } }, reviewCfg(["seat-a", "seat-b"]));
+      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("d0")] } }, publishingReviewCfg(["seat-a", "seat-b"]));
       const { driver, launches } = launchDriver(() => undefined);
       const s = await runDaemon(repo, { adapters: [new Author(scriptPath), new Seat(scriptPath, "seat-a"), new Seat(scriptPath, "seat-b")], runId: "run-clean", driver });
       expect(s.done).toEqual(["T1"]);
@@ -646,7 +648,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
     // (live A,A, then one resumed launch): no strike, no demotion, and a later round seats A again.
     for (const [name, error] of [["absent", refused], ["timeout", proofTimeout], ["other", otherDetail]] as const) {
       const runId = `run-keep-${name}`;
-      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work(`k-${name}`)] } }, reviewCfg(["seat-a"]));
+      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work(`k-${name}`)] } }, publishingReviewCfg(["seat-a"]));
       let released = false;
       const { driver, launches } = launchDriver((seat) => seat === "seat-a" && !released ? error() : undefined);
       const adapters = [new Author(scriptPath), new Seat(scriptPath, "seat-a")];
@@ -708,7 +710,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
       ["real", { reviewer: A, cause: "silent", seatAuthoredBytes: 0 }],
     ] as const) {
       const runId = `run-legacy-${name}`;
-      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work(`g-${name}`)] } }, reviewCfg(["seat-a"]));
+      const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work(`g-${name}`)] } }, publishingReviewCfg(["seat-a"]));
       let released = false;
       const { driver, launches } = launchDriver((seat) => seat === "seat-a" && !released ? refused() : undefined);
       const adapters = [new Author(scriptPath), new Seat(scriptPath, "seat-a")];
@@ -729,7 +731,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
     // Resumed: A's second strike retires it, B's spent relaunch is not re-granted, and the recovery pool holds
     // only retired A — recorded as cannot-seat, no dispatch bought, the park naming A out for the run.
     const runId = "run-retired-pool";
-    const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("p0")] } }, reviewCfg(["seat-a", "seat-b"]));
+    const { repo, scriptPath } = setupRepo([T("T1")], { tasks: { T1: [work("p0")] } }, publishingReviewCfg(["seat-a", "seat-b"]));
     let releaseB = false;
     const { driver, launches } = launchDriver((seat) => seat === "seat-b" && !releaseB ? refused() : undefined);
     const adapters = [new Author(scriptPath), new Seat(scriptPath, "seat-a", ["nonceless"]), new Seat(scriptPath, "seat-b")];
@@ -779,7 +781,7 @@ describe("review-seat launch never retires a seat (production, zero tokens)", { 
       const runId = `run-race-${shape}`;
       const { repo, scriptPath } = setupRepo([T("T0"), T("T1", { deps: ["T0"] }), T("T2", { deps: ["T0"] })], { tasks: {
         T0: [work("z0", "t0.txt")], T1: [t1First ? work("t1", "t1.txt") : gated("t1")], T2: [t1First ? gated("t2") : work("t2", "t2.txt")],
-      } }, reviewCfg(["seat-a", "seat-b"]));
+      } }, publishingReviewCfg(["seat-a", "seat-b"]));
       const retiredA = () => Journal.open(repo, runId).read().some((row) => row.event === "review-pool-demotion" && row.data.reviewer === A && Array.isArray(row.data.causes));
       const author = new Author(scriptPath);
       const channels = author.channels.bind(author);

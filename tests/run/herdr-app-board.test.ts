@@ -27,7 +27,7 @@ describe("HerdrAppDriver run board through the daemon (contract B)", () => {
     const modes = ["board", "no window", "anchor without space", "keepPanes forever"] as const;
     for (const mode of modes) {
       const { repo, fake } = setupRepo([T("T1")], { tasks: { T1: [{ shell: `echo one > one.txt && ${COMMIT} one`, result: { ok: true, summary: "one" } }] } },
-        mode === "keepPanes forever" ? "visibility: { keepPanes: forever }\n" : "");
+        `gates: { test: 'test -f base.txt' }\n${mode === "keepPanes forever" ? "visibility: { keepPanes: forever }\n" : ""}`);
       const runId = `run-herdr-app-board-${modes.indexOf(mode)}`;
       const f = new FakeHerdrApp(makeTestTempDir("hcapp-board-"), { execute: true, app: { window: mode !== "no window", nextTab: 0, spaces: [
         { id: "spA", name: "tickmarkr", tabs: [{ id: "tbOPER", name: "1", terminals: ["t101"] }, { id: "tbORCH", name: "ORCH", terminals: ["t100"] }] },
@@ -85,6 +85,7 @@ describe("HerdrAppDriver run board through the daemon (contract B)", () => {
         const handle = await ui;
         expect(s.done, mode).toEqual(["T1"]); // boardless or not, the run's execution is unaffected
         const rows = Journal.open(repo, runId).read();
+        expect(rows.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
         const named = (event: string) => rows.filter((e) => e.event === event);
         const splits = f.calls().filter((c) => c.tool === "herdr-app" && c.argv[1] === "pane.split");
         const destroyed = [...f.hcCalls("kill"), ...f.hcCalls("rm")].map((a) => a[1]);

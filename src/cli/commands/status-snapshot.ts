@@ -95,7 +95,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const sequence = original.raw.split("\n").length - (original.raw.endsWith("\n") ? 1 : 0);
   const observedAt = Date.now();
   const basis = createHash("sha256").update(original.raw).digest("hex");
-  const readable = original.events.length === original.raw.split("\n").filter(line => line.trim()).length;
+  const readable = original.unreadableLines?.length === 0;
   const fold = currentOwed(events, cwd);
   // Both folds derive from the same journal read. A run-end's owedChecks copy is history.
   const state = operator.snapshot({

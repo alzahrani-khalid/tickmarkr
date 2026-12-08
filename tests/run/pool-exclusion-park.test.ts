@@ -46,9 +46,10 @@ const runCell = async (runId: string, pool: string[]) => {
   const made = setupRepo([
     T("T1", { shape: "docs" }),
     T("T2", { deps: ["T1"], routingHints: { floor: "frontier" } }),
-  ], { consult: RETRY, tasks: { T1: [STALL, STALL, finish("a")], T2: [finish("b")] } }, poolCfg(pool));
+  ], { consult: RETRY, tasks: { T1: [STALL, STALL, finish("a")], T2: [finish("b")] } }, `gates: { test: 'test -f base.txt' }\n${poolCfg(pool)}`);
   const summary = await runDaemon(made.repo, { adapters: [made.fake], runId });
   const rows = sourced(made.repo, runId);
+  expect(rows.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
   // the demotion is real, run-wide, and lands before T2 is routed
   const demotions = of(rows, "channel-demotion");
   expect(demotions.map((e) => e.data), trace(rows)).toEqual([{ channel: "fake:fake-1", streak: 2 }]);
@@ -104,7 +105,7 @@ describe("row 397: an exclusion that empties a task's floor pool parks it with i
     expect(card, tty).not.toMatch(/\bfailed\b/u);
   });
 
-  test("resume with readmit writes the readmit row before the replay and the parked task dispatches on the readmitted channel", async () => {
+  test("Cite runnable provenance in the graph/routing/readmission/grant fixtures. Trace their retained assertions.", async () => {
     const { repo, fake, runId } = await parkedRun();
     // Control: a plain resume still replays the exclusion and the task parks again, never fails.
     const plain = await runDaemon(repo, { adapters: [fake], runId, resume: true });

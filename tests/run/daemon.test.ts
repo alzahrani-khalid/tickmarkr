@@ -716,6 +716,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
           T2: [{ shell: `${pair.loser.hold} && echo B > shared.txt && ${COMMIT} tb`, result: { ok: true, summary: "tb" } }],
         },
       },
+      "gates: { test: 'test -f base.txt' }\n",
     );
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-conflict", narrate: pair.narrate() }).finally(pair.release);
     expect(s.done).toEqual(["T1"]); // merged first — T2 was held on that merge row

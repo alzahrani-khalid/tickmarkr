@@ -440,7 +440,8 @@ describe("rows 501, 502: any and ordered are unchanged", () => {
     const now = load("routing:\n  escalateTier: off\n  deny:\n    models: [codex:gpt-6.1-sol]\n  map:\n    docs:\n      pool:\n        mode: ordered\n        channels: [codex:gpt-6-astra, claude-code:claude-opus-5-5]\n");
     const is = new Map(leaves(now));
     for (const [k, v] of Object.entries(LEGACY_LEAVES)) expect(is.get(k), k).toEqual(v);
-    expect([...is.keys()].filter((k) => !(k in LEGACY_LEAVES)).sort()).toEqual(["routing.hardFrom", "routing.similarWithin"]);
+    expect([...is.keys()].filter((k) => !(k in LEGACY_LEAVES)).sort()).toEqual(["gates.stack.max", "routing.hardFrom", "routing.similarWithin"]);
+    expect(is.get("gates.stack.max")).toBe(1);
     expect([is.get("routing.hardFrom"), is.get("routing.similarWithin")]).toEqual([8, 5]);
   }, 900_000);
 });

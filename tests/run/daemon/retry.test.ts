@@ -799,6 +799,7 @@ describe("v1.25 trust-auto-answer journal (fake adapter, zero tokens)", () => {
             T2: [{ shell: `${pair.loser.hold} && echo B > shared.txt && ${COMMIT} tb`, result: { ok: true, summary: "tb" } }],
           },
         },
+        "gates: { test: 'test -f base.txt' }\n",
       );
       const s = await runDaemon(repo, { adapters: [fake], runId: "run-wt-partial", narrate: pair.narrate() }).finally(pair.release);
       expect(pair.violations(Journal.open(repo, "run-wt-partial").read())).toEqual([]);
@@ -830,6 +831,7 @@ describe("v1.25 trust-auto-answer journal (fake adapter, zero tokens)", () => {
             T2: [{ shell: `${pair.loser.hold} && echo B > shared.txt && ${COMMIT} tb`, result: { ok: true, summary: "tb" } }],
           },
         },
+        "gates: { test: 'test -f base.txt' }\n",
       );
       const first = await runDaemon(repo, { adapters: [fake], runId: "run-wt-resume", narrate: pair.narrate() }).finally(pair.release);
       expect(pair.violations(Journal.open(repo, "run-wt-resume").read())).toEqual([]);
@@ -871,7 +873,7 @@ describe("v1.25 trust-auto-answer journal (fake adapter, zero tokens)", () => {
             T2: [{ shell: `${pair.loser.hold} && echo B > shared.txt && ${COMMIT} tb`, result: { ok: true, summary: "tb" } }],
           },
         },
-        "visibility:\n  keepPanes: forever\n",
+        "visibility:\n  keepPanes: forever\ngates: { test: 'test -f base.txt' }\n",
       );
       const partial = await runDaemon(repo, { adapters: [fake], runId: "run-wt-keep", narrate: pair.narrate() }).finally(pair.release);
       expect(pair.violations(Journal.open(repo, "run-wt-keep").read())).toEqual([]);
@@ -885,7 +887,7 @@ describe("v1.25 trust-auto-answer journal (fake adapter, zero tokens)", () => {
       expect(keptDirs.length).toBeGreaterThan(0);
       const manual = await new SubprocessDriver().worktree(repo, `${partial.branch}--undispatched`, "HEAD");
       Journal.open(repo, partial.runId).append("run-resume", undefined, { pid: 2_000_000_000 });
-      writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n");
+      writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\ngates: { test: 'test -f base.txt' }\n");
 
       saveGraph(repo, validateGraph({
         version: 1,

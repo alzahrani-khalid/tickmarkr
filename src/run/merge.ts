@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { shq } from "../adapters/types.js";
 import type { TickmarkrConfig } from "../config/config.js";
@@ -32,7 +33,7 @@ import {
   type StructuredInfraStamp,
   type VerificationIdentity,
 } from "../gates/cache.js";
-import { dependencyLinkRefusal, describeCapacity, resolveIntegrationBranch, resolvedCapacity, sameCapacity, sh, shGit } from "./git.js";
+import { dependencyLinkRefusal, describeCapacity, GateInvocationRefusal, resolveIntegrationBranch, resolvedCapacity, sameCapacity, sh, shGit, type RunCapacity } from "./git.js";
 import { executionSignal } from "./execution-budget.js";
 import type { GateEvidenceReceipt } from "./protocol.js";
 
@@ -59,6 +60,7 @@ export interface TipVerifyResult extends StructuredInfraStamp {
   details: string;
   artifact?: string;
   reportPath?: string;
+  capacity?: RunCapacity;
   spawnedCommand?: string;
   /** Q121s: nonzero exit whose failures are ALL baseline-recorded — forgiven exactly as the battery forgives. */
   forgiven?: boolean;
@@ -253,17 +255,9 @@ export async function mergeTask(
 // terminus unreachable by construction and misattributed the red to the last merged task.
 // Fail-closed edges kept: no baseline → strict; baseline green for that gate → strict; any fresh
 // fingerprint, or output with no recognizable failure shape, → failed.
-export async function verifyIntegrationTip(
-  intWt: string,
-  commands: Record<string, string>,
-  runDir: string,
-  baseline?: Baseline,
-  evidenceOptions: GateEvidenceOptions = {},
-  { deferVerdicts = false }: { deferVerdicts?: boolean } = {},
-): Promise<TipVerifyResult[]> {
-  const results: TipVerifyResult[] = [];
-  const record = (row: TipVerifyResult) => results.push(stampStructuredInfra(row));
+export function readVerificationCommandRecord(runDir: string) {
   let runStartCommands: Record<string, string> | undefined;
+  let runStartBaseRef: string | undefined;
   let journalFound = false;
   let hasRunEvidenceOrMalformed = false;
   const journalPath = join(runDir, "journal.jsonl");
@@ -280,7 +274,9 @@ export async function verifyIntegrationTip(
           try {
             const parsed = JSON.parse(line);
             if (parsed.event === "run-start" && parsed.data?.commands) {
-              runStartCommands = parsed.data.commands as Record<string, string>;
+              const commands: unknown = parsed.data.commands;
+              runStartCommands = commands as Record<string, string>;
+              if (typeof parsed.data.baseRef === "string") runStartBaseRef = parsed.data.baseRef;
               break;
             }
             if (parsed.event && !parsed.event.startsWith("tip-verify")) {
@@ -296,7 +292,42 @@ export async function verifyIntegrationTip(
       hasRunEvidenceOrMalformed = true;
     }
   }
+  return { runStartCommands, runStartBaseRef, journalFound, hasRunEvidenceOrMalformed };
+}
 
+/** Both the child's row and the parent's measured exit must earn the same forgiveness. */
+export function candidateForgiveness(
+  baseline: Baseline | undefined, gate: string, command: string, raw: string, exitCode: number, capacity: RunCapacity | undefined,
+): string[] | undefined {
+  const entry = baseline?.commands[gate];
+  const provenance = baseline?.provenance;
+  if (!entry || baseline.refusal || !provenance?.baseRef || !provenance.capturedAt
+    || (entry.commandIdentity !== undefined && entry.commandIdentity !== createHash("sha256").update(command).digest("hex"))
+    || entry.missingCommand || entry.partial || entry.signalExit || !sameCapacity(entry.capacity, capacity)
+    || exitCode <= 0 || exitCode === 127 || exitCode >= 128
+    || fileCountDeficit(entry, raw) || classifyFreshRunnerOutput(entry, raw, exitCode) === "infra") return undefined;
+  const { baselineRed, failing, unreadable, forgiven, killLine } = freshFailures(entry, raw, true);
+  return baselineRed && !failing.length && !unreadable && !killLine && forgiven.length ? forgiven : undefined;
+}
+
+export async function verifyIntegrationTip(
+  intWt: string,
+  commands: Record<string, string>,
+  runDir: string,
+  baseline?: Baseline,
+  evidenceOptions: GateEvidenceOptions = {},
+  { deferVerdicts = false, candidate = false, proceed }: {
+    deferVerdicts?: boolean;
+    candidate?: boolean;
+    proceed?: (previous: TipVerifyResult) => Promise<boolean>;
+  } = {},
+): Promise<TipVerifyResult[]> {
+  if (candidate && !evidenceOptions.invocationHook?.requireQuiescence) throw new Error("candidate invocation witness required");
+  const results: TipVerifyResult[] = [];
+  const record = (row: TipVerifyResult) => results.push(stampStructuredInfra(row));
+  const logPrefix = candidate ? `candidate-verify-${randomUUID()}` : "tip-verify";
+  const logPath = (gate: string) => join(runDir, `${logPrefix}-${gate}.log`);
+  const { runStartCommands, journalFound, hasRunEvidenceOrMalformed } = candidate ? {} : readVerificationCommandRecord(runDir);
   const gatesToRun: Array<[string, string]> = [];
   for (const [gate, cmd] of Object.entries(commands)) {
     if (gate === "tipTest") continue;
@@ -313,7 +344,7 @@ export async function verifyIntegrationTip(
   const dependencyRefusal = dependencyLinkRefusal(intWt);
   if (dependencyRefusal) {
     for (const [gate, cmd] of gatesToRun.length ? gatesToRun : [["build", ""]]) {
-      const artifact = join(runDir, `tip-verify-${gate}.log`);
+      const artifact = logPath(gate);
       writeTipLog(artifact, dependencyRefusal + "\n");
       record({ gate, cmd, pass: false, exitCode: 1, fingerprints: [],
         cause: "infra", details: dependencyRefusal, evidenceAbsence: "not-started", artifact });
@@ -323,7 +354,7 @@ export async function verifyIntegrationTip(
 
   if (journalFound && hasRunEvidenceOrMalformed && runStartCommands === undefined) {
     for (const [gate, cmd] of gatesToRun) {
-      const artifact = join(runDir, `tip-verify-${gate}.log`);
+      const artifact = logPath(gate);
       const details = `tip verify could not establish command provenance: run-start evidence missing or malformed in journal`;
       writeTipLog(artifact, details + "\n");
       record({
@@ -340,8 +371,7 @@ export async function verifyIntegrationTip(
     return results;
   }
 
-  const stateDir = resolveStateDir(intWt, runDir);
-  const store = getVerdictStore(stateDir);
+  const store = candidate ? undefined : getVerdictStore(resolveStateDir(intWt, runDir));
   // Publish only after the entire verification completes. The daemon kills a cancelled
   // verifier process, so completed early gates must remain in memory until then.
   const pending = new Map<string, VerificationIdentity>();
@@ -349,12 +379,14 @@ export async function verifyIntegrationTip(
   const evidenceRoots = new Map<string, string>();
 
   for (const [gate, cmd] of gatesToRun) {
+    const previous = results.at(-1);
+    if (candidate && previous && !(await proceed?.(previous))) break;
     if (runStartCommands !== undefined) {
       const expectedCmd = gate === "test"
         ? (runStartCommands.tipTest ?? runStartCommands.test)
         : runStartCommands[gate];
       if (expectedCmd === undefined || cmd !== expectedCmd) {
-        const artifact = join(runDir, `tip-verify-${gate}.log`);
+        const artifact = logPath(gate);
         const details = `tip verify command "${cmd}" for gate "${gate}" was not named in run-start row`;
         writeTipLog(artifact, details + "\n");
         record({
@@ -387,7 +419,7 @@ export async function verifyIntegrationTip(
       else delete verificationBaseline.commands[gate];
     }
     // A tip verifier may reuse only a completed green from its own scope.
-    const id = await computeVerificationIdentity({
+    const id = candidate ? undefined : await computeVerificationIdentity({
       worktree: intWt,
       gate,
       scope: "tip",
@@ -398,7 +430,7 @@ export async function verifyIntegrationTip(
     });
     // Persistent reuse requires the run's durable journal. Without it there is no
     // recorded cycle provenance to reconcile with the caller's capacity checks.
-    const hit = journalFound ? store.get(id) : undefined;
+    const hit = journalFound ? store?.get(id) : undefined;
     // S19m4: a forgiven test green written before the tip read kill text never proves the suite completed.
     const killTextUnread = gate === "test" && hit?.meta?.forgiven === true && hit.meta.killTextRead !== true;
     if (hit && id && hit.pass && !isInfraResult(hit) && !killTextUnread) {
@@ -438,7 +470,7 @@ export async function verifyIntegrationTip(
         artifactDir: runDir,
         evidence: manifestedEvidence,
       });
-      const artifact = join(runDir, `tip-verify-${gate}.log`);
+      const artifact = logPath(gate);
       if (!outcome.pass) writeTipLog(artifact, outcome.details);
       record({
         gate,
@@ -453,6 +485,7 @@ export async function verifyIntegrationTip(
         stdoutPath: outcome.meta.stdoutPath as string | undefined,
         stderrPath: outcome.meta.stderrPath as string | undefined,
         exitCode: outcome.exitCode,
+        ...(candidate ? { capacity: outcome.phaseCapacities.at(-1)?.capacity } : {}),
         reportPath: outcome.reportPath,
         spawnedCommand: outcome.meta.spawnedCommand as string,
         fingerprints: (outcome.meta as Record<string, unknown>).failingTests as string[] | undefined ?? [],
@@ -469,24 +502,36 @@ export async function verifyIntegrationTip(
     const ceilingMs = effectiveCeilingMs(entry);
     const evidenceReceipts: GateEvidenceReceipt[] = [];
     const execute = async () => {
-      const evidence = beginGateEvidence(intWt, gate, cmd, evidenceSetup);
+      const evidence = beginGateEvidence(intWt, gate, cmd, evidenceSetup, candidate ? randomUUID() : undefined);
       evidenceRoots.set(gate, evidence.root);
       try {
-        const result = await sh(cmd, intWt, ceilingMs, { env: evidenceOptions.env, onReceipt: receipt => evidence.observe(receipt) });
+        const result = await sh(cmd, intWt, ceilingMs, { env: evidenceOptions.env,
+          gateInvocation: evidence.invocation("scripted"), onReceipt: receipt => evidence.observe(receipt) });
         evidenceReceipts.push(...evidence.history, evidence.finish(result.stdout, result.stderr));
         return result;
       } catch (error) {
+        if (error instanceof GateInvocationRefusal) throw error;
         const receipt = evidence.finish();
         if (receipt.termination.kind !== "not-started" || executionSignal()?.aborted) throw error;
         evidenceReceipts.push(...evidence.history, receipt);
         return { code: -1, stdout: "", stderr: String(error) };
       }
     };
-    let r = await execute();
+    let r;
+    try { r = await execute(); }
+    catch (error) {
+      if (!candidate || !(error instanceof GateInvocationRefusal)) throw error;
+      const artifact = logPath(gate);
+      const details = `${error.message}${error.cause ? `: ${String(error.cause)}` : ""}`;
+      writeTipLog(artifact, details);
+      record({ gate, cmd, pass: false, exitCode: -1, fingerprints: [], cause: "infra",
+        ...(error.step === "closing" ? {} : { evidenceAbsence: "not-started" as const }), details, artifact });
+      break;
+    }
     let raw = r.stdout + "\n" + r.stderr;
     let stripped = raw.split(intWt).join("");
     let rerun: string | undefined;
-    if (evidenceReceipts.at(-1)?.termination.kind !== "not-started" && gate === "test" && !r.timedOut && !fileCountDeficit(entry, stripped)
+    if (!candidate && evidenceReceipts.at(-1)?.termination.kind !== "not-started" && gate === "test" && !r.timedOut && !fileCountDeficit(entry, stripped)
       && classifyFreshRunnerOutput(entry, stripped, r.code) === "infra") {
       const waitedMs = await waitForCalmWindow();
       rerun = `runner-infra rerun after waiting ${waitedMs}ms for a calm load window`;
@@ -501,7 +546,7 @@ export async function verifyIntegrationTip(
         evidenceReceipt, evidenceReceipts, evidenceAbsence: "not-started" });
       continue;
     }
-    const artifact = join(runDir, `tip-verify-${gate}.log`);
+    const artifact = logPath(gate);
     // Battery parity on the ceiling too (baseline.ts Q24): the kill is read BEFORE the exit code is
     // interpreted at all. A SIGKILLed battery never returned a verdict, so no line of its partial
     // output is one — fingerprinting it is what produced the `<unrecognized failure output>` an
@@ -515,6 +560,7 @@ export async function verifyIntegrationTip(
         pass: false,
         evidenceReceipt, evidenceReceipts,
         exitCode: r.code,
+        ...(candidate ? { capacity: r.capacity } : {}),
         fingerprints: [],
         details: `${rerun ? `infra; ${rerun}: ` : ""}${killed.details}`,
         cause: killed.meta?.classification as FailureClassification,
@@ -522,13 +568,13 @@ export async function verifyIntegrationTip(
       });
       continue;
     }
-    const verdict = freshFailures(entry, stripped, gate === "test");
+    const verdict = freshFailures(entry, stripped, candidate || gate === "test");
     const { failing, unreadable } = verdict;
     // S22: a missing or unreadable entry forgives nothing; the red names it rather than a bare exit code.
     const refusal = baselineEntryRefusal(gate, verdict);
     const deficit = fileCountDeficit(entry, stripped);
     const cause = deficit ? "infra" : classifyFreshRunnerOutput(entry, stripped, r.code);
-    const greenTeardown = !r.signalExit && classifyRunnerOutput(stripped, r.code) === "green-teardown";
+    const greenTeardown = !candidate && !r.signalExit && classifyRunnerOutput(stripped, r.code) === "green-teardown";
     const signalled = !greenTeardown && signalExitResult(gate, r, verdict, cause);
     if (signalled) {
       writeTipLog(artifact, raw);
@@ -556,8 +602,9 @@ export async function verifyIntegrationTip(
     // often the previous session's — so a capture taken under a different resolved capacity forgives
     // nothing at the tip either. An absent capacity is a pre-T7 baseline and keeps today's verdict.
     const comparable = sameCapacity(entry?.capacity, r.capacity);
-    const forgivable = r.code !== 0 && baselineRed && failing.length === 0 && !unreadable && cause !== "infra"
-      && comparable;
+    const candidateFingerprints = candidate ? candidateForgiveness(baseline, gate, cmd, stripped, r.code, r.capacity) : undefined;
+    const forgivable = candidate ? candidateFingerprints !== undefined
+      : r.code !== 0 && baselineRed && failing.length === 0 && !unreadable && cause !== "infra" && comparable;
     // S19m4 (battery parity): kill text beside forgivable failures means the suite never completed — red, infra.
     const killLine = forgivable && !greenTeardown && !deficit ? verdict.killLine : undefined;
     const forgiven = forgivable && killLine === undefined;
@@ -570,7 +617,8 @@ export async function verifyIntegrationTip(
       pass,
       evidenceReceipt, evidenceReceipts,
       exitCode: r.code,
-      fingerprints: r.code !== 0 && !greenTeardown ? fingerprint(stripped) : [],
+      ...(candidate ? { capacity: r.capacity } : {}),
+      fingerprints: candidateFingerprints ?? (r.code !== 0 && !greenTeardown ? fingerprint(stripped) : []),
       details: `${rowCause === "infra" ? "infra; " : ""}${rerun ? `${rerun}: ` : ""}` + (deficit?.replace(/^infra; /, "") ?? (r.code === 0 ? "exit 0"
         : greenTeardown ? `exit ${r.code} after a green suite summary; only the runner's teardown fingerprint followed it`
         : forgiven ? `exit ${r.code} but only baseline-recorded failures (forgiven vs baseline)`
@@ -597,6 +645,11 @@ export async function verifyIntegrationTip(
       const evidenceRoot = evidenceRoots.get(result.gate);
       if (evidenceRoot === undefined) throw new Error(`tip verify receipt for ${result.gate} has no evidence root from its evidence setup`);
       result.originRunRoot = evidenceRoot;
+      if (candidate) {
+        result.nonce ??= result.evidenceReceipt.nonce;
+        result.stdoutPath ??= join(evidenceRoot, result.evidenceReceipt.stdout.path);
+        result.stderrPath ??= join(evidenceRoot, result.evidenceReceipt.stderr.path);
+      }
     }
     const id = pending.get(result.gate);
     if (id && id.tree === completedTree && !isInfraResult(result)) {
@@ -612,7 +665,7 @@ export async function verifyIntegrationTip(
       } };
       // 2.8.1 T1: a deferring caller (run end) writes the verdict itself, only after its closing identity check.
       if (deferVerdicts) result.deferredVerdict = { id, verdict };
-      else store.set(id, verdict);
+      else store?.set(id, verdict);
     }
   }
   return results;

@@ -41,6 +41,7 @@ describe("run/resume greenness exit contract", () => {
     const { repo, scriptPath } = setupRepo(
       [T("T1")],
       { tasks: { T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }] } },
+      "gates:\n  test: 'test -e .git'\n",
     );
     writeDoctor(repo, FAKE_ONLY_DOCTOR);
     process.env.TICKMARKR_FAKE_SCRIPT = scriptPath;
@@ -110,6 +111,7 @@ describe("CG2 debt-aware final rail", () => {
         consult: { action: "human", notes: "operator must decide" },
         tasks: { T1: [{ shell: `echo approved > approved.txt && ${COMMIT} approved`, result: { ok: true, summary: "implemented" } }] },
       },
+      "gates:\n  test: 'test -e .git'\n",
     );
     writeDoctor(repo, FAKE_ONLY_DOCTOR);
     process.env.TICKMARKR_FAKE_SCRIPT = scriptPath;
@@ -118,13 +120,15 @@ describe("CG2 debt-aware final rail", () => {
   const parked = async (runId: string) => {
     const { repo, fake } = judgeRedRepo();
     expect((await runDaemon(repo, { adapters: [fake], runId })).human).toEqual(["T1"]);
+    expect(Journal.open(repo, runId).read().find((row) => row.event === "run-start")?.data.commands)
+      .toMatchObject({ test: "test -e .git" });
     return repo;
   };
   const waive = (repo: string, runId: string) =>
     approve([runId, "T1", "--waive", "--by", "operator", "--reason", "D-660 accepts the judge red"], repo);
   const rail = (out: string) => out.split("\n").at(-1)!;
 
-  test("run and resume return execution exit 0 for empty execution buckets despite one owed check; the final rail names 1 outstanding or unknown legacy debt rather than verified", async () => {
+  test("Cite fixture-local command provenance for window approval and live/resumed waivers. Trace the retained window count and acceptance-debt assertions.", async () => {
     // run: the operator waives inside the live run's approval window, through the real approve command.
     const { repo } = judgeRedRepo();
     setApprovalWindowForTests(120_000);
@@ -134,6 +138,8 @@ describe("CG2 debt-aware final rail", () => {
     });
     // the window closes with this run: the parks below must end their runs, not wait out 120 s each
     const ran = await run(["--driver", "subprocess"], repo).finally(() => { log.mockRestore(); resetApprovalWindowForTests(); });
+    const live = Journal.open(repo, Journal.latestRunId(repo)!).read();
+    expect(live.find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: "test -e .git" });
     expect(await waived).toContain("owes acceptance check");
     expect(ran.code).toBe(0);
     expect(ran.out).toMatch(/done: 1, failed: 0, human: 0, blocked: 0, pending: 0/u);

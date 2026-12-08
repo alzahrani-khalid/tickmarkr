@@ -1,5 +1,5 @@
 import type { CommandReceiptAttribution, ShellReceipt } from "./protocol.js";
-import { observeVerificationReceipt, observeVerificationSpawn, verificationJobEnvironment } from "./verification-job.js";
+import { observeVerificationReceipt, observeVerificationSpawn, verificationInvocationContext, verificationJobEnvironment } from "./verification-job.js";
 import { executionSignal, withoutExecutionBudget } from "./execution-budget.js";
 import { commandLeaseEnvironment, repositoryLeaseEnvironment, registerRepositoryChild, withCommandLease } from "./lease.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -389,7 +389,97 @@ const SHELL_REAP_GRACE_MS = 2000;
 
 // stdin "ignore": same class as HARD-05 / SubprocessDriver — never leave an open pipe a child can block on
 // (pi -p / codex exec wait for stdin EOF). timedOut distinguishes SIGKILL-timeout from a real nonzero exit.
+export type GateInvocationRole = "scripted" | "discovery" | "first-pass" | "continuation-discovery" | "continuation";
+
+export interface AdmittedGateInvocation {
+  readonly closeKey?: string;
+  readonly jobKey?: string;
+  readonly verificationJobId?: string;
+  readonly parentNonce?: string;
+  readonly invocationId: string;
+  readonly nonce: string;
+  readonly gate: string;
+  readonly role: GateInvocationRole;
+  readonly configuredCommand: string;
+  readonly actualCommand: string;
+  readonly cwd: string;
+  readonly capacity: Readonly<RunCapacity>;
+  /** In-process snapshot of the environment passed to spawn. */
+  readonly env: Readonly<NodeJS.ProcessEnv>;
+}
+
+export interface GateInvocationHook {
+  readonly closeKey?: string;
+  readonly jobKey?: string;
+  readonly requireQuiescence?: boolean;
+  releaseGroup?(pid: number): void;
+  /** Runs under admission. Return false to refuse, or return the checkout witness for both checks. */
+  authorize(invocation: AdmittedGateInvocation): unknown;
+  /** Synchronous so the check and spawn share the same turn. */
+  checkOpening(invocation: AdmittedGateInvocation, witness: unknown): boolean | void;
+  checkClosing(invocation: AdmittedGateInvocation, witness: unknown, measured?: GateInvocationClose): boolean | void | Promise<boolean | void>;
+}
+
+export interface GateInvocationClose {
+  receipt: ShellReceipt;
+  result: ShResult;
+  quiescent: true;
+}
+
+const rawGit = new AsyncLocalStorage<boolean>();
+export const withoutGitReplacements = <T>(run: () => T): T => rawGit.run(true, run);
+
+/** A detached group remains ours after the leader exits while the group still exists. */
+async function awaitShellGroup(pid: number, release: () => void): Promise<void> {
+  // The child has been waitpid-reaped. A new leader at that PID is a different group.
+  try {
+    process.kill(pid, 0);
+    release();
+    throw new Error("candidate shell group leader address was reused");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+  try { process.kill(-pid, "SIGKILL"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+    throw error;
+  }
+  for (let i = 0; i < 50; i++) {
+    try { process.kill(-pid, 0); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error("candidate shell group did not retire");
+}
+
+export class GateInvocationRefusal extends Error {
+  constructor(readonly step: "authorization" | "opening" | "closing", cause?: unknown) {
+    super(`gate invocation ${step} refused`, { cause });
+  }
+}
+
+export const gateInvocationId = (nonce: string, attempt: number): string =>
+  attempt === 1 ? nonce : `${nonce}-attempt-${attempt}`;
+
+async function checkInvocation<T>(step: "authorization" | "closing", check: () => T): Promise<Awaited<T>> {
+  let result: Awaited<T>;
+  try { result = await check(); }
+  catch (error) { throw new GateInvocationRefusal(step, error); }
+  if (result === false) throw new GateInvocationRefusal(step);
+  return result;
+}
+
 export interface ShellOptions {
+  gateInvocation?: {
+    hook: GateInvocationHook;
+    nonce: string;
+    gate: string;
+    role: GateInvocationRole;
+    configuredCommand: string;
+  };
   env?: NodeJS.ProcessEnv;
   /** Manifest discovery lists files without executing tests, so it needs no command lease. */
   unleased?: boolean;
@@ -472,7 +562,7 @@ function shellEntry(cmd: string, cwd: string, timeoutMs: number, login: boolean,
   const run = () => executeShell(cmd, cwd, timeoutMs, login, { ...options, signal }, { begin, emit, checkAbort }, ownGit);
   return (options.unleased ? run() : withCommandLease(cmd, run))
     .catch((error: unknown) => {
-      if (signal?.aborted) emit({ outcome: "cancelled", exitCode: null, signal: null });
+      if (signal?.aborted && !(error instanceof GateInvocationRefusal)) emit({ outcome: "cancelled", exitCode: null, signal: null });
       throw error;
     });
 }
@@ -522,6 +612,13 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
   // Artificial Analysis key, neither from this environment nor from a startup file its shell sources; payloads keep it.
   const agentChild = Boolean(options.seat || options.agent) || isAgentEnv(options.env);
   const env = agentChild ? agentEnv(sealed) : sealed;
+  const requireQuiescence = options.gateInvocation?.hook.requireQuiescence === true;
+  if (rawGit.getStore() || requireQuiescence) {
+    env.GIT_NO_REPLACE_OBJECTS = "1";
+    // Startup files can override the sealed environment before the configured command begins.
+    delete env.BASH_ENV;
+    delete env.ENV;
+  }
   for (const k of ROUTING_ENV_SEAMS) delete env[k];
   // Queue row 193 (D-2102 add.1): no gate or agent child inherits the launching agent session's host variables.
   for (const k of HOST_SESSION_VARS) delete env[k];
@@ -554,12 +651,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
   // v2.6.8 T2: the pin's post-exit recheck for the attempt that actually ran its child, and its ref view's release.
   let recheck: (() => void) | undefined, release: (() => void) | undefined, unview: ((text: string) => string) | undefined, store: string | undefined;
   let fallbackToBash = false;
-  const attempt = (): Promise<ShResult | SpawnRefusal> => new Promise((resolve) => {
-    const startedAt = Date.now();
-    // detached: the child gets its own process group so a timeout can kill the whole tree —
-    // SIGKILLing the leader alone orphans grandchildren (codex/pi) that hold the stdio pipes
-    // open, so "close" never fires and the promise wedges forever (v1.33.1 init hang).
-    let p: ReturnType<typeof spawn>;
+  const attempt = async (n: number): Promise<ShResult | SpawnRefusal> => {
     // v2.6.7 T4: the trust check runs before EVERY spawn attempt (retries included) and caches nothing — a
     // seat can rewrite its gitdir's commondir/config.worktree between any two calls. A refusal names the file.
     // v2.6.8 T2 (P3): an own-git attempt in a linked checkout also pins its child (config, objects and the ref store)
@@ -576,9 +668,48 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     }
     const gitArgv = ownGit && !login && !agentChild && !fallbackToBash && directGitEnvironment(childEnv)
       ? parseOwnGitArgv(cmd) : undefined;
+    const actualCommand = agentChild ? agentShellCommand(cmd) : cmd;
+    const registration = options.gateInvocation;
+    const hook = registration?.hook;
+    let invocation: AdmittedGateInvocation | undefined;
+    let witness: unknown;
+    if (registration && hook) {
+      invocation = Object.freeze({
+        closeKey: hook.closeKey, jobKey: hook.jobKey, ...verificationInvocationContext(),
+        invocationId: gateInvocationId(registration.nonce, n), nonce: registration.nonce,
+        gate: registration.gate, role: registration.role, configuredCommand: registration.configuredCommand,
+        actualCommand, cwd, capacity: Object.freeze({ ...capacity }), env: Object.freeze({ ...childEnv }),
+      });
+      const admitted = invocation;
+      witness = await checkInvocation("authorization", () => hook.authorize(admitted));
+      observation.checkAbort();
+      // An authorization wait can outlast the payload checkout's first trust check.
+      if (!ownGit) {
+        try { assertGitTrust(cwd); }
+        catch (error) { throw new GateInvocationRefusal("opening", error); }
+      }
+      let opening: boolean | void;
+      try { opening = hook.checkOpening(admitted, witness); }
+      catch (error) { throw new GateInvocationRefusal("opening", error); }
+      if (opening !== undefined && opening !== true) throw new GateInvocationRefusal("opening");
+      observation.checkAbort();
+    }
+    if (!hook || !invocation) return spawnAndWait(gitArgv, actualCommand, childEnv);
+    let measured: GateInvocationClose | undefined;
+    try { return await spawnAndWait(gitArgv, actualCommand, childEnv, close => { measured = close; }); }
+    finally {
+      const admitted = invocation;
+      await checkInvocation("closing", () => hook.checkClosing(admitted, witness, measured));
+    }
+  };
+  const spawnAndWait = (gitArgv: string[] | undefined, actualCommand: string, childEnv: NodeJS.ProcessEnv,
+    measured?: (close: GateInvocationClose) => void) => new Promise<ShResult | SpawnRefusal>((resolve, reject) => {
+    const startedAt = Date.now();
+    let p: ReturnType<typeof spawn>;
     const gitLookupFailed = (code: string | undefined) => gitArgv !== undefined && (code === "ENOENT" || code === "EACCES");
+    // The detached group lets a timeout reap descendants that still hold the output pipes.
     try {
-      p = (spawnChild ?? spawn)(gitArgv ? "git" : "bash", gitArgv ?? [login ? "-lc" : "-c", agentChild ? agentShellCommand(cmd) : cmd],
+      p = (spawnChild ?? spawn)(gitArgv ? "git" : "bash", gitArgv ?? [login && !requireQuiescence ? "-lc" : "-c", actualCommand],
         { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     } catch (error) {
       observation.emit({ outcome: "spawn-failed", exitCode: null, signal: null, error: String(error) });
@@ -590,6 +721,12 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     const stdoutChunks: Buffer[] = [];
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
+    const outputEncoding = requireQuiescence ? [new TextDecoder("utf-8", { fatal: true }), new TextDecoder("utf-8", { fatal: true })] : [];
+    let outputError = false;
+    const checkEncoding = (stream: number, bytes?: Buffer) => {
+      try { outputEncoding[stream]?.decode(bytes, { stream: bytes !== undefined }); }
+      catch { outputError = true; }
+    };
     let timedOut = false, reapedGroup = false, done = false, started = false, outputSeen = false;
     let reapError: string | undefined, exitedCode: number | undefined;
     let signalExit = false;
@@ -597,6 +734,12 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     let spawnError: string | undefined;
     let reapTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
+    let group: Promise<void> | undefined;
+    const beginGroupReap = () => {
+      if (!requireQuiescence || !p.pid || group || exitedCode === undefined) return;
+      group = awaitShellGroup(p.pid, () => options.gateInvocation?.hook.releaseGroup?.(p.pid!));
+      void group.catch(() => {});
+    };
     const finish = (code: number, err?: string) => {
       if (done) return;
       done = true;
@@ -606,13 +749,17 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       options.signal?.removeEventListener("abort", abort);
       stdout += stdoutDecoder.end();
       stderr += stderrDecoder.end();
-      observation.emit({
+      checkEncoding(0);
+      checkEncoding(1);
+      const receipt: ShellReceipt = {
         outcome: options.signal?.aborted ? "cancelled" : timedOut ? "timed-out" : spawnError ? "spawn-failed" : "completed",
+        confirmedStart: started,
         pid: p.pid, exitCode: signalExit || spawnError ? null : code,
         signal: exitSignal, ...(spawnError ? { error: spawnError } : {}),
         durationMs: Date.now() - startedAt,
-      });
-      resolve({
+      };
+      observation.emit(receipt);
+      const result: ShResult = {
         code,
         ...(signalExit ? { signalExit: true } : {}),
         stdout,
@@ -623,11 +770,24 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
         ...(options.bytes ? { stdoutBytes: Buffer.concat(stdoutChunks) } : {}),
         ...(reapedGroup ? { reapedGroup: true } : {}),
         ...(reapError ? { reapError } : {}),
-      });
+      };
+      if (!requireQuiescence) { resolve(result); return; }
+      beginGroupReap();
+      void (group ?? Promise.resolve()).then(() => {
+        if (group && p.pid) {
+          try { options.gateInvocation?.hook.releaseGroup?.(p.pid); }
+          catch (error) { reject(error); return; }
+        }
+        if (group && !reapError && !outputError) {
+          measured?.({ receipt, result, quiescent: true });
+        }
+        resolve(result);
+      }, error => reject(new GateInvocationRefusal("closing", error)));
     };
     // Escaped descendants can retain pipes even after the shell and its group are dead.
     const boundDrain = () => {
       if (!done && !drainTimer) drainTimer = setTimeout(() => {
+        if (requireQuiescence) outputError = true;
         p.stdout?.destroy();
         p.stderr?.destroy();
         finish(exitedCode ?? 1);
@@ -676,12 +836,14 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     // proving every caller byte-safe: real chunk boundaries are the kernel's to choose, so timing
     // still decides whether a chunk-local decoder exposes the defect in any particular run.
     p.stdout!.on("data", (d) => {
+      checkEncoding(0, d);
       if (d.length > 0) outputSeen = true;
       if (d.length > 0) options.onOutput?.();
       if (options.bytes) stdoutChunks.push(d);
       stdout += stdoutDecoder.write(d);
     });
     p.stderr!.on("data", (d) => {
+      checkEncoding(1, d);
       if (d.length > 0) outputSeen = true;
       if (d.length > 0) options.onOutput?.();
       stderr += stderrDecoder.write(d);
@@ -707,6 +869,11 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       exitSignal = signal;
       signalExit = code === null;
       exitedCode = code ?? 1;
+      if (requireQuiescence) {
+        beginGroupReap();
+        if (group) void group.then(boundDrain, boundDrain);
+        return;
+      }
       // Allow a short pipe drain after killing, bounded even for an escaped descendant.
       if (timedOut) return;
       reapTimer = setTimeout(() => {
@@ -735,7 +902,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       if (n > 1) observation.begin(n);
       observation.checkAbort();
       let r: ShResult | SpawnRefusal;
-      try { r = await attempt(); } finally { release?.(); release = undefined; }
+      try { r = await attempt(n); } finally { release?.(); release = undefined; }
       if (!("refused" in r)) {
         try { recheck?.(); } catch (error) {
           // v2.6.8 T2: a raced worktree add already registered what it created in the trusted store; it is removed through
@@ -766,7 +933,7 @@ export function sh(cmd: string, cwd: string, timeoutMs = DEFAULT_SHELL_TIMEOUT_M
 // Git plumbing never needs an operator profile; skip login-shell startup and its side effects.
 // v2.6.8 T2: the explicit OWN-GIT entry — forced inert hooks/fsmonitor and, in a linked checkout, the trusted-path and
 // ref-store pin. Queue row 142: `bytes` is the one opt-in raw-stdout capture; every other caller's output is unchanged.
-export function shGit(cmd: string, cwd: string, timeoutMs = DEFAULT_SHELL_TIMEOUT_MS, own: OwnGitOptions | TrustedStoreCapability = {}, options: Pick<ShellOptions, "bytes"> = {}): Promise<ShResult> {
+export function shGit(cmd: string, cwd: string, timeoutMs = DEFAULT_SHELL_TIMEOUT_MS, own: OwnGitOptions | TrustedStoreCapability = {}, options: Pick<ShellOptions, "bytes" | "signal"> = {}): Promise<ShResult> {
   return shellEntry(cmd, cwd, timeoutMs, false, options, own);
 }
 
@@ -792,12 +959,27 @@ export async function shGitOk(cmd: string, cwd: string, own: OwnGitOptions = {})
  * fail-open answer for an ordinary git failure is unchanged.
  */
 export function gitSync(dir: string, args: readonly string[], { env = process.env }: { env?: NodeJS.ProcessEnv } = {}): SpawnSyncReturns<string> {
-  const forced = protectedGitEnv(env);
+  const forced = protectedGitEnv(rawGit.getStore() ? { ...env, GIT_NO_REPLACE_OBJECTS: "1" } : env);
   const pin = ownGitPin(dir, forced);
   try {
     const r = spawnSync("git", args, { cwd: dir, env: pin?.env ?? forced, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
     pin?.recheck();
     return pin && typeof r.stdout === "string" ? { ...r, stdout: pin.unview(r.stdout), stderr: pin.unview(r.stderr) } : r;
+  } finally { pin?.release(); }
+}
+
+/** Raw object/index plumbing at the synchronous candidate witness boundary. */
+export function rawGitBytes(dir: string, args: readonly string[]): Buffer {
+  const forced = protectedGitEnv({ ...process.env, GIT_NO_REPLACE_OBJECTS: "1" });
+  for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"]) delete forced[key];
+  const pin = ownGitPin(dir, forced);
+  try {
+    const result = spawnSync("git", ["--no-replace-objects", ...args], {
+      cwd: dir, env: pin?.env ?? forced, timeout: 30_000, maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"],
+    });
+    pin?.recheck();
+    if (result.status !== 0) throw new Error(`raw git ${args[0]} failed: ${result.error ?? result.stderr}`);
+    return result.stdout;
   } finally { pin?.release(); }
 }
 
@@ -842,26 +1024,27 @@ const siblingAdminReadFailed = (stderr: string): boolean => {
  * A step raced by a commondir change is refused by name before the next one runs, and what the add created is rolled
  * back through the trusted common directory derived here once (dropWorktree), even while that commondir stays hostile.
  */
-export async function addDetachedWorktree(cwd: string, dir: string, commitish: string, timeoutMs = DEFAULT_SHELL_TIMEOUT_MS, { logHead = false } = {}): Promise<ShResult> {
-  return withWorktreeAdmin(() => addDetachedWorktreeHeld(cwd, dir, commitish, timeoutMs, logHead));
+export async function addDetachedWorktree(cwd: string, dir: string, commitish: string, timeoutMs = DEFAULT_SHELL_TIMEOUT_MS,
+  { logHead = false, signal }: { logHead?: boolean; signal?: AbortSignal } = {}): Promise<ShResult> {
+  return withWorktreeAdmin(() => addDetachedWorktreeHeld(cwd, dir, commitish, timeoutMs, logHead, signal));
 }
 
-async function addDetachedWorktreeHeld(cwd: string, dir: string, commitish: string, timeoutMs: number, logHead: boolean): Promise<ShResult> {
+async function addDetachedWorktreeHeld(cwd: string, dir: string, commitish: string, timeoutMs: number, logHead: boolean, signal?: AbortSignal): Promise<ShResult> {
   // 2.8.1 T1 (ANL-023 §7.1): `logHead` writes the new checkout's HEAD reflog whatever the repository's
   // core.logAllRefUpdates says, so a later HEAD move by any command is appended to an established witness.
   const git = logHead ? "git -c core.logAllRefUpdates=always" : "git";
   // the authority this operation keeps, rollback included: derived once from the trusted layout, never a commondir
   const store = trustedCommonDir(cwd);
-  const resolved = await shGit(`git rev-parse --verify --end-of-options ${shq(`${commitish}^{commit}`)}`, cwd, timeoutMs);
+  const resolved = await shGit(`git rev-parse --verify --end-of-options ${shq(`${commitish}^{commit}`)}`, cwd, timeoutMs, {}, { signal });
   if (resolved.code !== 0) return resolved;
   const oid = resolved.stdout.trim();
   // under a ref payload git also resolves its new-HEAD stub into a shared refs/heads/.invalid; it is deleted again
   const rollback: WorktreeRollback = { dir, branch: { name: ".invalid" } };
-  const added = await shellEntry(`${git} worktree add --no-checkout --detach ${shq(dir)} ${shq(oid)}`, cwd, timeoutMs, false, {}, { createsWorktree: "detached", rollback });
+  const added = await shellEntry(`${git} worktree add --no-checkout --detach ${shq(dir)} ${shq(oid)}`, cwd, timeoutMs, false, { signal }, { createsWorktree: "detached", rollback });
   if (added.code !== 0) return added;
   let repaired: ShResult;
   try {
-    repaired = await shGit(`${git} update-ref --no-deref HEAD ${shq(oid)} && ${git} update-ref -d refs/heads/.invalid && ${git} reset -q --hard --no-recurse-submodules`, dir, timeoutMs);
+    repaired = await shGit(`${git} update-ref --no-deref HEAD ${shq(oid)} && ${git} update-ref -d refs/heads/.invalid && ${git} reset -q --hard --no-recurse-submodules`, dir, timeoutMs, {}, { signal });
   } catch (error) { await dropWorktree(store, rollback, timeoutMs).catch((failure: unknown) => { throw rollbackFailed(error, failure); }); throw error; }
   if (repaired.code !== 0) await dropWorktree(store, rollback, timeoutMs);
   return repaired;

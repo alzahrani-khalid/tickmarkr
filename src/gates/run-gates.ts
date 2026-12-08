@@ -185,7 +185,17 @@ export type GateEvent =
   | { phase: "end"; gate: GateName; result: GateResult }
   | { phase: "note"; gate: GateName; name: string; payload: Record<string, unknown>; result?: GateResult };
 
+export interface FullTestSubject {
+  roundTree: string;
+  gatedHead: string;
+}
+
+/** Scheduling control for the caller, separate from the round's measured gate results. */
+export type GateCandidateControl = FullTestSubject & { kind: "full-test-deferred" };
+
 export interface GateContext {
+  /** Supply the candidate identity to defer an eligible full test. Undefined keeps the full job in this round. */
+  deferFullTest?: () => FullTestSubject | undefined;
   evidence?: GateEvidenceOptions;
   buildReceiptIdentity?: Omit<CommandReceiptAttribution, "invocation">;
   authorizeInfraRetry?: (subject: string, cause?: VerificationRetryCause) => boolean;
@@ -887,7 +897,7 @@ export function runStartDataFixtures(ctx: Pick<GateContext, "artifactDir" | "run
 export async function runGates(
   task: Task,
   ctx: GateContext,
-): Promise<{ results: GateResult[]; commits: string[] }> {
+): Promise<{ results: GateResult[]; commits: string[]; candidateControl?: GateCandidateControl }> {
   const results: GateResult[] = [];
   const dataFixtures = runStartDataFixtures(ctx);
   const fixtureCfg: TickmarkrConfig = { ...ctx.cfg, gates: { ...ctx.cfg.gates, dataFixtures } };
@@ -937,9 +947,9 @@ export async function runGates(
   const selectedRed = () => lastSelected?.pass === false && lastSelected.meta?.skipped !== true;
   const attributedRepair = task.gates.includes("test") && (ctx.requiredRepairTests?.length ?? 0) > 0;
   const byGateOrder = (a: GateResult, b: GateResult) => GATE_NAMES.indexOf(a.gate as GateName) - GATE_NAMES.indexOf(b.gate as GateName);
-  const projectResults = () => {
+  const projectResults = (fullTestDeferred = false) => {
     const projected = [...results];
-    if (attributedRepair && !projected.some(r => r.gate === "test")) {
+    if (!fullTestDeferred && attributedRepair && !projected.some(r => r.gate === "test")) {
       // A decisive sibling can stop the round before full verification. The returned test entry
       // describes that skip without making the screen's infrastructure failure a second blocker.
       projected.push(lastSelected && lastSelected.meta?.skipped !== true ? lastSelected : stampStructuredInfra({
@@ -1155,7 +1165,7 @@ export async function runGates(
   };
 
   // The returned array stays in GATE_NAMES order however few gates a short-circuiting round reached.
-  const done = async () => {
+  const done = async (candidateControl?: GateCandidateControl) => {
     // v1.87 T5: no round returns a MERGEABLE GREEN on a dirty tree. The battery is not the only gate
     // that executes shell in this worktree — the acceptance gate runs command and named-test oracles
     // (acceptance.ts:264,275) and both verdict gates dispatch a vendor CLI here — so the last word on
@@ -1169,6 +1179,7 @@ export async function runGates(
       && r.meta?.skipped !== true && r.meta?.staleProof !== true && typeof r.meta?.reportPath === "string");
     const dirt = satisfied ? await dirtyWorktree() : undefined;
     if (satisfied && dirt) {
+      candidateControl = undefined;
       const dirty = await dirtyRoundRefusal(last.gate as GateName, dirt);
       const refusal = await withTelemetry(last.gate === "test" ? withdrawResult(dirty, last) : dirty,
         typeof last.meta?.tree === "string" ? last.meta.tree : undefined);
@@ -1200,13 +1211,15 @@ export async function runGates(
       && unsatisfied.every((r) => r.meta?.infra === true || r.meta?.noVerdict === true);
     for (const gate of sequence) {
       // Queue row 626: a published review refusal keeps its own disposition while the test is owed.
-      const owed = gate === "test" ? testRuns && !decisiveSelection && (recoverable || independenceTestOwed) : recoverable;
+      const owed = gate === "test"
+        ? !candidateControl && testRuns && !decisiveSelection && (recoverable || independenceTestOwed)
+        : recoverable;
       if (!owed || results.some(r => r.gate === gate)) continue;
       await record({ gate, pass: false, details: `${gate} not run — the round ended on a recoverable non-verdict before `
         + `${gate === "test" ? "its full verification job" : "this gate published a verdict"}; that proof is still owed on this subject`,
       meta: { skipped: true, infra: true, classification: "infra", retryable: false, gateOwed: gate, ...(gate === "test" ? { testOwed: true } : {}) } });
     }
-    return { results: projectResults(), commits };
+    return { results: projectResults(candidateControl !== undefined), commits, ...(candidateControl && { candidateControl }) };
   };
 
   const toolGates = (["build", "lint"] as const).filter(enabled);
@@ -2272,6 +2285,7 @@ export async function runGates(
     else if (ctx.recheck || ctx.selectionReason === "recheck-full-suite") decision = { reason: "recheck-full-suite" };
     else if (!(argumentBase = selectableCommand(ctx.commands.test!, ctx.worktree))) decision = { reason: "unsupported-test-command" };
     else {
+      // Task-checkout lookup for diagnostic planning only, even if the full job is deferred below.
       const id = await fullTestIdentity();
       const hit = verdictStore.get(id);
       if (hit) classifyCachedTest(hit);
@@ -2337,6 +2351,13 @@ export async function runGates(
       await record(await dirtyRefusal("test", dirt));
       return done();
     }
+  }
+  // D-974 keeps its task-checkout diagnostic when a seatless judge leaves acceptance owed
+  // beside a published no-verdict review (including queue row 626 A3-S2).
+  if (testRuns && ctx.deferFullTest && !results.some((r) => r.gate === "acceptance" && r.meta?.gateOwed === "acceptance")) {
+    executionSignal()?.throwIfAborted();
+    const subject = ctx.deferFullTest();
+    if (subject) return done({ ...subject, kind: "full-test-deferred" });
   }
   if (!diagnosed) {
     await runBattery(ctx.commands, undefined, enabled("test") && (!independencePark || testRuns) ? ["test"] : []);

@@ -176,7 +176,7 @@ export function conflictPair(runId: string, first: string, held: string) {
       [first]: [{ shell: `${pair.ready.hold} && ${shell(first)}`, result: { ok: true, summary: first } }],
       [held]: [{ shell: `${pair.loser.hold} && ${shell(held)}`, result: { ok: true, summary: held } }],
     },
-  });
+  }, "gates: { test: 'test -f base.txt' }\n");
   /** Runs the production daemon and returns every violated fact — empty when the pair conflicted in order. */
   const violations = async (): Promise<string[]> => {
     const s = await runDaemon(repo, { adapters: [fake], runId, narrate: pair.narrate() }).finally(pair.release);
@@ -485,7 +485,7 @@ async function runHyg(member: OrderingMember, scenario: string): Promise<void> {
   const { repo, fake } = setupRepo([T("T1"), T("T2")], { tasks: {
     [first]: [{ shell: `echo ${first} > ${first}.txt && ${COMMIT} ${first}`, result: { ok: true, summary: first } }],
     [held]: [{ shell: `${barrier.hold} && echo ${held} > ${held}.txt && ${COMMIT} ${held}`, result: { ok: true, summary: held } }],
-  } }, "visibility:\n  keepPanes: run\n");
+  } }, "visibility:\n  keepPanes: run\ngates: { test: 'test -f base.txt' }\n");
   const { driver, ops } = orderedDriver();
   await watchedDaemon({
     repo, runId, scenario, fixture: "hyg09", first, held, deadlineMs, hand: member.hand === true,

@@ -28,7 +28,8 @@ const healthOf = (models: string[]): AuthHealth => ({
 });
 const row = (slug: string, score?: number, prices?: { price_1m_input_tokens?: number; price_1m_output_tokens?: number }, speed?: number) => ({
   slug, name: slug + " (highest effort)", evaluations: { artificial_analysis_intelligence_index: score },
-  ...(prices ? { pricing: prices } : {}), ...(speed !== undefined ? { median_output_tokens_per_second: speed } : {}),
+  ...(prices ? { pricing: prices } : {}),
+  ...(speed !== undefined ? { performance_v3: { mean_output_tokens_per_second: speed } } : {}),
 });
 const catalogOf = (rows: unknown[] = [], modelsDev: unknown = {}): CatalogReadResult => ({
   source: "cache", stale: false,
@@ -89,6 +90,45 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
+
+const speedCases = [
+  {
+    title: "reads the nested v3 mean",
+    speedFields: { performance_v3: { mean_output_tokens_per_second: 120 } },
+    expected: 120,
+  },
+  {
+    title: "falls back to the nested legacy median",
+    speedFields: { performance: { median_output_tokens_per_second: 90 } },
+    expected: 90,
+  },
+  {
+    title: "prefers the nested v3 mean when both legs exist",
+    speedFields: {
+      performance_v3: { mean_output_tokens_per_second: 110 },
+      performance: { median_output_tokens_per_second: 85 },
+    },
+    expected: 110,
+  },
+  {
+    title: "is absent when neither nested leg has speed",
+    speedFields: { performance_v3: {}, performance: {} },
+    expected: undefined,
+  },
+  {
+    title: "ignores a top-level legacy median",
+    speedFields: { median_output_tokens_per_second: 200 },
+    expected: undefined,
+  },
+];
+for (const { title, speedFields, expected } of speedCases) {
+  test(`AA output speed ${title}`, () => {
+    const facts = artificialAnalysisFacts(catalogOf([{ ...row("example", 50), ...speedFields }]).catalog)("example");
+    expect(facts).toMatchObject({ score: 50 });
+    if (expected === undefined) expect(facts).not.toHaveProperty("speed");
+    else expect(facts?.speed).toBe(expected);
+  });
+}
 
 test("the probe records score; list price; speed; name: for a configured model and for a listed one", async () => {
   const f = fixture({ configured: "frontier", partial: "mid", unknown: "cheap" }, "fake", ["listed", "unknown"]);

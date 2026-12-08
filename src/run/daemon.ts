@@ -1,12 +1,13 @@
+import { graphSpecIdentity } from "./engagement-spec.js";
+import { cancellableTipBattery, checkoutChange, closeVerificationCheckout, openVerificationCheckout } from "./verification-checkout.js";
 import { z } from "zod";
 import { HOST_PROBE_SAMPLE_MS, HOST_PROBE_SAMPLES, HostDegradedError, hostDegraded, observeHost, type HostObservation } from "./host-health.js";
 import { isVitestTestCommand, runWithInterruptionSink, VITEST_CACHE_ENV, worktreeVitestCache, type HostInterruption } from "../gates/test-manifest.js";
-import { COMMAND_LEASE_TOKEN_ENV, commandLeaseEnvironment, CommandLeases, currentCommandLeaseToken, isRunnerCommand, runWithCommandLease, withCommandLease } from "./lease.js";
+import { COMMAND_LEASE_TOKEN_ENV, CommandLeases, isRunnerCommand, runWithCommandLease } from "./lease.js";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { createHash, type Hash, randomBytes } from "node:crypto";
+import { createHash, type Hash, randomBytes, randomUUID } from "node:crypto";
 import { shq } from "../adapters/types.js";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,10 +43,10 @@ import { distFingerprint } from "../cli/commands/version.js";
 import { augmentRetryBrief, consult, renderRetryGuidance, type ConsultInvocation, type ConsultVerdict } from "./consult.js";
 import { executionSignal, remainingExecutionMs, withExecutionBudget, withoutExecutionBudget, ExecutionBudgetExceeded } from "./execution-budget.js";
 import { repairSelectionDecision, repairSelectionEnabled } from "./repair-selection.js";
-import { executedFullTest, failureDisposition, INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT, interruptedLedger, isInterruptedResult, LISTING_INVOCATION_SUFFIX, readAccountingJournal, refusedLedger, reserveInfrastructureRetry, type InterruptedLedger } from "./recovery.js";
+import { candidateReservations, executedFullTest, keyedTest, readCandidateHistory, witnessedCandidateTest, type CandidateTestEvidence, failureDisposition, INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT, interruptedLedger, isInterruptedResult, LISTING_INVOCATION_SUFFIX, readAccountingJournal, refusedLedger, reserveInfrastructureRetry, type InterruptedLedger } from "./recovery.js";
 import { runEnvironment } from "./environment.js";
 import { isRegisteredWorktree, ownSafetyRefs, withKeptSafetyRefs, quarantineAndRetry, WorktreeInfraError, WorktreePathExistsError } from "./worktree-quarantine.js";
-import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, reflogWitness, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, SUITE_PARENT_ENV, verificationProtocol, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
+import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, verificationProtocol, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
 import { MASK } from "./redact.js";
 import { runInteractiveSeed, type InteractiveSeedResult } from "./interactive-seed.js";
 import { answerTrustDialog, type TrustAnswer } from "./trust-dialog.js";
@@ -55,7 +56,7 @@ import { ADJUDICATOR_INDEPENDENCE_CAUSE, adjudicatorParkHasMaterialReview, first
 import { applyScopeAmendments, activeRetryBan, interruptedAttempt, RESUME_HARVEST_SOURCE, resumeHarvestAuthor, approvalAction, APPROVAL_REFUSED, ATTEMPT_CAP_RELEASE, REVIEW_UPHELD_RELEASE, effectiveEvents, foldDecisions, physicalLine, staleApprovals, classifyTaskFailure, classifyWorkerResultCause, deferredReviewFindings, formatPriorFindingEvidence, GATE_FINGERPRINT_CAP, GATE_SATISFIED_RELEASE, identicalGateFailures, isDeferredFinding, journaledFailureBrief, Journal, loadRoutingProfile, newRunId, normalizeGateFailure, outstandingConsultGuidance, readableExcerpt, receiptOrigin, recordedBinding, outstandingReviewFindings, pendingApprovalActions, pendingRechecks, pendingRepairFindings, phaseForGate, priorJudgments, readPriorRunEvidence, recordedTaskFailureKind, reraisedReviewChains, RECHECK_RELEASE, renderStructuredReviewFinding, repairReachSinceApproval, repairsSinceApproval, reviewRoundsSinceApproval, runHasEnded, standingRulings, structuredFindings, upheldFeedbackByTask, type CurrentAttemptGateReplay, type JournalEvent, type ParkKind, type ResumeState, type RetryMode, type StructuredFinding } from "./journal.js";
 import { waiveProof } from "./waive-proof.js";
 import { decisionCommands, type DecisionPark } from "./decision-verbs.js";
-import { decisionEvents, pendingRemovalTransition, planResumeGraph, REMOVAL_SPLIT_COMPLETE, removedTasks, failedGateRowBeforePark, foldOwedChecks, parseJournalText, readReviewDurationHistory, REVIEW_DURATION_SAMPLES } from "./journal.js";
+import { decisionEvents, heldSplitParks, pendingRemovalTransition, planResumeGraph, REMOVAL_SPLIT_COMPLETE, removedTasks, failedGateRowBeforePark, foldOwedChecks, readJournalSnapshot, readReviewDurationHistory, REVIEW_DURATION_SAMPLES } from "./journal.js";
 import { withRulings, type RuledTask } from "./rulings.js";
 import { normalizeGateOutcome } from "./outcome.js";
 import { productionSeatProbes, readmitRetiredSeats, readmittedSeat, recordReadmitVerdict, retiredSeats as retiredReviewSeats, type SeatProbes } from "./seat-readmit.js";
@@ -65,6 +66,8 @@ import { newestPark } from "../cli/commands/approve.js";
 import { grantedDiffCapReason, hasActiveGrant } from "../cli/files-flag.js";
 import { carriedAuthorVendors, gateReviewerFloor, isDiffCapPark, isGarbageReview, pickReviewer, type ReviewClosure } from "../gates/review.js";
 import { acquireApprovalSerialization, acquireRunLock, isPidLive, releaseRunLock } from "./lock.js";
+import { reconcileStackPublications, unresolvedStackPublication, type StackReconcileOutcome } from "./stack-publish.js";
+import { qualifyStackRefBackend, type StackRefQualification } from "./stack-ref-transaction.js";
 import { NoTrailerStreak } from "./no-trailer-streak.js";
 import { checkIntegrationIdentity, ensureIntegration, integrationBranch, type IntegrationLeg, type IntegrationRefState, integrationRepairText, mergeTask, readIntegrationRef, reusedTipEvidence, type TipVerifyResult, verifyIntegrationTip } from "./merge.js";
 import { channelExclusion, climbChannel, inTaskPool, marginalCostRank, nextChannel, poolExhaustion, route, taskPool } from "../route/router.js";
@@ -194,10 +197,14 @@ export {
 } from "./stall.js";
 
 export interface RunOptions {
+  /**
+   * T9 pre-anchor recovery. An injected qualification may be reused by the staged writer.
+   * Ordinary resume qualifies the backend on demand when publication remains unresolved.
+   */
+  stackPublication?: { qualification: StackRefQualification };
   runId?: string;
   resume?: boolean;
-  // v1.53 T5: prior run this run supersedes. Validated before any state for the new run exists;
-  // the prior journal gains ONE appended `superseded` event (append-only, never rewritten).
+  // The synced successor start is authority. A matching reverse row records it in the predecessor.
   supersedes?: string;
   // T3 (Sol #2 / Fable F2): operator's audited release of the engagement-identity guard so the
   // sanctioned stop-amend-resume workflow keeps working — the daemon refuses a mismatched/unbound
@@ -322,6 +329,7 @@ export interface RunSummary {
   tipVerify?: "passed" | "failed";
   /** additive beside the legacy tipVerify enum: HOW the close's latest verification cycle earned its verdict */
   tipProof?: TipProof;
+  tipCloseKey?: string;
   lastMergedTask?: string;
   /** T14: did every approval this run accepted actually get enacted, or did the run end over one? */
   approvalDisposition?: "complete" | "outstanding";
@@ -687,7 +695,8 @@ export type HistoryResolution = { ok: true; rows: ResolvedRow[]; approvals: Map<
 /** Row 337 (D-2181 D3 D4): the ONE whole-history resolver every force, reuse-source and wording decision reads,
  * validating EVERY row before any filter by task or gate. `identity: false` — a force whose task, subject or attempt
  * cannot be read, so whose obligation it is cannot be established — outranks the rest. */
-export function resolveTestHistory(events: readonly unknown[], runId: string): HistoryResolution {
+export function resolveTestHistory(events: readonly unknown[], runId: string,
+  witnessed?: CandidateTestEvidence): HistoryResolution {
   let soft: { reason: string; identity: boolean } | undefined;
   const rows: ResolvedRow[] = [];
   const seen = new Set<string>(); // every invocation token an earlier gate-result row journaled
@@ -750,9 +759,17 @@ export function resolveTestHistory(events: readonly unknown[], runId: string): H
     for (const k of invocations) seen.add(k);
     if (!d || !named(e.taskId) || !named(d.gate)) { soft ??= { reason: "a gate-result row names no readable task or gate", identity: true }; continue; }
     if (d.gate !== "test") continue;
+    const candidate = witnessed?.(d);
+    if (candidate === false || candidate === undefined && keyedTest(d)) continue;
     const p = TestRowSchema.safeParse(e);
     if (!p.success) { soft ??= { reason: "a test gate-result row does not match the accounting schema", identity: true }; continue; }
     const row = p.data;
+    if (candidate === true) {
+      rows.push({ kind: "test", at, taskId: row.taskId, commit: row.data.commit,
+        attempt: row.data.attempt, engagement: engagement(row.taskId), approvalLine: approvals.get(row.taskId)?.line,
+        data: row.data, exec: "full" });
+      continue;
+    }
     const proof = executionProof(row, runId);
     let exec: ResolvedTest["exec"];
     if (reuseFlagged(row.data)) exec = "reused";
@@ -784,21 +801,9 @@ export function resolveTestHistory(events: readonly unknown[], runId: string): H
   }
   return soft ? { ok: false, ...soft } : { ok: true, rows, approvals };
 }
-/** Row 337 (D-2181 D3, OBS-1178): the strict accounting read the force fold and the park wording take, each row keeping
- * its PHYSICAL journal line so the decision fold binds approvals and refusals by the line an operator's token names —
- * never a compacted index a blank line shifts. A whole strict read's rows are the journal reader's own line-stamped
- * rows (their prefix: the journal is append-only); a read with an unreadable line is unprovable whatever its lines,
- * and a journal that shrank between the two reads fails the read. */
+/** The strict accounting read keeps physical positions for approval and refusal bindings. */
 export function readTestHistory(path: string): ReturnType<typeof readAccountingJournal> {
-  const read = readAccountingJournal(path);
-  if (!read.ok || read.unreadable > 0) return read;
-  try {
-    const sourced = parseJournalText(readFileSync(path, "utf8"));
-    return sourced.length < read.events.length ? { ok: false, error: "the journal shrank under the read" }
-      : { ...read, events: sourced.slice(0, read.events.length) };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+  return readAccountingJournal(path);
 }
 /** `unprovable` with `identity: true`: only the history is unreadable — no reuse answers, the test measures.
  * With `identity: false` a subject is unreadable, so nothing can be measured on it: park infra. */
@@ -808,9 +813,9 @@ export type FreshForce = { kind: "none" } | { kind: "pending"; attempt: number; 
  * same subject journaled after the force, in a later engagement or at an attempt no earlier than every force it answers
  * (`reaches`), consumes it (whatever its verdict); duplicate force rows are one obligation. A funded force also
  * needs the same effective approval and tree on its consumer. A superseding approval has its own budget. */
-export function pendingFreshForce(events: readonly JournalEvent[], runId: string, taskId: string, subject: unknown, unreadable = 0): FreshForce {
+export function pendingFreshForce(events: readonly JournalEvent[], runId: string, taskId: string, subject: unknown, unreadable = 0, witnessed?: CandidateTestEvidence): FreshForce {
   if (typeof subject !== "string" || !subject) return { kind: "unprovable", reason: "the gate subject is unreadable", identity: false };
-  const history = resolveTestHistory(events, runId);
+  const history = resolveTestHistory(events, runId, witnessed);
   if (!history.ok && !history.identity) return { kind: "unprovable", reason: history.reason, identity: false };
   if (unreadable > 0) return { kind: "unprovable", reason: `${unreadable} unreadable journal line(s) could hide a force or its consumer`, identity: true };
   if (!history.ok) return { kind: "unprovable", reason: history.reason, identity: true };
@@ -841,10 +846,10 @@ const testRowData = (e: unknown): Record<string, unknown> | undefined =>
  * unchanged — a reused row lends its own stamped `originAttempt` or none, an owned execution (full or selected screen
  * alike) lends its own attempt, and a copy, an unexecuted row or an unprovable history lends none. Ownership decides
  * only whether the lender EXECUTED; no receipt join ever names, vetoes or replaces a source. */
-export function replaySource(events: readonly JournalEvent[], runId: string, at: number): number | undefined {
+export function replaySource(events: readonly JournalEvent[], runId: string, at: number, witnessed?: CandidateTestEvidence): number | undefined {
   const data = testRowData(events[at]);
-  if (data && reuseFlagged(data)) return stampedOrigin(data);
-  const history = resolveTestHistory(events, runId);
+  if (data && !keyedTest(data) && witnessed?.(data) === undefined && reuseFlagged(data)) return stampedOrigin(data);
+  const history = resolveTestHistory(events, runId, witnessed);
   const lender = history.ok ? history.rows.find((r): r is ResolvedTest => r.kind === "test" && r.at === at) : undefined;
   return lender?.exec === "full" || lender?.exec === "partial" ? lender.attempt : undefined;
 }
@@ -858,7 +863,7 @@ export type TestRedEvidence =
  * Execution is classified from the strict resolver — fresh only for an owned full execution after the subject's
  * force; an unprovable history, an unexecuted row or a copy proves nothing. Never details prose, timing, a
  * phase-start, an approval or a force row. */
-export function testRedEvidence(events: readonly JournalEvent[], runId: string, taskId: string, subject: string, unreadable = 0): TestRedEvidence {
+export function testRedEvidence(events: readonly JournalEvent[], runId: string, taskId: string, subject: string, unreadable = 0, witnessed?: CandidateTestEvidence): TestRedEvidence {
   let at = events.length - 1;
   for (; at >= 0; at--) {
     const d = testRowData(events[at]);
@@ -867,10 +872,12 @@ export function testRedEvidence(events: readonly JournalEvent[], runId: string, 
   if (at < 0) return { kind: "unproved", interrupted: false };
   const data = events[at]!.data;
   const interrupted = isInterruptedResult({ pass: false, meta: data });
-  if (reuseFlagged(data)) return { kind: "reused", source: stampedOrigin(data), interrupted };
+  if (!keyedTest(data) && witnessed?.(data) === undefined && reuseFlagged(data)) {
+    return { kind: "reused", source: stampedOrigin(data), interrupted };
+  }
   // a dropped line could hide a force, a contradicting receipt or the consumer: never executed, fresh or screen
   if (unreadable > 0) return { kind: "unproved", interrupted: false };
-  const history = resolveTestHistory(events, runId);
+  const history = resolveTestHistory(events, runId, witnessed);
   const row = history.ok ? history.rows.find((r): r is ResolvedTest => r.kind === "test" && r.at === at) : undefined;
   if (!history.ok || !row) return { kind: "unproved", interrupted: false };
   // fresh only for a red executed AFTER the subject's force: an older attempt journaled late never is
@@ -1198,7 +1205,8 @@ const gateMeasurement = (meta: Record<string, unknown> = {}): Record<string, unk
 /** When the funded execution confirms the recheck's red on the same tree, the worker-backed
  * measurement takes its place in the fingerprint budget. The recheck authorized the dispatch, and
  * counting both would spend a ladder rung merely for taking the measurement owed by that decision. */
-function confirmedRecheckRed(events: JournalEvent[], runId: string, taskId: string, fingerprint: string): JournalEvent | undefined {
+function confirmedRecheckRed(events: JournalEvent[], runId: string, taskId: string, fingerprint: string,
+  witnessed?: CandidateTestEvidence): JournalEvent | undefined {
   if (!events.some((e) => e.taskId === taskId && e.event === "gate-fresh-forced" && e.data.reason === FUNDED_TEST_RED)) return undefined;
   const own = effectiveEvents(events).filter((e) => e.taskId === taskId);
   const at = own.map((e) => e.event).lastIndexOf("task-approved");
@@ -1206,7 +1214,7 @@ function confirmedRecheckRed(events: JournalEvent[], runId: string, taskId: stri
   if (approval?.data.release !== RECHECK_RELEASE || approval.data.onRed !== "repair") return undefined;
   const battery = own.slice(at + 1).find((e) => e.event === RECHECK_ENACTMENT && e.data.pass === false);
   if (!battery) return undefined;
-  const history = resolveTestHistory(events, runId);
+  const history = resolveTestHistory(events, runId, witnessed);
   if (!history.ok) return undefined;
   const approvalLine = physicalLine(events, events.indexOf(approval));
   const force = history.rows.find((r): r is ResolvedForce =>
@@ -1225,10 +1233,12 @@ function confirmedRecheckRed(events: JournalEvent[], runId: string, taskId: stri
 
 /** Row 337 (D-2181 D2): interrupted reds never enter the fingerprint budget. Keep the origin of a
  * confirmed recheck red available to the count's reuse fold, while excluding its occurrence. */
-function conclusiveGateFailures(events: JournalEvent[], runId: string, taskId: string, gate: string, normalized: string): number {
-  const confirmed = gate === "test" ? confirmedRecheckRed(events, runId, taskId, normalized) : undefined;
+function conclusiveGateFailures(events: JournalEvent[], runId: string, taskId: string, gate: string, normalized: string,
+  witnessed?: CandidateTestEvidence): number {
+  const confirmed = gate === "test" ? confirmedRecheckRed(events, runId, taskId, normalized, witnessed) : undefined;
   return identicalGateFailures(events
-    .filter((e) => !(e.event === "gate-result" && isInterruptedResult({ pass: e.data.pass, meta: e.data })))
+    .filter(({ event, data }) => event !== "gate-result" || (!isInterruptedResult({ pass: data.pass, meta: data })
+      && (data.gate !== "test" || witnessed?.(data) !== false && (!keyedTest(data) || witnessed?.(data) === true))))
     .map((e) => e === confirmed ? { ...e, data: { ...e.data, replayMeasurement: true } } : e), taskId, gate, normalized);
 }
 
@@ -1907,7 +1917,8 @@ function lastVerifyCycle(events: JournalEvent[]): VerifyCycle | undefined {
       continue;
     }
     if (e.event === "tip-verify-cancelled") {
-      if (cur) cur.failed = true;
+      if (e.data.reason === "publication-cut") cur = undefined;
+      else if (cur) cur.failed = true;
       continue;
     }
     if (e.event === "run-end") {
@@ -1944,6 +1955,28 @@ function lastVerifyCycle(events: JournalEvent[]): VerifyCycle | undefined {
   return cur;
 }
 
+// A held close can reuse its commands inside the same still-running engagement.
+function isHeldTipCycle(events: JournalEvent[]): boolean {
+  const start = events.map((event) => event.event).lastIndexOf("tip-verify-start");
+  const after = events.slice(start + 1);
+  return start >= 0 && after.some((event) => event.event === "end-condition-held")
+    && !after.some((event) => ["run-start", "run-resume", "run-end", "tip-verify-cancelled"].includes(event.event));
+}
+
+function hasLockedTipClose(events: JournalEvent[], tip: string, cmdHash: string): boolean {
+  const start = events.map((event) => event.event).lastIndexOf("tip-verify-start");
+  if (start < 0) return false;
+  const subsequent = events.slice(start + 1);
+  const close = subsequent.findIndex((event) => event.event === "tip-identity-close"
+    && event.data.tip === tip && event.data.cmdHash === cmdHash && event.data.commandFree !== true);
+  if (close < 0 || subsequent.slice(0, close).some((event) =>
+    ["tip-verify-cancelled", "run-start", "run-resume", "run-end"].includes(event.event))) return false;
+  const terminal = subsequent.slice(close + 1).find((event) =>
+    event.event === "run-start" || event.event === "run-resume" || event.event === "run-end");
+  return terminal?.event === "run-end" && terminal.data.tipCloseKey === subsequent[close]!.data.key
+    && terminal.data.tipVerify === "passed" && terminal.data.fatal !== true;
+}
+
 export interface TipProof {
   kind: "fresh" | "reused" | "failed" | "incomplete";
   /** Each completed gate keeps its own execution provenance, even in a mixed cycle. */
@@ -1967,7 +2000,7 @@ export function runEndTipProof(events: readonly JournalEvent[]): TipProof {
   const tip = typeof rawTip === "string" ? rawTip : undefined;
   const proof = (kind: TipProof["kind"]): TipProof => ({ kind, ...(tip ? { tip } : {}) });
   const after = events.slice(start + 1);
-  if (after.some((e) => e.event === "tip-verify-cancelled" && e.data.reason === "cleanup-permission")) return proof("incomplete");
+  if (after.some((e) => e.event === "tip-verify-cancelled" && ["cleanup-permission", "publication-cut"].includes(String(e.data.reason)))) return proof("incomplete");
   if (after.some((e) => e.event === "tip-verify-failed")) return proof("failed");
   if (after.some((e) => e.event === "tip-verify-cancelled")) return proof("incomplete");
   const rows = after.filter((e) => e.event === "tip-verify" && e.data.pass === true && e.data.tip === tip);
@@ -2004,115 +2037,6 @@ export function formatTipProof(p: TipProof): string {
   }
 }
 
-// Isolate the battery so cancellation can stop its control flow as well as its shell children.
-// The child uses the same verifier and capacity; only the daemon writes lifecycle verdict rows.
-async function cancellableTipBattery(
-  intWt: string, commands: Record<string, string>, runDir: string,
-  baseline: Baseline | undefined, signal: AbortSignal, evidence: GateEvidenceOptions = {}, deferVerdicts = false,
-): Promise<Awaited<ReturnType<typeof verifyIntegrationTip>>> {
-  signal.throwIfAborted();
-  const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
-  const script = `
-    import childProcess from 'node:child_process';
-    import { syncBuiltinESMExports } from 'node:module';
-    const shells = new Set();
-    let cancelled = false;
-    const spawn = childProcess.spawn;
-    childProcess.spawn = (...args) => {
-      // Preserve the owning daemon's census identity across this implementation subprocess.
-      if (args[2]?.env) args[2] = { ...args[2], env: { ...args[2].env, ${JSON.stringify(SUITE_PARENT_ENV)}: ${JSON.stringify(String(process.pid))} } };
-      const child = spawn(...args);
-      if (child.pid && args[2]?.detached) shells.add(child.pid);
-      child.once('close', () => shells.delete(child.pid));
-      return child;
-    };
-    syncBuiltinESMExports();
-    process.on('SIGTERM', () => {
-      cancelled = true;
-      for (const pid of shells) {
-        try { process.kill(-pid, 'SIGKILL'); }
-        catch (error) { if (error.code !== 'ESRCH') { console.error(error); process.exit(1); } }
-      }
-      // Reap the shell pipes before exiting; no verifier continuation may start another gate.
-      childProcess.spawn = () => { throw new Error('tip verify cancelled'); };
-      syncBuiltinESMExports();
-      const reaped = () => { if (!shells.size) process.exit(143); else setTimeout(reaped, 10); };
-      reaped();
-    });
-    const { verifyIntegrationTip } = await import(${JSON.stringify(new URL(`./merge.${extension}`, import.meta.url).href)});
-    const { runWithVerificationBudget } = await import(${JSON.stringify(new URL(`./git.${extension}`, import.meta.url).href)});
-    const { runWithCommandLease } = await import(${JSON.stringify(new URL(`./lease.${extension}`, import.meta.url).href)});
-    let sequence = 0;
-    const grants = new Map();
-    const commandCapacities = new Map();
-    process.on('message', (message) => {
-      if (message.type === 'lease-grant') { grants.get(message.id)?.(message); grants.delete(message.id); }
-    });
-    const lease = async (command, execute) => {
-      const id = ++sequence;
-      const grant = new Promise(resolve => grants.set(id, resolve));
-      process.send({ type: 'lease-acquire', id, command });
-      const { capacity, token } = await grant;
-      commandCapacities.set(command, capacity);
-      try { return await runWithVerificationBudget(capacity, () => execute(token)); }
-      finally { process.send({ type: 'lease-release', id }); }
-    };
-    let input = ''; for await (const chunk of process.stdin) input += chunk;
-    const { intWt, commands, runDir, baseline, capacity, evidence, deferVerdicts } = JSON.parse(input);
-    try {
-      const result = await runWithVerificationBudget(capacity, () => runWithCommandLease(lease, () => verifyIntegrationTip(intWt, commands, runDir, baseline, evidence, { deferVerdicts })));
-      if (!cancelled) process.stdout.write(JSON.stringify(result.map(row => ({ ...row, capacity: [...commandCapacities].reverse().find(([command]) => command === row.cmd || command.startsWith(row.cmd + " "))?.[1] ?? capacity }))));
-    } catch (error) { if (!cancelled) throw error; }
-    finally { process.disconnect(); }
-  `;
-  const child = spawn(process.execPath, [
-    ...(extension === "ts" ? ["--import", createRequire(import.meta.url).resolve("tsx")] : []),
-    "--input-type=module", "-e", script,
-  ], { env: commandLeaseEnvironment(process.env), stdio: ["pipe", "pipe", "pipe", "ipc"], detached: true });
-  const releases = new Map<number, () => void>();
-  const leases = new Set<Promise<unknown>>();
-  let closed = false;
-  child.on("message", (message: { type: string; id: number; command: string }) => {
-    if (message.type === "lease-release") { releases.get(message.id)?.(); releases.delete(message.id); }
-    if (message.type !== "lease-acquire") return;
-    const held = withCommandLease(message.command, async () => {
-      if (closed || signal.aborted) return;
-      const released = new Promise<void>((resolve) => releases.set(message.id, resolve));
-      child.send({ type: "lease-grant", id: message.id, capacity: resolvedCapacity(), token: currentCommandLeaseToken() });
-      await released;
-    });
-    leases.add(held);
-    void held.catch(() => {}).finally(() => leases.delete(held));
-  });
-  let output = "";
-  let errors = "";
-  child.stdout!.on("data", (chunk) => { output += chunk; });
-  child.stderr!.on("data", (chunk) => { errors += chunk; });
-  const cancel = () => { child.kill("SIGTERM"); };
-  const finished = new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => {
-      closed = true;
-      for (const release of releases.values()) release();
-      releases.clear();
-      if (signal.aborted && (code === 143 || code === null)) reject(signal.reason);
-      else if (code !== 0) reject(new Error(`tip verifier exited ${code}: ${errors}`));
-      else resolve();
-    });
-  });
-  signal.addEventListener("abort", cancel, { once: true });
-  child.stdin!.on("error", () => { /* exit/abort is reported by finished */ });
-  child.stdin!.end(JSON.stringify({ intWt, commands, runDir, baseline, capacity: resolvedCapacity(), evidence, deferVerdicts }));
-  try {
-    if (signal.aborted) cancel();
-    await finished;
-    return JSON.parse(output);
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    await Promise.allSettled(leases);
-  }
-}
-
 /** 2.8.1 T1 (ANL-023 §7.1): what run end checks the integration ref against; `expected` absent = the opening read. */
 export interface TipIdentity { repo: string; branch: string; expected?: string }
 export type IdentityLeg = IntegrationLeg | "setup" | "witness" | "checkout";
@@ -2134,7 +2058,7 @@ function journaledTip(events: readonly JournalEvent[]): string | undefined {
 
 /**
  * 2.8.1 T3 (ANL-023 §7.3): anchor A of a run whose run-start carries `integrationAnchor: "journal"` — the newest merge
- * row's commit (that row must carry a `from`), else the run-start base; any of them not an object id is unreadable.
+ * row's commit, else the run-start base. The merge binds its predecessor through `from` or the stack transaction.
  * No marker: undefined (legacy-ref). Resume and approve both read it.
  */
 export function integrationAnchor(events: readonly JournalEvent[]): { anchor: string } | { unreadable: string } | undefined {
@@ -2145,7 +2069,17 @@ export function integrationAnchor(events: readonly JournalEvent[]): { anchor: st
   const merge = [...events].reverse().find((e) => e.event === "merge");
   if (!merge) return oid(start.data.baseRef) ? { anchor: start.data.baseRef } : { unreadable: `run-start baseRef is ${show(start.data.baseRef)}, not an object id` };
   if (!oid(merge.data.commit)) return { unreadable: `the newest merge row's commit is ${show(merge.data.commit)}, not an object id` };
-  if (!oid(merge.data.from)) return { unreadable: `the newest merge row's from is ${show(merge.data.from)}, not an object id` };
+  if (merge.data.transactionKey !== undefined) {
+    const history = events.slice(0, events.lastIndexOf(merge));
+    const keys = ["runId", "engagementKey", "attempt", "joinKey", "closeKey", "jobKey", "transactionKey", "executionKey", "E", "S"];
+    const bound = (row: JournalEvent) => row.taskId === merge.taskId && keys.every((key) => row.data[key] === merge.data[key]);
+    const published = history.findIndex((row) => row.event === "stack-publish" && bound(row));
+    const intended = published >= 0 && history.slice(0, published).some((row) => row.event === "stack-intent" && bound(row));
+    if (!intended || !oid(merge.data.E) || merge.data.S !== merge.data.commit
+      || keys.some((key) => merge.data[key] === undefined)) return { unreadable: "the newest stack merge has no matching intent and publication" };
+  } else if (!oid(merge.data.from)) {
+    return { unreadable: `the newest merge row's from is ${show(merge.data.from)}, not an object id` };
+  }
   return { anchor: merge.data.commit };
 }
 
@@ -2204,7 +2138,7 @@ export function appendIdentityFailure(journal: Journal, f: {
   started: boolean; branch: string; expected?: string; leg: IdentityLeg; details: string;
   state?: IntegrationRefState; cmdHash: string; capacity: RunCapacity; tipEnvironment?: TipEnvironment; infra?: boolean;
 }): void {
-  if (!f.started) journal.append("tip-verify-start", undefined, { tip: f.expected, cmdHash: f.cmdHash, capacity: f.capacity, tipEnvironment: f.tipEnvironment, gates: [], cached: false });
+  if (!f.started) journal.append("tip-verify-start", undefined, { tip: f.expected, identityFailure: true, cmdHash: f.cmdHash, capacity: f.capacity, tipEnvironment: f.tipEnvironment, gates: [], cached: false });
   const found = f.state?.kind === "regular" || f.state?.kind === "symbolic" ? f.state.commit : undefined;
   journal.append("tip-verify-failed", undefined, {
     gate: "integration", cmd: "", exitCode: 1, fingerprints: [], details: f.details, ...(f.infra ? { infra: true } : {}),
@@ -2227,48 +2161,6 @@ Promise<{ ok: true; expected: string } | { ok: false; leg: IntegrationLeg; state
   if (identity.expected === undefined) return state.kind === "regular" ? { ok: true, expected: state.commit } : fail(state.kind, state);
   if (state.kind === "regular" && state.commit === identity.expected) return { ok: true, expected: identity.expected };
   return fail(state.kind === "regular" ? "value" : state.kind, state);
-}
-
-/** C: a fresh detached checkout of `expected` whose HEAD reflog is established and validated before the battery. */
-async function openVerificationCheckout(repo: string, expected: string, created: (dir: string) => void):
-Promise<{ ok: true; dir: string; h0: string[] } | { ok: false; leg: "setup" | "witness"; details: string; infra?: true }> {
-  const parent = join(tickmarkrDir(repo), WORKTREES_DIR);
-  mkdirSync(parent, { recursive: true });
-  // A killed daemon never reaches the caller's finally; sweep checkouts whose owner is dead.
-  for (const entry of readdirSync(parent)) {
-    const owner = /^tip-verify-(\d+)-\w{6}$/.exec(entry)?.[1];
-    if (!owner || isPidLive(Number(owner))) continue;
-    const stale = join(parent, entry);
-    try { await removeWorktree(repo, stale); }
-    catch (error) {
-      // queue row 283: a permission loss on a dead owner's checkout (macOS folder access) skips that entry; it never
-      // blocks this checkout, which takes a fresh name, and the next sweep retries it. Any other failure stays fatal.
-      if (!tipCleanupPermissionDenied(error, stale)) throw error;
-    }
-  }
-  const dir = mkdtempSync(join(parent, `tip-verify-${process.pid}-`));
-  created(dir);
-  const added = await addDetachedWorktree(repo, dir, expected, undefined, { logHead: true });
-  if (added.code !== 0) return { ok: false, leg: "setup", infra: true, details: `verification checkout setup failed (add: ${(added.stderr || added.stdout).trim()})` };
-  if (!linkNodeModules(repo, dir, { force: true })) return { ok: false, leg: "setup", infra: true, details: "verification checkout setup failed (node_modules link returned false)" };
-  const h0 = await reflogWitness(dir, "HEAD");
-  if (h0.code !== 0 || h0.lines[0] !== expected) {
-    const why = h0.code !== 0 ? `exit ${h0.code}` : h0.lines.length === 0 ? "no reflog" : `newest is ${short(h0.lines[0])}`;
-    return { ok: false, leg: "witness", details: `verification checkout witness unavailable: ${why}` };
-  }
-  return { ok: true, dir, h0: h0.lines };
-}
-
-/** K: C's HEAD still detached at `expected` under the same reflog, and its index and tracked files equal expected's tree. */
-async function checkoutChange(dir: string, expected: string, h0: string[]): Promise<string | undefined> {
-  if ((await shGit("git symbolic-ref -q HEAD", dir)).code !== 1) return "HEAD symbolic";
-  const head = await shGit("git rev-parse HEAD", dir);
-  if (head.code !== 0 || head.stdout.trim() !== expected) return `HEAD moved to ${short(head.code === 0 ? head.stdout.trim() : undefined)}`;
-  const witness = await reflogWitness(dir, "HEAD");
-  if (witness.code !== 0 || witness.lines.join("\n") !== h0.join("\n")) return "HEAD reflog changed";
-  const status = await shGit("git status --porcelain=v1 --untracked-files=no --ignore-submodules=none", dir);
-  if (status.code !== 0 || status.stdout.trim() !== "") return `tracked content: ${(status.stdout || status.stderr).trimEnd() || `exit ${status.code}`}`;
-  return undefined;
 }
 
 /**
@@ -2321,7 +2213,9 @@ export async function verifyIntegrationTipCached(
     const porcelain = await shGit("git status --porcelain", intWt);
     clean = porcelain.code === 0 && porcelain.stdout.trim() === "";
   }
-  const last = lastVerifyCycle(journal.read());
+  const history = journal.read();
+  const last = lastVerifyCycle(history);
+  const hasEngagement = history.some((row) => row.event === "run-start" || row.event === "run-resume");
   const gates = Object.keys(commands).filter((g) => g !== "tipTest");
   if (!gates.includes("test") && commands.tipTest) gates.push("test");
   // Queue row 24 (D-2134 R2/Q6/Q7): carry requires tip, commands, every gate and capacity AND the stamped runner
@@ -2331,6 +2225,7 @@ export async function verifyIntegrationTipCached(
     && gates.every((g) => last.gates.has(g))
     && last.capacities.every((recorded) => sameCapacity(recorded, capacity))
     && last.tipEnvironments.every((recorded) => sameTipEnvironment(recorded, tipEnvironment))
+    && (!identity || !hasEngagement || isHeldTipCycle(history) || hasLockedTipClose(history, tip, cmdHash))
     && !dependencyLinkRefusal(identity?.repo ?? intWt);
   // A pair can be verified red and then green without either SHA or command hash changing (for
   // example, an external service or ignored fixture recovers). Delimit attempts explicitly so that
@@ -2408,30 +2303,6 @@ export async function verifyIntegrationTipCached(
     if (checkout) cleanupCancelled = await closeVerificationCheckout(identity.repo, checkout, journal);
   }
   return cleanupCancelled ? { ...close, cancelled: "cleanup-permission", deferred: [] } : close;
-}
-
-async function closeVerificationCheckout(repo: string, checkout: string, journal: Journal): Promise<boolean> {
-  try { await removeWorktree(repo, checkout); return false; }
-  catch (error) {
-    if (!tipCleanupPermissionDenied(error, checkout)) throw error;
-    journal.append("tip-verify-cancelled", undefined, { reason: "cleanup-permission", checkout, details: error.message });
-    return true;
-  }
-}
-
-/** Only this checkout's cleanup: dropWorktree reports each failed rm/prune step, separated by "; ". */
-function tipCleanupPermissionDenied(error: unknown, checkout: string): error is Error {
-  if (!(error instanceof Error) || !error.message.startsWith(`cleanup of ${checkout} through `)) return false;
-  const marker = " failed: ";
-  const start = error.message.indexOf(marker);
-  if (start < 0) return false;
-  const steps = error.message.slice(start + marker.length).split(/; (?=git worktree prune(?: \(|:))/u);
-  return steps.every(step => {
-    const command = step.startsWith(`rm -rf ${shq(checkout)}`) ? `rm -rf ${shq(checkout)}` : "git worktree prune";
-    if (!step.startsWith(command)) return false;
-    const diagnostic = /^(?: \(-?\d+\))?: ([\s\S]*)$/u.exec(step.slice(command.length))?.[1];
-    return diagnostic !== undefined && /Operation not permitted|Permission denied|EPERM|EACCES/u.test(diagnostic);
-  });
 }
 
 /** OBS-953: a detected wall-over-monotonic discontinuity journals `host-suspend` (its offset was
@@ -3057,24 +2928,6 @@ async function subjectAuthors(events: readonly JournalEvent[], taskId: string, w
   }
 }
 
-// T7 (v1.86): a first run-end append that fails AFTER partial bytes landed leaves a torn tail at
-// EOF with no newline; a blind retry would glue the run-end line onto those bytes and readJsonl's
-// torn-line tolerance would drop the retry too — no terminal record despite a successful write.
-// Terminating the torn fragment keeps it on disk (dropped as a malformed line, never truncated) so
-// the retried run-end lands on a line of its own.
-const terminateTornJournalTail = (journalPath: string): void => {
-  if (!existsSync(journalPath)) return;
-  const size = statSync(journalPath).size;
-  if (size === 0) return;
-  const fd = openSync(journalPath, "r");
-  try {
-    const tail = Buffer.alloc(1);
-    if (readSync(fd, tail, 0, 1, size - 1) === 1 && tail[0] !== 0x0a) appendFileSync(journalPath, "\n");
-  } finally {
-    closeSync(fd);
-  }
-};
-
 // T7 (v1.86): the fatal handler must never eat the error it reports. Both journal calls are guarded,
 // so a sink failure is reported ALONGSIDE the original error (console.error — the dispatcher's
 // operator-visible line stays the one-line form), never instead of it: a read failure degrades the
@@ -3133,7 +2986,6 @@ export function recordFatalRunEnd(
   }
   const journalPath = join(journal.dir, "journal.jsonl");
   try {
-    terminateTornJournalTail(journalPath);
     journal.append("run-end", undefined, record);
     return tipProof;
   } catch (retryErr) {
@@ -3245,7 +3097,7 @@ function trackReviewMedians(repoRoot: string, runId: string) {
   if (medians.size > 0) {
     const runsRoot = join(repoRoot, stateDirName(repoRoot), "runs");
     for (const [i, id] of [...history.runs].reverse().entries()) {
-      const rows = parseJournalText(readFileSync(join(runsRoot, id, "journal.jsonl"), "utf8"));
+      const { events: rows } = readJournalSnapshot(join(runsRoot, id, "journal.jsonl"));
       for (const row of rows) addSample(row, id === runId ? 0 : i + 1);
     }
   }
@@ -3261,6 +3113,51 @@ function trackReviewMedians(repoRoot: string, runId: string) {
       medians.set(sample.reviewer, sorted.length % 2 ? upper : lower + (upper - lower) / 2);
     },
   };
+}
+
+/**
+ * T9 (staged writer): the pre-anchor closed reconciliation. Under the run lock the caller holds, take
+ * approval serialization, settle every synced stack publication intent and every T7 preparation, and
+ * refuse the resume on any park or contradiction. Recovery never CASes; refusals keep intent and spend.
+ */
+export async function reconcileStackBeforeAnchor(repoRoot: string, runId: string, journal: Journal,
+  qualification: StackRefQualification, notify?: (message: string) => Promise<void>): Promise<StackReconcileOutcome[]> {
+  const serialization = await acquireApprovalSerialization(repoRoot, runId);
+  const parkedBefore = journal.read().length;
+  let outcomes: StackReconcileOutcome[];
+  try {
+    outcomes = await reconcileStackPublications(repoRoot, qualification, journal);
+  } finally { serialization.release(); }
+  // Every spent-claim park this reconciliation journaled is delivered once, naming its journal line and remedy.
+  const rows = journal.read();
+  for (let at = parkedBefore; at < rows.length; at++) {
+    const row = rows[at]!;
+    if (row.event !== "task-human" || row.data.cause !== "stack-spent-claim") continue;
+    await notify?.(`tickmarkr ${runId}: ${row.taskId} parked at journal line ${physicalLine(rows, at)}: ${String(row.data.reason)} — ${String(row.data.remedy)}`);
+  }
+  const refuse = (why: string) => new Error(`refusing to resume ${runId}: ${why}`);
+  for (const outcome of outcomes) {
+    if (outcome.kind === "parked") {
+      throw refuse(`stack publication ${outcome.transactionKey} is parked: ${outcome.reason} (locks: ${outcome.paths.join(", ") || "none"}); retry when ${outcome.retry}`);
+    }
+    if (outcome.kind === "refused") {
+      throw refuse(`stack publication ${outcome.transactionKey} cannot be reconciled: ${outcome.reason} — remedy: ${outcome.remedy}`);
+    }
+  }
+  return outcomes;
+}
+
+function refuseSupersededResume(journal: Journal): void {
+  const successor = journal.successor();
+  if (!successor) return;
+  const report = successor.start && journal.supersessionReport(successor.runId, true);
+  throw new Error(`refusing to resume ${journal.runId}: superseded by ${successor.runId}`
+    + (report ? report.decisions + (report.repair ? `. ${report.repair}` : "") : ""));
+}
+
+function reportSupersession(prior: Journal, successorId: string): void {
+  const { decisions } = prior.supersessionReport(successorId);
+  if (decisions) process.stderr.write(`tickmarkr: warning: run ${prior.runId} superseded by ${successorId}${decisions}\n`);
 }
 
 export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promise<RunSummary> {
@@ -3295,10 +3192,15 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // no lock, journal, or baseline for the new run has been created yet. Opened without a narrate
   // sink: the prior journal append below is silent bookkeeping, not this run's narration.
   const prior = opts.supersedes !== undefined ? Journal.open(repoRoot, opts.supersedes) : undefined;
-  // T6 narrator: one live status surface per run (herdr only — driver.narrator is undefined on
-  // subprocess, so the optional-chain open below is a no-op there). Cosmetic-only: any failure is
-  // swallowed (never affects the run); the operator closes a surviving watch pane.
-  const lock = acquireRunLock(repoRoot, runId);
+  const resuming = opts.resume ? Journal.openForResume(repoRoot, runId) : undefined;
+  const lock = (() => {
+    try { return acquireRunLock(repoRoot, runId); }
+    catch (error) {
+      // A live successor may own the claim. Give its durable decision precedence.
+      if (resuming) refuseSupersededResume(resuming);
+      throw error;
+    }
+  })();
   const endedRunIds = endedRunIdsForReconcile(repoRoot); // one snapshot for every sweep this caller makes
   // D10: the lock is this daemon's liveness record and already carries its pid; status prints that
   // identity beside the supervision row. The `orchestrator` tier belongs exclusively to the seated
@@ -3308,6 +3210,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   let onTermination: ((sig: NodeJS.Signals) => void) | undefined;
   let journal!: Journal;
   let runStarted = false;
+  let settlingSplit = false;
   let taskLoopStarted = false;
   let graph!: RunGraph;
   let fatalPhase = "setup";
@@ -3330,10 +3233,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const started = performance.now();
     let text = `tickmarkr ${runId}: run ended — verdict unknown — run tickmarkr status`;
     try {
-      const raw = readFileSync(join(journal.dir, "journal.jsonl"), "utf8");
-      const events = parseJournalText(raw);
+      const { events, unreadableLines } = readJournalSnapshot(join(journal.dir, "journal.jsonl"));
       // queue row 282: status's readability rule — a nonblank line the parse dropped leaves the verdict unknown.
-      if (events.length !== raw.split("\n").filter((line) => line.trim()).length) throw new Error("the journal holds an unreadable line");
+      if (unreadableLines.length) throw new Error("the journal holds an unreadable line");
       const basis = String(events.length);
       const snapshot = readOperatorState({ events, graph, basis,
         owed: { basis, fold: foldOwedChecks(events, repoRoot) } });
@@ -3347,7 +3249,61 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     driver.postSync({ kind: "run-end", text });
   };
   try {
+  if (resuming) refuseSupersededResume(resuming);
+  if (prior) {
+    const unresolved = unresolvedStackPublication(repoRoot, prior);
+    if (unresolved) throw new Error(`refusing to supersede ${prior.runId}: ${unresolved.trim()} Run \`tickmarkr resume ${prior.runId}\` before starting a successor.`);
+  }
   graph = loadGraph(repoRoot);
+  const originalGraphBytes = opts.resume ? undefined : readFileSync(join(repoRoot, stateDirName(repoRoot), "graph.json"));
+  const durations = opts.reviewMedians === false ? undefined : trackReviewMedians(repoRoot, runId);
+  const reviewMedians = durations?.medians;
+  const observeJournalAppend = durations ? (event: JournalEvent) => {
+    durations.record(event);
+    opts.narrate?.(event);
+  } : opts.narrate;
+  const recoverResumePublications = () => journal.recoverPublications((prefix, audit) => {
+    const recovery = planResumeGraph(loadGraph(repoRoot), journal, prefix, audit.data.releaseKey !== undefined);
+    if (recovery.loadedHash !== audit.data.auditTarget
+        || (audit.data.releaseKey !== undefined && audit.data.releaseTarget !== recovery.loadedHash)) {
+      throw new Error(`refusing to resume ${runId}: staged graph audit names ${audit.data.auditTarget}, but the loaded graph resolves to ${recovery.loadedHash} — restore the staged target and resume`);
+    }
+    if (audit.data.releaseComplete === true
+        && JSON.stringify(graphSpecIdentity(recovery.graph)) !== JSON.stringify({
+          specPath: audit.data.specPath, specVersion: audit.data.specVersion,
+        })) throw new Error(`refusing to resume ${runId}: staged graph audit has a contradictory spec identity`);
+    const nextAudit = resumeGraphAudits(recovery).find((row) => row.event === "graph-rehash");
+    if (!nextAudit || nextAudit.taskId !== audit.taskId
+        || ["from", "to", "source", "approval", "replay", "loaded", "released"].some((key) => nextAudit.data[key] !== audit.data[key])) {
+      throw new Error(`refusing to resume ${runId}: staged graph audit no longer matches its validated predecessor`);
+    }
+  });
+  if (opts.resume) {
+    journal = Journal.openForResume(repoRoot, runId, observeJournalAppend);
+    const reportOrigin = (): boolean => {
+      const origin = journal.supersessionStart();
+      if (!origin) return false;
+      reportSupersession(Journal.open(repoRoot, String(origin.data.supersedes)), runId);
+      return true;
+    };
+    const originReported = reportOrigin();
+    const before = journal.read();
+    if (journal.hasPendingPublication() || pendingRemovalTransition(before)) {
+      const serialization = await acquireApprovalSerialization(repoRoot, runId);
+      try {
+        try {
+          recoverResumePublications();
+        } catch (error) {
+          if (!journal.read().some((row) => row.event === "run-start")) throw journal.initialStartRefusal(error);
+          throw error;
+        }
+      } finally { serialization.release(); }
+    }
+    const durable = journal.read();
+    if (!durable.some((row) => row.event === "run-start")) throw journal.initialStartRefusal();
+    if (!originReported && !before.some((row) => row.event === "run-start")) reportOrigin();
+    if (opts.graphChanged || pendingRemovalTransition(durable)) journal.assertReadableSplit();
+  }
   // Queue row 220 (D-2111): a declared base is proven HERE — before any journal row (lock-reclaimed and
   // exit-cause included), the resume anchor checks, a worktree, the integration ref or baseline capture —
   // so a refusal leaves nothing; the finally releases the lock and repository claim. No base: unchanged.
@@ -3398,7 +3354,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // budget, so an absent policy selects on every driver; a resume keeps what the run recorded.
   let repairSelection = repairSelectionEnabled(cfg);
   if (opts.resume) {
-    const start = Journal.open(repoRoot, runId).read().find((e) => e.event === "run-start");
+    const start = journal.read().find((e) => e.event === "run-start");
     const snapshot = start?.data.effectivePolicy;
     if (snapshot !== undefined && (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)
         || !("config" in snapshot) || !snapshot.config || typeof snapshot.config !== "object" || Array.isArray(snapshot.config))) {
@@ -3619,13 +3575,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     })();
   };
 
-  const durations = opts.reviewMedians === false ? undefined : trackReviewMedians(repoRoot, runId);
-  const reviewMedians = durations?.medians;
-  const observeJournalAppend = durations ? (event: JournalEvent) => {
-    durations.record(event);
-    opts.narrate?.(event);
-  } : opts.narrate;
-  journal = opts.resume ? Journal.open(repoRoot, runId, observeJournalAppend) : Journal.create(repoRoot, runId, observeJournalAppend);
+  if (!opts.resume) journal = Journal.create(repoRoot, runId, observeJournalAppend);
   // OBS-1010 / v2.6.8 T1: a demotion the JOURNAL carries into this session is replayed as what it was
   // live — a SOFT preference (reviewer role only; the worker channel is untouched — channel-demotion is
   // the worker fold, replayExcludedChannels). The seat ranks last, even over prefer, and may still be
@@ -3660,12 +3610,13 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   let resumedTip: string | undefined;
   let resumeAnchor: "journal" | "legacy-ref" | undefined;
   if (opts.resume) {
-    // v1.53 T5: a superseded run is dead — resuming it beside its successor is the exact
-    // two-concurrent-runs hazard supersession exists to prevent. Fail closed, naming the successor.
-    const superseded = [...journal.read()].reverse().find((e) => e.event === "superseded" && typeof e.data.by === "string");
-    if (superseded) throw new Error(`refusing to resume ${runId}: superseded by ${superseded.data.by as string}`);
-    if (!journal.read().some((e) => e.event === "run-start")) throw new Error(`journal for ${runId} has no run-start event`);
     const refuse = (why: string) => new Error(`refusing to resume ${runId}: ${why}`);
+    const qualification = opts.stackPublication?.qualification
+      ?? (unresolvedStackPublication(repoRoot, journal) ? await qualifyStackRefBackend(repoRoot) : undefined);
+    if (qualification) {
+      await reconcileStackBeforeAnchor(repoRoot, runId, journal, qualification,
+        (message) => driver.notify(message, { tier: "attention" }));
+    }
     const anchor = integrationAnchor(journal.read());
     if (anchor && "unreadable" in anchor) throw refuse(`its journal names no readable published tip (${anchor.unreadable})`);
     const found = await readIntegrationRef(repoRoot, branch);
@@ -3693,11 +3644,15 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // and statuses have replayed successfully. The lock may already be held or reclaimed on disk.
   // Serialize removal with approve's token check and append, including recovery of a partial removal.
   let launchEvents = journal.read();
-  if (opts.resume && (opts.graphChanged || pendingRemovalTransition(launchEvents))) {
+  const needsRecovery = opts.resume && (opts.graphChanged || pendingRemovalTransition(launchEvents) || journal.hasPendingPublication());
+  let resumeGraph = opts.resume && !needsRecovery ? planResumeGraph(loadGraph(repoRoot), journal, launchEvents, false) : undefined;
+  if (needsRecovery || resumeGraph?.rows.length) {
     releaseApprovalSerialization = (await acquireApprovalSerialization(repoRoot, runId)).release;
+    recoverResumePublications();
     launchEvents = journal.read();
+    if (opts.graphChanged || pendingRemovalTransition(launchEvents)) journal.assertReadableSplit();
+    resumeGraph = planResumeGraph(loadGraph(repoRoot), journal, launchEvents, opts.graphChanged === true);
   }
-  const resumeGraph = opts.resume ? planResumeGraph(graph, journal, launchEvents, opts.graphChanged === true) : undefined;
   const releaseGraph = resumeGraph?.release ?? (opts.graphChanged === true);
   if (resumeGraph?.comparison.comparable === false && !releaseGraph) {
     const { comparison: cmp, loadedHash } = resumeGraph;
@@ -3714,8 +3669,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   let baselineReady = false;
   let supersededBaseline: { bytes: Buffer; archive: string; reuse: boolean; capacity: RunCapacity } | undefined;
   let baselineCapacityMismatch: Record<string, unknown> | undefined;
-  let graphRehash: { from: string | null; to: string } | undefined;
-  let removalRehashLine: number | undefined;
+  let pendingSplit: ReturnType<typeof pendingRemovalTransition>;
+  let initializedTip: string | undefined;
   const commands = detectGateCommands(repoRoot, cfg);
   // Continuing human-gate permission survives enactment; malformed, refused or unsound releases grant none.
   const validApproval = (e: JournalEvent) => e.event === "task-approved" && e.taskId !== undefined
@@ -3740,9 +3695,16 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     try {
       baselineBytes = readFileSync(baselinePath);
       baseline = JSON.parse(baselineBytes.toString("utf8"));
+      if (!isRecord(baseline) || !isRecord(baseline.commands)) throw new Error("malformed baseline");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw new Error(`refusing to resume ${runId}: existing baseline.json is unreadable (${error instanceof Error ? error.message : String(error)}) — it is never recaptured over`);
+        const baselineProvenance = isRecord(start.data.commands) && typeof baseRef === "string"
+          && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(baseRef) && changedCommands().length === 0
+          && (await shGit(`git cat-file -t ${baseRef}`, repoRoot)).stdout.trim() === "commit";
+        const remedy = baselineProvenance
+          ? `Stop writers and archive that file away from its canonical path. Run \`tickmarkr resume ${runId}\` using the recorded base ${baseRef} and matching unmasked commands.`
+          : "Original baseline provenance is unavailable. Start a fresh run with `tickmarkr run --concurrency 1`.";
+        throw new Error(`refusing to resume ${runId}: existing baseline.json is unreadable (${baselinePath}: ${error instanceof Error ? error.message : String(error)}) — it is never recaptured over. ${remedy}`);
       }
       const changed = changedCommands();
       if (changed.length > 0) {
@@ -3788,6 +3750,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     baselineReady = !recapture && !!baseline?.commands;
     // Row 581: a removed task is in no bucket — the replay never sets its status (its worktree, branch and refs stay).
     const removedIds = removedTasks(replayEvents);
+    const held = heldSplitParks(replayEvents);
     // journal.replayStatuses predates typed releases and re-pends even inert rows. Keep that
     // legacy reader intact; scheduling accepts only the fold's recognised authorities.
     const statuses = new Map<string, Task["status"]>();
@@ -3804,6 +3767,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       if (action.authority !== "inert" && statuses.get(id) !== "done") statuses.set(id, "pending");
     }
     for (const [id, st] of statuses) {
+      if (held.has(id)) {
+        graph = setStatus(graph, id, "human");
+        continue;
+      }
       if (opts.retryFailed && st === "failed" && recordedTaskFailureKind(replayEvents, id) === "dispatch") {
         graph = setStatus(graph, id, "pending");
         // OBS-254: clear ATTEMPT AND CHANNEL STATE ONLY. Deleting the whole entry also deleted
@@ -4144,6 +4111,20 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   const replayedGateResults = resumeLifecycleOpen
     ? journal.replayCurrentAttemptGateResults()
     : new Map<string, CurrentAttemptGateReplay>();
+  if (replayedGateResults.size) {
+    const read = readAccountingJournal(join(journal.dir, "journal.jsonl"));
+    if (read.ok) {
+      const checked = new Set<string>();
+      for (const row of [...read.events].reverse()) {
+        if (!row.taskId || checked.has(row.taskId) || row.event !== "gate-result" || row.data?.gate !== "test") continue;
+        const current = replayedGateResults.get(row.taskId);
+        if (!current || current.commit !== row.data.commit) continue;
+        checked.add(row.taskId);
+        // An ordinary replay would merge a task checkout. Its other gates retain their own evidence.
+        if (keyedTest(row.data) || read.witnessed?.(row.data) !== undefined) current.results.delete("test");
+      }
+    }
+  }
   for (const [taskId, action] of startupActions) {
     if (action.authority === "worker") replayedGateResults.delete(taskId);
   }
@@ -4177,29 +4158,26 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     process.stderr.write(`tickmarkr: warning: ${HC_SCOPE_WARNING}\n`);
   };
   if (resumeGraph) {
-    // Publish the preflight's rows in order: tombstones, scope audit, then any remaining identity change.
-    const { comparison: cmp, loadedHash, needsRemovalRehash } = resumeGraph;
-    const launchRows = journal.read().length;
-    for (const row of resumeGraph.rows) journal.append(row.event, row.taskId, row.data);
-    if (!cmp.comparable) {
-      journal.append("graph-rehash", undefined, { from: cmp.reason === "mismatch" ? cmp.recorded : null, to: loadedHash });
-    } else if (needsRemovalRehash) {
-      journal.append("graph-rehash", undefined, { from: cmp.recorded, to: loadedHash });
+    const { loadedHash } = resumeGraph;
+    const pending = pendingRemovalTransition(launchEvents);
+    const audits = resumeGraphAudits(resumeGraph);
+    const lastAudit = audits.reduce((at, row, index) => row.event === "graph-rehash" ? index : at, -1);
+    const launchRehash = opts.graphChanged ? audits[lastAudit] : undefined;
+    const releaseKey = !pending?.published && (launchRehash || pending && lastAudit !== -1)
+      ? pending?.releaseKey ?? randomUUID() : undefined;
+    for (const [index, row] of audits.entries()) {
+      journal.append(row.event, row.taskId, row.event !== "graph-rehash" ? row.data : {
+        ...row.data, resumeAudit: true, auditTarget: loadedHash,
+        ...(releaseKey ? { releaseKey, releaseTarget: loadedHash, releaseComplete: index === lastAudit,
+          ...(index === lastAudit ? graphSpecIdentity(graph) : {}) } : {}),
+      });
     }
-    if (releaseGraph) {
-      const rows = journal.read();
-      const removal = pendingRemovalTransition(rows)?.published;
-      removalRehashLine = removal?.line;
-      // Row 372 (D-2186): the rehash may come from scope replay or from an interrupted removal.
-      const launchRehash = opts.graphChanged ? rows.slice(launchRows).filter((e) => e.event === "graph-rehash").at(-1) : undefined;
-      graphRehash = removal?.rehash ?? (typeof launchRehash?.data.to === "string"
-        ? { from: typeof launchRehash.data.from === "string" ? launchRehash.data.from : null, to: launchRehash.data.to }
-        : undefined);
-    }
+    pendingSplit = pendingRemovalTransition(journal.read());
     replayedExclusions = journal.replayExcludedChannels(opts.readmit);
     journal.append("run-resume", undefined, {
       ...sessionMetadata,
       pid: process.pid, // v1.13 (VIS-11): record the live daemon pid for status liveness
+      engagementId: randomUUID(), graphDefinitionHash: loadedHash, ...graphSpecIdentity(graph),
       integrationAnchor: resumeAnchor, // 2.8.1 T3: "journal" (E = A) or "legacy-ref" (E = the ref)
       ...(replayedExclusions.size > 0 ? { excludedChannels: [...replayedExclusions].sort() } : {}),
       ...(opts.retryFailed ? { retryFailed: true } : {}),
@@ -4268,31 +4246,11 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     baseRef = declaredBase?.start ?? await gitHead(repoRoot); // row 220: the proven commit is the run's base
     journal.append("baseline-start", undefined, { baseRef, commands, capacity: resolvedCapacity() });
     await placeBoard();
-    baselinePending = true;
-    // Workers can run beside capture, but no gate may observe an absent or partial baseline.
-    // Keep publication and warnings inside the same barrier as the suite's final verdict.
-    baselineCapture = withCommandContext(undefined, async () => {
-      // With no commands, capture is already complete: persist it before the probe can wait.
-      // Otherwise a kill during startup can strand a resumable run without baseline.json.
-      const emptyCapture = Object.keys(commands).length === 0 ? await captureBaseline(repoRoot, commands) : undefined;
-      if (emptyCapture) {
-        writeFileSync(baselinePath, JSON.stringify(emptyCapture, null, 2));
-        baselineReady = true;
-      }
-      await initializeHost();
-      // OBS-1123: the capture's identity and publication time ride the measurement every forgiveness reads.
-      const captured: Baseline = { ...(emptyCapture ?? await captureBaseline(repoRoot, commands, { priors: newestCapturePriors(repoRoot, runId) })),
-        provenance: { baseRef, capturedAt: new Date().toISOString() } };
-      writeFileSync(baselinePath, JSON.stringify(captured, null, 2));
-      baselineReady = true;
-      baseline = captured;
-      for (const warning of captured.warnings ?? []) journal.append("baseline-warning", undefined, { ...warning });
-      // These warning-only command oracles also run on the pristine repo before gates begin.
-      for (const w of await detectVacuousOracles(repoRoot, graph.tasks)) journal.append("baseline-warning", w.taskId, { ...w });
-    }).finally(() => { baselinePending = false; });
-    // Attach a rejection handler immediately; gate and run-close awaits still propagate the error.
-    void baselineCapture.catch(() => { baselineFailed = true; });
-    writeFileSync(join(journal.dir, "graph.json"), readFileSync(join(tickmarkrDir(repoRoot), "graph.json")));
+    // Record a terminal setup failure against its start if creating the ref fails.
+    const integration = await ensureIntegration(repoRoot, branch, baseRef).then(
+      (tip) => ({ tip }), (error: unknown) => ({ error }),
+    );
+    writeFileSync(join(journal.dir, "graph.json"), originalGraphBytes!);
     journal.append("run-start", undefined, {
       ...sessionMetadata,
       pid: process.pid, baseRef, commands, channels: channels.map(channelKey),
@@ -4304,16 +4262,45 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       },
       driver: driver.id,
       driverEvidence: driverEvidence(cfg, driver, opts.driverOverride),
-      branch, graphDefinitionHash: graphDefinitionHash(graph),
+      branch, engagementId: randomUUID(), graphDefinitionHash: graphDefinitionHash(graph), ...graphSpecIdentity(graph),
       integrationAnchor: "journal", // 2.8.1 T2: this run creates its branch at baseRef and journals every publication with `from`
-      ...(prior ? { supersedes: prior.runId } : {}),
+      ...(prior && !("error" in integration) ? { runId, supersedes: prior.runId } : {}),
       ...declaredBaseRow,
     }); // graphDefinitionHash: T3 engagement identity (status+resume share it); pid: v1.13 (VIS-11) liveness; mode/modeSource: v1.51 T2; supersedes: v1.53 T5
     runStarted = true;
+    if ("error" in integration) throw integration.error;
+    initializedTip = integration.tip;
+    // The start's append boundary has been released. Sample the predecessor before reverse bookkeeping.
+    if (prior) {
+      reportSupersession(prior, runId);
+      const repair = prior.repairSupersessionReverse(runId);
+      if (repair) throw new Error(`run ${prior.runId} superseded by ${runId}. ${repair}`);
+    }
     warnInheritedScope();
-    // v1.53 T5: mark the prior run AFTER this run's run-start exists, so the prior journal never
-    // names a successor that has no journal. Append-only — the prior journal is never rewritten.
-    prior?.append("superseded", undefined, { by: runId });
+    baselinePending = true;
+    // Workers can run beside capture, but no gate may observe an absent or partial baseline.
+    // Keep publication and warnings inside the same barrier as the suite's final verdict.
+    baselineCapture = withCommandContext(undefined, async () => {
+      // With no commands, capture is already complete: persist it before the probe can wait.
+      // Otherwise a kill during startup can strand a resumable run without baseline.json.
+      const emptyCapture = Object.keys(commands).length === 0 ? await captureBaseline(repoRoot, commands) : undefined;
+      if (emptyCapture) {
+        writeFileSync(baselinePath, JSON.stringify(emptyCapture, null, 2), { flush: true });
+        baselineReady = true;
+      }
+      await initializeHost();
+      // OBS-1123: the capture's identity and publication time ride the measurement every forgiveness reads.
+      const captured: Baseline = { ...(emptyCapture ?? await captureBaseline(repoRoot, commands, { priors: newestCapturePriors(repoRoot, runId) })),
+        provenance: { baseRef, capturedAt: new Date().toISOString() } };
+      writeFileSync(baselinePath, JSON.stringify(captured, null, 2), { flush: true });
+      baselineReady = true;
+      baseline = captured;
+      for (const warning of captured.warnings ?? []) journal.append("baseline-warning", undefined, { ...warning });
+      // These warning-only command oracles also run on the pristine repo before gates begin.
+      for (const w of await detectVacuousOracles(repoRoot, graph.tasks)) journal.append("baseline-warning", w.taskId, { ...w });
+    }).finally(() => { baselinePending = false; });
+    // Attach a rejection handler immediately; gate and run-close awaits still propagate the error.
+    void baselineCapture.catch(() => { baselineFailed = true; });
   }
 
   // OBS-1025 add.2 / OBS-1052 (Leg-2): run-gates retires a seat at two strikes in this run-scoped
@@ -4375,7 +4362,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
 
   // 2.8.1 T2 (ANL-023 §7.2): the published tip E — a daemon-lifetime value, advanced only by this daemon's own
   // compare-and-swap publications. No checkout of the integration branch exists.
-  let published = resumedTip ?? await ensureIntegration(repoRoot, branch, baseRef);
+  let published = resumedTip ?? initializedTip ?? await ensureIntegration(repoRoot, branch, baseRef);
 
   // v1.1 visibility: role-named slots; panes persist per keepPanes (attempt = v1 close-after-harvest)
   const keepOpen = cfg.visibility.keepPanes !== "attempt";
@@ -4534,9 +4521,13 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   const TEST_RED_PARKS: ReadonlySet<ParkKind> = new Set(["gate-fail", "reroute-exhausted", "ladder-exhausted", "attempt-cap"]);
   // The park's evidence reads the journal STRICTLY, as the force fold does: a failed read or a dropped line
   // proves nothing, so the wording is unproved, never executed, fresh or screen (row 337, D-2181 D3 D4).
+  const candidateTestEvidence = (events: readonly JournalEvent[]) =>
+    witnessedCandidateTest(events, readCandidateHistory(join(journal.dir, "journal.jsonl"), events));
+  const countGateFailures = (events: JournalEvent[], taskId: string, gate: string, normalized: string) =>
+    conclusiveGateFailures(events, runId, taskId, gate, normalized, gate === "test" ? candidateTestEvidence(events) : undefined);
   const parkTestEvidence = (t: Task, subject: string): TestRedEvidence => {
     const read = readTestHistory(join(journal.dir, "journal.jsonl"));
-    return read.ok ? testRedEvidence(read.events, runId, t.id, subject, read.unreadable) : { kind: "unproved", interrupted: false };
+    return read.ok ? testRedEvidence(read.events, runId, t.id, subject, read.unreadable, read.witnessed) : { kind: "unproved", interrupted: false };
   };
   const latestGateRound = (t: Task): JournalEvent[] => {
     const own = journal.read().filter((e) => e.taskId === t.id);
@@ -4619,7 +4610,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const red = priorRows.find((e) => e.event === "gate-result" && e.data.gate === "test" && e.data.pass === false
       && e.data.skipped !== true && e.data.commit === commit && typeof e.data.details === "string" && timeoutShaped(e.data.details));
     return red !== undefined
-      && conclusiveGateFailures(journal.read(), runId, t.id, "test", normalizeGateFailure(String(red.data.details))) < GATE_FINGERPRINT_CAP;
+      && countGateFailures(journal.read(), t.id, "test", normalizeGateFailure(String(red.data.details))) < GATE_FINGERPRINT_CAP;
   };
   // Row 337 (D-2181 D4): worded from what the subject's latest test red PROVES (testRedEvidence), never from a
   // force marker: the fresh re-execution sentence only for a full execution after the subject's force.
@@ -5672,8 +5663,18 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // or replayed test verdict answers and the subject measures; an unreadable subject parks infra.
     const freshForce = (subject: string): FreshForce => {
       const read = readTestHistory(join(journal.dir, "journal.jsonl"));
-      return read.ok ? pendingFreshForce(read.events, runId, t.id, subject, read.unreadable)
-        : { kind: "unprovable", reason: `the journal could not be read: ${read.error}`, identity: true };
+      if (!read.ok) return { kind: "unprovable", reason: `the journal could not be read: ${read.error}`, identity: true };
+      const force = pendingFreshForce(read.events, runId, t.id, subject, read.unreadable, read.witnessed);
+      // Legacy force handling can measure on readable identity. Known candidate spend needs a verified close.
+      if (force.kind === "pending" || force.kind === "unprovable" && force.identity) {
+        const closed = new Set([...(read.candidate?.executions.values() ?? [])].map(execution => execution.job.jobKey));
+        if (candidateReservations(read.events, t.id, subject).some(row => !closed.has(String(row.data.jobKey)))) {
+          const refused = refusedLedger(read, t.id);
+          if (refused?.state.kind === "unprovable") return { ...refused.state, identity: false };
+          return { kind: "unprovable", identity: false, reason: "the candidate already reserved its full execution on this subject" };
+        }
+      }
+      return force;
     };
     // The verdict store can outlive the journal rows of a crash: a stored test red for this tree.
     const storedTestRed = async (wt: string, tree: string) => {
@@ -5739,15 +5740,17 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // decision proves a started execution as the claim does (one an older daemon never claimed). Read on the
     // requested subject only: another subject's valid claim or execution is not this one's. The task's whole
     // accounting was already validated at its boundary (refusedLedger), before any claim was looked up.
-    const recheckClaim = (subject: string): { kind: "none" } | { kind: "open"; rows: JournalEvent[] } => {
+    const recheckClaim = (subject: string): { kind: "none" } | { kind: "open"; rows: JournalEvent[]; witnessed: CandidateTestEvidence } => {
       const events = journal.read();
       const decision = effectiveEvents(events).filter((e) => e.taskId === t.id && e.event === "task-approved").at(-1);
       if (decision?.data.release !== RECHECK_RELEASE) return { kind: "none" };
       const own = events.slice(events.indexOf(decision) + 1).filter((e) => e.taskId === t.id);
-      const started = own.findIndex((e) => e.data.commit === subject
-        && (e.event === INTERRUPTED_RECHECK_EVENT || (e.event === "gate-result" && executedFullTest(e.data))));
+      const witnessed = candidateTestEvidence(events);
+      const spend = new Set(candidateReservations(events, t.id, subject));
+      const started = own.findIndex((e) => spend.has(e) || e.data.commit === subject
+        && (e.event === INTERRUPTED_RECHECK_EVENT || (e.event === "gate-result" && executedFullTest(e.data, witnessed))));
       return started < 0 || own.slice(started).some((e) => RECHECK_SETTLED.has(e.event)) ? { kind: "none" }
-        : { kind: "open", rows: own.filter((e) => e.event === "gate-result") };
+        : { kind: "open", rows: own.filter((e) => e.event === "gate-result"), witnessed };
     };
     const settleResults = async (results: GateResult[], p: {
       wt: string; taskBase: string; taskBranch: string; gated: string; commit: string; tree?: string; outsideScopeForced: boolean;
@@ -5893,7 +5896,11 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         await parkAs(infra.gate === "review"
           ? parkApprovalReason(t.id, p.infraReason(infra), { kind: "infra", failedGate: "review", tombstone: false,
             // Row 418 (D-2187 add.84): the reason's verbs read the same proof the park's menu will.
-            ...(infra.meta?.noVerdict === true ? { reviewWaiveProof: waiveProof([...journal.read(), { event: "task-human", taskId: t.id, ts: "", data: { kind: "infra" } }], t.id, t.gates) } : {}) })
+            ...(infra.meta?.noVerdict === true ? { reviewWaiveProof: (() => {
+              const events = journal.read();
+              return waiveProof([...events, { event: "task-human", taskId: t.id, ts: "", data: { kind: "infra" } }],
+                t.id, t.gates, candidateTestEvidence(events));
+            })() } : {}) })
           : p.infraReason(infra), "infra", denial(redClass));
         return { kind: "parked" };
       }
@@ -6581,7 +6588,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         const claim = interruptedAccounting(gateSubject.commit).involved ? recheckClaim(gateSubject.commit) : { kind: "none" as const };
         if (claim.kind !== "none") {
           const round = claim.rows.filter((e) => e.data.commit === gateSubject!.commit);
-          const executed = round.some((e) => executedFullTest(e.data));
+          const witnessed = claim.witnessed;
+          const executed = round.some((e) => executedFullTest(e.data, witnessed));
           // A persisted round is restored only as comparable proof — measured under this session's capacity
           // and verification protocol, with any build provisioning this session owed green. Otherwise its
           // one execution stays consumed and it parks infra: a stale green never reaches a merge.
@@ -6594,7 +6602,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           // replayed green: the claim's one execution is the test's, so an unproven round's park names the
           // test execution it is missing, never an empty merge.
           persistedRecheck = [...(satisfiedGate === "test" ? [] : ["test" as GateName]), ...resumedTask.gates.filter((gate) => gate !== "test")].map((gate): GateResult => {
-            const row = round.filter((e) => e.data.gate === gate && (gate !== "test" || executedFullTest(e.data))).at(-1);
+            const row = round.filter((e) => e.data.gate === gate && (gate !== "test" || executedFullTest(e.data, witnessed))).at(-1);
             return row && executed && !stale ? restoreGateRow(row.data) : !stale ? missingRecheck(gate, " before the restart")
               : stampStructuredInfra({ gate, pass: false, meta: { infra: true, classification: "infra", retryable: false },
                 details: `the operator recheck's persisted result ${stale}; its one execution is consumed and none re-runs under one recheck (row 337, D-2181 D2) — approve a recheck to fund one fresh full test job` });
@@ -6799,7 +6807,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           // parks, never green proof, a merge or a worker charge — exactly as on restart (missingRecheck).
           const events = journal.read(), subject = gateSubject.commit;
           const claimedAt = events.map((e) => e.taskId === t.id && e.event === INTERRUPTED_RECHECK_EVENT).lastIndexOf(true);
-          if (!events.slice(claimedAt + 1).some((e) => e.taskId === t.id && e.event === "gate-result" && e.data.commit === subject && executedFullTest(e.data))) {
+          const witnessed = candidateTestEvidence(events);
+          if (!events.slice(claimedAt + 1).some((e) => e.taskId === t.id && e.event === "gate-result" && e.data.commit === subject && executedFullTest(e.data, witnessed))) {
             results = [missingRecheck("test"), ...results.filter((g) => g.gate !== "test")];
           }
         }
@@ -6894,7 +6903,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             const events = journal.read();
             const drawn = repairsSinceApproval(events, t.id);
             const repeated = failing.some((g) => isDeterministicFailure(g)
-              && conclusiveGateFailures(events, runId, t.id, g.gate, normalizeGateFailure(g.details)) >= GATE_FINGERPRINT_CAP);
+              && countGateFailures(events, t.id, g.gate, normalizeGateFailure(g.details)) >= GATE_FINGERPRINT_CAP);
             if (narrowRepairBattery(battery) && landed.length > 0 && drawn < MAX_REPAIRS
                 && (rs?.attempts ?? 0) < MAX_ATTEMPTS && !repeated
                 && liveRepairFindings(events, t.id) === undefined) {
@@ -9087,7 +9096,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
                 ? { reviewVerdictLine: row.data.reviewVerdictLine ?? physicalLine(allEvents, allEvents.indexOf(row)) } : {}),
               // Row 337 (D-2181 D3, D-2184 add.46): the copy carries its lender's source unchanged (replaySource),
               // never this attempt; unknown when the lender has none.
-              ...(g.gate === "test" ? { originAttempt: replaySource(allEvents, runId, allEvents.indexOf(row)) } : {}),
+              ...(g.gate === "test" ? { originAttempt: replaySource(allEvents, runId, allEvents.indexOf(row), candidateTestEvidence(allEvents)) } : {}),
             } };
           });
           commits = await commitsAheadOf(taskBase, wt);
@@ -9243,7 +9252,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // next move, so re-firing on the third identical failure would only re-buy the round it just paid
       // for — and the ladder, whose rung this failure still spends, bounds the rest.
       const repeated = failing.find((g) => ownedDeterministic(g)
-        && conclusiveGateFailures(journal.read(), runId, t.id, g.gate, normalizeGateFailure(g.details)) === GATE_FINGERPRINT_CAP);
+        && countGateFailures(journal.read(), t.id, g.gate, normalizeGateFailure(g.details)) === GATE_FINGERPRINT_CAP);
       // The rung the cap spent, when it fired — the move below executes THIS instead of drawing a
       // second one, so a cap costs exactly the rung the failure would have cost anyway.
       let capStep: (typeof r.ladder)[number] | undefined;
@@ -9393,32 +9402,64 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // engagement, before any task is scheduled — src/run/split-release.ts decides; the daemon only reads the work
   // and appends. A release binds to its park as an operator decision does, so the first boundary sweep enacts
   // it through the existing recheck battery or dispatch path, and every fold ends the park at that row.
-  if (graphRehash) {
-    const split = { runId, events: journal.read(), tasks: graph.tasks, rehash: graphRehash };
-    const work = new Map<string, TaskWorkRead>();
-    for (const taskId of splitReleaseReads(split)) {
+  if (pendingSplit?.published) {
+    settlingSplit = true;
+    const { published: transition, releaseKey } = pendingSplit;
+    const originalParks = (events: JournalEvent[], tasks: readonly Task[]) => tasks.filter((task) => {
+      const park = newestPark(events, task.id);
+      return park !== undefined && park.line < transition.line;
+    });
+    const readWork = async (taskId: string): Promise<TaskWorkRead> => {
       const read = await taskWorkReader(taskId, true)(published, worktreePath(repoRoot, `${branch}--${taskId}`));
-      work.set(taskId, read.error !== undefined ? { error: read.error }
-        : { head: read.head, commits: read.commits.length, ...(read.preservedRef ? { ref: read.preservedRef } : {}) });
-    }
-    for (const decision of decideSplitRelease(split, work)) {
-      if (decision.event === "task-approved") journal.append("task-approved", decision.taskId, decision.data);
-      else {
-        // A kept row may have landed before the crash, even if its status was never saved.
-        const rehashLine = removalRehashLine;
-        const recorded = rehashLine !== undefined && split.events.some((row, index) => row.event === decision.event
-          && row.taskId === decision.taskId && row.data.park === decision.data.park && physicalLine(split.events, index) > rehashLine);
-        if (!recorded) journal.append("graph-change-park-kept", decision.taskId, decision.data);
+      return read.error !== undefined ? { error: read.error }
+        : { head: read.head, commits: read.commits.length, ...(read.preservedRef ? { ref: read.preservedRef } : {}) };
+    };
+    // Let an operator approve while the initial work read is in progress. Settlement uses the
+    // journal, graph and work reread under serialization below.
+    const observedEvents = journal.read();
+    const observedHolds = heldSplitParks(observedEvents);
+    const observedTasks = originalParks(observedEvents, graph.tasks).filter((task) => observedHolds.get(task.id) !== transition.line);
+    const observed = { runId, events: observedEvents, tasks: observedTasks, rehash: transition.rehash };
+    for (const taskId of splitReleaseReads(observed)) await readWork(taskId);
+    const serialization = await acquireApprovalSerialization(repoRoot, runId);
+    try {
+      recoverResumePublications();
+      const events = journal.assertReadableSplit();
+      const validated = planResumeGraph(loadGraph(repoRoot), journal, events, false);
+      const currentSplit = pendingRemovalTransition(events);
+      if (currentSplit?.published?.line !== transition.line || currentSplit.releaseKey !== releaseKey) {
+        throw new Error(`refusing to resume ${runId}: pending split no longer matches graph ${pendingSplit.target}`);
       }
-      // D-2186 add.7; row 389 (add.18, D-2187): every kept park stays parked although the recompile wrote it pending, so
-      // this resume schedules it nowhere — no gate replay, battery, worker, re-park or merge before its approve (add.11: a
-      // human-gate park whose loaded definition drops humanGate is not kept; it dispatches as at base).
-      if (decision.event !== "task-approved" && decision.hold) {
-        graph = setStatus(graph, decision.taskId, "human");
-        saveGraph(repoRoot, graph);
+      const tip = await readIntegrationRef(repoRoot, branch);
+      if (tip.kind !== "regular" || tip.commit !== published) {
+        throw new Error(`refusing to settle graph release for ${runId}: integration branch ${branch} moved from ${published}`);
       }
-    }
-    if (removalRehashLine !== undefined) journal.append(REMOVAL_SPLIT_COMPLETE, undefined, { rehashLine: removalRehashLine });
+      const held = heldSplitParks(events);
+      const tasks = originalParks(events, validated.graph.tasks).filter((task) => held.get(task.id) !== transition.line);
+      const locked = { runId, events, tasks, rehash: transition.rehash };
+      const work = new Map<string, TaskWorkRead>();
+      for (const taskId of splitReleaseReads(locked)) work.set(taskId, await readWork(taskId));
+      const key = releaseKey === undefined ? {} : { releaseKey };
+      for (const decision of decideSplitRelease(locked, work)) {
+        if (decision.event === "task-approved") {
+          // Legacy removal rows have a physical release position but no key.
+          journal.appendApproval(decision.taskId, { ...decision.data, ...key, rehashLine: transition.line });
+        } else {
+          journal.appendSplitBookkeeping("graph-change-park-kept", decision.taskId,
+            { ...decision.data, ...key, rehashLine: transition.line });
+          held.set(decision.taskId, transition.line);
+        }
+      }
+      // The CLI may have published a grant after startup replay. Retain the runtime state while
+      // projecting the validated files, and let the approval sweep enact any newly arrived decisions.
+      const files = new Map(validated.graph.tasks.map((task) => [task.id, task.files]));
+      graph = { ...graph, tasks: graph.tasks.map((task) => ({
+        ...task, files: files.get(task.id)!, ...(held.has(task.id) ? { status: "human" as const } : {}),
+      })) };
+      saveGraph(repoRoot, graph);
+      journal.appendSplitBookkeeping(REMOVAL_SPLIT_COMPLETE, undefined, { ...key, rehashLine: transition.line });
+    } finally { serialization.release(); }
+    settlingSplit = false;
   }
 
   taskLoopStarted = true;
@@ -9680,6 +9721,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     fatalPhase = "scheduler";
     const approvalSerialization = await acquireApprovalSerialization(repoRoot, runId);
     releaseApprovalSerialization = approvalSerialization.release;
+    journal.recoverPublications();
     // Close the last poll-to-run-end race while holding the same serializer as approve.
     if (holdEndCondition()) {
       releaseApprovalSerialization();
@@ -9696,6 +9738,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
 
     // Z: the closing identity check — after the serialization and the hold branch, the last await before the
     // run-end row. Deferred verdicts reach the store only when it holds; every other path discarded them.
+    let commandFreeTip: string | undefined;
     if (!tipClose.identityFailed && tipClose.expected !== undefined) {
       const closing = await checkIntegrationIdentity(repoRoot, branch, tipClose.expected);
       if (!closing.ok) {
@@ -9705,13 +9748,22 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           details: identityDetails(closing.leg, closing.state, branch, runId, tipClose.expected), cmdHash: commandsHash(commands), capacity, tipEnvironment });
         summary.tipVerify = "failed";
         summary.tipProof = runEndTipProof(journal.read());
+      } else if (!tipStarted) {
+        // Bind the terminal row directly when there is no command cycle to close.
+        commandFreeTip = tipClose.expected;
       } else {
+        const key = randomUUID();
+        journal.append("tip-identity-close", undefined, {
+          key, branch, tip: tipClose.expected, cmdHash: commandsHash(commands),
+          commandFree: false, disposition: tipClose.cancelled ? "incomplete" : summary.tipVerify,
+        });
+        summary.tipCloseKey = key;
         const store = getVerdictStore(resolveStateDir(repoRoot, journal.dir));
         for (const { id, verdict } of tipClose.deferred) store.set(id, verdict);
       }
     }
     noTrailerStreak.flush(); // row 396: a window still deferred at run-end counts
-    journal.append("run-end", undefined, { ...summary });
+    journal.append("run-end", undefined, { ...summary, ...(commandFreeTip === undefined ? {} : { commandFreeTip }) });
     postRunEnd();
     await reconcile(); // run-end boundary: nothing in flight — full sweep (empty desired set)
     // Queue row 240 (D-2138): every task checkout of this run is removed once its recovery ref is recorded,
@@ -9746,7 +9798,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       await retireFatalSlots?.();
       await Promise.allSettled(inflight.values());
       await baselineCapture.catch(() => {});
-      if (runStarted && !deliberateTermination) {
+      if (runStarted && !deliberateTermination && !settlingSplit) {
         // Row 396: the run ended first, so a deferred window counts; a dead sink never replaces the crash record.
         try { noTrailer?.flush(); } catch { /* recordFatalRunEnd reports the sink */ }
         const tipProof = recordFatalRunEnd(journal, runId, branch, err,
@@ -9781,4 +9833,22 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       releaseApprovalSerialization?.();
     }
   }
+}
+
+type ResumeGraphAuditSink = { append(event: string, taskId: string | undefined, data: Record<string, unknown>): void };
+
+function writeResumeGraphAudits(plan: ReturnType<typeof planResumeGraph>, journal: ResumeGraphAuditSink): void {
+  const { comparison: cmp, rows, loadedHash, needsRemovalRehash } = plan;
+  for (const row of rows) journal.append(row.event, row.taskId, row.data);
+  if (!cmp.comparable) {
+    journal.append("graph-rehash", undefined, { from: cmp.reason === "mismatch" ? cmp.recorded : null, to: loadedHash });
+  } else if (needsRemovalRehash) {
+    journal.append("graph-rehash", undefined, { from: cmp.recorded, to: loadedHash });
+  }
+}
+
+function resumeGraphAudits(plan: ReturnType<typeof planResumeGraph>): JournalEvent[] {
+  const audits: JournalEvent[] = [];
+  writeResumeGraphAudits(plan, { append(event, taskId, data) { audits.push({ ts: "", event, taskId, data }); } });
+  return audits;
 }

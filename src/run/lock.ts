@@ -1,19 +1,11 @@
-import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, utimesSync, writeFileSync, type Stats } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, futimesSync, linkSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { tickmarkrDir, stateDirName } from "../graph/graph.js";
 import { GitTrustRefusal, trustedCommonDir } from "./git-trust.js";
 import { parseRunId } from "./journal.js";
 
-// HARD-01/02: coarse per-run advisory lock over .tickmarkr/graph.json. LOCK-02: the lock is created by
-// the link(2) idiom — write the full payload to graph.lock.<pid>.tmp, then linkSync(tmp, lockPath),
-// which is atomic and throws EEXIST if the lock already exists (the mutual-exclusion primitive).
-// rename() was REJECTED: it silently clobbers an existing destination, destroying that mutual
-// exclusion (two daemons would both "acquire"). LOCK-02 (OBS-05): a PROVABLY-dead holder (ESRCH)
-// self-clears immediately — expiry is NOT required. ESRCH is proof-positive death; the PID-reuse
-// hazard runs the OTHER way (a reused pid reads ALIVE and refuses until `tickmarkr unlock`). mtime stays
-// the heartbeat — it feeds the reclaim race guard (ino+mtime re-stat) and the reclaimed audit value.
-// Zero new deps — node:fs stdlib.
 export const HEARTBEAT_MS = 10_000;
 export const STALE_MS = 60_000; // 6× heartbeat headroom; PITFALLS floor is ≥5s beat / ~30s staleness
 
@@ -32,21 +24,146 @@ const CLAIM_FILE = "tickmarkr-run.claim";
 const COMPILE_HOLDERS = new Set(["compile", "compile-refusal"]);
 const NO_CHECKOUT = "no checkout encloses this directory"; // git-trust's refusal detail outside any checkout
 
-const lockPath = (repoRoot: string) => join(tickmarkrDir(repoRoot), "graph.lock");
-const approvalSerializationPath = (repoRoot: string) => join(tickmarkrDir(repoRoot), "approval.lock");
+const lockPath = (repoRoot: string) => join(realpathSync(tickmarkrDir(repoRoot)), "graph.lock");
+const approvalSerializationPath = (repoRoot: string) => join(realpathSync(tickmarkrDir(repoRoot)), "approval.lock");
 
-let heartbeat: NodeJS.Timeout | undefined;
-let heldPath: string | undefined;
-const heldClaims = new Map<string, { path: string; checkout: string }>(); // graph.lock path → its repository claim
-let approvalSequence = 0;
+interface Generation { fd: number; stat: Stats; raw: Buffer }
+const heldGraphs = new Map<string, Generation & { heartbeat: NodeJS.Timeout }>();
+const heldApprovals = new Map<string, Generation & { runId: string }>();
+const heldClaims = new Map<string, { path: string; checkout: string }>();
+const mutationPause = new Int32Array(new SharedArrayBuffer(4));
+const MUTATION_WAIT_MS = 10_000;
+const LOCK_POLL_MS = 5;
 
-// Best-effort release if the daemon exits without hitting its finally (crash mid-body). NO
-// SIGINT/SIGTERM handlers — those change kill semantics and leak listeners across the test
-// suite's many runDaemon calls; signal-death is exactly what stale-reclaim exists for.
+interface GuardWait { remainingMs: number }
+
+function waitSynchronously<T>(attempt: Generator<number, T, void>): T {
+  for (let step = attempt.next(); ; step = attempt.next()) {
+    if (step.done) return step.value;
+    Atomics.wait(mutationPause, 0, 0, step.value);
+  }
+}
+
 process.once("exit", () => {
-  for (const claim of heldClaims.values()) unlinkClaimIfOurs(claim);
-  if (heldPath) unlinkIfOurs(heldPath);
+  for (const path of heldGraphs.keys()) {
+    try { releaseGraphLock(path); } catch { /* the dead owner can be reclaimed */ }
+  }
 });
+
+// Requires a local state filesystem with atomic hard links and stable inode identity,
+// and processes sharing the host's PID namespace. Each mutation holds a marker until
+// it finishes. A dead marker stays in place forever: only its owner may unlink it,
+// and a contender can advance only after proving death of the inode still at that slot.
+// The retirement link preserves that proof across crashes and later PID reuse.
+function withMutationGuard<T>(path: string, wait: boolean, operation: () => T): T | undefined {
+  return waitSynchronously(mutationGuard(path, wait ? { remainingMs: MUTATION_WAIT_MS } : undefined, operation));
+}
+
+// Both the synchronous callers and async approval acquisition use the same
+// guard wait. Only guard contention spends the budget.
+function* mutationGuard<T>(
+  path: string, wait: GuardWait | undefined, operation: () => T, noteContention?: () => void,
+): Generator<number, T | undefined, void> {
+  let deadline: number | undefined;
+  for (let generation = 0; ;) {
+    const marker = `${path}.guard.${generation}`;
+    const retired = `${marker}.retired`;
+    const owner = lstatSync(retired, { throwIfNoEntry: false }) ? true : retireDeadGuard(marker, retired);
+    if (owner === true) {
+      generation++;
+      continue;
+    }
+    // Try the atomic publication even if a live owner was seen. It may have
+    // released in the meantime, in which case this slot can be reused safely.
+    if (publishGuard(marker)) {
+      if (wait && deadline !== undefined) wait.remainingMs = Math.max(0, deadline - performance.now());
+      try { return operation(); }
+      finally { unlinkSync(marker); }
+    }
+    if (!wait) return undefined;
+    noteContention?.();
+    deadline ??= performance.now() + wait.remainingMs;
+    const remaining = deadline - performance.now();
+    if (remaining > 0) yield Math.min(LOCK_POLL_MS, remaining);
+    else if (owner !== undefined) {
+      throw new Error(`lock mutation guard ${marker} held by pid ${owner} — once that pid is no longer a tickmarkr process, remove ${marker} by hand`);
+    }
+    // If publication raced with a new marker, resample it for the diagnostic.
+  }
+}
+
+// A retired slot returns true. A live-reading slot returns its recorded PID.
+function retireDeadGuard(marker: string, retired: string): true | number | undefined {
+  let fd: number;
+  try { fd = openSync(marker, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) throw new Error(`invalid lock guard at ${marker}`);
+    const owner = MarkerSchema.parse(JSON.parse(readFileSync(fd, "utf8")));
+    const live = isPidLive(owner.pid);
+    // A reader can outlive a normal release and subsequent process exit.
+    // Keep the descriptor open so that a replacement cannot reuse its inode.
+    const current = lstatSync(marker, { bigint: true, throwIfNoEntry: false });
+    if (current?.dev !== stat.dev || current.ino !== stat.ino) return undefined;
+    if (live) return owner.pid;
+    linkIfAbsent(marker, retired);
+    return true;
+  } finally { closeSync(fd); }
+}
+
+function publishGuard(marker: string): boolean {
+  const temp = `${marker}.${randomUUID()}.tmp`;
+  writeFileSync(temp, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), { flag: "wx", mode: 0o600 });
+  try { return linkIfAbsent(temp, marker); }
+  finally {
+    try { unlinkSync(temp); } catch { /* private staging file */ }
+  }
+}
+
+function inspectOwner(path: string): Inspection | undefined {
+  try { return inspect(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function publishOwner(path: string, runId: string): Generation {
+  const tmp = `${path}.tmp`;
+  try { unlinkSync(tmp); } // a crash can leave this private link behind
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const fd = openSync(tmp, "wx+", 0o600);
+  const raw = Buffer.from(JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }));
+  try {
+    try {
+      writeFileSync(fd, raw);
+      const stat = fstatSync(fd);
+      linkSync(tmp, path);
+      return { fd, stat, raw };
+    } finally {
+      try { unlinkSync(tmp); } catch { /* the next publisher can retry cleanup */ }
+    }
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function isGeneration(path: string, owner: Generation): boolean {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat?.dev !== owner.stat.dev || stat.ino !== owner.stat.ino || stat.size !== owner.raw.length) return false;
+  const bytes = Buffer.alloc(owner.raw.length);
+  return readSync(owner.fd, bytes, 0, bytes.length, 0) === bytes.length && bytes.equals(owner.raw);
+}
+
+function removeGeneration(path: string, owner: Generation): void {
+  withMutationGuard(path, true, () => {
+    if (isGeneration(path, owner)) unlinkSync(path);
+  });
+}
 
 export interface Inspection { pid?: number; runId?: string; startedAt?: number; checkout?: string; garbage: boolean; dead: boolean; expired: boolean; mtimeMs: number; ino: number }
 export type RunLineEvent = { event: string; ts: string };
@@ -127,13 +244,6 @@ function readPayload(p: string): unknown {
   try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; }
 }
 
-function unlinkIfOurs(p: string): void {
-  try {
-    const parsed = PayloadSchema.safeParse(readPayload(p));
-    if (parsed.success && parsed.data.pid === process.pid) unlinkSync(p);
-  } catch { /* ENOENT — nothing to release */ }
-}
-
 function unlinkClaimIfOurs(claim: { path: string; checkout: string }): void {
   try {
     const parsed = ClaimSchema.safeParse(readPayload(claim.path));
@@ -179,9 +289,13 @@ function linkExclusive(p: string, payload: object): boolean {
   const tmp = join(dirname(p), `${CLAIM_FILE}.${process.pid}.tmp`); // one per process: the claim and its markers share it
   try { unlinkSync(tmp); } catch { /* best-effort clean of our own stray tmp from a prior SIGKILL */ }
   writeFileSync(tmp, JSON.stringify(payload));
-  try { linkSync(tmp, p); return true; }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === "EEXIST") return false; throw e; }
+  try { return linkIfAbsent(tmp, p); }
   finally { unlinkSync(tmp); }
+}
+
+function linkIfAbsent(source: string, destination: string): boolean {
+  try { linkSync(source, destination); return true; }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "EEXIST") return false; throw e; }
 }
 
 // A claim's identity is its inode, pid and start time: a claim is never rewritten in place, so an identity
@@ -251,114 +365,129 @@ export function acquireRunLock(repoRoot: string, runId: string): { reclaimed?: {
 }
 
 function acquireGraphLock(repoRoot: string, runId: string): { reclaimed?: { pid: number; mtimeMs: number } } {
-  const p = lockPath(repoRoot);
-  const tmp = join(tickmarkrDir(repoRoot), `graph.lock.${process.pid}.tmp`);
-  try {
-    try { unlinkSync(tmp); } catch { /* W6: best-effort clean of our own stray tmp from a prior SIGKILL */ }
-    writeFileSync(tmp, JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }));
-    try {
-      linkSync(tmp, p); // atomic: exists ⇒ EEXIST — replaces the old exclusive-create open, no write window on the lock path
-    } finally {
-      unlinkSync(tmp); // the link survives; tmp is just a handle. finally ⇒ no litter, even for the EEXIST loser
+  return tryAcquireGraphLock(lockPath(repoRoot), runId, true)!;
+}
+
+function tryAcquireGraphLock(path: string, runId: string, wait: boolean): { reclaimed?: { pid: number; mtimeMs: number } } | undefined {
+  return withMutationGuard(path, wait, () => {
+    const owner = inspectOwner(path);
+    if (owner && shouldRefuse(owner)) {
+      if (!wait) return undefined;
+      const label = `${basename(dirname(path))}/graph.lock`;
+      if (owner.garbage) throw new Error(`${label} holds an unreadable/garbage payload — refusing to reclaim it; run \`tickmarkr unlock --garbage\` to remove it`);
+      throw new Error(`${label} held by pid ${owner.pid} (run ${owner.runId}) — another tickmarkr run? (operator escape: \`tickmarkr unlock ${owner.runId}\`)`);
     }
-    heldPath = p;
-    heartbeat = setInterval(() => { try { const now = new Date(); utimesSync(p, now, now); } catch { /* released */ } }, HEARTBEAT_MS);
-    heartbeat.unref(); // never hold the daemon's event loop open
-    return {};
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    const insp = inspect(p);
-    const { pid, runId: heldRun, garbage, mtimeMs } = insp;
-    if (!shouldRefuse(insp)) {
-      // ponytail: inode+mtime guard NARROWS but does not close the cross-process reclaim double-unlink
-      // race; a real fix needs unlink-by-inode (no POSIX primitive) or a lock-directory rename dance.
-      // Single-machine tool — this is the ceiling.
-      const st = statSync(p); // re-stat immediately before removing — abort if replaced since inspect()
-      if (st.ino !== insp.ino || st.mtimeMs !== insp.mtimeMs) return acquireGraphLock(repoRoot, runId); // loser path
-      try { unlinkSync(p); } catch (e2) { if ((e2 as NodeJS.ErrnoException).code !== "ENOENT") throw e2; } // successor already took it
-      const again = acquireGraphLock(repoRoot, runId); // re-serializes two stealers through linkSync
-      return { reclaimed: { pid: pid ?? -1, mtimeMs }, ...again };
-    }
-    const stateDir = stateDirName(repoRoot);
-    if (garbage) throw new Error(`${stateDir}/graph.lock holds an unreadable/garbage payload — refusing to reclaim it; run \`tickmarkr unlock --garbage\` to remove it`);
-    // LOCK-02: shouldRefuse is false whenever dead, so this throw is reached only for a LIVE holder
-    // (incl. EPERM = alive-but-not-ours). The dead-but-fresh case self-clears via the reclaim branch.
-    throw new Error(`${stateDir}/graph.lock held by pid ${pid ?? "?"}${heldRun ? ` (run ${heldRun})` : ""} — another tickmarkr run? (operator escape: \`tickmarkr unlock ${heldRun ?? "<run-id>"}\`)`);
+    if (owner) unlinkSync(path);
+    const generation = publishOwner(path, runId);
+    const heartbeat = setInterval(() => {
+      try {
+        withMutationGuard(path, false, () => {
+          if (isGeneration(path, generation)) {
+            const now = new Date();
+            futimesSync(generation.fd, now, now);
+          }
+        });
+      } catch { /* heartbeat is best effort */ }
+    }, HEARTBEAT_MS);
+    heartbeat.unref();
+    heldGraphs.set(path, { ...generation, heartbeat });
+    return owner ? { reclaimed: { pid: owner.pid!, mtimeMs: owner.mtimeMs } } : {};
+  });
+}
+
+/** The idle projection may hold approval, so it must try graph ownership without waiting. */
+export function tryAcquireGraphProjection(repoRoot: string): (() => void) | undefined {
+  const path = lockPath(repoRoot);
+  if (!tryAcquireGraphLock(path, "approval-projection", false)) return undefined;
+  const generation = heldGraphs.get(path)!;
+  return () => { if (heldGraphs.get(path) === generation) releaseGraphLock(path); };
+}
+
+function releaseGraphLock(path: string): void {
+  const generation = heldGraphs.get(path);
+  if (!generation) return;
+  clearInterval(generation.heartbeat);
+  const claim = heldClaims.get(path);
+  if (claim) { unlinkClaimIfOurs(claim); heldClaims.delete(path); }
+  try { removeGeneration(path, generation); }
+  finally {
+    heldGraphs.delete(path);
+    closeSync(generation.fd);
   }
 }
 
 export function releaseRunLock(repoRoot: string): void {
-  if (heartbeat) { clearInterval(heartbeat); heartbeat = undefined; }
-  // the claim goes first: released after graph.lock, a successor run in this checkout would meet our claim
-  const claim = heldClaims.get(lockPath(repoRoot));
-  if (claim) { unlinkClaimIfOurs(claim); heldClaims.delete(lockPath(repoRoot)); }
-  unlinkIfOurs(lockPath(repoRoot)); // never delete a reclaiming successor's lock — only ours
-  heldPath = undefined;
+  releaseGraphLock(lockPath(repoRoot));
 }
 
 export interface ApprovalSerialization {
-  /** true when another approval or run-end already owned the boundary before this caller */
+  /** true when another generation or mutation guard was encountered */
   contended: boolean;
   release(): void;
 }
 
-// T14: task-approved append and the terminal outstandingApprovals sample + run-end append are one
-// cross-process critical section. The daemon keeps this boundary until AFTER it releases graph.lock:
-// an approval wins first and is necessarily in run-end, or run-end wins first and the command cannot
-// append until there is no live owner. There is no interval in which an accepted approval can land
-// behind the completion sample while graph.lock still makes it look deferred to that daemon.
-//
-// The boundary uses the same atomic link(2) idiom and the same inspect() authority as graph.lock.
-// A dead holder is reclaimed with the same inode+mtime guard; a live holder is waited out; garbage
-// fails closed. No caller re-derives pid liveness.
-export async function acquireApprovalSerialization(repoRoot: string, runId: string): Promise<ApprovalSerialization> {
-  const p = approvalSerializationPath(repoRoot);
+// The CLI, journal recovery and final close all acquire this boundary. Final close
+// retains it through graph release. Recovery acquires the per-run append lock last.
+function* tryAcquireApproval(path: string, runId: string, wait: GuardWait, noteContention: () => void): Generator<number, (() => void) | undefined, void> {
+  // A live record can only make us wait. A missing or dead record gives no
+  // permission to mutate until we have inspected it again under the guard.
+  const observed = inspectOwner(path);
+  if (observed) noteContention();
+  if (observed && !observed.garbage && !observed.dead) return undefined;
+  return yield* mutationGuard(path, wait, () => {
+    const owner = inspectOwner(path);
+    if (owner) {
+      noteContention();
+      if (owner.garbage) {
+        throw new Error(`${basename(dirname(path))}/approval.lock holds an unreadable/garbage payload — refusing to cross the run-end boundary`);
+      }
+      if (!owner.dead) return undefined;
+      unlinkSync(path);
+    }
+    const generation = { ...publishOwner(path, runId), runId };
+    heldApprovals.set(path, generation);
+    return () => {
+      if (heldApprovals.get(path) !== generation) return;
+      try { removeGeneration(path, generation); }
+      finally {
+        heldApprovals.delete(path);
+        closeSync(generation.fd);
+      }
+    };
+  }, noteContention);
+}
+
+function* approvalAcquisition(path: string, runId: string): Generator<number, ApprovalSerialization, void> {
+  const wait = { remainingMs: MUTATION_WAIT_MS };
   let contended = false;
   while (true) {
-    const tmp = join(tickmarkrDir(repoRoot), `approval.lock.${process.pid}.${approvalSequence++}.tmp`);
-    try {
-      writeFileSync(tmp, JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }));
-      try {
-        linkSync(tmp, p);
-      } finally {
-        unlinkSync(tmp);
-      }
-      let released = false;
-      return {
-        contended,
-        release: () => {
-          if (released) return;
-          released = true;
-          unlinkIfOurs(p);
-        },
-      };
-    } catch (e) {
-      try { unlinkSync(tmp); } catch { /* link loser already cleaned its private temporary */ }
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      contended = true;
-      let insp: Inspection;
-      try { insp = inspect(p); }
-      catch (inspectError) {
-        if ((inspectError as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw inspectError;
-      }
-      if (insp.garbage) {
-        throw new Error(`${stateDirName(repoRoot)}/approval.lock holds an unreadable/garbage payload — refusing to cross the run-end boundary`);
-      }
-      if (insp.dead) {
-        let st;
-        try { st = statSync(p); }
-        catch (statError) {
-          if ((statError as NodeJS.ErrnoException).code === "ENOENT") continue;
-          throw statError;
-        }
-        if (st.ino !== insp.ino || st.mtimeMs !== insp.mtimeMs) continue;
-        try { unlinkSync(p); } catch (e2) { if ((e2 as NodeJS.ErrnoException).code !== "ENOENT") throw e2; }
-        continue;
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
+    const release = yield* tryAcquireApproval(path, runId, wait, () => { contended = true; });
+    if (release) return { contended, release };
+    contended = true;
+    yield LOCK_POLL_MS;
   }
+}
+
+export async function acquireApprovalSerialization(repoRoot: string, runId: string): Promise<ApprovalSerialization> {
+  const attempt = approvalAcquisition(approvalSerializationPath(repoRoot), runId);
+  for (let step = attempt.next(); ; step = attempt.next()) {
+    if (step.done) return step.value;
+    const delay = step.value;
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+  }
+}
+
+export function ownsApprovalSerialization(repoRoot: string, runId?: string): boolean {
+  const path = approvalSerializationPath(repoRoot);
+  const owner = heldApprovals.get(path);
+  return owner !== undefined && (runId === undefined || owner.runId === runId) && isGeneration(path, owner);
+}
+
+export function withApprovalRecoveryLock<T>(repoRoot: string, runId: string, operation: () => T): T {
+  if (ownsApprovalSerialization(repoRoot)) return operation();
+  const { release } = waitSynchronously(approvalAcquisition(approvalSerializationPath(repoRoot), runId));
+  try { return operation(); }
+  finally { release(); }
 }
 
 // LOCK-04: the owner the decision table sees, read-only, for callers that need the pid as well as
@@ -412,18 +541,9 @@ export function isRunLockLive(repoRoot: string): boolean {
 // commitGarbageUnlock) identifies it by raw bytes + inode instead and never invents one.
 //
 // Both routes split into preview (read-only) and commit (mutating): the CLI shows the preview,
-// gets TTY confirmation or --yes, then calls commit. Commit atomically renames the entry into a
-// private directory, reads that captured file and repeats the identity/liveness checks. Only the
-// captured entry can be unlinked; a successor at graph.lock is never a removal target. A rejected
-// capture is restored with link(2), which cannot overwrite a successor. No caller trusts the
-// confirmed preview's verdict for the removal itself.
+// gets TTY confirmation or --yes, then validates and removes under the graph mutation guard.
 export interface LockSnapshot { pid?: number; runId?: string; garbage: boolean; unreadable: boolean; dead: boolean; ino: number; mtimeMs: number; raw: Buffer }
 
-// Unlike inspect() (owned by the acquire/reclaim path this task must not change), a stat failure
-// here is never silently read as "no lock" — only ENOENT is. Any other stat error (e.g. EACCES)
-// propagates so the CLI fails closed and loud instead of returning the neutral "nothing to remove"
-// receipt over a lock it could not actually see (R41).
-//
 // A content READ failure (stat succeeds, the bytes don't — e.g. EACCES) is its OWN `unreadable`
 // state, distinct from `garbage`: we never observed the bytes, so we cannot confirm the payload is
 // malformed, and a well-formed live lock made merely unreadable must never become eligible for
@@ -475,53 +595,20 @@ export type UnlockPreview =
 
 type UnlockRefusal = { removed: false; reason: string };
 
-// rename is the single capture operation, not a snapshot followed by an unlink of graph.lock.
-// mkdtemp gives this commit a private destination on the same filesystem. All validation and
-// deletion happens there, so a later acquisition at graph.lock survives even during the read.
-function commitCapturedLock(
+function commitGraphUnlock(
   repoRoot: string,
   validate: (snap: LockSnapshot) => string | undefined,
 ): { removed: true; snap: LockSnapshot } | UnlockRefusal {
-  const p = lockPath(repoRoot);
-  const dir = mkdtempSync(`${p}.unlock-`);
-  const captured = join(dir, "graph.lock");
-  const restore = (reason: string): UnlockRefusal => {
-    try {
-      // Never rename back: that would clobber a successor installed while we validated.
-      linkSync(captured, p);
-    } catch (e) {
-      return { removed: false, reason: `${reason}; could not restore graph.lock (${(e as NodeJS.ErrnoException).code}) — captured entry retained at ${captured}` };
-    }
-    try { unlinkSync(captured); }
-    catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-        return { removed: false, reason: `${reason}; graph.lock restored, additional captured link retained at ${captured}: ${(e as Error).message}` };
-      }
-    }
-    return { removed: false, reason };
-  };
-  try {
-    try { renameSync(p, captured); }
-    catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { removed: false, reason: "graph.lock no longer exists — nothing captured or removed" };
-      throw e;
-    }
-    try {
-      const snap = readLockSnapshot(captured);
-      if (!snap) return { removed: false, reason: "captured graph.lock no longer exists — not removed" };
-      const reason = validate(snap);
-      if (reason) return restore(reason);
-      unlinkSync(captured);
-      return { removed: true, snap };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { removed: false, reason: "captured graph.lock no longer exists — not removed" };
-      return restore(`graph.lock could not be removed: ${(e as Error).message}`);
-    }
-  } finally {
-    // Best-effort empty-directory cleanup only. Never recursively delete a refused capture that
-    // could not be restored, or obscure its recovery path with a cleanup error.
-    try { rmdirSync(dir); } catch { /* retained capture or directory cleanup failure */ }
-  }
+  const path = lockPath(repoRoot);
+  return withMutationGuard(path, true, () => {
+    const snap = readLockSnapshot(path);
+    if (!snap) return { removed: false, reason: "graph.lock no longer exists — nothing removed" } as const;
+    const reason = validate(snap);
+    if (reason) return { removed: false, reason } as const;
+    try { unlinkSync(path); }
+    catch (error) { return { removed: false, reason: `graph.lock could not be removed: ${(error as Error).message}` } as const; }
+    return { removed: true, snap } as const;
+  })!;
 }
 
 // AC1: eligible only for a matching-run, provably-dead, non-garbage lock. Live, EPERM and any other
@@ -551,7 +638,7 @@ export function commitUnlock(
   repoRoot: string,
   target: { pid: number; runId: string; ino: number; mtimeMs: number; raw: Buffer },
 ): { removed: true; pid: number; runId: string } | { removed: false; reason: string } {
-  const commit = commitCapturedLock(repoRoot, (snap) => {
+  const commit = commitGraphUnlock(repoRoot, (snap) => {
     if (snap.unreadable || snap.garbage || snap.ino !== target.ino || snap.mtimeMs !== target.mtimeMs || snap.pid !== target.pid || !snap.raw.equals(target.raw)) {
       return "graph.lock changed since preview — refusing to remove the new holder";
     }
@@ -587,7 +674,7 @@ export function commitGarbageUnlock(
   repoRoot: string,
   target: { ino: number; raw: Buffer },
 ): { removed: true } | { removed: false; reason: string } {
-  const commit = commitCapturedLock(repoRoot, (snap) => {
+  const commit = commitGraphUnlock(repoRoot, (snap) => {
     if (snap.unreadable) return "graph.lock content became unreadable since preview — refusing to remove it blind";
     if (!snap.garbage) return "graph.lock now holds a well-formed payload — refusing to remove a valid holder";
     if (snap.ino !== target.ino || !snap.raw.equals(target.raw)) {

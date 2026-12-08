@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { approve } from "../../src/cli/commands/approve.js";
 import { narrationRow } from "../../src/cli/commands/run.js";
@@ -16,6 +16,7 @@ import { graphDefinitionHash, loadGraph, saveGraph } from "../../src/graph/graph
 import { GATE_NAMES, validateGraph, type Task } from "../../src/graph/schema.js";
 import { pendingDaemonApprovalActions, runDaemon, type RunOptions } from "../../src/run/daemon.js";
 import { createWorktree, gitHead, worktreePath } from "../../src/run/git.js";
+import * as gitCommands from "../../src/run/git.js";
 import { foldDecisions, Journal, physicalLine, reviewRoundsSinceApproval, type JournalEvent } from "../../src/run/journal.js";
 import { readOperatorState } from "../../src/run/operator-state.js";
 import { decideSplitRelease, ENDED_PATH, PARK_KEPT_EVENT, parkDefinition, splitReleaseReads, STOPPED_PATH, type TaskWorkRead } from "../../src/run/split-release.js";
@@ -294,6 +295,7 @@ function assertReleasedAndRegated(c: Captured, path: string): void {
   const { events, release, releaseAt, rehashAt } = c;
   expect(release.data).toEqual({
     by: "resume --graph-changed", via: "resume", release: "recheck", onRed: "repair", park: { line: c.parkLine, ts: c.park.ts },
+    releaseKey: events[rehashAt]!.data.releaseKey, rehashLine: physicalLine(events, rehashAt),
     engagement: {
       cause: "graph-changed", rehash: { from: events[rehashAt]!.data.from, to: events[rehashAt]!.data.to },
       from: parkDefinition(BEFORE), to: parkDefinition(AFTER), path, head: c.head,
@@ -338,7 +340,7 @@ describe("row 372 — a graph-changed resume releases the parked task on both st
     // park's line and time, the head's hash) aside, the release rows differ only in their path field ...
     const shape = (c: Captured) => {
       const engagement = c.release.data.engagement as Record<string, unknown>;
-      return { ...c.release.data, park: "<park>", engagement: { ...engagement, path: "<path>", head: "<head>" } };
+      return { ...c.release.data, park: "<park>", releaseKey: "<release>", rehashLine: "<audit>", engagement: { ...engagement, path: "<path>", head: "<head>" } };
     };
     expect(shape(stopped)).toEqual(shape(ended));
     expect([(stopped.release.data.engagement as { path: string }).path, (ended.release.data.engagement as { path: string }).path]).toEqual([STOPPED_PATH, ENDED_PATH]);
@@ -782,3 +784,85 @@ describe("row 372 — a release follows every rehash this launch journals", () =
     expect(a.summary.done).toEqual(expect.arrayContaining(["T1", "W1"]));
   }, 300_000);
 });
+
+test("pause production settlement after its releasable-park read. Let the real CLI recheck requesting park on red win approval serialization. Red parks without automatic repair writes. Two resumes add no competing decision. Repeat for a daemon win. CLI sees the settled token and only the automatic authority spends", async () => {
+  for (const winner of ["operator", "daemon"] as const) {
+    const { repo, scriptPath } = setupRepo([ORIGINAL], SCRIPT);
+    const runId = `run-split-race-${winner}`;
+    const branch = `tickmarkr/${runId}`;
+    const journal = Journal.create(repo, runId);
+    const origin = loadGraph(repo);
+    const baseRef = await gitHead(repo);
+    git(repo, "branch", branch, baseRef);
+    const wt = await createWorktree(repo, `${branch}--T1`, baseRef);
+    writeFileSync(join(wt, "f.txt"), "parked work\n");
+    git(wt, "add", "f.txt");
+    git(wt, "commit", "--no-gpg-sign", "-m", "parked work");
+    const head = await gitHead(wt);
+    journal.append("run-start", undefined, { baseRef, branch, commands: {}, graphDefinitionHash: graphDefinitionHash(origin) });
+    journal.append("task-dispatch", "T1", { assignment: SEAT, attempt: 0 });
+    journal.append("worker-result", "T1", { ok: true, summary: "parked work" });
+    journal.append("gate-result", "T1", { gate: "review", pass: false, commit: head, details: "review red" });
+    journal.append("task-human", "T1", { kind: "gate-fail", failedGate: "review", reason: "review red",
+      definition: parkDefinition(origin.tasks[0]!) });
+    journal.append("run-end", undefined, { human: ["T1"] });
+    writeFileSync(join(journal.dir, "baseline.json"), '{"commands":{}}\n');
+    const park = journal.newestBinding("T1")!;
+    const approval = () => approve([runId, "T1", "--park", `${park.line}@${park.ts}`, "--recheck", "--on-red", "park"], repo);
+    recompile(repo, [SPLIT]);
+
+    let reads = 0;
+    let closeRead!: () => void;
+    let resumeRead!: () => void;
+    const reached = new Promise<void>((resolve) => { closeRead = resolve; });
+    const released = new Promise<void>((resolve) => { resumeRead = resolve; });
+    const shGit = gitCommands.shGit;
+    const pause = vi.spyOn(gitCommands, "shGit").mockImplementation(async (...args) => {
+      const result = await shGit(...args);
+      if (args[0].startsWith("git log --reverse --format=%H") && args[0].includes(head)
+        && ++reads === (winner === "operator" ? 1 : 2)) {
+        closeRead();
+        await released;
+      }
+      return result;
+    });
+
+    const opts = { adapters: [new FakeAdapter(scriptPath)], runId, resume: true, approvalWindowMs: 0 };
+    const running = runDaemon(repo, { ...opts, graphChanged: true });
+    let operator: Promise<string | Error> | undefined;
+    try {
+      await Promise.race([reached, running.then(() => { throw new Error("split did not read parked work"); })]);
+      operator = approval().catch((error: Error) => error);
+      if (winner === "operator") {
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const blocked = new Promise<never>((_, reject) => {
+            deadline = setTimeout(() => reject(new Error("CLI approval could not finish while the first parked-work read was paused")), 5_000);
+          });
+          expect(await Promise.race([operator, blocked])).toMatch(/re-checking T1/);
+        } finally {
+          clearTimeout(deadline);
+        }
+      }
+      resumeRead();
+      if (winner === "daemon") expect(String(await operator)).toMatch(/pending|settled|stale|not a parked human gate/);
+      await running;
+    } finally {
+      resumeRead();
+      await Promise.allSettled([running, operator]);
+      pause.mockRestore();
+    }
+    for (let pass = 0; pass < 2; pass++) await runDaemon(repo, opts);
+
+    const rows = journal.read();
+    const decisions = rows.filter((row) => row.event === "task-approved" && row.taskId === "T1");
+    expect(decisions).toMatchObject([{ data: { via: winner === "operator" ? "cli" : "resume",
+      onRed: winner === "operator" ? "park" : "repair", park } }]);
+    expect(rows.filter((row) => row.event === "removal-split-complete")).toHaveLength(1);
+    expect(rows.some((row) => row.event === "recheck-battery" && row.taskId === "T1" && row.data.pass === false)).toBe(true);
+    expect(rows.filter((row) => row.event === "graph-change-park-kept")).toEqual([]);
+    const after = rows.slice(rows.indexOf(decisions[0]!));
+    expect(after.some((row) => row.event === "worker-launch" && row.taskId === "T1")).toBe(winner === "daemon");
+    if (winner === "operator") expect(after.some((row) => row.event === "task-human" && row.taskId === "T1")).toBe(true);
+  }
+}, 300_000);

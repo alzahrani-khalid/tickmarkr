@@ -114,3 +114,44 @@ test("test: after a review-round-cap park that funded a repair it never launched
     }
   }
 }, 240_000);
+
+
+test("candidate lint red stays lint red beside green test evidence in repair", async () => {
+  const { settleCandidateRound } = await import("../../src/run/candidate-round.js");
+  const { buildChain, readRawStackCommit } = await import("../../src/run/stack-verify.js");
+  const { makeRepo } = await import("../helpers/tmprepo.js");
+  const repo = makeRepo({ tracked: "base" });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const base = git("rev-parse", "HEAD");
+  git("branch", "integration");
+  git("checkout", "-qb", "task");
+  writeFileSync(join(repo, "tracked"), "task\n");
+  git("commit", "-qam", "task");
+  const H = git("rev-parse", "HEAD");
+  const taskTree = git("rev-parse", "HEAD^{tree}");
+  const E = git("rev-parse", "integration");
+  const built = await buildChain(repo, { branch: "integration", expected: E, members: [{ branch: "task", gated: H, message: "candidate" }] });
+  if (!built.ok) throw new Error(JSON.stringify(built));
+  const S = built.commit;
+  const measuredTree = readRawStackCommit(repo, S).tree;
+  const journal = Journal.create(repo, "run-20261206-000000-0000000000000001");
+  const keys = { runId: journal.runId, engagementKey: "first", joinKey: "join", attempt: 1 };
+  const subject = "a".repeat(64);
+  journal.append("run-start", undefined, { branch: "integration", baseRef: base, engagementKey: keys.engagementKey, commands: { test: "true", lint: "echo 'AssertionError: lint failed'; exit 1" } });
+  journal.append("task-dispatch", "T1", { attempt: 1 });
+  journal.append("stack-join", "T1", { ...keys, branch: "task", H, E, taskTree, subject });
+  journal.append("stack-close", "T1", { ...keys, closeKey: "close", cap: 1, S, tree: measuredTree, parents: [E, H] });
+  const options = { repo, journal, subject,
+    job: { ...keys, taskId: "T1", closeKey: "close", rawS: S, engineVersion: "candidate-test" },
+    control: { kind: "full-test-deferred" as const, gatedHead: H, roundTree: taskTree },
+  };
+  const result = await settleCandidateRound(options);
+  expect(result.kind).toBe("failed");
+  expect(result.gates.map(({ gate, pass }) => [gate, pass])).toEqual([["test", true], ["lint", false]]);
+  expect(journal.read().filter(row => row.event === "stack-reservation")).toHaveLength(1);
+  expect(journal.read().filter(row => row.event === "gate-result" && row.data.gate === "test" && row.data.pass === false)).toEqual([]);
+  expect(journal.read().find(row => row.event === "candidate-job-observed")?.data.gates).toMatchObject([
+    { gate: "test", pass: true }, { gate: "lint", pass: false },
+  ]);
+
+}, 30_000);

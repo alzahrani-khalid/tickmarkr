@@ -86,7 +86,7 @@ describe("approve --uphold round trip — a park costs one attempt, never a run 
         consult: { action: "retry", notes: "must never fire" }, // review-fix retries bypass the ladder
         tasks: { T1: [{ shell: `echo v >> f.txt && ${COMMIT} v`, result: { ok: true, summary: "v" } }] },
       },
-      "visibility: { llm: pane }\n",
+      "gates: { test: 'test -e .git' }\nvisibility: { llm: pane }\n",
     );
     const runId = "run-uphold-trip";
     const first = await runDaemon(repo, { adapters: [fake], runId });

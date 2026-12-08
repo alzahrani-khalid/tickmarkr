@@ -85,10 +85,12 @@ describe("critical-path admission (OBS-1018)", () => {
 
   test("a fake-adapter run at concurrency one journals the chain root's task-dispatch before any leaf's and at concurrency two only the root and the first declared leaf dispatch before any task completes, so a declaration-order slice fails", async () => {
     const rows = async (runId: string, concurrency: number) => {
-      const { repo, fake } = setupRepo(chained(), waveScript());
+      const { repo, fake } = setupRepo(chained(), waveScript(), "gates: { test: 'test -f base.txt' }\n");
       const s = await runDaemon(repo, { adapters: [fake], runId, concurrency });
       expect([...s.done].sort()).toEqual(DONE);
-      return Journal.open(repo, runId).read();
+      const events = Journal.open(repo, runId).read();
+      expect(events.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
+      return events;
     };
     const one = dispatchIds(await rows("run-obs1018-c1", 1));
     expect(one[0]).toBe("R");
@@ -107,11 +109,13 @@ describe("critical-path admission (OBS-1018)", () => {
 
   test("a fake-adapter run at concurrency two with the chain root held in projection until the first declared leaf completes journals only that leaf before the first task-done, and holding the leaf until the root completes journals only the root, so exact equality with both ids rejects each prefix", async () => {
     const held = async (runId: string, taskId: string, untilTask: string) => {
-      const { repo, fake } = setupRepo(chained(), waveScript());
+      const { repo, fake } = setupRepo(chained(), waveScript(), "gates: { test: 'test -f base.txt' }\n");
       const driver = new HeldProjectionDriver((id) => id === taskId ? waitForTaskEvent(repo, runId, untilTask, "task-done") : Promise.resolve());
       const summary = await runDaemon(repo, { adapters: [fake], runId, concurrency: 2, driver });
       expect([...summary.done].sort()).toEqual(DONE);
-      return waveOneDispatches(Journal.open(repo, runId).read());
+      const events = Journal.open(repo, runId).read();
+      expect(events.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
+      return waveOneDispatches(events);
     };
     // Found consequence, through runDaemon: R awaits projection while L1 dispatches and completes.
     const onlyLeaf = await held("run-obs1018-c2-root-held", "R", "L1");

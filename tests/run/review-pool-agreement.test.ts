@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { afterEach, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
@@ -18,6 +19,7 @@ const A = "seat-a:seat-a";
 const B = "seat-b:seat-b";
 const C = "seat-c:seat-c";
 const runId = "run-review-agreement";
+const testCommand = "test -e .git";
 
 class Reviewer extends FakeAdapter {
   constructor(path: string, public override id: string) { super(path); }
@@ -34,7 +36,7 @@ function fixture(offline?: string) {
   const { repo, scriptPath, fake } = setupRepo([T("T1", { files: ["work.txt"],
     acceptance: [{ oracle: "command", command: "true" }] })], {
     tasks: { T1: [{ shell: `echo work >> work.txt && ${COMMIT} work`, result: { ok: true, summary: "work committed" } }] },
-  }, `visibility: { llm: pane }
+  }, `${offline ? `gates: { test: "${testCommand}" }\n` : ""}visibility: { llm: pane }
 review: { prefer: [${offline ? `${offline}, ` : ""}seat-a, seat-b], floor: frontier }
 ${offline ? `tiers: { ${offline}: { vendor: offline, channel: sub, models: { offline-model: frontier } } }` : ""}
 routing: { map: { implement: { pin: { via: fake, model: fake-1 } } } }`);
@@ -146,11 +148,13 @@ test("every review pick journals one pick row with its pool member, rotation sea
   expect(rows[2]?.fallbackReason).toContain(`closure fallback from ${A}: closure seat is excluded from this pick`);
 }, 90_000);
 
-test("daemon recovery journals the first eligible preference ahead of a model named for an offline adapter", async () => {
+test("Cite the retained reviewer-release dispositions in both newly runnable recovery families. In tests/run/daemon/review-denied-author.test.ts trace retained reviewer identity and worker-dispatch count across fresh/recheck. In tests/run/operator-readmit-review-seat.test.ts trace the named strike clear followed by resumed review. In tests/run/review-pool-agreement.test.ts trace the offline alias recovery. Check preference order and pick-row counts. Show the actual command is available even when the review battery is mocked.", async () => {
   const { repo, adapters } = fixture("offline-recovery");
   const journalRows = () => Journal.open(repo, runId).read();
+  expect(loadConfig(repo).review.prefer).toEqual(["offline-recovery", "seat-a", "seat-b"]);
   let rounds = 0;
   vi.spyOn(gateRunner, "runGates").mockImplementation(async (task, ctx) => {
+    expect(ctx.commands.test).toBe(testCommand);
     const results = task.gates.filter((gate) => gate !== "review").map((gate) => ({ gate, pass: true, details: "ok" }));
     const first = rounds++ === 0;
     const reviewer = first ? A : String(journalRows().find((row) => row.event === "review-infra-retry")?.data.reviewer);
@@ -165,5 +169,8 @@ test("daemon recovery journals the first eligible preference ahead of a model na
 
   const result = await runDaemon(repo, { adapters, runId, approvalWindowMs: 1 });
   expect(result.done).toEqual(["T1"]);
+  expect(journalRows().find((r) => r.event === "run-start")?.data.commands).toMatchObject({ test: testCommand });
+  expect(() => execFileSync("sh", ["-c", testCommand], { cwd: repo })).not.toThrow();
+  expect(rounds).toBe(2);
   expect(journalRows().filter((r) => r.event === "review-infra-retry").map((r) => r.data.reviewer)).toEqual([B]);
 }, 90_000);

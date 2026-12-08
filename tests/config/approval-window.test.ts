@@ -10,7 +10,7 @@ import { COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 async function observeWindow(run: typeof runDaemon, seconds?: number, approvalWindowMs?: number) {
   const { repo, fake } = setupRepo([T("T1", { humanGate: true })], { tasks: {
     T1: [{ shell: `echo approved > approved.txt && ${COMMIT} approved`, result: { ok: true, summary: "approved" } }],
-  } }, seconds === undefined ? "" : `approvalWindowSeconds: ${seconds}\n`);
+  } }, `gates:\n  test: 'test -e .git'\n${seconds === undefined ? "" : `approvalWindowSeconds: ${seconds}\n`}`);
   const runId = "run-config-window";
   const windows: unknown[] = [];
   const opts: RunOptions = { adapters: [fake], runId, keepAwake: { platform: "linux" },
@@ -27,6 +27,9 @@ async function observeWindow(run: typeof runDaemon, seconds?: number, approvalWi
   expect(summary.done).toEqual(["T1"]);
   expect(summary.failed).toEqual([]);
   const rows = Journal.open(repo, runId).read();
+  const start = rows.find(row => row.event === "run-start")?.data;
+  expect(start?.commands).toMatchObject({ test: "test -e .git" });
+  expect(start?.effectivePolicy).toMatchObject({ config: { gates: { stack: { max: 1 } } } });
   expect(rows.filter(row => row.event === "approval-window-start").map(row => row.data.windowMs)).toEqual(windows);
   expect(windows).toHaveLength(1);
   expect(rows.some(row => row.event === "approval-window-expired")).toBe(false);
@@ -79,4 +82,9 @@ test("test: the shipped config schema equals the schema the config module define
   expect(body).toEqual(z.toJSONSchema(TickmarkrConfigSchema, { io: "input", unrepresentable: "any" }));
   expect(body.properties.approvalWindowSeconds).toEqual({ type: "integer", minimum: 30, maximum: 86400 });
   expect(body.required).not.toContain("approvalWindowSeconds");
+  expect(body.properties.gates.properties.stack).toMatchObject({
+    type: "object",
+    default: { max: 1 },
+    properties: { max: { type: "number", const: 1, default: 1 } },
+  });
 });

@@ -1,10 +1,11 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { acquireApprovalSerialization } from "../../src/run/lock.js";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { shq, type BillingChannel } from "../../src/adapters/types.js";
 import { runDaemon } from "../../src/run/daemon.js";
-import { Journal, readReviewDurationHistory } from "../../src/run/journal.js";
+import { Journal, readReviewDurationHistory, readReviewNoVerdictHistory } from "../../src/run/journal.js";
 import { authedModels, COMMIT, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
 
 // Row 491 (b): review seat time is read from the run journals — no second state file.
@@ -142,4 +143,50 @@ describe("row 491 (b) review duration history", () => {
       expect(read.channels.get(SEAT)).toMatchObject({ medianMs: 1000, count: 1, newest: "2026-11-17T10:00:00.000Z" });
     }
   });
+});
+
+const publicationCut = vi.hoisted(() => ({
+  next: undefined as { path: string; keep: (bytes: Buffer) => number } | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const appendFileSync: typeof fs.appendFileSync = (path, body, options) => {
+    const cut = publicationCut.next;
+    if (!cut || path !== cut.path || !fs.existsSync(`${path}.append.stage`)) {
+      return fs.appendFileSync(path, body, options);
+    }
+    publicationCut.next = undefined;
+    const bytes = Buffer.from(body);
+    fs.appendFileSync(path, bytes.subarray(0, cut.keep(bytes)), options);
+    throw new Error("publication cut");
+  };
+  return { ...fs, appendFileSync, default: { ...fs, appendFileSync } };
+});
+
+test("test: strict reviewer histories retain duration samples and no-verdict counts after a recognized publication cut and reserve the unreadable window slot for unknown bytes", async () => {
+  const repo = makeRepo({ "keep.txt": "x" });
+  const newest = "2026-11-17T10:00:03.000Z";
+  writeRun(repo, runId(0), [delivered(200_000)]);
+  writeRun(repo, runId(1), [delivered(1234, newest), row("review-no-verdict", { reviewer: SEAT, cause: "timeout" }),
+    row("task-human", { kind: "human-gate" })]);
+  writeRun(repo, runId(2), [delivered(400_000)]);
+  const unknown = Journal.open(repo, runId(2));
+  appendFileSync(join(unknown.dir, "journal.jsonl"), '{"unmatched"');
+  const journal = Journal.open(repo, runId(1));
+  publicationCut.next = { path: join(journal.dir, "journal.jsonl"), keep: () => 20 };
+  expect(() => journal.append("task-approved", "T1", {
+    by: "op", via: "cli", park: journal.newestBinding("T1"),
+  })).toThrow("publication cut");
+  const durations = readReviewDurationHistory(repo, { window: 2 });
+  const counts = readReviewNoVerdictHistory(repo, 2);
+  expect(durations.runs).toEqual([runId(1)]);
+  expect(durations.unreadable).toEqual([runId(2)]);
+  expect(durations.channels.get(SEAT)).toEqual({ medianMs: 1234, count: 1, newest });
+  expect(counts.runs).toEqual([runId(1)]);
+  expect(counts.unreadable).toEqual([runId(2)]);
+  expect(counts.counts.get(SEAT)).toBe(1);
+  const serialization = await acquireApprovalSerialization(repo, journal.runId);
+  try { journal.recoverPublications(); } finally { serialization.release(); }
+  expect(readReviewDurationHistory(repo, { window: 2 })).toEqual(durations);
+  expect(readReviewNoVerdictHistory(repo, 2)).toEqual(counts);
 });

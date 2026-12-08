@@ -9,7 +9,7 @@ import { integrationAnchor } from "../../run/daemon.js";
 import { grantableRepairPath } from "../../run/repair-disposition.js";
 import { separabilityConflicts, surfaceErrors, taskBudgetErrors } from "../../compile/collateral.js";
 import { GATE_NAMES, type GateName, type Task } from "../../graph/schema.js";
-import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, noVerdictReview, parseBindingToken, physicalLine, removedTasks, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
+import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, noVerdictReview, parseBindingToken, physicalLine, removedTasks, replayScopeAmendments, snapshotDefinitions, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
 
 export const APPROVAL_DISPOSITIONS = ["dispatch", "waive-gate", "re-dispatch", "fund-fixed-attempt", "fresh-budget"] as const;
 export type ApprovalDisposition = (typeof APPROVAL_DISPOSITIONS)[number];
@@ -36,7 +36,7 @@ export function approvalDispositionForRelease(release: unknown): ApprovalDisposi
   if (release === ATTEMPT_CAP_RELEASE) return "fresh-budget";
   return "dispatch";
 }
-import { acquireApprovalSerialization, runLockOwner } from "../../run/lock.js";
+import { acquireApprovalSerialization, runLockOwner, tryAcquireGraphProjection } from "../../run/lock.js";
 
 import { permittedDecisionVerbs, type DecisionPark, type DecisionVerb } from "../../run/decision-verbs.js";
 import { waiveProof } from "../../run/waive-proof.js";
@@ -231,11 +231,13 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
   // failed task's recheck, the failure) open now — and is revalidated under serialization below. A
   // decision queued behind another approval can therefore never land on a park that opened meanwhile.
   // Journal.open throws `no journal for <runId> at <dir>` on an unknown run — that IS the refusal.
-  const bound = namedPark ?? openDecision(Journal.open(cwd, runId), taskId);
+  const journal = Journal.open(cwd, runId);
+  journal.assertApprovalAllowed();
+  const bound = namedPark ?? openDecision(journal, taskId);
   const serialization = await acquireApprovalSerialization(cwd, runId);
 
   try {
-  const journal = Journal.open(cwd, runId);
+  journal.recoverPublications(undefined, true);
   const history = journal.read();
   if (removedTasks(history).has(taskId)) throw new Error(`task ${taskId} was removed from run ${runId} — nothing appended`);
   if (bound === "malformed") throw new Error("--park requires the <line>@<ts> token `tickmarkr status` prints for the park");
@@ -264,12 +266,12 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     if (ahead.count === 0) {
       throw new Error(`task ${taskId} is failed and ${ahead.ref} carries no commits ahead of ${ahead.base} — nothing to re-gate; use resume --retry-failed to fund a worker`);
     }
-    journal.append("task-approved", taskId, {
+    journal.appendApproval(taskId, {
       by, ...(reason ? { reason } : {}), ...rulingField(ruling), via: "cli", release: RECHECK_RELEASE,
       recheckedRef: ahead.ref, commitsAhead: ahead.count, failure, onRed,
       ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
     });
-    return disposition(cwd, runId, "re-dispatch", `re-checking failed ${taskId} in ${runId} — by ${by}; ${ahead.count} commit(s) on ${ahead.ref} ahead of ${ahead.base}; no worker funded`, serialization.contended, RECHECK_ENACTS[onRed]);
+    return disposition(cwd, journal, "re-dispatch", `re-checking failed ${taskId} in ${runId} — by ${by}; ${ahead.count} commit(s) on ${ahead.ref} ahead of ${ahead.base}; no worker funded`, serialization.contended, RECHECK_ENACTS[onRed]);
   }
   if (status !== "human") {
     // a silent no-op would be worse than a loud refusal — name the actual status (D-05)
@@ -330,7 +332,9 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       if (!scopeRequest) refuseFiles(message);
       throw new Error(message);
     };
-    const graph = applyScopeAmendments(loadGraph(cwd), journal, false, engagementReleased(events));
+    const rootGraph = loadGraph(cwd);
+    const released = engagementReleased(events);
+    const graph = applyScopeAmendments(rootGraph, journal, false, released);
     const from = graphDefinitionHash(graph);
     if (!engagementComparable(journal.read(), from).comparable
         || (lastHuman?.data.graphDefinitionHash !== undefined && lastHuman.data.graphDefinitionHash !== from)) {
@@ -352,22 +356,33 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       refuseGrant(`refusing scope-request approval for ${taskId}: ${overBound.join("\n")}\n`
         + `remedy: close the run, split the task in its spec, recompile, then \`tickmarkr resume ${runId} --graph-changed\``);
     }
-    amendment = { from, to: graphDefinitionHash(amended), beforeFiles: task.files, files: amendedFiles, parkLine: park!.line, definition: taskDefinitionFingerprint(task) };
-    // Do not write graph.json from this process while the daemon owns it: its sweep materializes
-    // the amendment without replacing a sibling's running state with this command's snapshot.
+    const to = graphDefinitionHash(amended);
+    amendment = { from, to, beforeFiles: task.files, files: amendedFiles, parkLine: park!.line, definition: taskDefinitionFingerprint(task) };
     materializeAmendment = () => {
-      const projected = applyScopeAmendments(graph, journal, false, engagementReleased(events));
-      const owner = approvalRunOwner(cwd, runId);
-      if (!owner.live && !owner.blockingRunId) saveGraph(cwd, projected);
+      const releaseGraph = tryAcquireGraphProjection(cwd);
+      if (!releaseGraph) return;
+      try {
+        if (journal.successor()) return;
+        let projected;
+        try {
+          const current = loadGraph(cwd);
+          const currentHash = graphDefinitionHash(current);
+          if (currentHash === to) return;
+          if (currentHash !== from && currentHash !== graphDefinitionHash(rootGraph)) return;
+          projected = replayScopeAmendments(current, journal.read(), released, released ? snapshotDefinitions(journal.dir) : undefined);
+          if (graphDefinitionHash(projected) !== to) return;
+        } catch { return; /* leave an unprovable graph for resume */ }
+        saveGraph(cwd, projected);
+      } finally { releaseGraph(); }
     };
     if (scopeRequest) {
-      journal.append("task-approved", taskId, {
+      journal.appendApproval(taskId, {
         by, ...(reason ? { reason } : {}), ...rulingField(ruling), via: "cli", release: "scope-request", park: parkBinding,
         ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }), // OBS-1083
         amendment,
       });
       materializeAmendment();
-      return disposition(cwd, runId, "dispatch", `approved files[] for ${taskId} in ${runId} — by ${by}`, serialization.contended);
+      return disposition(cwd, journal, "dispatch", `approved files[] for ${taskId} in ${runId} — by ${by}`, serialization.contended);
     }
   }
 
@@ -379,7 +394,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     if (!permittedDecisionVerbs(park).includes("uphold")) {
       throw new Error(`--uphold applies to a review gate-fail park; ${taskId}'s newest park is ${String(lastHuman?.data.kind ?? "none")} with failed gate ${failedGate ?? "none"} — refusing`);
     }
-    journal.append("task-approved", taskId, {
+    journal.appendApproval(taskId, {
       by,
       ...(reason ? { reason } : {}), ...rulingField(ruling),
       via: "cli",
@@ -390,7 +405,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       ...(amendment === undefined ? {} : { amendment }),
     });
     materializeAmendment?.();
-    return disposition(cwd, runId, "fund-fixed-attempt", `upheld the reviewer for ${taskId} in ${runId} — by ${by}`, serialization.contended);
+    return disposition(cwd, journal, "fund-fixed-attempt", `upheld the reviewer for ${taskId} in ${runId} — by ${by}`, serialization.contended);
   }
   if (recheck) {
     if (park?.kind === "stall" && !reapFailurePark) {
@@ -399,7 +414,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     if (!permittedDecisionVerbs(park).includes("recheck")) {
       throw new Error(`--recheck applies to a gate-fail, infra, diff-cap or red-tool-gate authoring park; ${taskId}'s newest park is ${String(lastHuman?.data.kind ?? "none")} with failed gate ${failedGate ?? "none"} — refusing`);
     }
-    journal.append("task-approved", taskId, {
+    journal.appendApproval(taskId, {
       by,
       ...(reason ? { reason } : {}), ...rulingField(ruling),
       via: "cli",
@@ -416,7 +431,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       ...(amendment === undefined ? {} : { amendment }),
     });
     materializeAmendment?.();
-    return disposition(cwd, runId, "re-dispatch", `re-checking ${taskId} in ${runId} — by ${by}; ${failedGate ? `failed gate ${failedGate}` : reapFailurePark ? "reapFailure stall park; the owned census is re-verified before the gates" : `${park!.kind} park`}; no gate marked satisfied`, serialization.contended, RECHECK_ENACTS[onRed]);
+    return disposition(cwd, journal, "re-dispatch", `re-checking ${taskId} in ${runId} — by ${by}; ${failedGate ? `failed gate ${failedGate}` : reapFailurePark ? "reapFailure stall park; the owned census is re-verified before the gates" : `${park!.kind} park`}; no gate marked satisfied`, serialization.contended, RECHECK_ENACTS[onRed]);
   }
   if (waive) {
     if (!permittedDecisionVerbs(park).includes("waive")) {
@@ -446,7 +461,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     // An unreadable anchor still records the waive, its obligation unknown: the debt is never silently known.
     const obligation = integration.unreadable === undefined ? owed
       : { ...owed, known: false, unknownReason: `its journal names no readable published tip (${integration.unreadable})` };
-    journal.append("task-approved", taskId, {
+    journal.appendApproval(taskId, {
       by,
       ...(reason ? { reason } : {}), ...rulingField(ruling),
       via: "cli",
@@ -456,7 +471,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
       obligation,
     });
-    return disposition(cwd, runId, "waive-gate", `waived failed gate ${failedGate} for ${taskId} in ${runId} — by ${by}; owes ${failedGate} check ${obligation.id}${obligation.known ? "" : " (debt unknown)"}`, serialization.contended);
+    return disposition(cwd, journal, "waive-gate", `waived failed gate ${failedGate} for ${taskId} in ${runId} — by ${by}; owes ${failedGate} check ${obligation.id}${obligation.known ? "" : " (debt unknown)"}`, serialization.contended);
   }
   if (gateFailPark) {
     const choices = [`--waive (disposition waive-gate)`, `--recheck (disposition re-dispatch)`];
@@ -476,7 +491,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     throw new Error(`task ${taskId}${failedGate ? ` (failed gate ${failedGate})` : ""} is parked on a diff cap; plain approve would fund another worker — raise gates.diffCap and pass --recheck (disposition re-dispatch)`);
   }
 
-  journal.append("task-approved", taskId, {
+  journal.appendApproval(taskId, {
     by,
     ...(reason ? { reason } : {}), ...rulingField(ruling),
     via: "cli",
@@ -485,7 +500,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     park: parkBinding,
   });
   const token = capPark ? "fresh-budget" : "dispatch";
-  return disposition(cwd, runId, token, `approved ${taskId} in ${runId} — by ${by}${scopeRefusal ? "; scope expansion refused, files[] unchanged" : ""}`, serialization.contended);
+  return disposition(cwd, journal, token, `approved ${taskId} in ${runId} — by ${by}${scopeRefusal ? "; scope expansion refused, files[] unchanged" : ""}`, serialization.contended);
   } finally {
     serialization.release();
   }
@@ -611,7 +626,14 @@ function failedTaskCommitsAhead(cwd: string, journal: Journal, runId: string, ta
 // token — machine consumers parse it — while its TEXT now names the boundary sweep. A recovery
 // command is emitted only with no live repository owner; a different run's live owner instead names
 // the blocker and waits until it ends.
-function disposition(cwd: string, runId: string, token: ApprovalDisposition, message: string, contended: boolean, enacts?: string): string {
+function disposition(cwd: string, journal: Journal, token: ApprovalDisposition, message: string, contended: boolean, enacts?: string): string {
+  const { runId } = journal;
+  const successor = journal.successor();
+  if (successor) {
+    const record = { status: "recorded-no-owner", disposition: token, successorRunId: successor.runId };
+    return `approval disposition ${token}: ${message}; recorded, superseded by ${successor.runId}`
+      + `\nTICKMARKR_APPROVAL ${JSON.stringify(record)}`;
+  }
   const owner = runLockOwner(cwd);
   const run = ownedByLiveDaemon(owner, runId);
   const funding = token === "re-dispatch" ? "\nThe daemon decides whether to fund a requested repair after the battery finishes." : "";

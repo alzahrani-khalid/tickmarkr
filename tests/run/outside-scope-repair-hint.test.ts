@@ -38,6 +38,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+async function seedWaivedReview(repo: string, commands: Record<string, string>) {
+  // A review waive with the carried work still needing its test verdict takes the post-waive site.
+  const baseRef = await gitHead(repo);
+  const branch = `tickmarkr/${RUN}`;
+  await shGitOk(`git branch ${branch} ${baseRef}`, repo);
+  const wt = await createWorktree(repo, `${branch}--T1`, baseRef);
+  await shGitOk(`echo work > work.txt && ${COMMIT} work`, wt);
+  const log = await shGitOk(`git log --reverse --format='%T%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e' ${baseRef}..HEAD`, wt);
+  const commit = createHash("sha256").update(log).digest("hex");
+  const journal = Journal.create(repo, RUN);
+  journal.append("run-start", undefined, { baseRef, branch, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+  journal.append("task-dispatch", "T1", { assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" }, attempt: 0 });
+  journal.append("worker-launch", "T1", { attempt: 0 });
+  journal.append("worker-result", "T1", { ok: true, summary: "landed work", deviations: [] });
+  journal.phaseStart("T1", "gates");
+  journal.append("gate-result", "T1", { gate: "review", pass: false, commit, details: "guard missing" });
+  journal.append("task-human", "T1", { kind: "gate-fail", reason: "review asked for changes" });
+  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({
+    commands: Object.fromEntries(Object.keys(commands).map((gate) => [gate, { exitCode: 0, fingerprints: [] }])),
+  }));
+  await approve([RUN, "T1", "--waive"], repo);
+}
+
 async function fixture({ paths = [OUTSIDE], files = ["work.txt"], conflict = false, waive = false } = {}) {
   const commands = { build: "true", lint: "true",
     test: `if [ -f work.txt ] && ! grep -q fixed ${shq(OUTSIDE)}; then printf '%s\\n' ${shq(failure(paths[0]!))}; exit 1; fi` };
@@ -71,32 +94,13 @@ async function fixture({ paths = [OUTSIDE], files = ["work.txt"], conflict = fal
   }));
   const run = (resume = false) => runDaemon(repo, { adapters: [fake], runId: RUN, resume, approvalWindowMs: 1 });
 
-  if (waive) {
-    // A review waive with the carried work still needing its test verdict takes the post-waive site.
-    const baseRef = await gitHead(repo);
-    const branch = `tickmarkr/${RUN}`;
-    await shGitOk(`git branch ${branch} ${baseRef}`, repo);
-    const wt = await createWorktree(repo, `${branch}--T1`, baseRef);
-    await shGitOk(`echo work > work.txt && ${COMMIT} work`, wt);
-    const log = await shGitOk(`git log --reverse --format='%T%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e' ${baseRef}..HEAD`, wt);
-    const commit = createHash("sha256").update(log).digest("hex");
-    const journal = Journal.create(repo, RUN);
-    journal.append("run-start", undefined, { baseRef, branch, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
-    journal.append("task-dispatch", "T1", { assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" }, attempt: 0 });
-    journal.append("worker-launch", "T1", { attempt: 0 });
-    journal.append("worker-result", "T1", { ok: true, summary: "landed work", deviations: [] });
-    journal.phaseStart("T1", "gates");
-    journal.append("gate-result", "T1", { gate: "review", pass: false, commit, details: "guard missing" });
-    journal.append("task-human", "T1", { kind: "gate-fail", reason: "review asked for changes" });
-    writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({
-      commands: Object.fromEntries(Object.keys(commands).map((gate) => [gate, { exitCode: 0, fingerprints: [] }])),
-    }));
-    await approve([RUN, "T1", "--waive"], repo);
-  }
+  if (waive) await seedWaivedReview(repo, commands);
 
   const result = await run(waive);
   expect(result.human).toContain("T1");
-  return { repo, run, journal: Journal.open(repo, RUN) };
+  const journal = Journal.open(repo, RUN);
+  expect(journal.read().find((row) => row.event === "run-start")?.data.commands).toMatchObject(commands);
+  return { repo, run, journal };
 }
 
 function expectHint(journal: Journal, paths: string[]) {
@@ -108,10 +112,16 @@ function expectHint(journal: Journal, paths: string[]) {
   if (paths.length) expect(reason.endsWith(` — files[] repair hint: ${paths.join(", ")}`)).toBe(true);
 }
 
+// The settled round ends at the crash boundary immediately before its park.
+function retainedRound(journal: Journal) {
+  const rows = journal.read();
+  const parkAt = rows.findLastIndex((row) => row.event === "task-human" && row.taskId === "T1");
+  expect(parkAt).toBeGreaterThan(0);
+  return rows.slice(0, parkAt);
+}
+
 async function recover(f: Awaited<ReturnType<typeof fixture>>, edit?: (rows: JournalEvent[]) => void) {
-  const rows = f.journal.read();
-  // Queue row 635: restore the crash boundary after the forced red settled and before its park.
-  const retained = rows.slice(0, rows.indexOf(rows.findLast((row) => row.event === "task-human" && row.taskId === "T1")!));
+  const retained = retainedRound(f.journal);
   edit?.(retained);
   writeFileSync(join(f.journal.dir, "journal.jsonl"), retained.map((row) => JSON.stringify(row)).join("\n") + "\n");
   expect((await f.run(true)).human).toContain("T1");
@@ -135,22 +145,27 @@ test("each of the three outside-scope gate-fail parks records the certified fail
   expectHint(waived.journal, [SECOND, OUTSIDE]);
 }, 120_000);
 
+function addRetainedTestReds(rows: JournalEvent[]) {
+  const redAt = rows.findLastIndex((row) => row.event === "gate-result" && row.data.gate === "test");
+  const red = rows[redAt]!;
+  const roundAt = rows.findLastIndex((row) => row.event === "phase-start" && row.data.phase === "gates");
+  const alternateCommit = "a".repeat(64);
+  const differentCommit = "b".repeat(64);
+  const differentTree = "c".repeat(40);
+  const extraRed = (commit: unknown, tree: unknown, path: string): JournalEvent => ({
+    event: "gate-result", taskId: "T1", ts: red.ts,
+    data: { gate: "test", pass: false, commit, tree, attempt: red.data.attempt, fullSuite: true,
+      disposition: "behavioral", classification: "regression", failingFiles: [path], details: `${failure(path)}\n${CERTIFICATE}` },
+  });
+  rows.splice(redAt, 0, extraRed(alternateCommit, red.data.tree, SECOND),
+    extraRed(differentCommit, differentTree, "other-tree.test.ts"),
+    extraRed(red.data.commit, red.data.tree, INVALID));
+  rows.splice(roundAt, 0, extraRed(red.data.commit, red.data.tree, "stale.test.ts"));
+}
+
 test("a red matched by tree under a different commit enters the hint while a stale or different-tree red and an invalid literal never do", async () => {
   const f = await fixture();
-  await recover(f, (rows) => {
-    const redAt = rows.findLastIndex((row) => row.event === "gate-result" && row.data.gate === "test");
-    const red = rows[redAt]!;
-    const roundAt = rows.findLastIndex((row) => row.event === "phase-start" && row.data.phase === "gates");
-    const extraRed = (commit: unknown, tree: unknown, path: string): JournalEvent => ({
-      event: "gate-result", taskId: "T1", ts: red.ts,
-      data: { gate: "test", pass: false, commit, tree, attempt: red.data.attempt, fullSuite: true,
-        disposition: "behavioral", classification: "regression", failingFiles: [path], details: `${failure(path)}\n${CERTIFICATE}` },
-    });
-    rows.splice(redAt, 0, extraRed("a".repeat(64), red.data.tree, SECOND),
-      extraRed("b".repeat(64), "c".repeat(40), "other-tree.test.ts"),
-      extraRed(red.data.commit, red.data.tree, INVALID));
-    rows.splice(roundAt, 0, extraRed(red.data.commit, red.data.tree, "stale.test.ts"));
-  });
+  await recover(f, addRetainedTestReds);
   expectHint(f.journal, [SECOND, OUTSIDE]);
 }, 120_000);
 

@@ -3,12 +3,13 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { type BillingChannel, channelKey } from "../../src/adapters/types.js";
 import { DEFAULT_CONFIG, type TickmarkrConfig, type Tier } from "../../src/config/config.js";
+import { captureBaseline } from "../../src/gates/baseline.js";
 import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import type { ProfileCell, RoutingProfile } from "../../src/route/profile.js";
 import { climbChannel, marginalCostRank, nextChannel, route } from "../../src/route/router.js";
 import { runDaemon } from "../../src/run/daemon.js";
-import { gitHead } from "../../src/run/git.js";
+import { gitHead, runWithForkBudget } from "../../src/run/git.js";
 import { activeRetryBan, Journal, type JournalEvent } from "../../src/run/journal.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -283,17 +284,21 @@ describe("F (D-718) probed-identity exclusion across aliases", () => {
     // tests/run/resume-replay.test.ts, replayed through the real runDaemon — four burned fake-1
     // dispatches, then a reroute verdict killed before its dispatch. The raw-key exclusion alone must
     // still move the resumed dispatch to fake-2, never back onto fake-1.
+    const commands = { test: "test -f base.txt" };
     const { repo, fake } = setupRepo([T("T1")], {
       consult: { action: "retry", notes: "retry" },
       tasks: { T1: [{ shell: `echo done > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1 done" } }] },
-    });
+    }, `gates: ${JSON.stringify(commands)}\n`);
     const runId = "run-d718-trailing-reroute";
     const j = Journal.create(repo, runId);
-    j.append("run-start", undefined, { baseRef: await gitHead(repo), commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+    const baseRef = await gitHead(repo);
+    j.append("run-start", undefined, { baseRef: baseRef, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
     const fake1 = { adapter: "fake", model: "fake-1", channel: "sub" as const, tier: "frontier" as const };
     for (let attempt = 0; attempt < 4; attempt++) j.append("task-dispatch", "T1", { assignment: fake1, attempt });
     j.append("consult-verdict", "T1", { action: "reroute", notes: "banned last channel" });
-    writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+    const baseline = { ...await runWithForkBudget(1, () => captureBaseline(repo, commands)), provenance: { baseRef, capturedAt: new Date().toISOString() } };
+    expect(baseline.commands.test).toMatchObject({ exitCode: 0, fingerprints: [] });
+    writeFileSync(join(j.dir, "baseline.json"), JSON.stringify(baseline));
     const s = await runDaemon(repo, { adapters: [fake], runId, resume: true });
     expect(s.done).toEqual(["T1"]);
     const all = Journal.open(repo, runId).read();

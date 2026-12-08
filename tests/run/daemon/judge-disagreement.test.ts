@@ -84,7 +84,9 @@ async function judgedResume(opts: {
     tasks: { T1: opts.steps }, consult: { action: "retry", notes: "fix it" },
     judge: { pass: false, criteria: [{ criterion: "c1", met: false, reason: "a.txt does not hold the behavior", evidence: { path: "a.txt", line: 1 } }] },
   });
+  const commands = { test: "test -e .git" };
   writeFileSync(join(tickmarkrDir(repo), "config.yaml"), [
+    `gates: ${JSON.stringify(commands)}`,
     "concurrency: 1",
     "routing:", "  escalateTier: \"off\"", "  floors: { implement: cheap }",
     opts.singleJudge ? "judge: { adapter: fake, model: fake-1 }" : "judge: { adapter: judge-a, model: judge-a }",
@@ -100,10 +102,10 @@ async function judgedResume(opts: {
     opts.priorKey?.criterion ?? "done", opts.priorKey?.operatorContext);
   const commit = priorCommit(repo, opts.priorFiles ?? { "a.txt": "A", "b.txt": "old" });
   const journal = Journal.create(repo, opts.runId);
-  journal.append("run-start", undefined, { baseRef: await gitHead(repo), commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+  journal.append("run-start", undefined, { baseRef: await gitHead(repo), commands, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
   journal.append("gate-result", "T1", { gate: "acceptance", pass: opts.priorMet ?? true, details: "✓ c1: a.txt holds A",
     judgment: { commit, judge: "judge-z:judge-z", criteria: [{ id: "c1", key, met: opts.priorMet ?? true, paths: ["a.txt"] }] } });
-  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: { test: { exitCode: 0, fingerprints: [] } } }));
   const adapters = opts.singleJudge ? [author] : [author, primary, second, reviewer];
   const summary = await runDaemon(repo, { adapters, runId: opts.runId, resume: true });
   return { repo, runId: opts.runId, author, primary, second, summary, rows: () => Journal.open(repo, opts.runId).read() };

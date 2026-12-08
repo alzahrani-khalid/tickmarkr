@@ -36,9 +36,10 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 test("runDaemon recovery with two carried authors from two vendors selects an eligible third-vendor reviewer while candidates matching either carried author identity or vendor are excluded despite a different current assignment", async () => {
   // An openai attempt's preserved commit, upheld and repaired by an anthropic seat: the subject carries both.
   const seats = ["other-openai", "other-anthropic", "third-b", "third-review"];
+  const commands = { test: "test -e .git" };
   const made = setupRepo([T("T1", { files: ["work.txt", "fix.txt"], gates: ["build", "test", "lint", "evidence", "scope", "review"] })], {
     tasks: { T1: [{ shell: `echo fix > fix.txt && ${COMMIT} fix`, result: { ok: true, summary: "repaired" } }] },
-  }, `review: { required: true, prefer: [fake, other-openai, other-anthropic, third-review] }\nrouting: { deny: { workers: { adapters: [${seats.join(", ")}] } } }\n`);
+  }, `gates: ${JSON.stringify(commands)}\nreview: { required: true, prefer: [fake, other-openai, other-anthropic, third-review] }\nrouting: { deny: { workers: { adapters: [${seats.join(", ")}] } } }\n`);
   made.fake.channels = () => [
     { adapter: "fake", model: "fake-1", vendor: "openai", channel: "sub", tier: "frontier" },
     { adapter: "fake", model: "fake-2", vendor: "anthropic", channel: "api", tier: "frontier" },
@@ -51,13 +52,13 @@ test("runDaemon recovery with two carried authors from two vendors selects an el
   git(wt, "add", "work.txt");
   git(wt, "commit", "--no-gpg-sign", "-m", "original");
   const journal = Journal.create(made.repo, runId);
-  journal.append("run-start", undefined, { baseRef, branch, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(made.repo)) });
+  journal.append("run-start", undefined, { baseRef, branch, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(made.repo)) });
   journal.append("task-dispatch", "T1", { attempt: 0, assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" } });
   journal.append("worker-result", "T1", { ok: true, summary: "original work", deviations: [] });
   journal.phaseStart("T1", "gates");
   journal.append("gate-result", "T1", { gate: "review", pass: false, details: "request changes: work.txt needs correction" });
   journal.append("task-human", "T1", { kind: "gate-fail", reason: "review needs correction" });
-  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify(await captureBaseline(made.repo, {})));
+  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify(await captureBaseline(made.repo, commands)));
   await approve([runId, "T1", "--uphold", "--review-rounds", "1"], made.repo);
 
   // The round's first review returns no verdict from a third-vendor seat; the DAEMON's recovery picks next.

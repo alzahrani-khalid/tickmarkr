@@ -12,9 +12,18 @@ import { validateGraph, type RunGraph } from "../../src/graph/schema.js";
 import * as journal from "../../src/run/journal.js";
 import { makeRepo, T } from "../helpers/tmprepo.js";
 
+const waitCut = vi.hoisted(() => ({ path: undefined as string | undefined }));
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, statSync: vi.fn(actual.statSync), readSync: vi.fn(actual.readSync),
+  const appendFileSync: typeof actual.appendFileSync = (path, bytes, options) => {
+    if (path === waitCut.path && actual.existsSync(`${path}.append.stage`)) {
+      waitCut.path = undefined;
+      actual.appendFileSync(path, Buffer.from(bytes).subarray(0, 23), options);
+      throw new Error("publication cut");
+    }
+    actual.appendFileSync(path, bytes, options);
+  };
+  return { ...actual, appendFileSync, statSync: vi.fn(actual.statSync), readSync: vi.fn(actual.readSync),
     readFileSync: vi.fn(actual.readFileSync), openSync: vi.fn(actual.openSync), closeSync: vi.fn(actual.closeSync) };
 });
 
@@ -463,4 +472,20 @@ test("for both orders of every pair of park, failure and run end appended in one
       expect(result.out.split("\n")[0]).toBe(`tickmarkr wait ${id}: ${appendPark ? "park" : "daemon-death"} at journal line ${appendPark ? 2 : 1}`);
     } finally { await kill(child); }
   }
+});
+
+test("wait retains a readable terminal snapshot across a classified approval cut", async () => {
+  const f = fixture();
+  const id = "run-wait-classified";
+  f.seed(id, [start(f.graph), park(), end()]);
+  const j = journal.Journal.open(f.cwd, id);
+  waitCut.path = f.path(id);
+  expect(() => j.append("task-approved", "T1", {
+    via: "cli", by: "operator", park: j.newestBinding("T1"),
+  })).toThrow("publication cut");
+  const result = await wait([id, "--json", "--timeout", "1s"], f.cwd, clock());
+  expect(result.code).toBe(0);
+  const payload = JSON.parse(result.out);
+  expect(payload).toMatchObject({ cause: "run-end", line: 3 });
+  expect(payload.snapshot.verdict.outstanding).not.toMatchObject({ reason: "complete journal holds an invalid line" });
 });

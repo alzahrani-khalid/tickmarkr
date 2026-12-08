@@ -1310,3 +1310,39 @@ describe("v2.6.7 T4 real-only provisioning", () => {
     expect(raw(ordinary, "status", "--porcelain")).toBe("");
   }, 60_000);
 });
+
+test("test: a refused final opening check prevents shell spawn and yields no execution receipt", async () => {
+  const repo = makeRepo({ "README.md": "fixture" });
+  const command = "printf should-not-run";
+  const spawnAttempt = vi.fn(() => { throw new Error("unexpected spawn"); });
+  const onReceipt = vi.fn();
+  const checkClosing = vi.fn();
+  const witness = { checkout: repo };
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const authorize = vi.fn(async () => { await wait; return witness; });
+  const checkOpening = vi.fn(() => false);
+  setSpawnForTests(spawnAttempt as unknown as typeof spawn);
+  try {
+    const result = sh(command, repo, 1000, {
+      onReceipt,
+      gateInvocation: {
+        gate: "lint", role: "scripted", configuredCommand: command, nonce: "invocation",
+        hook: { authorize, checkOpening, checkClosing },
+      },
+    });
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(checkOpening).not.toHaveBeenCalled();
+    expect(spawnAttempt).not.toHaveBeenCalled();
+    release();
+    await expect(result).rejects.toMatchObject({ step: "opening" });
+    expect(checkOpening).toHaveBeenCalledTimes(1);
+    expect(checkOpening).toHaveBeenCalledWith(expect.objectContaining({ actualCommand: command }), witness);
+    expect(spawnAttempt).not.toHaveBeenCalled();
+    expect(onReceipt).not.toHaveBeenCalled();
+    expect(checkClosing).not.toHaveBeenCalled();
+  } finally {
+    release();
+    resetSpawnForTests();
+  }
+});

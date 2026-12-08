@@ -676,7 +676,7 @@ describe("OBS-1195 — current material rendered once, anchors retired only by e
     const { repo, fake, scriptPath } = setupRepo(
       [T("T1", { routingHints: { pin: { via: "fake", model: "fake-1" } }, files: ["t1.txt"], gates: ["build", "test", "lint", "evidence", "scope", "review"] })],
       { tasks: { T1: [1, 2, 3, 4].map(attempt) } },
-      "review: { required: true, prefer: [seat-a] }\nrouting: { deny: { workers: { adapters: [seat-a] } } }\n",
+      "gates:\n  test: 'test -e .git'\nreview: { required: true, prefer: [seat-a] }\nrouting: { deny: { workers: { adapters: [seat-a] } } }\n",
     );
     fake.channels = () => [{ adapter: "fake", model: "fake-1", vendor: "fake-a", channel: "sub", tier: "frontier" }];
     const runId = "run-obs1195-render-once";
@@ -745,6 +745,7 @@ describe("OBS-1195 — current material rendered once, anchors retired only by e
 
     expect((await runDaemon(repo, { adapters, runId })).human).toEqual(["T1"]); // round cap after round 2
     const reviews = () => journal().read().filter((e) => e.event === "gate-result" && e.data.gate === "review");
+    expect(journal().read().find((row) => row.event === "run-start")?.data.commands).toMatchObject({ test: "test -e .git" });
     const [round1, round2] = reviews();
     // The review bar is unchanged: both rounds block, and round 2 still names its three materials.
     expect([round1!.data.pass, round2!.data.pass]).toEqual([false, false]);

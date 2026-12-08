@@ -5,6 +5,7 @@
 import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { readJournalSnapshot } from "../run/journal.js";
 import { TaskSchema } from "../graph/schema.js";
 import { summarize, tsEpoch, type PhaseHistory, type SuiteProgress } from "./summarize.js";
 import { runTruth, type RunTruth } from "./run-truth.js";
@@ -391,7 +392,7 @@ function historyP50(pool: readonly string[], exclude: string): PhaseHistory {
   for (const { j } of journals.slice(-6)) {
     const openW = new Map<unknown, number>();
     const openS = new Map<unknown, [number, number]>();
-    for (const line of lfLines(read(j))) {
+    for (const line of lfLines(readJournalSnapshot(j).classifiedRaw)) {
       if (!line.startsWith("{")) continue;
       try {
         const e = JSON.parse(line);
@@ -615,7 +616,7 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const runDir = join(best.runs, best.name);
   // The line is the --park token. The reader numbers every line itself, overriding any `_line` the journal carries, so
   // each park line is a positive integer before summarizing (R9).
-  const events: (Dict & { _line: number })[] = lfLines(read(join(runDir, "journal.jsonl")))
+  const events: (Dict & { _line: number })[] = lfLines(readJournalSnapshot(join(runDir, "journal.jsonl")).classifiedRaw)
     .flatMap((l, i) => (startsJson(l) ? [{ ...JSON.parse(l), _line: i + 1 }] : []));
   const graphPath = join(runDir, "graph.json");
   const graph: unknown = mtimeNs(graphPath) !== null ? JSON.parse(read(graphPath)) : { tasks: [] };

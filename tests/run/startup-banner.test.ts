@@ -74,7 +74,7 @@ test("a worker whose own message quotes model-not-found inside the startup windo
       `for ((i = 0; i < 500; i++)); do [ ! -e ${shq(release)} ] || break; sleep 0.02; done`,
       `test -e ${shq(release)} && echo harvested > harvested.txt && ${COMMIT} harvested`,
     ].join("\n"),
-  }] } }, "visibility:\n  worker: print\n");
+  }] } }, "visibility:\n  worker: print\ngates: { test: 'test -f base.txt' }\n");
   setStartupBannersForTests(fake, STARTUP_BANNERS.get("codex")!.rows);
   let sawMessage = false;
   const driver = new class extends SubprocessDriver {

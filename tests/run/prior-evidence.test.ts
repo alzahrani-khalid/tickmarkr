@@ -114,11 +114,14 @@ describe("prior-run finding evidence", () => {
     const accepted = setupRepo(
       [T("T1", { acceptance: [{ oracle: "command", command: "true" }] })],
       { tasks: { T1: [{ shell: `echo ok > ok.txt && ${COMMIT} ok`, result: { ok: true, summary: "ok" } }] } },
+      "gates: { test: 'test -f base.txt' }\n",
     );
     await runDaemon(accepted.repo, { adapters: [accepted.fake], runId: "run-digest-done" });
     const acceptedTask = loadGraph(accepted.repo).tasks[0]!;
     const acceptedDigest = taskContentDigest(acceptedTask);
-    const done = Journal.open(accepted.repo, "run-digest-done").read().find((row) => row.event === "task-done");
+    const rows = Journal.open(accepted.repo, "run-digest-done").read();
+    expect(rows.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
+    const done = rows.find((row) => row.event === "task-done");
     expect(done?.data.taskContentDigest).toBe(acceptedDigest);
     expect(acceptedTask.evidence.gateResults.length).toBeGreaterThan(0);
     expect(acceptedTask.evidence.gateResults.every((row) =>

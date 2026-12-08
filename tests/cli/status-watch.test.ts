@@ -1,4 +1,5 @@
 import { gunzipSync } from "node:zlib";
+import { acquireApprovalSerialization } from "../../src/run/lock.js";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ import { narrationRow } from "../../src/cli/commands/run.js";
 import { USAGE } from "../../src/cli/index.js";
 import { graphDefinitionHash, tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
 import { GATE_NAMES, validateGraph } from "../../src/graph/schema.js";
-import type { JournalEvent } from "../../src/run/journal.js";
+import { Journal, type JournalEvent } from "../../src/run/journal.js";
 
 // CG1: status opens with its three lead lines (finished · time · needs you); the run header follows them.
 const headerLine = (out: string): string => out.split("\n").find((line) => !/^(finished|time|needs you:) /u.test(line))!;
@@ -20,17 +21,40 @@ const headerLine = (out: string): string => out.split("\n").find((line) => !/^(f
 // test in this file sees the real filesystem — only the tally is added.
 const journalReads = vi.hoisted(() => ({ count: 0 }));
 const foldFailure = vi.hoisted(() => ({ enabled: false }));
+const watchCut = vi.hoisted(() => ({ path: undefined as string | undefined }));
+const openCockpit = vi.hoisted(() => vi.fn(async () => "ui: closed"));
+vi.mock("../../src/cli/commands/ui.js", () => ({ ui: openCockpit }));
 vi.mock("node:os", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:os")>();
   return { ...actual, default: { ...actual, loadavg: () => [1.23, 0, 0] }, loadavg: () => [1.23, 0, 0] };
 });
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
+  const descriptors = new Set<number>();
+  const openSync: typeof actual.openSync = (path, flags, mode) => {
+    const fd = actual.openSync(path, flags, mode);
+    if (typeof path === "string" && path.endsWith("journal.jsonl")) descriptors.add(fd);
+    return fd;
+  };
+  const closeSync: typeof actual.closeSync = (fd) => {
+    descriptors.delete(fd);
+    return actual.closeSync(fd);
+  };
   const counted = ((path: unknown, ...rest: unknown[]) => {
-    if (typeof path === "string" && path.endsWith("journal.jsonl")) journalReads.count += 1;
+    if ((typeof path === "string" && path.endsWith("journal.jsonl")) || (typeof path === "number" && descriptors.has(path))) journalReads.count += 1;
     return (actual.readFileSync as (...args: unknown[]) => unknown)(path, ...rest);
   }) as typeof actual.readFileSync;
-  return { ...actual, default: { ...actual, readFileSync: counted }, readFileSync: counted };
+  const appendFileSync: typeof actual.appendFileSync = (path, body, options) => {
+    if (path === watchCut.path && actual.existsSync(`${path}.append.stage`)) {
+      watchCut.path = undefined;
+      const bytes = Buffer.from(body);
+      actual.appendFileSync(path, bytes.subarray(0, bytes.indexOf(10) + 27), options);
+      throw new Error("publication cut");
+    }
+    actual.appendFileSync(path, body, options);
+  };
+  return { ...actual, default: { ...actual, readFileSync: counted, openSync, closeSync, appendFileSync },
+    readFileSync: counted, openSync, closeSync, appendFileSync };
 });
 vi.mock("../../src/tui/cockpit/derive.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/tui/cockpit/derive.js")>();
@@ -1687,4 +1711,54 @@ describe("status checklist rendering", () => {
       { url: "https://hooks.example.test/tickmarkr", type: "run-end" },
     ]);
   });
+});
+
+test("unbounded interactive status watch opens the public Run cockpit", async () => {
+  const repo = mkRepo();
+  seed(repo, [{ ts, event: "run-start", data: { graphDefinitionHash: graphDefinitionHash(GRAPH) } }], GRAPH);
+  const runId = Journal.latestRunId(repo, { withJournal: true })!;
+  const input = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  const output = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+  Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+  vi.stubEnv("NO_COLOR", "1");
+  try {
+    const sleep = async () => { throw new Error("entered the line-mode refresh loop"); };
+    for (const target of [[], [runId]]) {
+      openCockpit.mockClear();
+      await expect(status([...target, "--watch"], repo, { sleep })).resolves.toBe("");
+      expect(openCockpit).toHaveBeenCalledExactlyOnceWith([...target, "--view", "run"], {}, repo);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    if (input) Object.defineProperty(process.stdin, "isTTY", input);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+    if (output) Object.defineProperty(process.stdout, "isTTY", output);
+    else delete (process.stdout as { isTTY?: boolean }).isTTY;
+  }
+});
+
+test("watch changes the cockpit task state only after the paired approval audit is repaired", async () => {
+  const repo = mkRepo();
+  seed(repo, [
+    { ts, event: "run-start", data: { graphDefinitionHash: graphDefinitionHash(GRAPH), pid: process.pid } },
+    { ts, event: "task-human", taskId: "T1", data: { kind: "scope-request", paths: ["extra.txt"] } },
+  ], GRAPH);
+  const runId = Journal.latestRunId(repo, { withJournal: true })!;
+  const journal = Journal.open(repo, runId);
+  const park = journal.newestBinding("T1")!;
+  const beforeFiles = GRAPH.tasks[0]!.files;
+  const files = [...beforeFiles, "extra.txt"];
+  const amended = { ...GRAPH, tasks: GRAPH.tasks.map((task) => task.id === "T1" ? { ...task, files } : task) };
+  watchCut.path = join(journal.dir, "journal.jsonl");
+  expect(() => journal.append("task-approved", "T1", { by: "operator", via: "cli", release: "scope-request", park,
+    amendment: { from: graphDefinitionHash(GRAPH), to: graphDefinitionHash(amended), parkLine: park.line, beforeFiles, files },
+  })).toThrow("publication cut");
+  const before = await status([runId, "--watch"], repo, { iterations: 1 });
+  expect(row(before, "T1")).toContain("parked");
+  const serialization = await acquireApprovalSerialization(repo, journal.runId);
+  try { journal.recoverPublications(); } finally { serialization.release(); }
+  const after = await status([runId, "--watch"], repo, { iterations: 1 });
+  expect(row(after, "T1")).not.toContain("parked");
+  expect(journal.newestBinding("T1")).toEqual(park);
 });

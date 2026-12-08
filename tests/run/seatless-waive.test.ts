@@ -114,7 +114,7 @@ describe("row 418 — the seatless review infra waive (production daemon, approv
     }
   });
 
-  test("every refused proof case through production approve writes no approval row no merge and no debt", async () => {
+  test("Cite the changed fixture-local configurations, showing intentional no-command and no-write controls still exercise those paths.", async () => {
     const refusedWaive = async (repo: string, runId: string, taskId: string, why: RegExp) => {
       const before = journalBytes(repo, runId);
       await expect(approve([runId, taskId, "--waive", "--gate", "review", "--by", "op"], repo)).rejects.toThrow(why);
@@ -130,6 +130,8 @@ describe("row 418 — the seatless review infra waive (production daemon, approv
     {
       const f = fixture("T6", "gates: { build: \"true\", lint: \"true\" }\n");
       expect((await runDaemon(f.repo, { runId: "run-refuse-skipped", adapters: [f.author, f.seat] })).human).toEqual(["T6"]);
+      expect(rows(f.repo, "run-refuse-skipped").find((row) => row.event === "run-start")?.data.commands)
+        .not.toHaveProperty("test");
       expect(newestPark(rows(f.repo, "run-refuse-skipped"), "T6")!.reviewWaiveProof).toMatchObject({ ok: false, missing: "test" });
       await refusedWaive(f.repo, "run-refuse-skipped", "T6", /no executed full test passed/);
     }

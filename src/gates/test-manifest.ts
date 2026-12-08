@@ -12,7 +12,7 @@ import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { shq } from "../adapters/types.js";
 import { beginGateEvidence, redactGateOutput, type GateEvidenceOptions, type BaselineFileDuration } from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
-import { FORK_CAP_ENV, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, resolvedCapacity, verificationProtocol, type PhaseCapacityStamp } from "../run/git.js";
+import { FORK_CAP_ENV, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, resolvedCapacity, verificationProtocol, type PhaseCapacityStamp } from "../run/git.js";
 
 // Outside the shared dependency symlink and ignored by the shipped repository.
 export const VITEST_CACHE_ENV = "TICKMARKR_VITEST_CACHE_DIR";
@@ -590,6 +590,9 @@ export function runManifestedTest(
     reportPath: string;
     env?: NodeJS.ProcessEnv;
     listing?: boolean;
+    continuationListing?: boolean;
+    configuredCommand?: string;
+    gate?: string;
     phase?: PhaseCapacityStamp["phase"];
     baselineDurations?: readonly BaselineFileDuration[] | null;
     longestFile?: BaselineFileDuration | null;
@@ -600,7 +603,7 @@ export function runManifestedTest(
   const pollMs = opts.pollMs ?? 20;
   const overallCeilingMs = usable(opts.overallCeilingMs) ? opts.overallCeilingMs : DEFAULT_FILE_HANG_BUDGET_MS;
   const env: NodeJS.ProcessEnv = { ...(opts.env ?? process.env), TICKMARKR_TEST_REPORT: opts.reportPath, TICKMARKR_TEST_NONCE: opts.nonce };
-  const evidence = beginGateEvidence(cwd, "test", cmd, { ...opts.evidence, env }, opts.nonce);
+  const evidence = beginGateEvidence(cwd, opts.gate ?? "test", cmd, { ...opts.evidence, env }, opts.nonce);
   const controller = new AbortController();
   let pid: number | undefined;
   let killedFile: string | undefined;
@@ -651,7 +654,13 @@ export function runManifestedTest(
   };
   return shell(cmd, cwd, overallCeilingMs, false, {
     unleased: opts.listing,
-    onReceipt: receipt => evidence.observe(killedFile && receipt.outcome === "cancelled" ? { ...receipt, outcome: "timed-out" } : receipt),
+    gateInvocation: evidence.invocation(opts.listing
+      ? opts.continuationListing ? "continuation-discovery" : "discovery"
+      : opts.phase ?? "first-pass", opts.configuredCommand),
+    onReceipt: receipt => {
+      if (opts.evidence?.invocationHook && receipt.outcome !== "started") clearInterval(poll);
+      evidence.observe(killedFile && receipt.outcome === "cancelled" ? { ...receipt, outcome: "timed-out" } : receipt);
+    },
     env, signal: controller.signal, onTimeout: () => checkHang(true),
     onSpawn: (childPid) => {
       pid = childPid;
@@ -670,7 +679,7 @@ export function runManifestedTest(
       report: readTestReport(opts.reportPath), killedFile, hangBudgetMs, hangActiveMs, hangWallMs, interruptions, pid,
     };
   }).catch((error: unknown) => {
-    if (error instanceof Error) {
+    if (error instanceof Error && (!(error instanceof GateInvocationRefusal) || error.step === "closing")) {
       const evidenceReceipt = evidence.finish();
       Object.assign(error, { evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt] });
     }
@@ -724,10 +733,10 @@ export interface DiscoveredManifest { files: string[]; listing: string; separato
  * from its own listing and never from a stdout summary. The gate and the baseline capture share it,
  * so the count a capture records is the count the gate later asks the report to certify. Throws
  * when the runner cannot list: a count that is not the runner's own is not a count. */
-export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir: string; nonce: string; env: NodeJS.ProcessEnv; overallCeilingMs?: number; evidence?: GateEvidenceOptions }): Promise<DiscoveredManifest> {
+export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir: string; nonce: string; env: NodeJS.ProcessEnv; overallCeilingMs?: number; evidence?: GateEvidenceOptions; gate?: string; configuredCommand?: string; continuation?: boolean }): Promise<DiscoveredManifest> {
   const invocation = runnerInvocation(cmd, cwd);
   const listed = await runManifestedTest(invocation.listing, cwd, {
-    listing: true,
+    listing: true, continuationListing: opts.continuation, configuredCommand: opts.configuredCommand ?? cmd, gate: opts.gate,
     evidence: opts.evidence, manifest: [], nonce: `${opts.nonce}${LISTING_INVOCATION_SUFFIX}`, reportPath: join(opts.dir, `listing-${opts.nonce}.json`), env: opts.env,
     overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS,
   });
@@ -746,20 +755,23 @@ export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir
 /** The baseline capture's reading of the same seam: the manifest's file count, or null when the
  * runner cannot list (a null compares nothing — it never manufactures a deficit). The suite is not
  * run here; the capture already ran it once. */
-export async function manifestFileCount(cmd: string, cwd: string): Promise<number | null> {
-  return (await captureTestManifest(cmd, cwd))?.length ?? null;
+export async function manifestFileCount(cmd: string, cwd: string, evidence?: GateEvidenceOptions, gate?: string): Promise<number | null> {
+  return (await captureTestManifest(cmd, cwd, { evidence, gate }))?.length ?? null;
 }
 
-export async function captureTestManifest(cmd: string, cwd: string, opts?: { env: NodeJS.ProcessEnv; remainingMs: number }): Promise<string[] | null> {
+export async function captureTestManifest(cmd: string, cwd: string, opts?: { env?: NodeJS.ProcessEnv; remainingMs?: number; evidence?: GateEvidenceOptions; gate?: string }): Promise<string[] | null> {
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-test-manifest-"));
   try {
     const { files } = await discoverTestManifest(cmd, cwd, {
       dir, nonce: randomBytes(16).toString("hex"), env: opts?.env ?? manifestEnvironment(cwd).env,
-      ...(opts ? { overallCeilingMs: Math.min(opts.remainingMs, DEFAULT_FILE_HANG_BUDGET_MS) } : {}),
+      evidence: opts?.evidence?.invocationHook ? opts.evidence : undefined, gate: opts?.evidence?.invocationHook ? opts.gate : undefined,
+      ...(opts?.remainingMs !== undefined ? { overallCeilingMs: Math.min(opts.remainingMs, DEFAULT_FILE_HANG_BUDGET_MS) } : {}),
     });
     return files;
-  } catch { return null; }
-  finally { rmSync(dir, { recursive: true, force: true }); } // OBS-1155: the listing directory is the capture's alone, listed or not
+  } catch (error) {
+    if (error instanceof GateInvocationRefusal) throw error;
+    return null;
+  } finally { rmSync(dir, { recursive: true, force: true }); } // OBS-1155: the listing directory is the capture's alone, listed or not
 }
 
 /** Vitest's forks pool awaits the parallel phase, then throws before the single-fork phase
@@ -860,8 +872,10 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
       const interruptions: HostInterruption[] = [];
       const failureWindows: FailureWindow[] = [];
       const { env, verification } = manifestEnvironment(cwd);
+      const configuredCommand = opts.retryBaseCommand ?? cmd;
+      const evidence = { ...opts.evidence, artifactDir: opts.evidence?.artifactDir ?? dir };
       try {
-        const invocation = await verificationPhase("discovery", `${nonce}${LISTING_INVOCATION_SUFFIX}`, join(dir, `listing-${nonce}.json`), () => discoverTestManifest(cmd, cwd, { dir, nonce, env, overallCeilingMs: opts.overallCeilingMs, evidence: { ...opts.evidence, artifactDir: opts.evidence?.artifactDir ?? dir } }));
+        const invocation = await verificationPhase("discovery", `${nonce}${LISTING_INVOCATION_SUFFIX}`, join(dir, `listing-${nonce}.json`), () => discoverTestManifest(cmd, cwd, { dir, nonce, env, configuredCommand, overallCeilingMs: opts.overallCeilingMs, evidence }));
         evidenceReceipts.push(...invocation.evidenceReceipts);
         const files = invocation.files;
         // R41: the EXPECTED manifest is evidence in its own right — persisted beside the report with the
@@ -876,8 +890,8 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
         spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
         let invoked = await verificationPhase("first-pass", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
-          phase: "first-pass",
-          evidence: { ...opts.evidence, artifactDir: opts.evidence?.artifactDir ?? dir }, manifest: files, nonce, reportPath, env,
+          phase: "first-pass", configuredCommand,
+          evidence, manifest: files, nonce, reportPath, env,
           baselineDurations: opts.baselineDurations?.map((d) => ({ ...d, file: toManifestPath(d.file, cwd) })),
           longestFile: opts.longestFile,
           overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS,
@@ -898,9 +912,9 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           recovery = { firstNonce: nonce, firstReportPath: reportPath, retryNonce, files: stranded };
           nonce = retryNonce;
           reportPath = join(dir, `test-manifest-report-${nonce}.json`);
-          const retryCommand = singleForkRetryCommand(opts.retryBaseCommand ?? cmd, cwd, stranded, files.filter(f => !stranded.includes(f)));
-          const listed = await verificationPhase("continuation-discovery", `${nonce}${LISTING_INVOCATION_SUFFIX}`, join(dir, `listing-${nonce}.json`), () => discoverTestManifest(retryCommand, cwd, { dir, nonce, env,
-            overallCeilingMs: opts.overallCeilingMs, evidence: { ...opts.evidence, artifactDir: opts.evidence?.artifactDir ?? dir } }), recovery.firstNonce);
+          const retryCommand = singleForkRetryCommand(configuredCommand, cwd, stranded, files.filter(f => !stranded.includes(f)));
+          const listed = await verificationPhase("continuation-discovery", `${nonce}${LISTING_INVOCATION_SUFFIX}`, join(dir, `listing-${nonce}.json`), () => discoverTestManifest(retryCommand, cwd, { dir, nonce, env, configuredCommand, continuation: true,
+            overallCeilingMs: opts.overallCeilingMs, evidence }), recovery.firstNonce);
           evidenceReceipts.push(...listed.evidenceReceipts);
           if (listed.files.length !== stranded.length || listed.files.some(f => !stranded.includes(f)))
             throw new Error("single fork retry discovery does not match the stranded set");
@@ -908,8 +922,8 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
             firstNonce: recovery.firstNonce, listingCommand: listed.listing, verification }, null, 2) + "\n");
           spawnedCommand = `${retryCommand}${listed.separator} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
           invoked = await verificationPhase("continuation", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
-            phase: "continuation",
-            evidence: { ...opts.evidence, artifactDir: opts.evidence?.artifactDir ?? dir }, manifest: stranded, nonce, reportPath, env,
+            phase: "continuation", configuredCommand,
+            evidence, manifest: stranded, nonce, reportPath, env,
             baselineDurations: opts.baselineDurations?.map(d => ({ ...d, file: toManifestPath(d.file, cwd) })),
             longestFile: opts.longestFile, overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS, pollMs: 20,
           }), recovery.firstNonce);
@@ -953,11 +967,12 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
             spawnedCommand, processExit: invoked.exitCode, pid: invoked.pid, stdoutPath, stderrPath },
           exitCode: invoked.exitCode ?? -1, reportPath });
       } catch (error) {
+        const invocationRefused = error instanceof GateInvocationRefusal;
         const evidenceReceipt = (error as { evidenceReceipt?: GateEvidenceReceipt })?.evidenceReceipt;
         if (evidenceReceipt) evidenceReceipts.push(...((error as { evidenceReceipts?: GateEvidenceReceipt[] }).evidenceReceipts ?? [evidenceReceipt]));
         return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts, pass: false, kind: retainedFirstVerdict?.kind ?? "infra", classification: retainedFirstVerdict?.kind === "work" ? "regression" : "infra", exitCode: -1, reportPath,
           details: (retainedFirstVerdict ? `${retainedFirstVerdict.details}\n` : "") + (recovery ? `single fork retry ${recovery.retryNonce} after ${recovery.firstNonce}: ` : "") + (error instanceof Error ? error.message : String(error)),
-          meta: { ...(retainedFirstVerdict?.meta ?? { classification: "infra", infra: true }), ...(retainedFirstVerdict ? { firstPass: retainedFirstVerdict.meta } : {}), manifestDiscoveryFailed: true, spawnedCommand, verification,
+          meta: { ...(retainedFirstVerdict?.meta ?? { classification: "infra", infra: true }), ...(retainedFirstVerdict ? { firstPass: retainedFirstVerdict.meta } : {}), ...(invocationRefused ? { invocationRefused: error.step, retryable: false } : { manifestDiscoveryFailed: true }), spawnedCommand, verification,
             ...(recovery ? { recovery, retryable: false } : {}), ...(manifestPath ? { manifestPath } : {}),
             ...(interruptions.length ? { interruptions } : {}), ...(failureWindows.length ? { failureWindows } : {}) } });
       }

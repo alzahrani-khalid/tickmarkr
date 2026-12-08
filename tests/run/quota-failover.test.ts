@@ -16,6 +16,7 @@ const dump = (name: string) => `cat ${shq(fixture(name))}; exit 1`;
 // nothing to commit once the other's ok.txt reached the integration tip.
 const okStep = (id: string) => ({ shell: `echo ok > ${id}.txt && ${COMMIT} ${id}`, result: { ok: true, summary: `ok ${id}` } });
 const OK_STEP = okStep("T1");
+const TEST_CONFIG = "gates: { test: 'test -f base.txt' }\n";
 const RETRY = { action: "retry", notes: "a no-trailer exit is not a channel verdict" };
 const events = (repo: string, runId: string) => Journal.open(repo, runId).read();
 
@@ -28,12 +29,13 @@ describe("Q-1 quota failover", () => {
     const { repo, fake } = setupRepo(
       [T("T1"), T("T2")],
       { tasks: { T1: [{ shell: dump("run3522-T2-a0.out") }, okStep("T1")], T2: [{ shell: dump("run3522-T2-a2.out") }, okStep("T2")] }, consult: RETRY },
+      TEST_CONFIG,
     );
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-q1-neg" });
     expect(s.done).toEqual(["T1", "T2"]);
     expect(events(repo, "run-q1-neg").some((e) => e.event === "quota-failover")).toBe(false);
 
-    const pos = setupRepo([T("T1")], { tasks: { T1: [{ shell: dump("rate-limit-429.out") }, OK_STEP] } });
+    const pos = setupRepo([T("T1")], { tasks: { T1: [{ shell: dump("rate-limit-429.out") }, OK_STEP] } }, TEST_CONFIG);
     const s2 = await runDaemon(pos.repo, { adapters: [pos.fake], runId: "run-q1-pos" });
     expect(s2.done).toEqual(["T1"]);
     const row = events(pos.repo, "run-q1-pos").find((e) => e.event === "quota-failover" && e.taskId === "T1");
@@ -53,7 +55,7 @@ describe("Q-1 quota failover", () => {
   // a bare line-number 429 — the run3522 / nudge-echo shape, inside the 12 banner rows the reader keeps — failed the
   // task over for a quota it never hit (OBS-926's shape); it now fails over for none.
   test("a nonzero exit whose final rows hold only a bare line-number 429 never fails a task over for quota", async () => {
-    const { repo, fake } = setupRepo([T("T1")], { tasks: { T1: [{ shell: "printf '427\\n428\\n429\\n430\\n'; exit 1" }, OK_STEP] }, consult: RETRY });
+    const { repo, fake } = setupRepo([T("T1")], { tasks: { T1: [{ shell: "printf '427\\n428\\n429\\n430\\n'; exit 1" }, OK_STEP] }, consult: RETRY }, TEST_CONFIG);
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-q1-line" });
     expect(s.done).toEqual(["T1"]);
     expect(events(repo, "run-q1-line").filter((e) => e.event === "quota-failover" || e.event === "quota-banner")).toEqual([]);
@@ -63,7 +65,7 @@ describe("Q-1 quota failover", () => {
     const tail = { shell: "echo 'usage limit reached for this model'; exit 1" };
     // one task per repo: two no-trailer windows on one channel demote it run-wide (OBS-57), which
     // would move the pinned task for a reason that is not the one under test
-    const pinned = setupRepo([T("T1", { routingHints: { pin: { via: "fake", model: "fake-1" } } })], { tasks: { T1: [tail, OK_STEP] }, consult: RETRY });
+    const pinned = setupRepo([T("T1", { routingHints: { pin: { via: "fake", model: "fake-1" } } })], { tasks: { T1: [tail, OK_STEP] }, consult: RETRY }, TEST_CONFIG);
     const s = await runDaemon(pinned.repo, { adapters: [pinned.fake], runId: "run-q1-pin" });
     expect(s.done).toEqual(["T1"]);
     const evs = events(pinned.repo, "run-q1-pin");
@@ -80,7 +82,7 @@ describe("Q-1 quota failover", () => {
     expect(channelOf(evs.find((e) => e.event === "task-done")!)).toBe("fake:fake-1");
 
     // unpinned: the same tail fails over to another channel
-    const free = setupRepo([T("T1")], { tasks: { T1: [tail, OK_STEP] }, consult: RETRY });
+    const free = setupRepo([T("T1")], { tasks: { T1: [tail, OK_STEP] }, consult: RETRY }, TEST_CONFIG);
     const s2 = await runDaemon(free.repo, { adapters: [free.fake], runId: "run-q1-free" });
     expect(s2.done).toEqual(["T1"]);
     const evs2 = events(free.repo, "run-q1-free");
@@ -92,7 +94,7 @@ describe("Q-1 quota failover", () => {
 
   test("a pinned task stays on its pin across repeated quota-only tails — no cap, no consult reroute, no demotion off the pin", async () => {
     const tail = { shell: "echo 'usage limit reached for this model'; exit 1" };
-    const { repo, fake } = setupRepo([T("T1", { routingHints: { pin: { via: "fake", model: "fake-1" } } })], { tasks: { T1: [tail, tail, tail, OK_STEP] }, consult: RETRY });
+    const { repo, fake } = setupRepo([T("T1", { routingHints: { pin: { via: "fake", model: "fake-1" } } })], { tasks: { T1: [tail, tail, tail, OK_STEP] }, consult: RETRY }, TEST_CONFIG);
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-q1-pin3" });
     expect(s.done).toEqual(["T1"]);
     const evs = events(repo, "run-q1-pin3");

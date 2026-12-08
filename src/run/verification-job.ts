@@ -4,7 +4,7 @@ import { renameSync, rmSync, writeFileSync } from "node:fs";
 import type { ShellReceipt } from "./protocol.js";
 import type { GateEvidenceOptions } from "../gates/baseline.js";
 import type { ManifestGateOutcome } from "../gates/test-manifest.js";
-import { shGit } from "./git.js";
+import { shGit, type GateInvocationRole } from "./git.js";
 import { executionSignal } from "./execution-budget.js";
 import {
   hasRepositoryLeaseOwnership, LeaseOrphanTimeout, readHolder, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_TOKEN_ENV,
@@ -20,7 +20,7 @@ import {
 // closed timing table: producer stamps are related spans, never summed service. Child admission
 // starts phase/hang clocks; queued time buys no command service. Reports remain separate proof.
 export interface VerificationPhase {
-  phase: "discovery" | "first-pass" | "continuation-discovery" | "continuation";
+  phase: Exclude<GateInvocationRole, "scripted">;
   nonce: string;
   reportPath: string;
   parentNonce?: string;
@@ -61,6 +61,11 @@ export function verificationJobEnvironment(env: NodeJS.ProcessEnv): NodeJS.Proce
   if (job) child[VERIFICATION_JOB_TOKEN_ENV] = job.report.id;
   else delete child[VERIFICATION_JOB_TOKEN_ENV];
   return child;
+}
+/** Correlates shell admission with the held job and its registered continuation parent. */
+export function verificationInvocationContext(): { verificationJobId?: string; parentNonce?: string } {
+  const job = jobs.getStore();
+  return job ? { verificationJobId: job.report.id, parentNonce: job.phase?.parentNonce } : {};
 }
 let clock = () => Date.now();
 export const setVerificationJobClockForTests = (now: () => number): void => { clock = now; };

@@ -11,14 +11,23 @@ import { releaseRunLock } from "../../../src/run/lock.js";
 import { COMMIT, setupRepo, T } from "../../helpers/tmprepo.js";
 
 // Pass-through fs whose one hook observes the staged baseline at the instant it would be published.
-const fsHooks = vi.hoisted(() => ({ beforeRename: undefined as ((from: string, to: string) => void) | undefined }));
+const fsHooks = vi.hoisted(() => ({
+  beforeRename: undefined as ((from: string, to: string) => void) | undefined,
+  initialCut: undefined as string | undefined,
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const renameSync = ((from: string, to: string) => {
     fsHooks.beforeRename?.(String(from), String(to));
     return actual.renameSync(from, to);
   }) as typeof actual.renameSync;
-  return { ...actual, renameSync };
+  const writeFileSync: typeof actual.writeFileSync = (path, body, options) => {
+    if (path !== fsHooks.initialCut) return actual.writeFileSync(path, body, options);
+    fsHooks.initialCut = undefined;
+    actual.writeFileSync(path, String(body).slice(0, 45), options);
+    throw new Error("initial baseline write cut");
+  };
+  return { ...actual, renameSync, writeFileSync };
 });
 
 // The red depends on the checkout: a capture of the moved HEAD fingerprints `moved`, which would leave
@@ -40,7 +49,7 @@ const pristineLeft = (repo: string) => {
   return existsSync(dir) ? readdirSync(dir).filter((d) => d.startsWith("baseline-recapture-")) : [];
 };
 
-afterEach(() => { fsHooks.beforeRename = undefined; vi.restoreAllMocks(); });
+afterEach(() => { fsHooks.beforeRename = undefined; fsHooks.initialCut = undefined; vi.restoreAllMocks(); });
 
 /** The interrupted-capture state: run-start journaled, no baseline.json published. */
 async function seeded(runId: string, status: "human" | "pending" = "human", recorded: Record<string, string> = commands) {
@@ -223,4 +232,47 @@ test("production runDaemon interrupted after staging a recaptured baseline expos
   expect(readFileSync(join(direct.journal.dir, "baseline.json"), "utf8")).toBe(truncated);
   expect(rows(direct.journal, "baseline-recapture-")).toEqual([]);
   releaseRunLock(direct.repo);
+}, 300_000);
+
+test("a cut in the real initial baseline write produces a named-file refusal with no candidate authorization. The operator's remedy yields one original-base recapture using recorded commands across two resumes. Retain the existing malformed-destination negative and cover the fresh-run remedy for unavailable provenance", async () => {
+  const { repo, fake } = fixture("pending");
+  const runId = "run-baseline-initial-cut";
+  const baseRef = await gitHead(repo);
+  const opts = { runId, adapters: [fake], concurrency: 1, approvalWindowMs: 0 };
+  const path = join(tickmarkrDir(repo), "runs", runId, "baseline.json");
+  fsHooks.initialCut = path;
+  await expect(runDaemon(repo, opts)).rejects.toThrow("initial baseline write cut");
+  const journal = Journal.open(repo, runId);
+  const partial = readFileSync(path);
+  expect(() => JSON.parse(partial.toString())).toThrow();
+  expect(journal.read().filter((row) => ["merge", "stack-intent", "gate-result"].includes(row.event))).toEqual([]);
+  await moveHead(repo, baseRef);
+  const refused = await runDaemon(repo, { ...opts, resume: true }).catch((error: Error) => error);
+  expect(String(refused)).toContain(path);
+  expect(String(refused)).toContain(`tickmarkr resume ${runId}`);
+  expect(String(refused)).toContain(baseRef);
+  expect(String(refused)).toMatch(/archive.*matching unmasked commands/);
+  expect(readFileSync(path)).toEqual(partial);
+  expect(rows(journal, "run-resume")).toEqual([]);
+
+  const recorded = rows(journal, "run-start")[0]?.data.commands;
+  expect(recorded).toEqual(commands);
+  const capture = vi.spyOn(baselines, "captureBaseline");
+  const { renameSync } = await import("node:fs");
+  renameSync(path, `${path}.operator-backup`);
+  for (let pass = 0; pass < 2; pass++) await runDaemon(repo, { ...opts, resume: true, retryFailed: true });
+  expect(capture).toHaveBeenCalledTimes(1);
+  expect(capture.mock.calls[0]?.[1]).toEqual(recorded);
+  expect(rows(journal, "baseline-recapture-complete")).toMatchObject([{ data: { provenance: { baseRef } } }]);
+  expect(readFileSync(`${path}.operator-backup`)).toEqual(partial);
+
+  const unavailable = await seeded("run-baseline-unavailable", "human", { test: "TEST_TOKEN=original true" });
+  const unavailablePath = join(unavailable.journal.dir, "baseline.json");
+  writeFileSync(unavailablePath, partial);
+  const error = await runDaemon(unavailable.repo, { runId: unavailable.journal.runId, adapters: [unavailable.fake], resume: true })
+    .catch((failure: Error) => failure);
+  expect(String(error)).toContain(unavailablePath);
+  expect(String(error)).toContain("tickmarkr run --concurrency 1");
+  expect(readFileSync(unavailablePath)).toEqual(partial);
+  expect(rows(unavailable.journal, "run-resume")).toEqual([]);
 }, 300_000);

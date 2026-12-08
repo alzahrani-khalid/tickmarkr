@@ -431,3 +431,68 @@ class GarbageReviewer extends FakeAdapter {
     return this.delayMs ? `sleep ${this.delayMs / 1000}; ${command}` : command;
   }
 }
+
+
+test("a candidate job records the actual suite wait phase manifest cohort and row 560 telemetry", async () => {
+  const { settleCandidateRound } = await import("../../src/run/candidate-round.js");
+  const { buildChain, readRawStackCommit } = await import("../../src/run/stack-verify.js");
+  const { makeRepo } = await import("../helpers/tmprepo.js");
+  const repo = makeRepo({ tracked: "base", "vitest.mjs": `
+import { writeFileSync } from "node:fs";
+const file = "tests/one.test.js";
+if (process.argv.includes("list")) console.log(JSON.stringify([{ file }]));
+else writeFileSync(process.env.TICKMARKR_TEST_REPORT, JSON.stringify({
+  nonce: process.env.TICKMARKR_TEST_NONCE, requested: [file], started: { [file]: 1 },
+  completed: { [file]: { at: 2, status: "passed", tests: { passed: 1, failed: 0, skipped: 0 } } },
+  scheduling: { [file]: { pool: "forks", singleFork: false } },
+  fileDurations: { [file]: { file, project: "fixture", durationMs: 1 } },
+  certificate: { at: 3, exitCode: 0, errors: 0, diagnostics: [] },
+}));
+` });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const base = git("rev-parse", "HEAD");
+  git("branch", "integration");
+  git("checkout", "-qb", "task");
+  writeFileSync(join(repo, "tracked"), "task\n");
+  git("commit", "-qam", "task");
+  const H = git("rev-parse", "HEAD");
+  const taskTree = git("rev-parse", "HEAD^{tree}");
+  const E = git("rev-parse", "integration");
+  const built = await buildChain(repo, { branch: "integration", expected: E, members: [{ branch: "task", gated: H, message: "candidate" }] });
+  if (!built.ok) throw new Error(JSON.stringify(built));
+  const S = built.commit;
+  const measuredTree = readRawStackCommit(repo, S).tree;
+  const journal = Journal.create(repo, "run-20261206-000000-0000000000000001");
+  const keys = { runId: journal.runId, engagementKey: "first", joinKey: "join", attempt: 1 };
+  const subject = "a".repeat(64);
+  journal.append("run-start", undefined, { branch: "integration", baseRef: base, engagementKey: keys.engagementKey, commands: { test: "node ./vitest.mjs run" } });
+  journal.append("task-dispatch", "T1", { attempt: 1 });
+  journal.append("stack-join", "T1", { ...keys, branch: "task", H, E, taskTree, subject });
+  journal.append("stack-close", "T1", { ...keys, closeKey: "close", cap: 1, S, tree: measuredTree, parents: [E, H] });
+  const options = { repo, journal, subject,
+    job: { ...keys, taskId: "T1", closeKey: "close", rawS: S, engineVersion: "candidate-test" },
+    control: { kind: "full-test-deferred" as const, gatedHead: H, roundTree: taskTree },
+  };
+  const { runWithCommandLease } = await import("../../src/run/lease.js");
+  const { runWithVerificationBudget } = await import("../../src/run/git.js");
+  const capacity = { forkCap: 2, cores: 4 };
+  let waited = false;
+  const result = await runWithCommandLease(async (_command, run) => {
+    expect(journal.read().some(row => row.event === "phase-start" && row.data.phase === "gate:test")).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 35));
+    waited = true;
+    return runWithVerificationBudget(capacity, run);
+  }, () => settleCandidateRound(options));
+  expect(result.kind).toBe("green");
+  expect(waited).toBe(true);
+  const rows = journal.read();
+  const testRow = rows.find(row => row.event === "gate-result");
+  expect(testRow?.data).toMatchObject({ manifest: ["tests/one.test.js"], capacity,
+    verificationJob: { phases: [{ phase: "discovery" }, { phase: "first-pass" }] },
+    manifestCohorts: [{ scheduling: { "tests/one.test.js": { pool: "forks", singleFork: false } } }],
+  });
+  expect(testRow?.data.suiteWaitMs).toBeGreaterThanOrEqual(25);
+  expect(rows.filter(row => row.event === "candidate-invocation-admission").map(row => row.data.capacity)).toEqual([capacity, capacity]);
+  expect(rows.find(row => row.event === "test-cost")?.data).toMatchObject({ subject: S, nonce: testRow?.data.nonce });
+
+}, 30_000);
