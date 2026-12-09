@@ -555,29 +555,32 @@ describe("grade-ci.sh recorded-run controls", () => {
     expect(mixedGreen.status).toBe(3);
   });
 
-  test("unchanged public CI invocation forms derive candidate-tree file and project contracts through the production wrapper so seven of ten files or a never-started built-cli project stays RED while complete RPC-only exit one keeps its narrow exception", async () => {
+  test("public CI invocation forms derive candidate-tree file and project contracts through the production wrapper so an incomplete set or a never-started built-cli project stays RED while complete RPC-only exit one keeps its narrow exception", { timeout: 140_000 }, async () => {
     // the forms are read from the public workflow itself (v2.8.2 T7: the sharded form): every wrapped command, passing
     // nothing but a log and the command. A `--shard` form is held to its plan as a set instead (tests/scripts/
-    // ci-oracle.test.ts, and through this wrapper in tests/scripts/ci-sharded.test.ts), so the single-fork job's form
-    // is the one unsharded project contract the workflow runs; the serial coverage form stays the parity gate's.
+    // ci-oracle.test.ts, and through this wrapper in tests/scripts/ci-sharded.test.ts). Each invocation in the
+    // single-fork job has its own unsharded project contract. The parity gate still probes the serial coverage form.
     const workflow = parseYaml(readFileSync(join(ROOT, ".github/workflows/ci.public.yml"), "utf8")) as {
       jobs: Record<string, { steps: { run?: string }[] }>;
     };
     const forms = new Set<string>();
     for (const [job, { steps }] of Object.entries(workflow.jobs)) {
       for (const step of steps) {
-        const command = /^bash scripts\/run-ci-vitest\.sh "[^"]+" (.+)$/.exec((step.run ?? "").trim())?.[1];
-        if (command !== undefined) forms.add(`${job}: ${command}`);
+        for (const [, command] of (step.run ?? "").matchAll(/^bash scripts\/run-ci-vitest\.sh "[^"]+" (.+?)(?: \|\| status=\$\?)?$/gm)) {
+          forms.add(`${job}: ${command}`);
+        }
       }
     }
     expect([...forms].sort()).toEqual([
-      "single-fork: npx vitest run --project sync-heavy --project keys-ledger --project built-cli --project signal-reaper",
+      "single-fork: npx vitest run --project keys-ledger --project built-cli",
+      "single-fork: npx vitest run --project sync-heavy --project signal-reaper",
       "suite: npm run test:coverage -- --project suite --shard=${{ matrix.shard }}/4",
     ]);
-    const singleForkForm = [...forms].find((form) => form.startsWith("single-fork: "))!.slice("single-fork: ".length);
+    const singleForkForms = [...forms].filter((form) => form.startsWith("single-fork: ")).map((form) => form.slice("single-fork: ".length));
+    const pooledForm = singleForkForms.find((form) => form.includes("--project built-cli"))!;
     const coverageForm = "npm run test:coverage -- --project suite";
 
-    // the candidate tree: each project owns tests/<project>/*.test.ts, 10 per form; the stand-ins answer
+    // The candidate tree: each project owns tests/<project>/*.test.ts. The stand-ins answer
     // `npx vitest list --filesOnly --project …` (text and --json=<file>) from it and fail on an unknown project, and
     // `npx vitest run …` / `npm run test:coverage …` write the scripted record, print the scripted log and exit the
     // scripted status
@@ -601,43 +604,42 @@ describe("grade-ci.sh recorded-run controls", () => {
       });
     };
 
-    for (const form of [coverageForm, singleForkForm]) {
+    for (const [form, count] of [[coverageForm, 10], [singleForkForms[0]!, 6], [singleForkForms[1]!, 4]] as const) {
       const every = filesOf(form);
-      expect(every, form).toHaveLength(10);
+      expect(every, form).toHaveLength(count);
       const complete = await ci(form, every, 1);
       expect(complete.status, `${form}\n${complete.stdout}${complete.stderr}`).toBe(0);
-      expect(complete.stdout).toContain("SHARD_CONTRACT verdict=GREEN shard=none planned=10 recorded=10 defects=0");
+      expect(complete.stdout).toContain(`SHARD_CONTRACT verdict=GREEN shard=none planned=${count} recorded=${count} defects=0`);
       expect(complete.stdout).toContain("RECORD_VERDICT verdict=RPC_ONLY");
       expect(complete.stdout).toContain("run-ci-vitest: exit 1 -> 0");
-      // seven of ten: the record verdict alone reads RPC_ONLY, the set reds it
-      const seven = await ci(form, every.slice(0, 7), 1);
-      expect(seven.status, `${form}\n${seven.stdout}`).toBe(1);
-      expect(seven.stdout).toContain("SHARD_CONTRACT verdict=RED shard=none planned=10 recorded=7 defects=3");
-      // Vitest's "(10)" also counts the queued and running files an abort left unfinished: a total that matches
-      // discovery is not completion when only seven of the ten finished
-      const unfinished = await ci(form, every.map(([file, project], i): RecordEntry => [file, project, i < 7 ? "passed" : "queued"]), 1);
+      // Three missing files: the record verdict alone reads RPC_ONLY, the set reds it.
+      const partial = every.slice(0, -3);
+      const short = await ci(form, partial, 1);
+      expect(short.status, `${form}\n${short.stdout}`).toBe(1);
+      expect(short.stdout).toContain(`SHARD_CONTRACT verdict=RED shard=none planned=${count} recorded=${partial.length} defects=3`);
+      // Vitest also counts queued and running files an abort left unfinished, so a matching total is insufficient.
+      const unfinished = await ci(form, every.map(([file, project], i): RecordEntry => [file, project, i < partial.length ? "passed" : "queued"]), 1);
       expect(unfinished.status, `${form}\n${unfinished.stdout}`).toBe(1);
-      expect(unfinished.stdout).toContain("SHARD_CONTRACT verdict=RED shard=none planned=10 recorded=10 defects=3");
+      expect(unfinished.stdout).toContain(`SHARD_CONTRACT verdict=RED shard=none planned=${count} recorded=${count} defects=3`);
       expect(unfinished.stdout).toMatch(/^RECORD_VERDICT verdict=RED .* unfinished=6 /m);
       // outside 0 and 1 the command's own status stands, as before; status 0 takes a CLEAN record
       expect((await ci(form, every, 0, WRAPPER, "", [])).status).toBe(0);
-      expect((await ci(form, every.slice(0, 7), 2)).status).toBe(2);
+      expect((await ci(form, partial, 2)).status).toBe(2);
     }
     // a complete RPC-only proof whose test printed project-looking stdout keeps the narrow exception: printed text
     // is test output, never a record of built-cli starting without its peers
     const printedLabel = "stdout | tests/built-cli/f1.test.ts > prints\nexample: ✓ |built-cli| tests/cli/bin.test.ts\n\n"
       + " ✓ |built-cli| tests/cli/bin.test.ts (1 test) 3ms\n\n······";
-    const printed = await ci(singleForkForm, filesOf(singleForkForm), 1, WRAPPER, printedLabel);
+    const printed = await ci(pooledForm, filesOf(pooledForm), 1, WRAPPER, printedLabel);
     expect(printed.status, printed.stdout).toBe(0);
     expect(printed.stdout).toContain("run-ci-vitest: exit 1 -> 0");
-    expect(printed.stdout).toContain("RECORD_VERDICT verdict=RPC_ONLY files=10 tests=10 failed=0 unfinished=0 unhandled=1 rpc=1 reason=passed");
-    // built-cli's 4 files never started: the other three single-fork projects recorded their 6, and the same
-    // printed label does not start it
-    const withoutBuiltCli = filesOf(singleForkForm).filter(([, project]) => project !== "built-cli");
+    expect(printed.stdout).toContain("RECORD_VERDICT verdict=RPC_ONLY files=6 tests=6 failed=0 unfinished=0 unhandled=1 rpc=1 reason=passed");
+    // Only keys-ledger finished. A printed label cannot account for built-cli's four missing files.
+    const withoutBuiltCli = filesOf(pooledForm).filter(([, project]) => project !== "built-cli");
     for (const output of ["", printedLabel]) {
-      const noBuiltCli = await ci(singleForkForm, withoutBuiltCli, 1, WRAPPER, output);
+      const noBuiltCli = await ci(pooledForm, withoutBuiltCli, 1, WRAPPER, output);
       expect(noBuiltCli.status, noBuiltCli.stdout).toBe(1);
-      expect(noBuiltCli.stdout).toContain("SHARD_CONTRACT verdict=RED shard=none planned=10 recorded=6 defects=4");
+      expect(noBuiltCli.stdout).toContain("SHARD_CONTRACT verdict=RED shard=none planned=6 recorded=2 defects=4");
       expect(noBuiltCli.stdout).toContain('SHARD_CONTRACT_DEFECT {"kind":"missing","file":"tests/built-cli/f1.test.ts","project":"built-cli"}');
     }
 
@@ -651,11 +653,11 @@ describe("grade-ci.sh recorded-run controls", () => {
     const contractBlind = source.replace(' && [ "$contract" = GREEN ]', "");
     expect(contractBlind).not.toBe(source);
     writeFileSync(join(blind, "scripts/run-ci-vitest.sh"), contractBlind);
-    expect((await ci(singleForkForm, filesOf(singleForkForm).slice(0, 7), 1, join(blind, "scripts/run-ci-vitest.sh"))).status).toBe(0);
+    expect((await ci(coverageForm, filesOf(coverageForm).slice(0, 7), 1, join(blind, "scripts/run-ci-vitest.sh"))).status).toBe(0);
 
     // a declared project the candidate tree's discovery cannot find keeps the raw 1 (fail closed)
     rmSync(join(tree, "tests/built-cli"), { recursive: true });
-    const undiscovered = await ci(singleForkForm, filesOf(singleForkForm), 1);
+    const undiscovered = await ci(pooledForm, filesOf(pooledForm), 1);
     expect(undiscovered.status).toBe(1);
     expect(undiscovered.stdout).toContain("SHARD_CONTRACT verdict=UNREADABLE shard=none planned=UNREADABLE recorded=UNREADABLE defects=0");
   });

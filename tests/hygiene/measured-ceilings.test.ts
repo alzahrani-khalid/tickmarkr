@@ -36,10 +36,17 @@ const REVIEW_RETRY = "tests/gates/review-retry.test.ts";
 const FLEET_AND_GATES = "tests/run/daemon/fleet-and-gates.test.ts";
 const PROCESS_LIVENESS = "tests/run/process-liveness.test.ts";
 const CI_SHARDED = "tests/scripts/ci-sharded.test.ts";
+const GRADE_CI = "tests/scripts/grade-ci.test.ts";
 const TEST_MANIFEST = "tests/gates/test-manifest.test.ts";
 const ROW_508_SUITES = new Set<string>([FLEET_AND_GATES, PROCESS_LIVENESS, CI_SHARDED]);
 
 const MEASURED: readonly Measured[] = [
+  {
+    file: GRADE_CI,
+    title: "public CI invocation forms derive candidate-tree file and project contracts through the production wrapper so an incomplete set or a never-started built-cli project stays RED while complete RPC-only exit one keeps its narrow exception",
+    // R329: slowest of five runs alone and five alongside a fork-4 suite, rounded up to a millisecond.
+    ms: 13_981,
+  },
   {
     file: REVIEW_RETRY,
     title: "runGates keeps a reviewer after two checkout-proof timeouts and after two ordinary launch failures, relaunching it once per round, while both pairs remain fail-closed",
@@ -568,6 +575,12 @@ function measuredCeilingFindings(rows: readonly Measured[], read: (file: string)
 const readRepo = (file: string): string => readFileSync(join(ROOT, file), "utf8");
 
 describe("measured tests run under ten times their measured time", () => {
+  test("the public grader contract case runs under a ceiling at least ten times its measured time", () => {
+    const rows = MEASURED.filter((row) => row.file === GRADE_CI);
+    expect(rows).toHaveLength(1);
+    expect(measuredCeilingFindings(rows, readRepo, suiteCeilings())).toEqual([]);
+  });
+
   test("the review-retry reviewer-keeping test runs under a ceiling at least ten times its measured time", () => {
     const ceilings = suiteCeilings();
     expect(ceilings.leaf[REVIEW_RETRY]).toBeGreaterThanOrEqual(178_000);

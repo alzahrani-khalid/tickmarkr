@@ -10,6 +10,8 @@ This changelog documents breaking changes and major releases. **For per-release 
 - The stack configuration is in the public schema. A cancelled candidate cannot spawn after its authorization callback returns.
 - Stack backend checks now supply a Git identity for temporary commits. Stack candidate commits retain configured identities and fall back to an internal identity when Git has none, so they also work in CI and containers.
 - The stack publication recovery fixture now exercises the same failed ref rename on macOS and Linux.
+- CI: the single-fork job runs its pooled and single-fork projects in separate invocations.
+- CI: size the grader contract test timeout from measured runtimes.
 - Fleet model speed now reads the mean output tokens per second from Artificial Analysis `performance_v3`. The speed column was empty before this fix. The nested legacy median remains a fallback until Artificial Analysis retires that field on 2026-12-10.
 - T17–T25 are deferred to 2.34.0.
 - Both owed T11 reviews were performed by agy (Gemini 4 Neon xhigh) through `tickmarkr verify`. The run journal cannot record those reviews yet and still shows two outstanding checks. OWED-REVIEW-RESEAT is tracked for 2.34.0.

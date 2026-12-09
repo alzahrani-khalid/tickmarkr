@@ -428,9 +428,9 @@ function publicCiShape(workflow: string): { violations: string[]; wrapped: strin
         mkdirSync(runner, { recursive: true });
         for (const step of steps) {
           const run = (step.run ?? "").trim();
-          if (/\bvitest\b|\bnpm (?:run )?test\b/.test(run)) {
-            const m = /^bash scripts\/run-ci-vitest\.sh ("[^"]+") ([^\n]+)$/.exec(run);
-            const replay = /^mkdir -p "\$RUNNER_TEMP\/proof\/merge" && TICKMARKR_CI_RECORD="(\$RUNNER_TEMP\/proof\/merge\/[^"/]+)" npx vitest run --merge-reports=\S+ --coverage [^\n]*$/.exec(run);
+          for (const line of run.split("\n").filter((line) => /\bvitest\b|\bnpm (?:run )?test\b/.test(line))) {
+            const m = /^bash scripts\/run-ci-vitest\.sh ("[^"]+") (.+?)(?: \|\| status=\$\?)?$/.exec(line);
+            const replay = /^mkdir -p "\$RUNNER_TEMP\/proof\/merge" && TICKMARKR_CI_RECORD="(\$RUNNER_TEMP\/proof\/merge\/[^"/]+)" npx vitest run --merge-reports=\S+ --coverage [^\n]*$/.exec(line);
             if (m) {
               if (!wrapped.includes(`${job}: ${m[2]}`)) wrapped.push(`${job}: ${m[2]}`);
               for (const log of expand(render(m[1]!, vars, runner), runner)) {
@@ -438,7 +438,7 @@ function publicCiShape(workflow: string): { violations: string[]; wrapped: strin
                 writeFileSync(log, "");
                 writeFileSync(`${log}.record.json`, "");
               }
-            } else if (!replay) violations.push(`${job}: Vitest step bypasses the record wrapper: ${run}`);
+            } else if (!replay) violations.push(`${job}: Vitest step bypasses the record wrapper: ${line}`);
           }
           if (/assert-test-file-count|Assert collected test-file count/.test(run)) violations.push(`${job}: keeps the old count step: ${run}`);
           if (/\bcli\.ts assert\b/.test(run)) violations.push(`${job}: keeps the serial set step: ${run}`);
@@ -549,7 +549,8 @@ describe("export workflow correctness — the exported CI stands alone", () => {
     const { violations, wrapped } = publicCiShape(workflow);
     expect(violations).toEqual([]);
     expect(wrapped.sort()).toEqual([
-      "single-fork: npx vitest run --project sync-heavy --project keys-ledger --project built-cli --project signal-reaper",
+      "single-fork: npx vitest run --project keys-ledger --project built-cli",
+      "single-fork: npx vitest run --project sync-heavy --project signal-reaper",
       "suite: npm run test:coverage -- --project suite --shard=${{ matrix.shard }}/4",
     ]);
     expect(workflow).not.toMatch(/assert-test-file-count/);
@@ -563,7 +564,7 @@ describe("export workflow correctness — the exported CI stands alone", () => {
     expect(regress(`bash ${CI_WRAPPER} "$RUNNER_TEMP/proof/suite-\${{ matrix.shard }}.log" `, "")).toMatch(/^suite: Vitest step bypasses the record wrapper/m);
     // the check reads another directory: the aggregate's own proof directory instead of the downloaded group
     expect(regress('--blobs "$RUNNER_TEMP/group/blobs" "$RUNNER_TEMP/group"', '--blobs "$RUNNER_TEMP/group/blobs" "$RUNNER_TEMP/proof"'))
-      .toMatch(/^aggregate: proof check reads \[[^\]]*\] but the shard and single-fork jobs upload \[[^,\]]+(, [^,\]]+){4}\]$/m);
+      .toMatch(/^aggregate: proof check reads \[[^\]]*\] but the shard and single-fork jobs upload \[[^,\]]+(, [^,\]]+){5}\]$/m);
     // the replay record counted into the group: written at its top level, the check reads it beside the originals
     const counted = regress('mkdir -p "$RUNNER_TEMP/proof/merge" && TICKMARKR_CI_RECORD="$RUNNER_TEMP/proof/merge/merge.record.json"',
       'mkdir -p "$RUNNER_TEMP/proof/merge" && TICKMARKR_CI_RECORD="$RUNNER_TEMP/group/merge.record.json"');

@@ -28,7 +28,8 @@ const publicGateCommands = [
   "npm run build",
   "npm run lint",
   `bash scripts/run-ci-vitest.sh "$RUNNER_TEMP/proof/suite-\${{ matrix.shard }}.log" npm run test:coverage -- --project suite --shard=\${{ matrix.shard }}/4`,
-  `bash scripts/run-ci-vitest.sh "$RUNNER_TEMP/proof/single-fork.log" npx vitest run --project sync-heavy --project keys-ledger --project built-cli --project signal-reaper`,
+  `bash scripts/run-ci-vitest.sh "$RUNNER_TEMP/proof/single-fork.log" npx vitest run --project keys-ledger --project built-cli || status=$?`,
+  `bash scripts/run-ci-vitest.sh "$RUNNER_TEMP/proof/single-fork-serial.log" npx vitest run --project sync-heavy --project signal-reaper || status=$?`,
   `mkdir -p "$RUNNER_TEMP/proof/merge" && TICKMARKR_CI_RECORD="$RUNNER_TEMP/proof/merge/merge.record.json" npx vitest run --merge-reports="$RUNNER_TEMP/group/blobs" --coverage --dangerouslyIgnoreUnhandledErrors`,
   `npx tsx scripts/ci/cli.ts floors coverage/coverage-summary.json --out "$RUNNER_TEMP/proof/floors.out"`,
   `cp "$RUNNER_TEMP/proof/floors.out" "$RUNNER_TEMP/group/floors.out" && npx tsx scripts/ci/cli.ts proof --head "$GITHUB_SHA" --repo . --merge-record "$RUNNER_TEMP/proof/merge/merge.record.json" --blobs "$RUNNER_TEMP/group/blobs" "$RUNNER_TEMP/group"`,
@@ -49,9 +50,9 @@ function jobsFor(path: string): Record<string, WorkflowJob> {
   return (parse(readFileSync(join(repoRoot, path), "utf8")) as Workflow).jobs ?? {};
 }
 
-// each step's command: its run line, or the action it uses (the public upload is an action)
+// Keep each command line of a multi-command step, or the action the step uses.
 function runCommands(job: WorkflowJob): string[] {
-  return (job.steps ?? []).flatMap((step) => (step.run ? [step.run] : step.uses ? [step.uses] : []));
+  return (job.steps ?? []).flatMap((step) => (step.run ? step.run.trim().split("\n") : step.uses ? [step.uses] : []));
 }
 
 // A job runs on `os` directly, or through its matrix's os axis.
@@ -129,6 +130,40 @@ describe("CI platform lanes", () => {
     expect(testRunnerSteps, "at least one parsed workflow step must invoke the test runner").not.toHaveLength(0);
   });
 
+  test("test: the public single-fork step runs both wrapped project groups and fails if either fails", () => {
+    const step = jobsFor(".github/workflows/ci.public.yml")["single-fork"]!.steps!
+      .find(({ name }) => name === "Run single-fork projects")!;
+    const dir = mkdtempSync(join(tmpdir(), "ci-single-fork-step-"));
+    try {
+      mkdirSync(join(dir, "scripts"));
+      writeFileSync(join(dir, "scripts/run-ci-vitest.sh"), [
+        'echo "${1##*/}"',
+        'case "${1##*/}" in',
+        '  single-fork.log) exit "$POOLED_STATUS" ;;',
+        '  single-fork-serial.log) exit "$SERIAL_STATUS" ;;',
+        '  *) exit 2 ;;',
+        'esac',
+      ].join("\n"));
+      for (const [pooled, serial, expected] of [[0, 0, 0], [1, 0, 1], [0, 1, 1], [1, 1, 1]]) {
+        let output = "";
+        let status = 0;
+        try {
+          output = execFileSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run!], {
+            cwd: dir, encoding: "utf8",
+            env: { ...process.env, RUNNER_TEMP: dir, POOLED_STATUS: String(pooled), SERIAL_STATUS: String(serial) },
+          });
+        } catch (error) {
+          const failed = error as { status: number; stdout: string };
+          status = failed.status;
+          output = failed.stdout;
+        }
+        expect({ output, status }).toEqual({ output: "single-fork.log\nsingle-fork-serial.log\n", status: expected });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("test: every public CI job uploads its proof group last under always, the shard and single-fork jobs after their wrapped Vitest step and the aggregate after its download, merge, floors recheck and proof check with the last three under always, every runner step keeping the lean and fork-cap keys, and the aggregate's declared proof check run from a scratch tree exits zero over a group covering its manifest and one with a file missing (W-P1)", { timeout: 120_000 }, async () => {
     const PUBLIC = ".github/workflows/ci.public.yml";
     const jobs = jobsFor(PUBLIC);
@@ -161,8 +196,9 @@ describe("CI platform lanes", () => {
         expect(steps[index]!.env?.TICKMARKR_CI_LEAN_REPORTERS, `${job} step ${index + 1} lean key`).toBe("1");
         expect(steps[index]!.env?.VITEST_MAX_FORKS, `${job} step ${index + 1} fork-cap key`).toBe("1");
         if (wrapped === null) continue;
-        const log = /^bash scripts\/run-ci-vitest\.sh "([^"]+)" /.exec(steps[index]!.run!.trim())?.[1];
-        expect(log, `${job} step ${index + 1} log argument`).toMatch(/^\$RUNNER_TEMP\/proof\/[^/]+$/);
+        const logs = [...steps[index]!.run!.matchAll(/^bash scripts\/run-ci-vitest\.sh "([^"]+)" /gm)].map((match) => match[1]);
+        expect(logs, `${job} step ${index + 1} log arguments`).toHaveLength(job === "single-fork" ? 2 : 1);
+        for (const log of logs) expect(log).toMatch(/^\$RUNNER_TEMP\/proof\/[^/]+$/);
       }
     }
     const checkCommand = jobs.aggregate!.steps!.find((step) => step.name === "Check the proof group of this OS")!.run!.trim();

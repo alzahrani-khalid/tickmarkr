@@ -19,12 +19,14 @@ jobs:
   # `suite` shards under coverage, ONE job for the single-fork projects and ONE aggregate — twelve jobs, the closed
   # inventory grade-ci.sh grades job by job (`suite <os> k/4`, `single-fork <os>`, `aggregate <os>`). OBS-829: the
   # parallel `suite` project and the single-fork projects never share an invocation, so a worker rpc throw in one
-  # cannot lose the other's files. OBS-148/156: every Vitest step pins ONE fork on the hosted runner (measured 4
+  # cannot lose the other's files. The single-fork job also separates its pooled projects (keys-ledger, built-cli)
+  # from its single-fork projects (sync-heavy, signal-reaper), and runs both invocations even if the first fails.
+  # OBS-148/156: every Vitest step pins ONE fork on the hosted runner (measured 4
   # cores on Linux, 3 on macOS; ANL-022 X8). Every Vitest test step runs through run-ci-vitest.sh, which decides its
   # exit from the invocation's own record (`<log>.record.json`) and holds a shard to its LPT plan as a set.
   # fail-fast is off and nothing continues on error, so one red job hides no other and every red is a release red.
   # The grader builds one proof group per OS from the ORIGINAL records only — the four shard records and the
-  # single-fork record — plus the aggregate's floors.out; the aggregate's merge record and the shards' blobs go to
+  # two single-fork job records — plus the aggregate's floors.out; the aggregate's merge record and the shards' blobs go to
   # `cli.ts proof --merge-record <file> --blobs <dir>` and are never counted into the set.
   # timeout-minutes: about 3x the longest job of the 2.7.8 sharded run (ANL-022 X17: 2580 s shard, 1118 s single-fork,
   # 21 s aggregate merge).
@@ -95,7 +97,11 @@ jobs:
       # no coverage, as in the serial form: coverage stays on the suite project
       - name: Run single-fork projects
         shell: bash
-        run: bash scripts/run-ci-vitest.sh "$RUNNER_TEMP/proof/single-fork.log" npx vitest run --project sync-heavy --project keys-ledger --project built-cli --project signal-reaper
+        run: |
+          status=0
+          bash scripts/run-ci-vitest.sh "$RUNNER_TEMP/proof/single-fork.log" npx vitest run --project keys-ledger --project built-cli || status=$?
+          bash scripts/run-ci-vitest.sh "$RUNNER_TEMP/proof/single-fork-serial.log" npx vitest run --project sync-heavy --project signal-reaper || status=$?
+          exit "$status"
         env:
           TICKMARKR_CI_LEAN_REPORTERS: "1"
           VITEST_MAX_FORKS: "1"

@@ -925,16 +925,17 @@ describe("redactSecrets (persistence-seam redaction pass)", () => {
     let observed: unknown;
     const costRatio = (work: (text: string) => unknown) => {
       const measure = (text: string, repeats: number) => {
-        const start = performance.now();
+        const start = process.cpuUsage();
         for (let i = 0; i < repeats; i++) observed = work(text);
-        return performance.now() - start;
+        const used = process.cpuUsage(start);
+        return (used.user + used.system) / 1_000;
       };
-      // Warm both sizes, then calibrate an identical batch count ABOVE the 100 ms noise floor.
+      // Warm both sizes, then calibrate one batch count above the 100 ms CPU-time noise floor.
       measure(payload, 1); measure(doubled, 1);
       let repeats = 1;
       while (measure(payload, repeats) < 100) repeats *= 2;
-      // JOURNAL-TF4 (OBSERVER R273): host interference adds elapsed time and compresses
-      // single-batch ratios toward 1. Take the minimum of five batches for each size.
+      // CPU time excludes descheduling under suite load. The minimum of five batches
+      // per size reduces the effect of occasional extra CPU work such as garbage collection.
       let minPayload = Infinity;
       let minDoubled = Infinity;
       for (let i = 0; i < 5; i++) {

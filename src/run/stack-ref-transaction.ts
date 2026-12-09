@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
@@ -179,13 +179,28 @@ if seconds == 0 or micros >= 1000000:
 print(f"{seconds}.{micros:06d}")
 `;
 
-async function childStart(pid: number): Promise<string | null | undefined> {
+async function probeChildStart(pid: number): Promise<string | null | undefined> {
   if (process.platform !== "darwin") return processIdentity(pid);
-  const result = spawnSync("/usr/bin/python3", ["-I", "-c", darwinStartProbe, String(pid)], {
-    encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL",
-  });
-  const start = result.stdout?.trim();
-  return result.status === 0 && /^\d+\.\d{6}$/.test(start) ? `${pid}:${start}` : undefined;
+  return new Promise(resolve => execFile("/usr/bin/python3", ["-I", "-c", darwinStartProbe, String(pid)], {
+    encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 4_096,
+  }, (error, stdout) => {
+    const start = stdout.trim();
+    resolve(!error && /^\d+\.\d{6}$/.test(start) ? `${pid}:${start}` : null);
+  }));
+}
+
+/** An exited child is absent; an unreadable identity on a live child is not. */
+async function childStart(child: ChildProcess, pid: number): Promise<string | null | undefined> {
+  const live = () => child.exitCode === null && child.signalCode === null && isPidLive(pid);
+  const attempts = 3;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (!live()) return undefined;
+    const start = await probeChildStart(pid);
+    if (!live()) return undefined;
+    if (start) return start;
+    if (attempt < attempts) await delay(25);
+  }
+  return null;
 }
 
 interface Backend { repository: string; device: bigint; inode: bigint; oidLength: number; host: string; gitVersion: string }
@@ -433,8 +448,14 @@ async function execute(
   try {
     await send("start", "start: ok");
     const pid = child.pid;
-    const start = pid === undefined ? undefined : await childStart(pid);
-    if (!pid || !start || child.exitCode !== null || child.signalCode !== null) park(prep, "Git child start identity is unavailable");
+    if (!pid) park(prep, "Git child start identity is unavailable");
+    const readStart = async (phase: string) => {
+      const observed = await childStart(child, pid);
+      if (observed === undefined) park(prep, `Git child exited ${phase}`);
+      if (observed === null) park(prep, `Git child start identity is unavailable ${phase}`);
+      return observed;
+    };
+    const start = await readStart("before prepare");
     const owner = { pid, start, host: store.host };
     const record = join(dir, "preparation.json");
     const preparation = { ...prep, owner };
@@ -447,13 +468,13 @@ async function execute(
     guard();
     const existing = currentPaths(prep);
     if (existing.length) park(prep, "ref lock appeared before preparation", existing);
-    if (await childStart(pid) !== start) park(prep, "Git child identity changed before prepare");
+    if (await readStart("before prepare") !== start) park(prep, "Git child identity changed before prepare");
     if (!isDeepStrictEqual(json(record), preparation)) park(prep, "durable preparation changed before Git prepare");
     await send(`${member}option no-deref\n${update}\nprepare`, "prepare: ok");
-    if (await childStart(pid) !== start) park(prep, "Git child identity changed at prepare");
+    if (await readStart("at prepare") !== start) park(prep, "Git child identity changed at prepare");
     guard();
     capture(store, dir, preparation);
-    if (await childStart(pid) !== start) park(prep, "Git child exited while attributing locks");
+    if (await readStart("while attributing locks") !== start) park(prep, "Git child identity changed while attributing locks");
     if (readRef(store, anchor(operation), dir) !== expectedAtPrepare(operation) ||
         (operation.kind === "publication" && readRef(store, operation.member.ref, dir) !== operation.member.oid)) {
       park(prep, "Git prepared an unexpected or symbolic ref");

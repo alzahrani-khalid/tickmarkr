@@ -316,7 +316,8 @@ describe("public CI: four shards, one single-fork job and one aggregate per OS, 
     const singleForkStep = stepOf("single-fork", "Run single-fork projects");
     const singleFork = await declared(singleForkStep, { os: "ubuntu-latest", RUNNER_TEMP: temp("single-fork") });
     const shardRecords = [1, 2, 3, 4].map((k) => join(tree, ".runner", `suite-${k}`, "proof", `suite-${k}.log.record.json`));
-    const singleForkRecord = join(tree, ".runner", "single-fork", "proof", "single-fork.log.record.json");
+    const singleForkRecords = ["single-fork.log", "single-fork-serial.log"]
+      .map((log) => join(tree, ".runner", "single-fork", "proof", `${log}.record.json`));
 
     /** The aggregate on its own runner over `parts` of the shard and single-fork proof directories (the download, flattened
      * as merge-multiple does), less any blob in `dropBlobs`: its declared merge, floors and in-job proof steps. */
@@ -361,7 +362,7 @@ describe("public CI: four shards, one single-fork job and one aggregate per OS, 
       const lines = run.out.trimEnd().split("\n");
       return { status: run.exitCode, lines, last: lines.at(-1) };
     };
-    return { tree, head, shardStep, shards, shardSummaries, singleFork, shardRecords, singleForkRecord, merged, lacking, serial, serialRecords, serialSummary, cli };
+    return { tree, head, shardStep, shards, shardSummaries, singleFork, shardRecords, singleForkRecords, merged, lacking, serial, serialRecords, serialSummary, cli };
   }
   const recordOf = (path: string) => parseRecord(readJson(readFileSync(path, "utf8")), path);
   type Counts = Record<"lines" | "statements" | "functions" | "branches", { total: number; covered: number }>;
@@ -380,7 +381,7 @@ describe("public CI: four shards, one single-fork job and one aggregate per OS, 
     expect(merged.floors.status, merged.floorsOut).toBe(0);
     expect(floorsVerdict(merged.floorsOut)).toBe("COVERAGE_FLOORS verdict=GREEN floors=4 failing=0");
     expect(merged.check.status, merged.check.output).toBe(0);
-    expect(merged.check.stdout).toMatch(new RegExp(`^PROOF dir=\\S+ verdict=GREEN head=${head} expected=8 actual=8 records=5 record=CLEAN floors=GREEN merge=GREEN$`, "m"));
+    expect(merged.check.stdout).toMatch(new RegExp(`^PROOF dir=\\S+ verdict=GREEN head=${head} expected=8 actual=8 records=6 record=CLEAN floors=GREEN merge=GREEN$`, "m"));
     const mergeRecord = recordOf(merged.mergeRecord);
     expect(mergeRecord.shard).toBeNull();
     expect(mergeRecord.files.map(({ file, project, state }) => [file, project, state])).toEqual(PROBES.map((file) => [file, "suite", "passed"]));
@@ -449,7 +450,7 @@ describe("public CI: four shards, one single-fork job and one aggregate per OS, 
     expect(extra.stdout.match(/^INVENTORY_DEFECT .*$/gm)).toEqual(['INVENTORY_DEFECT kind=unknown job="suite ubuntu-latest 5/4"']);
 
     // the shard commands through the production wrapper: four disjoint shards of the suite project covering it once
-    const { tree, head, shardStep, shards, shardSummaries, singleFork, shardRecords, singleForkRecord, merged, serial, serialRecords, serialSummary, cli } = await productionRuns();
+    const { tree, head, shardStep, shards, shardSummaries, singleFork, shardRecords, singleForkRecords, merged, serial, serialRecords, serialSummary, cli } = await productionRuns();
     expect(shardStep.run).toMatch(/^bash scripts\/run-ci-vitest\.sh "\$RUNNER_TEMP\/proof\/suite-\$\{\{ matrix\.shard \}\}\.log" npm run test:coverage -- --project suite --shard=\$\{\{ matrix\.shard \}\}\/4$/);
     shards.forEach((run, i) => {
       expect(run.status, run.output).toBe(0);
@@ -465,8 +466,9 @@ describe("public CI: four shards, one single-fork job and one aggregate per OS, 
     expect(planned.flat().sort(), "the four shards cover the suite project once").toEqual(PROBES.map((file) => `suite ${file}`));
     expect(new Set(planned.flat()).size, "and are disjoint").toBe(planned.flat().length);
     expect(singleFork.status, singleFork.output).toBe(0);
-    expect(singleFork.stdout).toContain("SHARD_CONTRACT verdict=GREEN shard=none planned=4 recorded=4 defects=0");
-    expect(recordOf(singleForkRecord).files.map(({ file, project }) => [file, project])).toEqual(SINGLE_FORK);
+    expect(singleFork.stdout.match(/^SHARD_CONTRACT verdict=GREEN shard=none planned=2 recorded=2 defects=0$/gm)).toHaveLength(2);
+    expect(singleForkRecords.map((path) => recordOf(path).files.map(({ file, project }) => [file, project])))
+      .toEqual([SINGLE_FORK.slice(0, 2), SINGLE_FORK.slice(2)]);
     for (const run of serial) expect(run.status, run.stdout).toBe(0);
     expect(serialRecords.map((path) => recordOf(path).head)).toEqual([head, head]);
 
@@ -482,7 +484,7 @@ describe("public CI: four shards, one single-fork job and one aggregate per OS, 
     // the exact parity command over the serial and sharded records at that head and each form's coverage: GREEN, every
     // file's covered and total counts equal and nonzero in all four metrics, the shared module's branch half covered
     const parity = (sharded: readonly string[]) => cli(["parity", "--root", tree, "--serial", ...serialRecords, "--sharded", ...sharded, "--serial-coverage", serialSummary, "--sharded-coverage", merged.summary]);
-    const green = await parity([...shardRecords, singleForkRecord]);
+    const green = await parity([...shardRecords, ...singleForkRecords]);
     expect(green.status, green.lines.join("\n")).toBe(0);
     expect(green.lines).toEqual(["PARITY verdict=GREEN files=8 sources=6 globs=4 defects=0"]);
     const serialCounts = countsOf(serialSummary);
@@ -495,7 +497,7 @@ describe("public CI: four shards, one single-fork job and one aggregate per OS, 
     expect(serialCounts[SHARED]!.branches).toEqual({ total: 2, covered: 1 });
     expect(serialCounts[ARMS]!.branches).toEqual({ total: 2, covered: 2 });
     // control: the sharded form without shard three's record is RED
-    const short = await parity([shardRecords[0]!, shardRecords[1]!, shardRecords[3]!, singleForkRecord]);
+    const short = await parity([shardRecords[0]!, shardRecords[1]!, shardRecords[3]!, ...singleForkRecords]);
     expect(short.status, short.lines.join("\n")).toBe(1);
     expect(short.lines).toContain(`PARITY_DEFECT {"form":"sharded","kind":"missing","file":"${PROBES[2]}"}`);
   });
