@@ -14,7 +14,7 @@ import { compileNative } from "../../src/compile/native.js";
 import { tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
 import { scopeIntent } from "../../src/plan/scope.js";
 import { runDaemon } from "../../src/run/daemon.js";
-import { COMMIT, makeRepo } from "../helpers/tmprepo.js";
+import { NO_TESTS_DECLARATION, COMMIT, makeRepo } from "../helpers/tmprepo.js";
 
 // A drafted native spec (the shape scopeIntent produces) — two REQs, each traced to its own task.
 const VALID_DRAFT = `<!-- tickmarkr:spec -->
@@ -146,7 +146,7 @@ describe("scope flow regression (fake adapter, zero tokens)", () => {
       review: { approve: true, issues: [] },
       tasks: { T1: [{ shell: `mkdir -p src && echo ok > src/feature.ts && ${COMMIT} feature`, result: { ok: true, summary: "feature" } }] },
     }));
-    writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n");
+    writeFileSync(join(tickmarkrDir(repo), "config.yaml"), `judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\ngates: ${JSON.stringify(NO_TESTS_DECLARATION)}\n`);
     const fake = new FakeAdapter(scriptPath);
 
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-scope-flow-untyped" });

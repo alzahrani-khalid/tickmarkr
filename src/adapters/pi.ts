@@ -12,7 +12,7 @@ import { probeVersion } from "./claude-code.js";
 import { gatewayFamily, type GatewayRecord, servesFamily } from "./cliproxy.js";
 import { CLIPROXY_BASE_URL_ENV, CLIPROXY_MODEL_ENV, CLIPROXY_PROVIDER } from "./pi-cliproxy-extension.js";
 import { parseWorkerResult } from "./prompt.js";
-import { type Assignment, type BillingChannel, channelsFromConfig, type ContextUsage, type Invocation, MODEL_ID_RE, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
+import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type ContextUsage, type Invocation, MODEL_ID_RE, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
 
 // SPEND-10: pi writes per-session JSONL to ~/.pi/agent/sessions/<slug>/ where slug is EMPIRICAL
 // (reverse-engineered: "-" + realpath'd cwd with every "/" replaced by "-" + "--", 29-RESEARCH.md Pitfall 7).
@@ -189,6 +189,16 @@ function cliproxyLaunch(model: string, repoRoot?: string): { prefix: string; ext
   };
 }
 
+function piCommand(promptFile: string, model: string, modeFlags: string, repoRoot?: string): string {
+  const { prefix, extension } = cliproxyLaunch(model, repoRoot);
+  const released = `pi${modeFlags} --approve${extension} --model ${shq(model)} "$(cat ${shq(promptFile)})"`;
+  const command = applySeatPermission("pi", promptFile, model, undefined, () => released);
+  // Confined rendering starts with the validated pi binary and replaces the released argv.
+  // Insert the routing extension before the recorded arguments, preserving their order.
+  const argv = extension && command !== released ? `pi${extension}${command.slice("pi".length)}` : command;
+  return prefix + argv;
+}
+
 export const pi: WorkerAdapter = {
   id: "pi",
   // FLEET-04: cross-vendor review honesty — GLM's provider (pi's own label is "zai"; either is
@@ -225,14 +235,9 @@ export const pi: WorkerAdapter = {
   // hermetic --no-approve so repo-local pi config behaves normally (research Pitfall 5 decision).
   // Live-checked 2026-07-10, pi 0.80.3 — headless trailer intact, interactive --approve accepted,
   // no trust prompt; non-blocking update banners render in output (trailer parse tolerates chrome).
-  headlessCommand: (promptFile: string, model: string) => {
-    const { prefix, extension } = cliproxyLaunch(model);
-    return `${prefix}pi -p --approve${extension} --model ${shq(model)} "$(cat ${shq(promptFile)})"`;
-  },
-  interactiveCommand: (promptFile: string, model: string, _effort?: Effort, ctx?: WorkerLaunchContext) => {
-    const { prefix, extension } = cliproxyLaunch(model, ctx?.repoRoot);
-    return `${prefix}pi --approve${extension} --model ${shq(model)} "$(cat ${shq(promptFile)})"`;
-  },
+  headlessCommand: (promptFile: string, model: string) => piCommand(promptFile, model, " -p"),
+  interactiveCommand: (promptFile: string, model: string, _effort?: Effort, ctx?: WorkerLaunchContext) =>
+    piCommand(promptFile, model, "", ctx?.repoRoot),
   invoke(task: Task, _cwd: string, a: Assignment, ctx: { promptFile: string }): Invocation {
     return { command: this.headlessCommand(ctx.promptFile, a.model) };
   },

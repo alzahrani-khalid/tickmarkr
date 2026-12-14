@@ -212,6 +212,27 @@ describe("run lock decision table (HARD-01, HARD-02)", () => {
     expect(() => acquireRunLock(dir, "run-me")).toThrow(/graph\.lock/);
   });
 
+  test("a legacy lock keeps its existing acquire refuse reclaim and release behavior. Retain the shipped compile/daemon, manual unlock and approval/final-close race controls", () => {
+    const dir = mk();
+    const startedAt = Date.now();
+    try {
+      expect(acquireRunLock(dir, "run-legacy")).toEqual({});
+      expect(JSON.parse(readFileSync(lockOf(dir), "utf8"))).toEqual({
+        pid: process.pid, runId: "run-legacy", startedAt: expect.any(Number),
+      });
+      expect(() => acquireRunLock(dir, "run-next")).toThrow(/held by pid/);
+      releaseRunLock(dir);
+      expect(existsSync(lockOf(dir))).toBe(false);
+
+      const dead = spawnSync("true").pid!;
+      plantLock(dir, { pid: dead, runId: "run-dead", startedAt });
+      expect(acquireRunLock(dir, "run-next").reclaimed?.pid).toBe(dead);
+    } finally {
+      releaseRunLock(dir);
+    }
+    expect(existsSync(lockOf(dir))).toBe(false);
+  });
+
   test("release removes our lock; a fresh acquire then succeeds", () => {
     const dir = mk();
     acquireRunLock(dir, "run-a");

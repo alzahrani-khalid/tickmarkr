@@ -1,10 +1,12 @@
 // v2.5.6 T4 (OBS-1013 add.3, OBS-1039, OBS-1025 add.2, OBS-1033, OBS-1020): a review round that
 // produced nothing spends no worker. Every seat here is a fake; every wait is injected clock time.
 import { execSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { describe, expect, test, vi } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import seatProbes from "../fixtures/seat-probes/v2.34.0.json" with { type: "json" };
+import { allAdapters } from "../../src/adapters/registry.js";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { shq, type Assignment, type BillingChannel } from "../../src/adapters/types.js";
 import { PLAIN_BANNER } from "../../src/brand.js";
@@ -13,12 +15,14 @@ import type { ExecutorDriver, Slot } from "../../src/drivers/types.js";
 import { captureBaseline } from "../../src/gates/baseline.js";
 import {
   type GateVia, REVIEW_FIRST_LIVENESS_MS, REVIEW_SILENT_BYTE_FLOOR,
-  resetGateCpuAccountantFactoryForTests, setGateCpuAccountantFactoryForTests,
+  resetGateCpuAccountantFactoryForTests, setGateCpuAccountantFactoryForTests, withSeatHealth,
 } from "../../src/gates/llm.js";
 import { reviewGate } from "../../src/gates/review.js";
 import { type GateContext, type GateEvent, runGates } from "../../src/gates/run-gates.js";
 import type { GateResult } from "../../src/gates/types.js";
 import { validateGraph } from "../../src/graph/schema.js";
+import { replayedReviewerDemotions } from "../../src/run/daemon.js";
+import { ExecutionBudgetExceeded, withExecutionBudget } from "../../src/run/execution-budget.js";
 import { structuredFindings, type StructuredFinding, UNIDENTIFIED } from "../../src/run/journal.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
@@ -360,3 +364,248 @@ TICKMARKR_EXIT_${this.nonce}:0
     expect(rootLine).toMatch(/\.planning\//);
   });
 });
+
+const agyEvidence = seatProbes.rows.find((row) => row.adapter === "agy" && row.role === "review" && row.launchMode === "headless")!;
+const agyRelease = agyEvidence.cliRelease;
+const agyMarker = agyEvidence.agyActivity!.progressMarkers[0]!.replace(/ x\d+$/, "");
+
+class BufferedAgy extends Seat {
+  private readonly print = allAdapters().find(({ id }) => id === "agy")!;
+  constructor(private readonly executable = "agy") { super("agy", "approve"); }
+  override headlessCommand(file: string, model = "agy"): string {
+    return this.print.headlessCommand(file, model).replace(/^agy\b/, shq(this.executable));
+  }
+}
+
+const agyHealth = (version: string) => ({ agy: { installed: true, authed: true, models: ["agy"], version } });
+const reviewOnly = () => ({ ...mkTask(), gates: ["review" as const] });
+
+async function clockedAgy(
+  step: (path: string, elapsed: number, nonce: string) => { output?: string; matched?: boolean },
+  release = agyRelease,
+  outerMs?: number,
+) {
+  const { repo, base } = repoWithCommit();
+  const seat = new BufferedAgy();
+  let elapsed = 0;
+  let log = "";
+  let output = "";
+  let closed = false;
+  const driver: ExecutorDriver = {
+    id: "clocked-agy", interactive: true,
+    async slot(cwd, name) { return { id: name, name, cwd }; },
+    async run(_slot, command) {
+      const script = /^bash '([^']+)'$/.exec(command)?.[1];
+      if (!script) throw new Error("missing dispatch script");
+      log = /--log-file '([^']+)'/.exec(readFileSync(script, "utf8"))?.[1] ?? "";
+      expect(log).toBeTruthy();
+    },
+    async waitOutput(_slot, pattern, timeoutMs = 0) {
+      elapsed += timeoutMs;
+      const nonce = /TICKMARKR_EXIT_([0-9a-f]+):/.exec(pattern)![1]!;
+      const next = step(log, elapsed, nonce);
+      output = next.output ?? output;
+      return next.matched ?? false;
+    },
+    async waitAgentStatus() { return true; },
+    async status() { return "unknown"; },
+    async read() { return output; },
+    async notify() {},
+    async close() { closed = true; },
+    async worktree() { return ""; },
+  };
+  const cfg = cfgWith();
+  cfg.review.timeoutMs = 100;
+  const events: GateEvent[] = [];
+  const demotedReviewers = new Set<string>();
+  const ctx = await ctxFor(repo, base, [seat], {
+    cfg, carriedFindings: [], demotedReviewers, reviewNoVerdicts: new Map(),
+    via: { driver, nameFor: () => "agy-review", labelFor: () => "REVIEW T1", keep: true },
+  }, events);
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  setGateCpuAccountantFactoryForTests(() => ({
+    async start() {}, async stop() {}, read: () => ({ cpu: undefined, gaps: 0 }),
+  }));
+  try {
+    const run = () => withSeatHealth(agyHealth(release), () => runGates(reviewOnly(), ctx));
+    let row: GateResult | undefined;
+    if (outerMs === undefined) {
+      row = (await run()).results[0];
+    } else {
+      await expect(withExecutionBudget({
+        taskId: "T1", limitMs: outerMs, readEvents: () => [], append: () => {},
+      }, run)).rejects.toBeInstanceOf(ExecutionBudgetExceeded);
+    }
+    return { row, elapsed, events, demotedReviewers, closed };
+  } finally {
+    clock.mockRestore();
+    resetGateCpuAccountantFactoryForTests();
+  }
+}
+
+test("a buffered agy invocation with owned transport progress can return a verdict beyond the original review timeout", async () => {
+  const { repo, base } = repoWithCommit();
+  const executable = join(mkdtempSync(join(tmpdir(), "tickmarkr-agy-print-")), "agy");
+  writeFileSync(executable, `#!/bin/bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --log-file) log="$2"; shift ;;
+    -p) prompt="$2"; shift ;;
+  esac
+  shift
+done
+nonce=$(printf '%s\\n' "$prompt" | sed -n 's/^VERDICT_NONCE: //p')
+for i in 1 2 3 4 5 6 7; do
+  printf '%s\\n' ${shq(agyMarker)} >> "$log"
+  sleep 0.2
+done
+printf '{"nonce":"%s","approve":true,"findings":[]}\\n' "$nonce"
+`, { mode: 0o700 });
+  try {
+    const seat = new BufferedAgy(executable);
+    const cfg = cfgWith();
+    cfg.review.timeoutMs = 1200;
+    const ctx = await ctxFor(repo, base, [seat], { cfg, carriedFindings: [], artifactDir: dirname(executable) });
+    const { results } = await withSeatHealth(agyHealth(agyRelease), () => runGates(reviewOnly(), ctx));
+    const rawPath = results[0]?.meta?.rawPath;
+    expect(results[0], typeof rawPath === "string" ? readFileSync(rawPath, "utf8") : results[0]?.details)
+      .toMatchObject({ pass: true, meta: { reviewer: "agy:agy" } });
+    expect(results[0]?.meta?.seatDurationMs).toBeGreaterThan(cfg.review.timeoutMs);
+  } finally {
+    rmSync(dirname(executable), { recursive: true, force: true });
+  }
+
+  const visible = await clockedAgy((log, elapsed, nonce) => {
+    if (elapsed === 25 || elapsed === 75 || elapsed === 125) appendFileSync(log, `${agyMarker}\n`);
+    if (elapsed >= 150) return { matched: true,
+      output: `{"nonce":"${nonce}","approve":true,"findings":[]}\nTICKMARKR_EXIT_${nonce}:0` };
+    return {};
+  });
+  expect(visible.row).toMatchObject({ pass: true, meta: { reviewer: "agy:agy" } });
+  expect(visible.elapsed).toBe(150);
+}, 15_000);
+
+// Queue row SEAT-PROFILES-ACTIVATE: with no role opted in, agy launches its released print command, and its owned
+// activity log is not a permission, so the progress extension still applies on an exactly probed release.
+test("with no role opted in a buffered agy review keeps owned log progress on its released command", async () => {
+  vi.stubEnv("TICKMARKR_SEAT_CONFINEMENT", "");
+  // A prompt path containing " -p " must not move the owned log into the quoted prompt argument.
+  const trickyTmp = mkdtempSync("/tmp/p -p ");
+  vi.stubEnv("TMPDIR", trickyTmp);
+  const { repo, base } = repoWithCommit();
+  const executable = join(mkdtempSync(join(tmpdir(), "tickmarkr-agy-released-")), "agy");
+  const argvFile = join(dirname(executable), "argv");
+  writeFileSync(executable, `#!/bin/bash
+printf '%s\\n' "$@" > ${shq(argvFile)}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --log-file) log="$2"; shift ;;
+    -p) prompt="$2"; shift ;;
+  esac
+  shift
+done
+nonce=$(printf '%s\\n' "$prompt" | sed -n 's/^VERDICT_NONCE: //p')
+for i in 1 2 3 4 5 6 7; do
+  printf '%s\\n' ${shq(agyMarker)} >> "$log"
+  sleep 0.2
+done
+printf '{"nonce":"%s","approve":true,"findings":[]}\\n' "$nonce"
+`, { mode: 0o700 });
+  try {
+    const cfg = cfgWith();
+    cfg.review.timeoutMs = 1200;
+    const ctx = await ctxFor(repo, base, [new BufferedAgy(executable)], { cfg, carriedFindings: [], artifactDir: dirname(executable) });
+    const { results } = await withSeatHealth(agyHealth(agyRelease), () => runGates(reviewOnly(), ctx));
+    const rawPath = results[0]?.meta?.rawPath;
+    expect(results[0], typeof rawPath === "string" ? readFileSync(rawPath, "utf8") : results[0]?.details)
+      .toMatchObject({ pass: true, meta: { reviewer: "agy:agy" } });
+    expect(results[0]?.meta?.seatDurationMs).toBeGreaterThan(cfg.review.timeoutMs);
+    const argv = readFileSync(argvFile, "utf8").split("\n");
+    expect(argv).toContain("--dangerously-skip-permissions");
+    expect(argv).not.toContain("--sandbox");
+    expect(argv.indexOf("--log-file")).toBeGreaterThan(-1);
+    expect(argv.indexOf("--log-file")).toBeLessThan(argv.indexOf("-p"));
+    expect(argv[argv.indexOf("--log-file") + 1]).toMatch(/\/agy-[0-9a-f]{32}\.log$/);
+  } finally {
+    rmSync(dirname(executable), { recursive: true, force: true });
+    // Restore the real temp root before removing the tricky one; the visible half below creates its own temp files.
+    vi.unstubAllEnvs();
+    vi.stubEnv("TICKMARKR_SEAT_CONFINEMENT", "");
+    rmSync(trickyTmp, { recursive: true, force: true });
+  }
+
+  const visible = await clockedAgy((log, elapsed, nonce) => {
+    if (elapsed === 25 || elapsed === 75 || elapsed === 125) appendFileSync(log, `${agyMarker}\n`);
+    if (elapsed >= 150) return { matched: true,
+      output: `{"nonce":"${nonce}","approve":true,"findings":[]}\nTICKMARKR_EXIT_${nonce}:0` };
+    return {};
+  });
+  expect(visible.row).toMatchObject({ pass: true, meta: { reviewer: "agy:agy" } });
+  expect(visible.elapsed).toBe(150);
+}, 15_000);
+
+test("stale foreign and absent activity cannot extend the hard bound and a progressing hard timeout is never demoted as silent", async () => {
+  const stale = await clockedAgy((log, elapsed) => {
+    if (elapsed === 25) {
+      writeFileSync(`${log}.old`, `${agyMarker}\n`);
+      utimesSync(`${log}.old`, 1, 1);
+    }
+    appendFileSync(log, `timestamp=${elapsed}\n`);
+    appendFileSync(`${log}.old`, `${agyMarker}\n`);
+    return {};
+  });
+  const absent = await clockedAgy(() => ({}));
+  const replaced = await clockedAgy((log, elapsed) => {
+    if (elapsed === 25) {
+      renameSync(log, `${log}.old`);
+      writeFileSync(log, `${agyMarker}\n`);
+    }
+    return {};
+  });
+  const drift = await clockedAgy((log) => {
+    appendFileSync(log, `${agyMarker}\n`);
+    return {};
+  }, "0.0.0");
+  for (const unknown of [stale, absent, replaced, drift]) {
+    expect(unknown.elapsed).toBe(100);
+    expect(unknown.row).toMatchObject({ pass: false, meta: { cause: "unknown-timeout", noVerdict: true } });
+    expect(unknown.demotedReviewers.size).toBe(0);
+    expect(unknown.closed).toBe(true);
+  }
+
+  const progress = (log: string) => { appendFileSync(log, `${agyMarker}\n`); return {}; };
+  const hard = await clockedAgy(progress);
+  expect(hard.elapsed).toBe(300);
+  expect(hard.row).toMatchObject({ pass: false, meta: {
+    cause: "progressing-timeout", noVerdict: true, seatAuthoredBytes: 0,
+  } });
+  expect(hard.closed).toBe(true);
+  expect(hard.demotedReviewers.size).toBe(0);
+  expect(hard.events.some((event) => event.phase === "note" && event.name === "review-pool-demotion")).toBe(false);
+  expect(replayedReviewerDemotions([{
+    ts: new Date().toISOString(), event: "review-pool-demotion",
+    data: { reviewer: "agy:agy", cause: hard.row?.meta?.cause, seatAuthoredBytes: 0 },
+  }]).size).toBe(0);
+
+  const bounded = await clockedAgy(progress, agyRelease, 160);
+  expect(bounded.elapsed).toBe(160);
+  expect(bounded.closed).toBe(true);
+}, 15_000);
+
+test("a qualified but inactive transport can time out as silent without accepting a partial verdict", async () => {
+  const stopped = await clockedAgy((log, elapsed, nonce) => {
+    if (elapsed === 25) appendFileSync(log, `${agyMarker}\n`);
+    if (elapsed === 50) return { output: `{"nonce":"${nonce}","approve":true,"findings":[` };
+    return {};
+  });
+  expect(stopped.elapsed).toBe(125);
+  expect(stopped.row).toMatchObject({ pass: false, meta: { cause: "silent", noVerdict: true, infra: true } });
+  expect(stopped.row?.meta?.seatAuthoredBytes).toBeGreaterThan(0);
+  expect(stopped.closed).toBe(true);
+  expect(stopped.demotedReviewers).toEqual(new Set(["agy:agy"]));
+  expect(stopped.events).toContainEqual(expect.objectContaining({ name: "review-pool-demotion", payload: expect.objectContaining({ cause: "silent" }) }));
+});
+
+// Launch confinement is opt-in (activeSeatConfinement, queue row SEAT-PROFILES-ACTIVATE); this file exercises confined launches.
+beforeEach(() => { vi.stubEnv("TICKMARKR_SEAT_CONFINEMENT", "all"); });
+afterEach(() => { vi.unstubAllEnvs(); });

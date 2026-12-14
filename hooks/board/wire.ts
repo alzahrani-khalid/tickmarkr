@@ -56,6 +56,18 @@ const HALTED = shape({
   line: matches(value => typeof value === "number" && Number.isInteger(value) && value > 0),
 });
 
+const NEXT_SPEC = shape({
+  kind: oneOf("spec"),
+  name: matches(value => typeof value === "string" && /^v\d+\.\d+\.\d+-[^/]+\.spec\.md$/u.test(value)),
+  atEpoch: epoch,
+});
+
+const HOST = shape({
+  name: matches(value => typeof value === "string" && value.trim().length > 0),
+  relation: oneOf("foreign", "unknown"),
+  boundSec: matches(value => finite(value) && value > 0),
+});
+
 const strs = list(str);
 const PART = shape({ text: str, tone: oneOf("pass", "fail", "wait", "open") }, { reason: str, since: num });
 // queue row 398 (D-2187 add.24): a task row may read blocked, behind a failed or parked task
@@ -97,6 +109,22 @@ const SNAPSHOT = shape({
     const halt = value as WireObject;
     if (Reflect.ownKeys(halt).length !== 4 || snapshot.ended !== null || snapshot.alive === true
       || !Object.hasOwn(snapshot, "lastEventEpoch") || halt.at !== snapshot.lastEventEpoch) return path;
+    return undefined;
+  },
+  host: (value, path, snapshot) => {
+    const field = HOST(value, path);
+    if (field !== undefined) return field;
+    if (Reflect.ownKeys(value as WireObject).length !== 3 || snapshot.alive !== null
+      || Object.hasOwn(snapshot, "halted")) return path;
+    return undefined;
+  },
+  next: (value, path, snapshot) => {
+    if (value === null) return undefined;
+    const field = NEXT_SPEC(value, path);
+    if (field !== undefined) return field;
+    const cutoff = snapshot.ended !== null ? snapshot.endEpoch
+      : snapshot.alive === false && isRecord(snapshot.halted) ? snapshot.halted.at : null;
+    if (Reflect.ownKeys(value as WireObject).length !== 3 || !finite(cutoff) || snapshot.supersededBy) return path;
     return undefined;
   },
   from: oneOf("local", "remote"),

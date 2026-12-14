@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { stringify } from "yaml";
+import { parseDocument, stringify } from "yaml";
 import { afterEach, expect, test, vi } from "vitest";
 import * as baselines from "../../../src/gates/baseline.js";
 import { runDaemon } from "../../../src/run/daemon.js";
@@ -8,7 +8,7 @@ import { Journal } from "../../../src/run/journal.js";
 import { gitHead, shGitOk, WORKTREES_DIR } from "../../../src/run/git.js";
 import { graphDefinitionHash, loadGraph, tickmarkrDir } from "../../../src/graph/graph.js";
 import { releaseRunLock } from "../../../src/run/lock.js";
-import { COMMIT, setupRepo, T } from "../../helpers/tmprepo.js";
+import { NO_TESTS_DECLARATION, COMMIT, setupRepo, T } from "../../helpers/tmprepo.js";
 
 // Pass-through fs whose one hook observes the staged baseline at the instant it would be published.
 const fsHooks = vi.hoisted(() => ({
@@ -141,7 +141,9 @@ test("production runDaemon refuses a missing baseline with changed effective com
   for (const { runId, recorded, gates, names } of cases) {
     const { repo, fake, journal } = await seeded(runId, "pending", recorded);
     const config = join(tickmarkrDir(repo), "config.yaml");
-    writeFileSync(config, readFileSync(config, "utf8").replace(stringify({ gates: recorded }), stringify({ gates })));
+    const overlay = parseDocument(readFileSync(config, "utf8"));
+    overlay.set("gates", { ...gates, ...NO_TESTS_DECLARATION });
+    writeFileSync(config, overlay.toString());
     const before = readFileSync(join(journal.dir, "journal.jsonl"), "utf8");
     await expect(runDaemon(repo, { adapters: [fake], runId, resume: true }))
       .rejects.toThrow(new RegExp(`baseline recapture refused — effective commands differ from \\(or are masked in\\) run-start's journaled commands: ${names}$`));

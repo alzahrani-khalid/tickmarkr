@@ -37,7 +37,7 @@ function judged() {
   return { cfg, adapters: [new FakeAdapter(scriptPath)] };
 }
 
-function fixture(real = true) {
+function fixture(real = true, extraFiles: Record<string, string> = {}) {
   const repo = makeRepo({
     ".gitignore": "node_modules/\n*.receipt\n",
     "src/a.ts": "export const a = 1;\n",
@@ -45,6 +45,7 @@ function fixture(real = true) {
     "tests/a.test.ts": 'import { a } from "../src/a"; test("alpha identity", () => expect(a).toBeGreaterThan(0));\n',
     "tests/b.test.ts": 'import { b } from "../src/b"; test("beta identity", () => expect(b).toBe(2));\n',
     "package.json": JSON.stringify({ type: "module", scripts: { test: "vitest run --globals" } }),
+    ...extraFiles,
   });
   if (real) symlinkSync(install, join(repo, "node_modules"), "dir");
   const base = git(repo, "rev-parse", "HEAD");
@@ -449,13 +450,10 @@ test("test: a fast baseline's millisecond file timings no longer yield a millise
   expect(MIN_FILE_HANG_BUDGET_MS).toBe(10_000);
   for (const floor of [true, false]) {
     if (!floor) { setHangBudgetFloorForTests(0); onTestFinished(resetHangBudgetFloorForTests); }
-    const f = fixture();
-    writeFileSync(join(f.repo, "tests/c.test.ts"), 'test("slow but lawful", async () => { await new Promise((r) => setTimeout(r, 400)); expect(1).toBe(1); });\n');
-    commit(f.repo);
-    // The baseline files are trivial; timed at 100 ms they get a 300 ms budget without the floor and finish
-    // far inside it even under load, so only the 400 ms file can overrun it (D-1281: at 1 ms
-    // a 3 ms budget let a loaded baseline file overrun first). v2.6.8 T3: an untimed file now runs to the
-    // battery ceiling, so the slow file carries its own (stale) 100 ms green measurement.
+    const f = fixture(true, {
+      "tests/c.test.ts": 'test("slow but lawful", async () => { await new Promise((r) => setTimeout(r, 400)); expect(1).toBe(1); });\n',
+    });
+    // The unchanged files keep their measured budgets. Only the 400 ms file can overrun its 300 ms budget.
     const row = await round(f, "vitest run --globals", { fileDurations: [{ file: "tests/a.test.ts", durationMs: 100 }, { file: "tests/b.test.ts", durationMs: 100 }, { file: "tests/c.test.ts", durationMs: 100 }], ceilingMs: LISTING_ALLOWANCE_MS });
     if (floor) expect({ pass: row.pass, kind: row.meta?.kind }, row.details).toEqual({ pass: true, kind: undefined });
     else expect(row.meta, row.details).toMatchObject({ classification: "infra", kind: "hang", file: "tests/c.test.ts", hangBudgetMs: 300 });
@@ -892,7 +890,10 @@ test("manifest evidence with an undefined artifact override persists at its repo
 
 // A deterministic pool-boundary fault, with real child processes and independent invocation logs.
 // Only the runner's transport failure is injected; discovery, gate, receipts and tip journal are real.
-function strandedFixture(mutate = "", retryMode = "pass", allSkipped = false, retryMutation = "", mismatch = false, faultFirstSingle = false) {
+type InFlightFile = { file: string; activeMs: number; finish?: boolean };
+
+function strandedFixture(mutate = "", retryMode = "pass", allSkipped = false, retryMutation = "", mismatch = false, faultFirstSingle = false,
+  inFlight: { first?: InFlightFile; continuation?: InFlightFile } = {}) {
   const f = fixture(false);
   const files = ["tests/a.test.ts", "tests/parallel-skip.test.ts", "tests/single.test.ts", "tests/single-skip.test.ts"];
   const log = join(f.artifacts, "invocations.json");
@@ -922,9 +923,25 @@ if (retry && ${JSON.stringify(retryMode)} === 'stranded') { delete report.starte
 if (retry && ${JSON.stringify(retryMode)} === 'skipped') for (const c of Object.values(report.completed)) c.status = 'skipped';
 runs.push({ args, files, nonce: report.nonce, reportPath: process.env.TICKMARKR_TEST_REPORT });
 fs.writeFileSync(log, JSON.stringify(runs));
-fs.writeFileSync(process.env.TICKMARKR_TEST_REPORT, JSON.stringify(report));
-console.log('invocation phase ' + runs.length); console.error('stderr phase ' + runs.length);
-process.exit(code);
+const reportPath = process.env.TICKMARKR_TEST_REPORT;
+const finish = () => {
+  fs.writeFileSync(reportPath + '.tmp', JSON.stringify(report));
+  fs.renameSync(reportPath + '.tmp', reportPath);
+  console.log('invocation phase ' + runs.length); console.error('stderr phase ' + runs.length);
+  process.exit(code);
+};
+const inFlight = (${JSON.stringify(inFlight)})[retry ? 'continuation' : 'first'];
+if (inFlight) {
+  const { file, activeMs, finish: willFinish } = inFlight;
+  report.started[file] = now - activeMs;
+  const partial = { ...report, completed: { ...report.completed } };
+  delete partial.completed[file];
+  delete partial.certificate;
+  fs.writeFileSync(reportPath + '.tmp', JSON.stringify(partial));
+  fs.renameSync(reportPath + '.tmp', reportPath);
+  if (willFinish) setTimeout(finish, 750);
+  else setInterval(() => {}, 1000);
+} else finish();
 `, { mode: 0o755 });
   return { ...f, files, runs: () => JSON.parse(readFileSync(log, "utf8")) as Array<{ args: string[]; files: string[]; nonce: string; reportPath: string }> };
 }
@@ -1484,6 +1501,62 @@ test("production manifest evaluation still distinguishes injected 120 ms and 180
   }
 }, 180_000);
 
+
+const changedFileBudget = {
+  ceilingMs: 30_000,
+  fileDurations: [
+    { file: "tests/a.test.ts", durationMs: 100 },
+    { file: "tests/single.test.ts", durationMs: 200 },
+  ],
+};
+
+test("a directly changed or renamed test file gets the existing ceiling in the full run and continuation while an unchanged test keeps its baseline budget", async () => {
+  const first = { file: "tests/a.test.ts", activeMs: 12_000, finish: true };
+  const continuation = { file: "tests/single.test.ts", activeMs: 12_000, finish: true };
+  const f = strandedFixture("", "pass", false, "", false, false, { first, continuation });
+  writeFileSync(join(f.repo, first.file), "export const changed = true;\n");
+  git(f.repo, "mv", "tests/b.test.ts", continuation.file);
+  commit(f.repo);
+
+  const green = await round(f, "vitest run", changedFileBudget);
+  expect(green.pass, green.details).toBe(true);
+  expect(f.runs().map(run => run.files)).toEqual([f.files, f.files.slice(2)]);
+
+  const unchanged = strandedFixture("", "pass", false, "", false, false, { first });
+  const hung = await round(unchanged, "vitest run", changedFileBudget);
+  expect(hung.pass, hung.details).toBe(false);
+  expect(hung.meta).toMatchObject({ kind: "hang", file: first.file, hangBudgetMs: MIN_FILE_HANG_BUDGET_MS });
+  expect(unchanged.runs()).toHaveLength(1);
+}, 60_000);
+
+test("a changed test over the old budget can finish while a test that reaches the overall ceiling still fails closed", async () => {
+  const file = "tests/a.test.ts";
+  const command = "vitest run";
+  const cases = [
+    { activeMs: 12_000, attributed: true, pass: true },
+    { activeMs: changedFileBudget.ceilingMs, attributed: true, pass: false },
+    { activeMs: 12_000, attributed: false, pass: false },
+  ];
+  for (const { activeMs, attributed, pass } of cases) {
+    const f = strandedFixture("", "pass", false, "", false, false, { first: { file, activeMs, finish: pass } });
+    writeFileSync(join(f.repo, file), "export const changed = true;\n");
+    commit(f.repo);
+    writeFileSync(join(f.artifacts, "journal.jsonl"), JSON.stringify({
+      event: "run-start", data: { commands: { test: command }, baseRef: attributed ? f.base : "0".repeat(f.base.length) },
+    }) + "\n");
+    const [row] = await verifyIntegrationTip(f.repo, { test: command }, f.artifacts, baseline(command, changedFileBudget));
+    if (pass) {
+      expect(row!.pass, row!.details).toBe(true);
+      expect(f.runs()).toHaveLength(2);
+    } else {
+      expect(row!.pass, row!.details).toBe(false);
+      expect(row!.cause).toBe("infra");
+      const budget = attributed ? changedFileBudget.ceilingMs : MIN_FILE_HANG_BUDGET_MS;
+      expect(row!.details).toContain(`infra hang: "${file}" started and did not complete within its ${budget}ms budget`);
+      expect(f.runs()).toHaveLength(1);
+    }
+  }
+}, 60_000);
 
 test("test: production verification continues exactly the rediscovered stranded set once retaining first-pass failures and both receipts while mismatched partial or second continuation evidence cannot produce green", async () => {
   const failedFirst = "report.completed[all[0]] = { at: now, status: 'failed', failures: ['parallel assertion'], tests: { passed: 0, failed: 1, skipped: 0 } };";

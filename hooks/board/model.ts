@@ -1,4 +1,4 @@
-import { boardIdentity, type BoardProps } from "./board";
+import { boardIdentity, readableLastEvent, type BoardProps } from "./board";
 import { budget } from "./budget";
 import type { BoardState, RunSnapshot } from "./state";
 import { checkBoard } from "./wire";
@@ -86,7 +86,10 @@ export function copyTarget(snapshot: RunSnapshot | null, posted: unknown): strin
 export function boardStatusLine(s: RunSnapshot): string {
   const done = s.tasks.filter(t => t.state === "done").length;
   const busy = s.tasks.filter(t => t.state !== "done" && t.state !== "pending").map(t => `${t.id} ${t.state}`);
-  const life = s.ended ? "ended" : s.alive ? "live" : "daemon down";
+  const eventAt = readableLastEvent(s);
+  const life = s.ended ? "ended" : s.alive === false ? "daemon down" : s.alive === true ? "live"
+    : s.host ? `on ${s.host.name}${eventAt !== null && Date.now() / 1000 - eventAt > s.host.boundSec ? " quiet" : ""}`
+    : "liveness unknown";
   const needs = s.needsYou.length ? ` · NEEDS YOU ${s.needsYou.map(n => n.task).join(", ")}` : "";
   const ci = s.release?.stages.find(g => g.name === "CI");
   const rel = s.release ? ` · ${s.release.version} CI ${ci?.state === "done" ? "green" : ci?.state ?? "?"}` : "";

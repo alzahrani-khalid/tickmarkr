@@ -48,7 +48,7 @@ When working in a multi-agent terminal environment (herdr, the Herdr app or Orca
     On every state change the tab's owner repeats lookup, rename and read-back: progress fraction
     on every task-done, at most one hot-state token. Never rename a tab you did not create or
     worker tabs (the daemon's); uncertain mapping means leave it and report it.
-  - **Auxiliary agents you spawn (consultants, reviewers, scouts) follow the same forms.** Never launch a claude session in plan mode or default permission mode for autonomous work — both stall on per-command approval prompts nobody is watching; claude is always `--permission-mode bypassPermissions` (tickmarkr's own adapter uses exactly this for workers, judges, and consults). A read-only codex consultant may use `--sandbox read-only`; any codex session that must touch git needs the unsandboxed flag above.
+  - **Auxiliary agents you spawn directly follow the visible launch forms above.** For daemon-managed seats, `tickmarkr doctor` and `tickmarkr plan` report each seat's effective profile. Confined workers can write in their worktree and use an attempt exchange if advertised. Confined reviews, judges, and consults are read-only with writable verdict transport and the existing dependency-cache leaf. Legacy seats keep the released argv and report why they are unconfined. Confinement is opt-in (`TICKMARKR_SEAT_CONFINEMENT`): an opted-in probe that prompts or fails blocks launch.
 
 With neither herdr, the Herdr app (HC pair) nor Orca there is no role to decide and no seat to spawn: follow [On a plain host (neither herdr nor Orca)](#on-a-plain-host-neither-herdr-nor-orca) and run the loop directly, single-tier.
 
@@ -75,6 +75,10 @@ On a positive Rex reading, follow [On Rex](../tickmarkr-overseer/SKILL.md#on-rex
 - **Optional Claude plugin:** `claude plugin install tickmarkr --marketplace alzahrani-khalid/tickmarkr`;
   in Claude Desktop: Plugins → Add marketplace (`alzahrani-khalid/tickmarkr`) → Add plugin
   (`tickmarkr`). It adds the `/tickmarkr-board` pane and the session-start waiter.
+  `ON <host>` reports journal evidence associated with that host. `RUNNING ON <host>`
+  reflects recent evidence. `QUIET` means the last event is past its freshness bound. Use the
+  configured remote board source to read from that host. `daemon liveness unknown` means the
+  available evidence is insufficient to determine whether the daemon is alive.
 - **The operator's view is `tickmarkr status <runId>`**, plus its live `status --watch --plain` form,
   `tickmarkr status <runId> --watch --plain`, for a read-only view.
 - **Reviews and judges run headless.** The subprocess driver runs every worker, judge and review as a
@@ -82,8 +86,8 @@ On a positive Rex reading, follow [On Rex](../tickmarkr-overseer/SKILL.md#on-rex
   `tickmarkr status <runId>`, never from a screen.
 - **Sessions hand off through the host's cross-session message tool**, confirmed by the peer's reply:
   there is no composer to read back, so a message no peer answered is not a handoff.
-- **Keep a permission mode that never stalls per command** for the whole run (for example
-  `bypassPermissions`): nobody answers a per-command approval prompt in an unattended session.
+- **Use the effective role profile for daemon-managed seats** to select a permission mode that never stalls per command.
+  Treat permission prompts as launch faults.
 
 ## Stand-down (mission end and retirement)
 

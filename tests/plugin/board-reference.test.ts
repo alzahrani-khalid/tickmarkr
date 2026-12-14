@@ -155,5 +155,67 @@ const Board: ClientModule`);
   replaceOne("s.from === 'remote' ? ''", "remote ? '; resume it on the remote board source'");
   replaceOne("attempts${s.needsYou.length ?", "attempts${!remote && s.needsYou.length ?");
 
+  // B13: BOARD-HOST liveness, recency and stale work clocks.
+  replaceOne(`}
+const fill = (text: string, since: number | null | undefined, now: number): string => (since == null ? text : text.replace('{since}', dur(now - since)))
+`, `}
+
+export const readableLastEvent = (s: RunSnapshot): number | null => {
+  const at = s.lastEventEpoch
+  return typeof at === 'number' && Math.abs(at) <= 8640000000000 ? at : null
+}
+const fill = (text: string, since: number | null | undefined, now: number): string => (since == null ? text : text.replace('{since}', dur(now - since)))
+`);
+  replaceOne(`  // R239, PORT-RULES B11: work stops at the last journal evidence. Age and staleness use the ticking frame clock.
+  const halt = s.halted
+  const now = halt?.at ?? s.atEpoch + (live ? stale ? st.readTicks : st.ticks : 0)
+  const stoppedAt = halt ? hmOf(halt.at) : ''
+`, `  // R239, PORT-RULES B11: work stops at the last journal evidence. Age and staleness use the ticking frame clock.
+  const halt = s.alive === false ? s.halted : undefined
+  const now = halt?.at ?? s.atEpoch + (live ? stale && s.alive !== null ? st.readTicks : st.ticks : 0)
+  const stoppedAt = halt ? hmOf(halt.at) : ''
+`);
+  replaceOne(`  const age = ageOf(frame - (s.endEpoch ?? frame))
+  const cols = surface.columns
+`, `  const age = ageOf(frame - (s.endEpoch ?? frame))
+  const eventAt = readableLastEvent(s)
+  const event = eventAt === null ? null : { at: eventAt, age: frame - eventAt }
+  const foreign = live && s.alive === null && s.host?.relation === 'foreign' ? s.host : undefined
+  const quiet = foreign !== undefined && event !== null && event.age > foreign.boundSec
+  const cols = surface.columns
+`);
+  replaceOne(`      }
+    : s.alive ? { word: 'LIVE', color: INK.pass } : { word: 'DAEMON DOWN', color: INK.fail }
+`, `      }
+    : foreign
+    ? event === null ? { word: \`ON \${foreign.name} · last event time unavailable\`, color: INK.warn }
+      : event.age < 0 ? { word: \`ON \${foreign.name} · last event \${hmOf(event.at)} · clock ahead\`, color: INK.warn }
+      : quiet ? { word: \`ON \${foreign.name} · QUIET \${ageOf(event.age)} · not proven down\`, color: INK.warn }
+      : { word: \`RUNNING ON \${foreign.name} · last event \${ageOf(event.age)} ago (\${hmOf(event.at)})\`, color: INK.pass }
+    : s.alive === null
+    ? { word: \`daemon liveness unknown\${event === null ? '' : \` · last event \${ageOf(event.age)} ago\`}\`, color: INK.warn }
+    : s.alive ? { word: 'LIVE', color: INK.pass } : { word: 'DAEMON DOWN', color: INK.fail }
+`);
+  replaceOne(`          <Text color={INK.chrome}>│</Text>
+          <Text color={life.color} bold>● {life.word}</Text>
+        </Box>
+`, `          <Text color={INK.chrome}>│</Text>
+          <Text color={life.color} bold {...(live && s.alive === null && !stale ? { wrap: 'wrap' as const } : {})}>● {life.word}</Text>
+        </Box>
+`);
+  replaceOne(`        {stale ? <Text color={INK.warn}>not refreshed since {s.readAt} — /tickmarkr-board reloads it</Text> : null}
+        {halt ? <Text color={INK.warn} wrap="wrap">{\`daemon stopped at \${stoppedAt} (\${halt.cause === 'deliberate' ? (halt.signal === null ? 'deliberate exit' : \`deliberate exit, \${halt.signal}\`) : 'no exit cause recorded'}) — work times stop at its last journal event\${remote ? '; resume it on the remote board source' : \`; tickmarkr resume \${s.runId} continues the run\`}\`}</Text> : null}
+`, `        {stale ? <Text color={INK.warn}>not refreshed since {s.readAt} — /tickmarkr-board reloads it</Text> : null}
+        {quiet ? <Text color={INK.warn} wrap="wrap">use the configured remote board source.</Text> : null}
+        {halt ? <Text color={INK.warn} wrap="wrap">{\`daemon stopped at \${stoppedAt} (\${halt.cause === 'deliberate' ? (halt.signal === null ? 'deliberate exit' : \`deliberate exit, \${halt.signal}\`) : 'no exit cause recorded'}) — work times stop at its last journal event\${remote ? '; resume it on the remote board source' : \`; tickmarkr resume \${s.runId} continues the run\`}\`}</Text> : null}
+`);
+
+  // Board-phase adds a previous-run prefix and a file-only next line.
+  replaceOne("  const age = ageOf(frame - (s.endEpoch ?? frame))\n",
+    "  const age = ageOf(frame - (s.endEpoch ?? frame))\n  const cutoff = s.ended ? s.endEpoch : halt?.at\n  const past = typeof cutoff === 'number' && Number.isFinite(cutoff)\n  const next = past && !s.supersededBy ? s.next ?? null : null\n");
+  replaceOne(">● {life.word}</Text>", ">● {next && !stale ? 'PREVIOUS RUN · ' : ''}{life.word}</Text>");
+  replaceOne("{s.ended && s.supersededBy ?", "{(s.ended || halt) && s.supersededBy ?");
+  replaceOne("        {/* queue row 398 (D-2187 add.24): one line",
+    '        {next ? <Text color={INK.warn} wrap="wrap">{`NEXT · spec ${next.name} · file updated ${ageOf(frame - next.atEpoch)} ago`}</Text> : null}\n        {/* queue row 398 (D-2187 add.24): one line');
   expect(source("hooks/board/board.tsx")).toBe(expected);
 });

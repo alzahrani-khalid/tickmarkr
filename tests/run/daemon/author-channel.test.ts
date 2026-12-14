@@ -48,12 +48,12 @@ function twoVendors(fake: FakeAdapter) {
   return fake;
 }
 
-// Attempt A (fake:fake-1) left one commit in the task checkout; an upheld review funds attempt B
-// (fake:fake-2). "legacy" makes A's commit an engine preserve commit named by a producer-less row.
+// Attempt A left one commit and B carried it into the parked review. "legacy" makes A's
+// commit an engine preserve commit named by a producer-less row.
 async function authoredFixture(runId: string, shape: "a-only" | "mixed" | "legacy") {
   const made = setupRepo([T("T1", { files: ["work.txt", "fix.txt"], gates: ["build", "test", "lint", "evidence", "scope", "review"] })], {
     tasks: { T1: [{ shell: shape === "mixed" ? `echo fix > fix.txt && ${COMMIT} fix` : "test -f work.txt", result: { ok: true, summary: "repaired" } }] },
-  }, "review: { required: false }\nrouting: { deny: { workers: { adapters: [third-review] } } }\n");
+  }, "visibility: { llm: pane }\nreview: { required: false }\nrouting: { deny: { workers: { adapters: [third-review] } } }\n");
   twoVendors(made.fake);
   const baseRef = git(made.repo, "rev-parse", "HEAD");
   const branch = `tickmarkr/${runId}`;
@@ -71,6 +71,9 @@ async function authoredFixture(runId: string, shape: "a-only" | "mixed" | "legac
     journal.append("worktree-preserved", "T1", { ref }); // written before producers were recorded
   }
   journal.append("worker-result", "T1", { ok: true, summary: "original work", deviations: [] });
+  journal.append("task-dispatch", "T1", { attempt: 1, assignment: { adapter: "fake", model: "fake-2", channel: "api", tier: "frontier" } });
+  journal.append("worktree-recreation", "T1", { carried: [git(wt, "rev-parse", "HEAD")] });
+  journal.append("worker-result", "T1", { ok: true, summary: "carried work", deviations: [] });
   journal.phaseStart("T1", "gates");
   journal.append("gate-result", "T1", { gate: "review", pass: false, details: "request changes: work.txt needs correction" });
   journal.append("task-human", "T1", { kind: "gate-fail", reason: "review needs correction" });

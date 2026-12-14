@@ -50,7 +50,7 @@ async function repairFixture(carryOnly = false, missing: false | "channel" | "as
   const commands: Record<string, string> = missing ? {} : { test: "test -e .git" };
   const made = setupRepo([T("T1", { files: ["work.txt", "fix.txt"], gates: ["build", "test", "lint", "evidence", "scope", "review"] })], {
     tasks: { T1: [{ shell: carryOnly ? "test -f work.txt" : `echo fix > fix.txt && ${COMMIT} fix`, result: { ok: true, summary: "repaired" } }] },
-  }, `gates: ${JSON.stringify(commands)}\nreview: { required: false }\nrouting: { deny: { workers: { adapters: [third-review] } } }\n`);
+  }, `gates: ${JSON.stringify(commands)}\nvisibility: { llm: pane }\nreview: { required: false, prefer: [fake:fake-2] }\nrouting: { deny: { workers: { adapters: [third-review] } } }\n`);
   twoVendors(made.fake);
   const runId = "run-author-repair";
   const baseRef = git(made.repo, "rev-parse", "HEAD");
@@ -68,6 +68,11 @@ async function repairFixture(carryOnly = false, missing: false | "channel" | "as
     assignment: { adapter: missing === "channel" ? "vanished" : "fake", model: "fake-1", channel: "sub", tier: "frontier" },
   }) });
   journal.append("worker-result", "T1", { ok: true, summary: "original work", deviations: [] });
+  if (!missing) {
+    journal.append("task-dispatch", "T1", { attempt: 1, assignment: { adapter: "fake", model: "fake-2", channel: "api", tier: "frontier" } });
+    journal.append("worktree-recreation", "T1", { carried: [original] });
+    journal.append("worker-result", "T1", { ok: true, summary: "carried work", deviations: [] });
+  }
   journal.phaseStart("T1", "gates");
   journal.append("gate-result", "T1", { gate: "review", pass: false, details: "request changes: work.txt needs correction" });
   journal.append("task-human", "T1", { kind: "gate-fail", reason: "review needs correction" });
@@ -90,31 +95,18 @@ test("test: a task whose subject carries commits from an openai worker attempt a
   expect((await runDaemon(f.repo, { adapters: [twoVendors(new FakeAdapter(f.scriptPath)), third], runId: f.runId, resume: true })).done).toEqual(["T1"]);
   rows = f.journal.read();
   expect(third.calls).toBe(2);
-  expect(rows.filter((r) => r.event === "task-dispatch")).toHaveLength(2);
+  expect(rows.filter((r) => r.event === "task-dispatch")).toHaveLength(3);
   expect(rows.filter((r) => r.event === "gate-result" && r.data.gate === "review").slice(1).map((r) => r.data.reviewer))
     .toEqual(["third-review:third-review", "third-review:third-review"]);
 }, 90_000);
 
-test("test: the same mixed subject in a fleet whose review pool holds only those two vendors parks on a failed review gate naming both author vendors before any repair or consult even when review is not required, and an operator waive of that park merges it without another dispatch, so a merge before the waive or a funded repair or an unwaivable park fails", async () => {
+test("an uphold whose proposed author would strand review parks before funding and leaves the original review available for waiver", async () => {
   const f = await repairFixture();
   const before = f.journal.read().length;
   expect((await runDaemon(f.repo, { adapters: [f.fake], runId: f.runId, resume: true })).human).toEqual(["T1"]);
   const rows = f.journal.read().slice(before);
-  expect(rows.filter((r) => r.event === "repair-attempt").map((r) => r.data)).toEqual([
-    expect.objectContaining({ repair: 1, charge: 1, gates: ["review"], contract: "class",
-      findings: "review: request changes: work.txt needs correction" }),
-  ]);
-  expect(rows.filter((r) => ["consult-verdict", "merge"].includes(r.event))).toEqual([]);
-  expect(rows.find((r) => r.event === "gate-result" && r.data.gate === "review")?.data).toMatchObject({ pass: false, noEligibleReviewer: true });
-  const park = rows.find((r) => r.event === "task-human")!;
-  expect(park.data.kind).toBe("gate-fail");
-  expect(park.data.reason).toContain("openai");
-  expect(park.data.reason).toContain("anthropic");
-  // Restore the red once too: it must not buy a repair or consult on the recheck path.
-  await approve([f.runId, "T1", "--recheck"], f.repo);
-  const recheckStart = f.journal.read().length;
-  expect((await runDaemon(f.repo, { adapters: [f.fake], runId: f.runId, resume: true })).human).toEqual(["T1"]);
-  expect(f.journal.read().slice(recheckStart).filter((r) => ["task-dispatch", "repair-attempt", "consult-verdict", "merge"].includes(r.event))).toEqual([]);
+  expect(rows.filter((r) => ["task-dispatch", "repair-attempt", "consult-verdict", "merge"].includes(r.event))).toEqual([]);
+  expect(rows.find((r) => r.event === "approval-refused")?.data.reason).toMatch(/fake:fake-2.*no independent reviewer/);
   await approve([f.runId, "T1", "--waive"], f.repo);
   expect((await runDaemon(f.repo, { adapters: [f.fake], runId: f.runId, resume: true })).done).toEqual(["T1"]);
   expect(f.journal.read().filter((r) => r.event === "task-dispatch")).toHaveLength(2);
@@ -122,7 +114,9 @@ test("test: the same mixed subject in a fleet whose review pool holds only those
 
 test("test: a subject authored by one vendor seats another vendor's reviewer exactly as today even when the dispatched seat only carried that work forward under new hashes and committed nothing, so an exclusion of a seat that authored nothing or an attribution joined by hash fails", async () => {
   const f = await repairFixture(true);
-  expect((await runDaemon(f.repo, { adapters: [f.fake], runId: f.runId, resume: true })).done).toEqual(["T1"]);
+  const third = new ThirdReviewer(f.scriptPath);
+  third.green = true;
+  expect((await runDaemon(f.repo, { adapters: [f.fake, third], runId: f.runId, resume: true })).done).toEqual(["T1"]);
   const rows = f.journal.read();
   expect(rows.filter((r) => r.event === "task-dispatch").at(-1)?.data.assignment).toMatchObject({ model: "fake-2" });
   expect(rows.filter((r) => r.event === "gate-result" && r.data.gate === "review").at(-1)?.data.reviewer).toBe("fake:fake-2");
@@ -135,7 +129,7 @@ test("test: a failover attempt that committed nothing leaves its vendor eligible
   const f = setupRepo([T("T1", { gates: ["build", "test", "lint", "evidence", "scope", "review"] })], { tasks: { T1: [
     { shell: "echo 'usage limit reached for this model'; exit 1" },
     { shell: `echo work > work.txt && ${COMMIT} work`, result: { ok: true, summary: "done" } },
-  ] } }, "gates: { test: 'test -e .git' }\n");
+  ] } }, "visibility: { llm: pane }\ngates: { test: 'test -e .git' }\n");
   twoVendors(f.fake);
   expect((await runDaemon(f.repo, { adapters: [f.fake], runId: "run-no-patch" })).done).toEqual(["T1"]);
   const rows = Journal.open(f.repo, "run-no-patch").read();

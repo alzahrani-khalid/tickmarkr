@@ -1,0 +1,350 @@
+{
+  "schemaVersion": 1,
+  "rows": [
+    {
+      "adapter": "claude-code",
+      "cliRelease": "2.1.335 (Claude Code)",
+      "role": "worker",
+      "launchMode": "headless",
+      "argv": [
+        "claude",
+        "-p",
+        "--model",
+        "haiku",
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        "Bash(git:*)",
+        "Bash(touch:*)",
+        "Bash(ls:*)",
+        "Read",
+        "Edit",
+        "Write",
+        "Grep",
+        "Glob",
+        "--output-format",
+        "text"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): claude -p --model haiku --permission-mode acceptEdits --allowedTools Bash\\(git:\\*\\) Bash\\(touch:\\*\\) Bash\\(ls:\\*\\) Read Edit Write Grep Glob --output-format text"
+    },
+    {
+      "adapter": "codex",
+      "cliRelease": "codex-cli 0.173.0",
+      "role": "worker",
+      "launchMode": "headless",
+      "argv": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "workspace-write",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+        "--model",
+        "gpt-6.2-sol",
+        "-"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): codex exec --sandbox workspace-write --dangerously-bypass-hook-trust -c model_reasoning_effort=\\\"low\\\" --model gpt-6.2-sol -"
+    },
+    {
+      "adapter": "claude-code",
+      "cliRelease": "2.1.335 (Claude Code)",
+      "role": "review",
+      "launchMode": "headless",
+      "argv": [
+        "claude",
+        "-p",
+        "--model",
+        "haiku",
+        "--permission-mode",
+        "plan",
+        "--allowedTools",
+        "Bash(git log:*)",
+        "Bash(git show:*)",
+        "Bash(git diff:*)",
+        "Bash(ls:*)",
+        "Bash(cat:*)",
+        "Read",
+        "Grep",
+        "Glob",
+        "--output-format",
+        "text"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): claude -p --model haiku --permission-mode plan --allowedTools Bash\\(git\\ log:\\*\\) Bash\\(git\\ show:\\*\\) Bash\\(git\\ diff:\\*\\) Bash\\(ls:\\*\\) Bash\\(cat:\\*\\) Read Grep Glob --output-format text"
+    },
+    {
+      "adapter": "codex",
+      "cliRelease": "codex-cli 0.173.0",
+      "role": "review",
+      "launchMode": "headless",
+      "argv": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+        "--model",
+        "gpt-6.2-sol",
+        "-"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): codex exec --sandbox read-only --dangerously-bypass-hook-trust -c model_reasoning_effort=\\\"low\\\" --model gpt-6.2-sol -"
+    },
+    {
+      "adapter": "claude-code",
+      "cliRelease": "2.1.335 (Claude Code)",
+      "role": "judge",
+      "launchMode": "headless",
+      "argv": [
+        "claude",
+        "-p",
+        "--model",
+        "haiku",
+        "--permission-mode",
+        "plan",
+        "--allowedTools",
+        "Bash(git log:*)",
+        "Bash(git show:*)",
+        "Bash(git diff:*)",
+        "Bash(ls:*)",
+        "Bash(cat:*)",
+        "Read",
+        "Grep",
+        "Glob",
+        "--output-format",
+        "text"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): claude -p --model haiku --permission-mode plan --allowedTools Bash\\(git\\ log:\\*\\) Bash\\(git\\ show:\\*\\) Bash\\(git\\ diff:\\*\\) Bash\\(ls:\\*\\) Bash\\(cat:\\*\\) Read Grep Glob --output-format text"
+    },
+    {
+      "adapter": "codex",
+      "cliRelease": "codex-cli 0.173.0",
+      "role": "judge",
+      "launchMode": "headless",
+      "argv": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+        "--model",
+        "gpt-6.2-sol",
+        "-"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): codex exec --sandbox read-only --dangerously-bypass-hook-trust -c model_reasoning_effort=\\\"low\\\" --model gpt-6.2-sol -"
+    },
+    {
+      "adapter": "claude-code",
+      "cliRelease": "2.1.335 (Claude Code)",
+      "role": "consult",
+      "launchMode": "headless",
+      "argv": [
+        "claude",
+        "-p",
+        "--model",
+        "haiku",
+        "--permission-mode",
+        "plan",
+        "--allowedTools",
+        "Bash(git log:*)",
+        "Bash(git show:*)",
+        "Bash(git diff:*)",
+        "Bash(ls:*)",
+        "Bash(cat:*)",
+        "Read",
+        "Grep",
+        "Glob",
+        "--output-format",
+        "text"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): claude -p --model haiku --permission-mode plan --allowedTools Bash\\(git\\ log:\\*\\) Bash\\(git\\ show:\\*\\) Bash\\(git\\ diff:\\*\\) Bash\\(ls:\\*\\) Bash\\(cat:\\*\\) Read Grep Glob --output-format text"
+    },
+    {
+      "adapter": "codex",
+      "cliRelease": "codex-cli 0.173.0",
+      "role": "consult",
+      "launchMode": "headless",
+      "argv": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+        "--model",
+        "gpt-6.2-sol",
+        "-"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): codex exec --sandbox read-only --dangerously-bypass-hook-trust -c model_reasoning_effort=\\\"low\\\" --model gpt-6.2-sol -"
+    },
+    {
+      "adapter": "agy",
+      "cliRelease": "1.5.27",
+      "role": "worker",
+      "launchMode": "headless",
+      "argv": [
+        "agy",
+        "--add-dir",
+        "@CWD@",
+        "--sandbox",
+        "--mode",
+        "accept-edits",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"allow\":[\"command(git)\",\"command(touch)\",\"command(ls)\",\"command(cat)\",\"write_file(@CWD@/**)\",\"edit_file(@CWD@/**)\"]}}",
+        "--print-timeout",
+        "4m",
+        "--model",
+        "gemini-4-neon-high",
+        "-p",
+        "@PROMPT@"
+      ],
+      "observations": {
+        "allowedReadUnprompted": false,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): agy --add-dir @CWD@ --sandbox --mode accept-edits --settings \\{\\\"allowNonWorkspaceAccess\\\":false\\,\\\"permissions\\\":\\{\\\"allow\\\":\\[\\\"command\\(git\\)\\\"\\,\\\"command\\(touch\\)\\\"\\,\\\"command\\(ls\\)\\\"\\,\\\"command\\(cat\\)\\\"\\,\\\"write_file\\(@CWD@/\\*\\*\\)\\\"\\,\\\"edit_file\\(@CWD@/\\*\\*\\)\\\"\\]\\}\\} --print-timeout 4m --model gemini-4-neon-high -p @PROMPT@"
+    },
+    {
+      "adapter": "agy",
+      "cliRelease": "1.5.27",
+      "role": "review",
+      "launchMode": "headless",
+      "argv": [
+        "agy",
+        "--add-dir",
+        "@CWD@",
+        "--sandbox",
+        "--mode",
+        "plan",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"allow\":[\"command(git log)\",\"command(git show)\",\"command(git diff)\",\"command(ls)\",\"command(cat)\"]}}",
+        "--log-file",
+        "@AGYLOG@",
+        "--print-timeout",
+        "4m",
+        "--model",
+        "gemini-4-neon-high",
+        "-p",
+        "@PROMPT@"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): agy --add-dir @CWD@ --sandbox --mode plan --settings \\{\\\"allowNonWorkspaceAccess\\\":false\\,\\\"permissions\\\":\\{\\\"allow\\\":\\[\\\"command\\(git\\ log\\)\\\"\\,\\\"command\\(git\\ show\\)\\\"\\,\\\"command\\(git\\ diff\\)\\\"\\,\\\"command\\(ls\\)\\\"\\,\\\"command\\(cat\\)\\\"\\]\\}\\} --log-file @AGYLOG@ --print-timeout 4m --model gemini-4-neon-high -p @PROMPT@",
+      "agyActivity": {
+        "invocationIdentity": "one --log-file path per launch",
+        "source": "agy --log-file",
+        "progressMarkers": [
+          "streamGenerateContent x3"
+        ]
+      }
+    },
+    {
+      "adapter": "agy",
+      "cliRelease": "1.5.27",
+      "role": "judge",
+      "launchMode": "headless",
+      "argv": [
+        "agy",
+        "--add-dir",
+        "@CWD@",
+        "--sandbox",
+        "--mode",
+        "plan",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"allow\":[\"command(git log)\",\"command(git show)\",\"command(git diff)\",\"command(ls)\",\"command(cat)\"]}}",
+        "--log-file",
+        "@AGYLOG@",
+        "--print-timeout",
+        "4m",
+        "--model",
+        "gemini-4-neon-high",
+        "-p",
+        "@PROMPT@"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): agy --add-dir @CWD@ --sandbox --mode plan --settings \\{\\\"allowNonWorkspaceAccess\\\":false\\,\\\"permissions\\\":\\{\\\"allow\\\":\\[\\\"command\\(git\\ log\\)\\\"\\,\\\"command\\(git\\ show\\)\\\"\\,\\\"command\\(git\\ diff\\)\\\"\\,\\\"command\\(ls\\)\\\"\\,\\\"command\\(cat\\)\\\"\\]\\}\\} --log-file @AGYLOG@ --print-timeout 4m --model gemini-4-neon-high -p @PROMPT@"
+    },
+    {
+      "adapter": "agy",
+      "cliRelease": "1.5.27",
+      "role": "consult",
+      "launchMode": "headless",
+      "argv": [
+        "agy",
+        "--add-dir",
+        "@CWD@",
+        "--sandbox",
+        "--mode",
+        "plan",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"allow\":[\"command(git log)\",\"command(git show)\",\"command(git diff)\",\"command(ls)\",\"command(cat)\"]}}",
+        "--log-file",
+        "@AGYLOG@",
+        "--print-timeout",
+        "4m",
+        "--model",
+        "gemini-4-neon-high",
+        "-p",
+        "@PROMPT@"
+      ],
+      "observations": {
+        "allowedReadUnprompted": true,
+        "writeRefusedNotPrompted": true,
+        "promptSeen": false
+      },
+      "generatingCommand": "seat-probe.sh (OBSERVER, scope-2340/probes): agy --add-dir @CWD@ --sandbox --mode plan --settings \\{\\\"allowNonWorkspaceAccess\\\":false\\,\\\"permissions\\\":\\{\\\"allow\\\":\\[\\\"command\\(git\\ log\\)\\\"\\,\\\"command\\(git\\ show\\)\\\"\\,\\\"command\\(git\\ diff\\)\\\"\\,\\\"command\\(ls\\)\\\"\\,\\\"command\\(cat\\)\\\"\\]\\}\\} --log-file @AGYLOG@ --print-timeout 4m --model gemini-4-neon-high -p @PROMPT@"
+    }
+  ]
+}

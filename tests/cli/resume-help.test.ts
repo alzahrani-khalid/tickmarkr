@@ -11,7 +11,6 @@ import { dispatch } from "../../src/cli/index.js";
 import { validateGraph, type Task } from "../../src/graph/schema.js";
 import {
   pendingApprovalActions, pendingRechecks, repairReachSinceApproval, reviewRoundsSinceApproval, type JournalEvent,
-  SCOPE_LAPSE_EVENT,
 } from "../../src/run/journal.js";
 import {
   decideSplitRelease, ENDED_PATH, PARK_KEPT_EVENT, parkDefinition, RELEASED_BY, splitReleaseReads, STOPPED_PATH,
@@ -64,9 +63,9 @@ const plain = (text: string | null): string => (text ?? "").replace(/\x1b\[[0-9;
 const railOf = (decision: SplitDecision): string =>
   plain(narrationRow({ ...row(decision.event, decision.taskId, decision.data) }, RUN, 4000));
 
-const LAPSE_SENTENCE = "A scope grant whose task definition or files changed lapses at that resume instead of refusing: it is not applied, one scope-amendment-lapsed row is journaled, and no later resume replays it, so a lapsed path is granted again through a scope request and approve --files.";
-
 const sentencesOf = (text: string): string[] => text.split(/(?<=\.)\s+/u).filter((sentence) => sentence.length > 0);
+
+const SCOPE_SENTENCES = sentencesOf("A grant on a changed task is recorded as incorporated when the loaded files[] cover the full approved scope. If coverage is missing or unproved, fold the named paths into the task’s files[] in the spec, recompile, and resume with --graph-changed.");
 
 /**
  * A release sentence must name a parked task and a proved change. An unparked task, or an unproved
@@ -106,7 +105,7 @@ test("resume help describes the graph changed release of a parked task whose def
     "Its committed head is re-gated with no worker or, with no commits, a fresh worker is dispatched.",
     "A human-gate park whose definition keeps the gate, an attempt-cap park, an open park whose own definition did not change and an unproved change (a definition unrecorded at the park, or a task-work read that proves neither a committed head nor that there are no commits) keep their park and say so.",
     "The release output names the stop path: the run had ended, or the run was stopped before it ended.",
-    LAPSE_SENTENCE,
+    ...SCOPE_SENTENCES,
   ]);
 
   const rendered = commandHelp("resume");
@@ -230,14 +229,10 @@ test("resume help describes the graph changed release of a parked task whose def
   expect(railOf(keptGate[0]!)).not.toContain(STOPPED_PATH);
 });
 
-// Row 409 (D-2187 add.100 N1; add.104 C5): the lapse sentence and the kept unchanged park, each cited to the code.
-test("the resume help states that a grant lapses when its task definition or files changed and that an unchanged park keeps its park", () => {
+test("the resume help explains how to fold approved scope and that an unchanged park keeps its park", () => {
   const sentences = sentencesOf(COMMAND_HELP.resume.options["--graph-changed"]!);
-  expect(sentences.at(-1)).toBe(LAPSE_SENTENCE);
-  expect(LAPSE_SENTENCE).toContain(`one ${SCOPE_LAPSE_EVENT} row is journaled`);
-  expect(LAPSE_SENTENCE).toMatch(/task definition or files changed lapses/);
-  expect(LAPSE_SENTENCE).toMatch(/approve --files/);
-  expect(commandHelp("resume")).toContain(LAPSE_SENTENCE);
+  expect(sentences.slice(-2)).toEqual(SCOPE_SENTENCES);
+  for (const sentence of SCOPE_SENTENCES) expect(commandHelp("resume")).toContain(sentence);
   const kept = sentences[3]!;
   expect(kept).toContain("an open park whose own definition did not change");
   expect(kept).toMatch(/keep their park and say so\.$/u);

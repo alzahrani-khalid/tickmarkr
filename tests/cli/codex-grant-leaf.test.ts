@@ -10,7 +10,8 @@ import type { TickmarkrConfig } from "../../src/config/config.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import type { ExecutorDriver } from "../../src/drivers/types.js";
 import type { Effort, Task } from "../../src/graph/schema.js";
-import { runDaemon } from "../../src/run/daemon.js";
+import { resetLiveSuiteCountForTests, runDaemon, setLiveSuiteCountForTests } from "../../src/run/daemon.js";
+import { resetHostLatencySampleForTests, setHostLatencySampleForTests } from "../../src/run/host-health.js";
 import { checkedAuthority } from "../../src/run/git-trust.js";
 import { Journal } from "../../src/run/journal.js";
 import { authedModels, COMMIT, makeRepo, makeTestTempDir, quietGitInit, setupRepo, T } from "../helpers/tmprepo.js";
@@ -319,24 +320,35 @@ const driver = (): ExecutorDriver => {
   } as ExecutorDriver;
 };
 
-test("test: daemon runs dispatching a Codex worker over the headless transport, the interactive transport and the oversized-prompt fallback hand the recording codex child that task's worktree gitdir and branch leaf, and doctor's probe hands it the renderer's grant for its fixture with no grant lookup there, so a transport or the probe left without context fails", async () => {
+test("test: daemon runs dispatching a Codex worker over the headless transport, the interactive transport and the oversized-prompt fallback hand the recording codex child that task's worktree gitdir and branch leaf, and doctor's probe hands it the renderer's grant for its fixture with no grant lookup there, so a transport or the probe left without context fails", async ({ onTestFinished }) => {
+  setHostLatencySampleForTests(async () => 20);
+  setLiveSuiteCountForTests(async () => 0);
+  onTestFinished(() => {
+    resetHostLatencySampleForTests();
+    resetLiveSuiteCountForTests();
+  });
   const bin = makeTestTempDir("daemon-codex-bin-");
   const log = join(bin, "record.jsonl");
   const home = join(bin, "codex-home");
   mkdirSync(home);
   vi.stubEnv("CODEX_HOME", home);
-  writeFileSync(join(bin, "codex"), `#!${process.execPath}\nconst fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + '\\n');\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "codex"), `#!${process.execPath}\nconst fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2), exchange: process.env.TICKMARKR_FOCUSED_VERIFY_DIR }) + '\\n');\n`, { mode: 0o755 });
   const path = `${bin}:${process.env.PATH}`;
   for (const mode of ["headless", "interactive", "oversized"]) {
     const { repo, scriptPath, fake } = setupRepo(
-      [T("T1", { ...(mode === "oversized" ? { goal: "x".repeat(950_000) } : {}), routingHints: { pin: { via: "codex", model: "gpt-6-sol" } } })],
+      [T("T1", {
+        ...(mode === "oversized" ? { goal: "x".repeat(950_000) } : {}),
+        gates: ["build", "test", "lint", "evidence", "scope"],
+        routingHints: { pin: { via: "codex", model: "gpt-6-sol" } },
+      })],
       { tasks: { T1: [{ shell: `echo done > done.txt && ${COMMIT} done`, result: { ok: true, summary: "done" } }] } },
       `gates: { test: 'test -f base.txt' }\nvisibility: { worker: ${mode === "headless" ? "print" : "interactive"} }\n`,
     );
     const runId = `run-grant-${mode}`;
     const result = await runDaemon(repo, { adapters: [new GrantSeat(scriptPath, path), fake], runId, ...(mode === "headless" ? {} : { driver: driver() }) });
+    const events = Journal.open(repo, runId).read();
     expect(result.done, mode).toEqual(["T1"]);
-    const records = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as { cwd: string; args: string[] });
+    const records = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as { cwd: string; args: string[]; exchange: string });
     const child = records.at(-1)!;
     const common = checkedAuthority(repo)!.common;
     const branch = `tickmarkr/${runId}--T1`;
@@ -345,11 +357,11 @@ test("test: daemon runs dispatching a Codex worker over the headless transport, 
     expect(values, mode).toHaveLength(1);
     const roots = JSON.parse(values[0]!.split("=").slice(1).join("=")) as string[];
     // Queue row 2 (D-2112): compare the actual task registration, not the test driver's command.
-    expect(roots, mode).toEqual([gitdir, `${common}/objects`, `${common}/refs/heads/tickmarkr`, `${common}/logs/refs/heads/tickmarkr`]);
+    expect(child.exchange).toMatch(/[/]focused-[^/]+[/]exchange$/);
+    expect(roots, mode).toEqual([gitdir, `${common}/objects`, `${common}/refs/heads/tickmarkr`, `${common}/logs/refs/heads/tickmarkr`, child.exchange]);
     expect(child.cwd).toContain("T1");
     // 2.20.1 (D-2183): --no-daemon is a root option, so the headless forms begin with it and `exec` follows.
     expect(child.args.slice(0, mode === "interactive" ? 1 : 2)).toEqual(mode === "interactive" ? ["-a"] : ["--no-daemon", "exec"]);
-    const events = Journal.open(repo, runId).read();
     expect(events.find((e) => e.event === "run-start")?.data.commands).toMatchObject({ test: "test -f base.txt" });
     expect(events.some(e => e.event === "worker-mode-fallback")).toBe(mode === "oversized");
 

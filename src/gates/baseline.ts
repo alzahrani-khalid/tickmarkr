@@ -1,3 +1,4 @@
+import { isNpmCacheAccessDenial, splitNpmCacheAccessDenial } from "./host-fault.js";
 import { createHash, randomUUID } from "node:crypto";
 import { type EvidenceArtifact, type GateEvidenceReceipt, type ShellReceipt } from "../run/protocol.js";
 import { EVICTION_TOMBSTONE_LIMIT, EVICTION_TOMBSTONES_FILE, type EvictionTombstone, parseEvictionTombstones } from "../run/receipt-resolver.js";
@@ -554,14 +555,19 @@ const CAPTURE_EXHAUSTION_RE = /\bE(?:AGAIN|MFILE|NFILE|NOMEM|NOSPC)\b|JavaScript
 // is what an errno report itself is headed with (`Error: spawn EAGAIN`). The prefix is required.
 const ERROR_CLASS_RE = /\b[A-Za-z][A-Za-z0-9]*Error\b/;
 const isInfraLine = (l: string) =>
-  INFRA_RE.test(l) && !ERROR_CLASS_RE.test(l) && !namesFailure(l) && !SUMMARY_FAIL_RE.test(l);
+  (INFRA_RE.test(l) || isNpmCacheAccessDenial(l)) && !ERROR_CLASS_RE.test(l) && !namesFailure(l) && !SUMMARY_FAIL_RE.test(l);
+const withNpmCacheDiagnostic = (lines: string[]): string[] => {
+  const diagnostic = splitNpmCacheAccessDenial(lines.map(line => stripTurboPrefix(line) ?? line));
+  return diagnostic && !lines.some(line => isNpmCacheAccessDenial(stripTurboPrefix(line) ?? line))
+    ? [...lines, diagnostic] : lines;
+};
 const namesRegression = (l: string) => (isFailureShaped(l) || ERROR_CLASS_RE.test(l)) && !isInfraLine(l);
 // Infrastructure signatures must enter the fingerprint diff too. Otherwise a signature such as
 // birpc's assertion-free RPC death is classified correctly in the raw output but collapses to the
 // content-free UNRECOGNIZED_FAILURE marker before the fresh-failure path can ask the same classifier.
 // This does not make the vocabulary open-ended: INFRA_RE is still the one closed list, and
 // classifyFailureOutput's ERROR_CLASS_RE/namesFailure vetoes still decide mixed lines.
-const isFingerprintShaped = (l: string) => isFailureShaped(l) || INFRA_RE.test(l);
+const isFingerprintShaped = (l: string) => isFailureShaped(l) || INFRA_RE.test(l) || isNpmCacheAccessDenial(l);
 
 /** D1's signal vocabulary, one copy for the gate battery and the tip (the daemon keeps its own). */
 export const SIGNAL_EXIT_RE = /\b(?:SIGTERM|SIGKILL|signal\s+(?:9|15)|exit(?:s|ed|\s+code)?\s+(?:137|143))\b/i;
@@ -587,7 +593,7 @@ export function classifyFailureOutput(output: string): FailureClassification | u
   // to fingerprint(): test-owned output is never runner evidence about the work.
   const lines = withoutVitestEchoBlocks(output).map((l) => l.replace(ANSI_RE, "")).filter((l) => !PASS_LINE_RE.test(l) && !OPERATOR_LINE_RE.test(l));
   const evidence = lines.map((line) => stripTurboPrefix(line) ?? line).filter((line) => !PASS_LINE_RE.test(line) && !OPERATOR_LINE_RE.test(line));
-  const infra = evidence.some(isInfraLine);
+  const infra = withNpmCacheDiagnostic(evidence).some(isInfraLine);
   // A diagnostic section heading names no failing test. It cannot outvote the RPC death
   // beneath it, but an actual FAIL/AssertionError anywhere still takes precedence.
   if (evidence.some((line) => !(infra && UNHANDLED_HEADER_RE.test(line)) && namesRegression(line))) return "regression";
@@ -692,8 +698,7 @@ export const UNRECOGNIZED_FAILURE = "<unrecognized failure output>";
 // renders "zone +3 · run attempt 2 · 1 failed" (what T9 is chartered to draw) contributes nothing, with
 // or without box glyphs, so it cannot manufacture a fresh-fingerprint rejection on any future attempt.
 export function fingerprint(output: string): string[] {
-  const lines = withoutVitestEchoBlocks(output)
-    .map((l) => l.replace(ANSI_RE, ""))
+  const lines = withNpmCacheDiagnostic(withoutVitestEchoBlocks(output).map((l) => l.replace(ANSI_RE, "")))
     .filter((l) => !PASS_LINE_RE.test(l) && !OPERATOR_LINE_RE.test(l));
   // GATE-FIX-4 DEFECT 4: every line is read twice — as printed, and with a turbo `<pkg>:<task>:`
   // prefix removed. A recognized stripped line fingerprints as its STRIPPED text, so the same
@@ -781,7 +786,7 @@ interface Occurrence { id: string; line: string; unattributed?: true }
  * from. Same filters as `fingerprint`; a stylish error ROW is emitted once, as its layout-L tuple.
  */
 function fingerprintOccurrences(output: string): Occurrence[] {
-  const all = withoutVitestEchoBlocks(output).map((l) => l.replace(ANSI_RE, ""));
+  const all = withNpmCacheDiagnostic(withoutVitestEchoBlocks(output).map((l) => l.replace(ANSI_RE, "")));
   const headers = stylishHeaders(all);
   const occurrences: Occurrence[] = [];
   let printed = false;
@@ -1755,7 +1760,10 @@ export function classifyRunnerOutput(raw: string, code: number): RunnerVerdict {
   if (code === 0) return undefined;
   const lines = withoutVitestEchoBlocks(raw).map((l) => l.replace(ANSI_RE, ""));
   const text = lines.join("\n");
-  if (lines.some((line) => /\[vitest-worker\]: Timeout calling\b/.test(line) && !PASS_LINE_RE.test(line) && !OPERATOR_LINE_RE.test(line))) return classifyFailureOutput(text);
+  if (withNpmCacheDiagnostic(lines).some((line) => !PASS_LINE_RE.test(line) && !OPERATOR_LINE_RE.test(line)
+    && (/\[vitest-worker\]: Timeout calling\b/.test(line) || isNpmCacheAccessDenial(stripTurboPrefix(line) ?? line)))) {
+    return classifyFailureOutput(text);
+  }
   const summary = SUMMARY_LINE_RE.exec(text);
   if (summary) {
     const failed = [...summary[1]!.matchAll(/\b(\d+)\s+failed\b/g)].map((match) => Number(match[1]));

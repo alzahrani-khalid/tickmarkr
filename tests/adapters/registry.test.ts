@@ -842,7 +842,12 @@ describe("v1.34 T3 probe progress", () => {
     try {
       const adapters = ["claude-code", "codex", "cursor-agent", "opencode", "pi"].map(stub);
       const out = await doctor(["--"], repo, adapters);
-      expect(out).toBe(NON_TTY_DOCTOR_PIN);
+      const [matrix, permissions] = out.split("\nseat permissions:\n");
+      const footerAt = permissions.indexOf("\nwrote ");
+      expect(matrix + permissions.slice(footerAt)).toBe(NON_TTY_DOCTOR_PIN);
+      const permissionRows = permissions.slice(0, footerAt).split("\n");
+      expect(permissionRows).toHaveLength(50);
+      expect(permissionRows).toContain("  codex worker resume permissions: unconfined (no probe for this launch mode)");
       const stderr = stderrSpy.mock.calls.map((c) => c[0]).join("\n");
       expect(stderr).toContain("tickmarkr doctor — probe preflight:");
       expect(stderr).toContain("configured model-call scope:");

@@ -215,6 +215,7 @@ describe("export boundary — fail-closed dual-context allowlist manifest", () =
       const candidate = getCandidate();
       expect(candidate.paths.length).toBeGreaterThan(100);
       expect(candidate.paths).not.toContain("scripts/verify-export.sh");
+      expect(candidate.paths).not.toContain("scripts/verify-export-linux.sh");
       expect(candidate.paths).not.toContain("tests/scripts/verify-export.test.ts");
       const rejected = candidate.paths.filter((p) => !accepts(p)).map((p) => `${p} (${privateClass(p) ?? "not allowlisted"})`);
       expect(rejected).toEqual([]);
@@ -355,6 +356,7 @@ describe("export boundary — fail-closed dual-context allowlist manifest", () =
       "docs/finisher-enforcement.md",
       "scripts/export-public.sh",
       "scripts/verify-export.sh",
+      "scripts/verify-export-linux.sh",
       "tests/scripts/verify-export.test.ts",
       "scripts/check-analysis.mjs",
       "scripts/atlas.mjs",

@@ -44,7 +44,7 @@ const upheldRun = async (runId: string, pin: boolean) => {
         { shell: `echo two > t1.txt && ${COMMIT} v3`, result: { ok: true, summary: "v3" } },
       ] },
     },
-    "gates: { diffCap: 1200 }\n",
+    "visibility: { llm: pane }\ngates: { diffCap: 1200 }\n",
   );
   writeFileSync(join(repo, "big.txt"), BIG);
   const { execSync } = await import("node:child_process");
@@ -71,7 +71,7 @@ const upheldRun = async (runId: string, pin: boolean) => {
 const of = (evs: JournalEvent[], event: string) => evs.filter((e) => e.event === event && e.taskId === "T1");
 
 describe("v2.5.6 T5 — the pin hosts its own repair", () => {
-  test("test: a pinned task upheld after its own attempt re-dispatches the review-fix repair on the pinned seat, a capped repair brief journals the dropped files on the repair-dispatch row and the worker prompt states that the diff is partial naming the cut, and an unpinned task keeps excluding its tried seats, so a pin excluded from its own repair or a capped brief that hides its cut from the row or the worker fails", async () => {
+  test("test: a pinned task upheld after its own attempt re-dispatches the review-fix repair on the pinned seat, a capped repair brief journals the dropped files on the repair-dispatch row and the worker prompt states that the diff is partial naming the cut, and an unpinned uphold stays on its current author, so a pin excluded from its own repair or a capped brief that hides its cut from the row or the worker fails", async () => {
     // ---- pinned: every prior attempt sat on the pin, and the funded fix lands on it too ------------
     const pinned = await upheldRun("run-pin-repair", true);
     for (const d of of(pinned.parked, "task-dispatch")) expect(channelKey(d.data.assignment as { adapter: string; model: string })).toBe("fake:fake-1");
@@ -85,10 +85,10 @@ describe("v2.5.6 T5 — the pin hosts its own repair", () => {
     expect(repair.data.droppedFiles).toEqual(expect.arrayContaining(["big.txt"]));
     expect(pinned.prompt).toMatch(/PARTIAL DIFF: the diff above is incomplete; files cut by the cap: .*big\.txt/);
     expect(pinned.resumed.done).toEqual(["T1"]);
-    // ---- unpinned: the tried seat stays excluded and the fix goes to the next seat ------------------
+    // An unpinned uphold also belongs on the seat whose work the reviewer rejected.
     const free = await upheldRun("run-free-repair", false);
-    expect(channelKey(free.dispatch.data.assignment as { adapter: string; model: string })).toBe("fake:fake-2");
-    expect(free.dispatch.data.excludedChannels).toContain("fake:fake-1");
+    const author = of(free.parked, "task-dispatch").at(-1)!.data.assignment as { adapter: string; model: string };
+    expect(channelKey(free.dispatch.data.assignment as typeof author)).toBe(channelKey(author));
     expect(free.resumed.done).toEqual(["T1"]);
   }, 300_000);
 });
@@ -111,7 +111,7 @@ async function repairRun(runId: string, options: { unpinned?: boolean; repeat?: 
         ? { ok: false, summary: `Cannot edit ${site}(12,3) outside files[] allowlist` }
         : { ok: true, summary: "implemented" },
     })) },
-  }, `approvalWindowMs: 1\nrouting: { escalateTier: on }\ngates: { build: '${build}', lint: 'true', test: 'if test -f owned.txt; then echo "FAIL ${site} > ${options.repeat ? "same" : "$(cat owned.txt)"}"; exit 1; fi' }\n`);
+  }, `approvalWindowMs: 1\nvisibility: { llm: pane }\nrouting: { escalateTier: on }\ngates: { build: '${build}', lint: 'true', test: 'if test -f owned.txt; then echo "FAIL ${site} > ${options.repeat ? "same" : "$(cat owned.txt)"}"; exit 1; fi' }\n`);
   fake.channels = () => [
     { adapter: "fake", vendor: "fake-a", model: "fake-1", channel: "sub", tier: "mid" },
     { adapter: "fake", vendor: "fake-b", model: "fake-2", channel: "sub", tier: "mid" },
@@ -194,7 +194,7 @@ describe("Queue row 224(b) (D-2118) and row 230", () => {
     expect(of(rows, "repair-exhausted")).toHaveLength(0);
   }, 120_000);
 
-  test("an identical deterministic red twice still parks a pinned task pin held at the fingerprint cap, an unpinned task's second owned red with a funded repair still climbs a tier, and a pre-spent repair budget still parks pin held for exhaustion, so a fix that also moves unpinned climbs, the cap or exhaustion fails", async () => {
+  test("an identical deterministic red twice still parks a pinned task pin held at the fingerprint cap, an unpinned task's second owned red with a funded repair stays on its author, and a pre-spent repair budget still parks pin held for exhaustion, so a repair that overrides the cap, spends an unnecessary climb, or bypasses exhaustion fails", async () => {
     const capped = await repairRun("run-pin-funded-cap", { repeat: true });
     const reds = of(capped.rows, "gate-result").filter((row) => row.data.gate === "test" && row.data.pass === false);
     expect(reds).toHaveLength(2);
@@ -204,12 +204,10 @@ describe("Queue row 224(b) (D-2118) and row 230", () => {
     expect(of(capped.rows, "gate-fingerprint-cap")).toHaveLength(1);
     expect(of(capped.rows, "task-human")[0]!.data.reason).toBe("pin fake:fake-1 held: gate-fingerprint-cap — test: an executed full test run failed (not attributed wholly outside files[])");
     const free = await repairRun("run-pin-funded-free", { unpinned: true });
-    const climb = of(free.rows, "tier-escalated");
-    expect(climb).toHaveLength(1);
-    expect(climb[0]!.data).toMatchObject({ cause: "gate-fail", attempt: 2, from: "fake:fake-1", to: "fake:fake-3" });
-    const secondFunding = of(free.rows, "repair-attempt")[1]!;
-    expect(free.rows.indexOf(secondFunding)).toBeLessThan(free.rows.indexOf(climb[0]!));
-    expect(of(free.rows, "task-dispatch")[2]!.data).toMatchObject({ retryMode: "repair", assignment: { model: "fake-3" } });
+    expect(of(free.rows, "repair-attempt")).toHaveLength(2);
+    const secondRepair = of(free.rows, "task-dispatch")[2]!;
+    expect(secondRepair.data).toMatchObject({ retryMode: "repair", assignment: { model: "fake-1" } });
+    expect(of(free.rows, "tier-escalated").every((row) => free.rows.indexOf(row) > free.rows.indexOf(secondRepair))).toBe(true);
     const spent = await repairRun("run-pin-funded-spent", { spent: true });
     expect(of(spent.rows, "task-dispatch")).toHaveLength(1);
     expect(of(spent.rows, "repair-attempt")).toHaveLength(0);

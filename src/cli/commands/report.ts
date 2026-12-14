@@ -28,7 +28,7 @@ import {
   baselineProvenanceOf, fingerprintsOf, forgivenFingerprints, forgivenGateRow, formatBaselineProvenance, formatFingerprints,
   formatForgiven, formatTipProof, runEndTipProof, type TipProof,
 } from "../../run/daemon.js";
-import { normalizeGateOutcome } from "../../run/outcome.js";
+import { hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
 import { formatSpan, WALL_PRIORITY, WALL_PRIORITY_TEXT, wallBudget, wallBudgetFacts } from "../../run/wall-budget.js";
 import { deriveRunCockpitData } from "../../tui/cockpit/derive.js";
 import { cellWidth, wrapCells } from "../../tui/cockpit/width.js";
@@ -408,6 +408,12 @@ const lastRunEndAt = (events: readonly JournalEvent[]): number => {
   return -1;
 };
 
+/** The latest run-end, unless a later run-resume reopened it: a reopened close owns no proof disposition. */
+const currentRunEnd = (events: readonly JournalEvent[]): JournalEvent | undefined => {
+  const at = lastRunEndAt(events);
+  return at < 0 || events.slice(at + 1).some(e => e.event === "run-resume") ? undefined : events[at];
+};
+
 /** The latest closed journal prefix used by the plain cockpit reading and task forgiveness. */
 const closedCycle = (events: JournalEvent[]): JournalEvent[] => {
   const end = lastRunEndAt(events);
@@ -420,7 +426,7 @@ interface CompletedCycle {
   proof: TipProof;
   rows: JournalEvent[];
   engagement: number;
-  closedAt: string;
+  close: JournalEvent;
   resumed: boolean;
 }
 
@@ -440,7 +446,8 @@ function completedProof(rows: JournalEvent[], close: JournalEvent): TipProof | u
     const gates = recorded?.gates;
     if (gates !== undefined && !(Array.isArray(gates) && gates.every(g => typeof g?.gate === "string"
       && (g.kind === "fresh" || g.kind === "reused")))) return;
-    return { kind, tip: typeof recorded?.tip === "string" ? recorded.tip : tip, gates };
+    return { kind, tip: typeof recorded?.tip === "string" ? recorded.tip : tip, gates,
+      ...(kind === "failed" && recorded?.tipOnlyTestFailed === true ? { tipOnlyTestFailed: true } : {}) };
   }
 
   // Older closes recorded only tipVerify. Corroborate it within this cycle, including startless journals.
@@ -467,7 +474,7 @@ function lastCompletedCycle(events: JournalEvent[]): CompletedCycle | undefined 
       if (found && e.event === "run-resume") found.resumed = true;
     } else if (e.event === "run-end") {
       const proof = completedProof(rows, e);
-      if (proof && engagement) found = { rows, proof, engagement, closedAt: e.ts, resumed: false };
+      if (proof && engagement) found = { rows, proof, engagement, close: e, resumed: false };
       rows = [];
     } else if (VERIFY_ROWS.has(e.event)) {
       if (e.event === "tip-verify-start") rows = [];
@@ -547,13 +554,13 @@ function verificationReading(cycle: CompletedCycle | undefined, integration: str
   if (!cycle) return { lead: "tip verify absent", detail: VERIFICATION_READING.absent };
   const { proof } = cycle;
   const state = proof.kind === "failed" ? "failed" : passingVerification(proof);
-  const gateDetails = state !== "failed" && proof.gates?.length;
+  const gateDetails = proof.tipOnlyTestFailed || state !== "failed" && proof.gates?.length;
   let detail = gateDetails ? `${state === "mixed" ? "passed" : state} — ${formatTipProof(proof)}` : VERIFICATION_READING[state];
-  let lead = `tip verify ${state}`;
+  let lead = `tip verify ${state}${(proof.tipOnlyTestFailed || proof.gates?.some(g => g.tipOnly === true)) ? " (tip-only test)" : ""}`;
   // Keep the compact current reading for legacy run-start rows. A stale proof always names its close.
   if (integration || cycle.resumed) {
     const tip = proof.tip ? `tip ${proof.tip.slice(0, 12)}` : "tip unrecorded";
-    const when = `engagement ${cycle.engagement} at ${cycle.closedAt}${cycle.resumed ? ", not re-run since" : ""}`;
+    const when = `engagement ${cycle.engagement} at ${cycle.close.ts}${cycle.resumed ? ", not re-run since" : ""}`;
     lead += ` (${tip}, ${when})`;
     if (!gateDetails) detail += ` — ${tip}`;
     detail += ` — ${when}`;
@@ -583,6 +590,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
   const counts = markdownCounts(events, endAt, removed);
   const cycle = lastCompletedCycle(events);
   const verification = verificationReading(cycle, integration);
+  const test = isUnconfiguredProof(currentRunEnd(events)?.data.testProof) ? `test ${UNCONFIGURED_PROOF_TEXT}` : undefined;
   const gateFailures = new Map<string, number>();
   for (const event of events) {
     if (event.event !== "gate-result" || event.data.pass !== false || typeof event.data.gate !== "string") continue;
@@ -600,7 +608,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
   const owed = currentOwed(events, cwd);
   const validated = validatedDischarges(events, cwd);
   const lines = [
-    ...leadLines(events, owed, { tally: recordTally(events, removed, counts.done), tip: verification.lead }, counts).map((line) => `- ${line}`),
+    ...leadLines(events, owed, { tally: recordTally(events, removed, counts.done), tip: test ? `${test} · ${verification.lead}` : verification.lead }, counts).map((line) => `- ${line}`),
     "",
     `# tickmarkr engagement`,
     "",
@@ -612,7 +620,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
     `- **done:** ${counts.done}`,
     `- **failed:** ${counts.failed}`,
     `- **human:** ${counts.human}`,
-    `- **verification:** ${verification.detail}`,
+    `- **verification:** ${test ? `${test} · ` : ""}${verification.detail}`,
     ...forgivenLines(events, cycle),
     "",
     "## Usage & efficiency",
@@ -673,6 +681,10 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
     lines.push("- **tickmarks:**");
     if (gates.length) {
       for (const g of gates) {
+        if (hasUnconfiguredTestProof(g.data)) {
+          lines.push(`  - test: ${UNCONFIGURED_PROOF_TEXT}`);
+          continue;
+        }
         // Queue 35 (D-2134 R6): only held changes the existing tickmark vocabulary.
         let pass = normalizeGateOutcome(g.data).kind === "held" ? "held"
           : gateDeclined(g.data) ? "declined" : g.data.pass === true ? "pass" : g.data.pass === false ? "fail" : EM;
@@ -788,7 +800,12 @@ function textReport(runId: string, events: JournalEvent[], rows: TelemetryRow[],
   const sup = supersession(events);
   // CG1: at a configured terminal width the lead wraps its continuations after the three lead lines;
   // report() fits every other row of the complete output (fitColumns).
-  const lead = leadLines(events, currentOwed(events, cwd), { tally: recordTally(events), tip: `tip verify ${verificationOf(runId, events)}` });
+  const runEnd = closedCycle(events).at(-1);
+  const test = runEnd?.event === "run-end" && runEnd === currentRunEnd(events) && isUnconfiguredProof(runEnd.data.testProof);
+  const tip = test
+    ? `test ${UNCONFIGURED_PROOF_TEXT} · ${verificationReading(lastCompletedCycle(events), undefined).lead}`
+    : `tip verify ${verificationOf(runId, events)}`;
+  const lead = leadLines(events, currentOwed(events, cwd), { tally: recordTally(events), tip });
   const columns = process.stdout.columns;
   return [
     ...(columns ? leadRows(lead, columns) : lead),
@@ -866,7 +883,22 @@ export async function report(argv: string[], cwd = process.cwd()): Promise<strin
   if (values.bundle) {
     // Local-only write of the pure proof packet — no network path exists in buildProofBundle.
     const packet = buildProofBundle(runId, events);
-    writeFileSync(values.bundle, JSON.stringify(packet, null, 2) + "\n");
+    const close = events[lastRunEndAt(events)];
+    const testProof = currentRunEnd(events)?.data.testProof;
+    const completed = lastCompletedCycle(events);
+    const tipProof = completed?.resumed === false && close === completed.close ? completed.proof : undefined;
+    const tasks = packet.tasks.map(task => {
+      const rows = events.filter(row => row.event === "gate-result" && row.taskId === task.taskId);
+      return { ...task, gates: task.gates.map((gate, index) => {
+        const row = rows[index];
+        return row && hasUnconfiguredTestProof(row.data) ? { ...gate, testProof: UNCONFIGURED_PROOF } : gate;
+      }) };
+    });
+    writeFileSync(values.bundle, JSON.stringify({
+      ...packet, tasks,
+      ...(isUnconfiguredProof(testProof) ? { testProof: UNCONFIGURED_PROOF } : {}),
+      ...(tipProof?.tipOnlyTestFailed || tipProof?.gates?.some(gate => gate.tipOnly === true) ? { tipProof } : {}),
+    }, null, 2) + "\n");
     bundleNote = `wrote proof bundle → ${values.bundle}\n`;
   }
 

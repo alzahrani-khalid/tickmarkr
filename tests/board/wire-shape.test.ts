@@ -93,3 +93,20 @@ test("the canonical src wire validator and its hooks copy are byte identical and
   }
   checkImports(source);
 });
+
+test("host wire states permit unknown liveness but exclude a simultaneous halted record", () => {
+  const uncertain = { ...base, ended: null, alive: null, lastEventEpoch: -1 };
+  const halted = { at: -1, cause: "unrecorded", signal: null, line: 1 };
+  expect(checkBoard({ ...uncertain, halted })).toEqual(snapshot("number"));
+  for (const relation of ["foreign", "unknown"]) {
+    const host = { name: "runner", relation, boundSec: 180 };
+    expect(checkBoard({ ...uncertain, host })).toEqual(snapshot("number"));
+    expect(checkBoard({ ...uncertain, host, halted })).toEqual(defect("host"));
+    for (const alive of [true, false]) expect(checkBoard({ ...uncertain, alive, host })).toEqual(defect("host"));
+    for (const boundSec of [0, -1, Infinity, "180"]) {
+      expect(checkBoard({ ...uncertain, host: { ...host, boundSec } })).toEqual(defect("host.boundSec"));
+    }
+    expect(checkBoard({ ...uncertain, host: { ...host, name: "" } })).toEqual(defect("host.name"));
+    expect(checkBoard({ ...uncertain, host: { ...host, relation: "local" } })).toEqual(defect("host.relation"));
+  }
+});

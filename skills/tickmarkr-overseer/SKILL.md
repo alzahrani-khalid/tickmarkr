@@ -71,6 +71,10 @@ D-NNN WAIVE T2 review — park <line>@<ts> --gate review
 
 A record whose OOB line reads `static`, or names no command, exit code and log, funds no waive: the
 ruling is uphold or recheck.
+
+Reseat the review from a clean checkout at the owed head with
+`tickmarkr verify --record <runId> --task <T> --base <owed-base> --reviewer <adapter:model>`.
+
 Manual UI retains the receipt; the daemon-owned board gracefully stands down only its own
 presence before closing its owned pane. Non-TTY supervision keeps `status`, `report` and
 default-watch line output (`--watch --plain` is also available on a TTY). Keep the canonical
@@ -171,6 +175,10 @@ Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
 - **Optional Claude plugin:** `claude plugin install tickmarkr --marketplace alzahrani-khalid/tickmarkr`;
   in Claude Desktop: Plugins → Add marketplace (`alzahrani-khalid/tickmarkr`) → Add plugin
   (`tickmarkr`). It adds the `/tickmarkr-board` pane and the session-start waiter.
+  `ON <host>` reports journal evidence associated with that host. `RUNNING ON <host>`
+  reflects recent evidence. `QUIET` means the last event is past its freshness bound. Use the
+  configured remote board source to read from that host. `daemon liveness unknown` means the
+  available evidence is insufficient to determine whether the daemon is alive.
 - **The operator's view is `tickmarkr status <runId>`**, plus its live `status --watch --plain` form,
   `tickmarkr status <runId> --watch --plain`, for a read-only view.
 - **Reviews and judges run headless.** The subprocess driver runs every worker, judge and review as a

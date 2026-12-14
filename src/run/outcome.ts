@@ -1,3 +1,15 @@
+export const UNCONFIGURED_PROOF = { kind: "unconfigured" } as const;
+export const UNCONFIGURED_PROOF_TEXT = "unconfigured proof";
+
+export function isUnconfiguredProof(value: unknown): value is typeof UNCONFIGURED_PROOF {
+  return value !== null && typeof value === "object" && Object.hasOwn(value, "kind")
+    && (value as { kind: unknown }).kind === UNCONFIGURED_PROOF.kind;
+}
+
+export const hasUnconfiguredTestProof = (row: Record<string, unknown>): boolean =>
+  row.gate === "test" && row.skipped === true && row.infra !== true && row.pass !== true
+  && isUnconfiguredProof(row.testProof);
+
 // T31 (F1 + Q18's producer half): ONE vocabulary for what a gate phase actually did, and ONE
 // normalizer that reads every shape the shipped record already writes into it.
 //
@@ -171,6 +183,9 @@ export function normalizeGateOutcome(source: unknown): GateOutcome {
   // pre-R3 journals carry `pass: true` too — R3 (daemon.ts:1386) only stopped writing a verdict for
   // NEW ones, and the old rows are still on disk. Reading them by field alone files a policy decline
   // as "no command detected", which is the same collapse in a quieter costume.
+  if (hasUnconfiguredTestProof(row)) {
+    return { kind: "skipped", reason: UNCONFIGURED_PROOF_TEXT };
+  }
   if (row.skipped === true || row.verdict === "skipped" || declinedByDetails(row)) {
     const commandAbsent = BASELINE_GATES.has(String(row.gate))
       && row.pass === true

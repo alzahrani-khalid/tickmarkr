@@ -1,6 +1,6 @@
 {
   "name": "tickmarkr",
-  "version": "2.33.0",
+  "version": "2.34.0",
   "description": "Spec in, verified work out.",
   "type": "module",
   "license": "MIT",
@@ -118,6 +118,7 @@
       "CLAUDE.md",
       "scripts/export-public.sh",
       "scripts/verify-export.sh",
+      "scripts/verify-export-linux.sh",
       "tests/scripts/verify-export.test.ts",
       "scripts/check-analysis.mjs",
       "scripts/atlas.mjs",

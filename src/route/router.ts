@@ -115,7 +115,7 @@ export const poolExhaustion = (task: Task, cfg: TickmarkrConfig): string => {
 export const inTaskPool = (task: Task, cfg: TickmarkrConfig, key: string): boolean =>
   taskPool(task, cfg)?.channels.includes(key) ?? true;
 
-function ladderFor(task: Task, entry?: { escalate?: boolean }): LadderStep[] {
+export function ladderFor(task: Task, entry?: { escalate?: boolean }): LadderStep[] {
   const escalate = task.routingHints?.escalate ?? entry?.escalate ?? true;
   return escalate ? ["retry", "escalate", "consult", "human"] : ["retry", "consult", "human"];
 }
@@ -232,6 +232,11 @@ const maybeSlaLint = (
 };
 
 export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel[], profile?: RoutingProfile, preferCtx?: RoutingPreferContext, exclude?: ReadonlySet<string>, exploreCtx?: ExploreContext, graph?: readonly Task[]): Route {
+  return selectWorkers(task, cfg, channels, profile, exclude, exploreCtx, graph).route;
+}
+
+function selectWorkers(task: Task, cfg: TickmarkrConfig, channels: BillingChannel[], profile?: RoutingProfile,
+  exclude?: ReadonlySet<string>, exploreCtx?: ExploreContext, graph?: readonly Task[]) {
   // OBS-1143: deny checks below read the probed identity the offered channels carry — the identity
   // discovery admitted them under. A seat no channel vouches for stays unknown (conservative).
   const observed = new Map(channels.flatMap((c) => (c.identity ? [[channelKey(c), c.identity] as const] : [])));
@@ -250,6 +255,12 @@ export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel
   const entry = cfg.routing.map[task.shape];
   const prefer = effectivePrefer(entry);
   const prefActive = !!(cfg.routing.allow || cfg.routing.deny);
+  const selection = (candidates: BillingChannel[], provenance: string, deviation?: RouteDeviation, tryFirst = false) => {
+    const chosen = candidates[0]!;
+    maybeSlaLint(lints, task, profile, slaMinutes, chosen);
+    const route = { assignment: toAssignment(chosen), ladder: ladderFor(task, entry), lints, provenance, ...(deviation && { deviation }) };
+    return { route, candidates, tryFirst };
+  };
   const disallowedPin = (via: string, model: string, kind: string) => {
     const d = disallowedBy(seat(via, model), cfg.routing);
     if (d) {
@@ -305,8 +316,7 @@ export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel
     const c = channels.find((c) => c.adapter === taskPin.via && c.model === taskPin.model);
     if (c && (!taskFloor || TIER_RANK[c.tier] >= TIER_RANK[taskFloor])) {
       lintFloor(c.tier, "task pin");
-      maybeSlaLint(lints, task, profile, slaMinutes, c);
-      return { assignment: toAssignment(c), ladder: ladderFor(task, entry), lints, provenance: `pin ${taskPin.via}:${taskPin.model} (task hint${src})` };
+      return selection([c], `pin ${taskPin.via}:${taskPin.model} (task hint${src})`, undefined, true);
     }
     const why = c ? `below task floor ${taskFloor}` : "unavailable";
     lints.push(`${task.id}: pinned ${taskPin.via}:${taskPin.model} ${why} — degrading to floor/auto (task hint${src})`);
@@ -318,8 +328,7 @@ export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel
     disallowedPin(entry.pin.via, entry.pin.model, "map pin (config routing.map)");
     const c = resolvePin(entry.pin, channels);
     lintMapPinFloor(c.tier);
-    maybeSlaLint(lints, task, profile, slaMinutes, c);
-    return { assignment: toAssignment(c), ladder: ladderFor(task, entry), lints, provenance: `${degraded}pin ${entry.pin.via}:${entry.pin.model} (config routing.map)` };
+    return selection([c], `${degraded}pin ${entry.pin.via}:${entry.pin.model} (config routing.map)`);
   }
 
   // map pool: operator-authored closed candidate set (v1.92) — sits between the pin (a
@@ -353,14 +362,13 @@ export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel
     }
     // No learned/explore inside pools: any spreads deterministically; ordered keeps declaration order;
     // complexity (rows 501, 502; D-2187 add.363) gives the task's own group its stable turns.
-    let chosen: BillingChannel;
+    let candidates = live;
     let said: string;
     if (pool.mode === "ordered") {
-      chosen = live[0];
-      said = `pool ordered ${channelKey(chosen)}`;
+      said = `pool ordered ${channelKey(live[0])}`;
     } else if (pool.mode === "any") {
-      chosen = rankAnyPool(live, task)[0];
-      said = `pool any ${channelKey(chosen)}`;
+      candidates = rankAnyPool(live, task);
+      said = `pool any ${channelKey(candidates[0])}`;
     } else {
       const members = admitted
         .map((id) => offered.find((c) => channelKey(c) === id))
@@ -370,12 +378,11 @@ export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel
         hardFrom: cfg.routing.hardFrom ?? HARD_FROM_DEFAULT, similarWithin: cfg.routing.similarWithin ?? SIMILAR_WITHIN_DEFAULT,
         graph, hash: spreadOffset(task),
       })!; // live is non-empty, so a member can take the task
-      chosen = pick.chosen;
+      candidates = [pick.chosen, ...pick.candidates.filter((c) => c !== pick.chosen)];
       said = pick.phrase;
     }
-    lintMapPinFloor(chosen.tier, "pool");
-    maybeSlaLint(lints, task, profile, slaMinutes, chosen);
-    return { assignment: toAssignment(chosen), ladder: ladderFor(task, entry), lints, provenance: `${degraded}${said} (config routing.map${skippedNote})` };
+    lintMapPinFloor(candidates[0].tier, "pool");
+    return selection(candidates, `${degraded}${said} (config routing.map${skippedNote})`);
   }
 
   const baseTier: Tier = floor ?? "cheap";
@@ -388,7 +395,7 @@ export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel
   // the spread rotates only what would otherwise fall to discovery order.
   const staticCmp = (a: BillingChannel, b: BillingChannel) =>
     preferIndex(a, prefer) - preferIndex(b, prefer) || marginalCostRank(a) - marginalCostRank(b) || TIER_RANK[a.tier] - TIER_RANK[b.tier];
-  const eligibleRaw = channels.filter((c) => TIER_RANK[c.tier] >= TIER_RANK[minTier]);
+  const eligibleRaw = channels.filter((c) => TIER_RANK[c.tier] >= TIER_RANK[minTier] && (!prefActive || !disallowedBy(c, cfg.routing)));
   if (!eligibleRaw.length) {
     let msg = `${task.id}: no channel at tier>=${minTier}; available: ${channels.map(channelKey).join(", ") || "(none)"}`;
     if (prefActive) {
@@ -483,8 +490,7 @@ export function route(task: Task, cfg: TickmarkrConfig, channels: BillingChannel
   // three arms below are mutually exclusive by construction
   const chosenBy = learnedChosen || (spreadDecided ? "via frontier spread"
     : prefer && preferIndex(eligible[0], prefer) < prefer.length ? "via prefer" : "cheapest sufficient tier");
-  maybeSlaLint(lints, task, profile, slaMinutes, eligible[0]);
-  return { assignment: toAssignment(eligible[0]), ladder: ladderFor(task, entry), lints, provenance: `${degraded}${bound}, marginal-cost auto (${chosenBy})`, ...(deviation ? { deviation } : {}) };
+  return selection(eligible, `${degraded}${bound}, marginal-cost auto (${chosenBy})`, deviation);
 }
 
 /**
@@ -579,6 +585,57 @@ export function nextChannel(
   const pool = candidatePool(current, task, cfg, channels, tried, (tier) => TIER_RANK[tier] >= TIER_RANK[current.tier], exclude, groups);
   const candidates = rankFailoverCandidates(pool, task, cfg, profile, groups);
   return candidates.length ? toAssignment(candidates[0]) : null;
+}
+
+/** Route a repair of existing work. The worker pool has already passed live role admission. */
+export function routeRepair(input: {
+  source?: Assignment;
+  fixed: boolean;
+  pinChanged?: boolean;
+  graph?: readonly Task[];
+  task: Task;
+  cfg: TickmarkrConfig;
+  channels: BillingChannel[];
+  exclude: ReadonlySet<string>;
+  tried: string[];
+  banned: (channel: string) => string | undefined;
+  reviewer: (author: Assignment) => string | null | undefined;
+  profile?: RoutingProfile;
+}): { assignment: Assignment; reviewer?: string; reason: string } | { reason: string } {
+  const { source, fixed, task, cfg, channels, exclude, tried, banned, reviewer, profile } = input;
+  const key = source && channelKey(source);
+  const sourceName = key ?? "unknown author channel";
+  const seen = channelExclusion(channels, tried);
+  let current = false;
+  const ban = key && banned(key);
+  const blocker = () => current ? "would leave no independent reviewer"
+    : ban ? `is banned after identical ${ban} failures` : "is unavailable or excluded from worker routing";
+  const excluded = new Set(exclude);
+  try {
+    for (;;) {
+      const { candidates, tryFirst } = selectWorkers(task, cfg, channels, profile, excluded, { noExplore: true }, input.graph);
+      const rank = (c: BillingChannel) => channelKey(c) === key ? -1 : Number(seen(c));
+      for (const c of candidates.sort((a, b) => rank(a) - rank(b))) {
+        const author = channelKey(c) === key;
+        if ((!author && fixed) || banned(channelKey(c))) continue;
+        if (author) current = true;
+        const assignment = toAssignment(c);
+        const pick = reviewer(assignment);
+        if (pick !== null) return { assignment, reviewer: pick,
+          reason: author ? "current author is routable" : `fallback because ${sourceName} ${blocker()}` };
+      }
+      // An enacted try-first hint can lose its reviewer. Re-enter the same
+      // selector with that seat excluded, just like an unavailable hint.
+      if (fixed || !tryFirst || input.pinChanged) break;
+      excluded.add(channelKey(candidates[0]));
+    }
+  } catch (error) {
+    if (!(error instanceof RoutingError)) throw error;
+    return { reason: `${fixed ? "uphold" : "repair"} route refused for ${sourceName}: ${error.message}. No worker route preserves an independent reviewer.` };
+  }
+  const consequence = current ? "" : ". The reviewer pool cannot be preserved through that route";
+  return { reason: `${fixed ? "uphold" : "repair"} route refused because ${sourceName} ${blocker()}${consequence}`
+    + (fixed ? ". Refusing the ladder." : ". No lawful replacement preserves independent review.") };
 }
 
 export type ClimbPick = Assignment & {

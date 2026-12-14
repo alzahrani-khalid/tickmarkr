@@ -1408,7 +1408,7 @@ describe("W (D-718) pooled resume restore by raw key and probed identity", () =>
         [model, { authed: true, probedAt: "2026-09-29T00:00:00.000Z", ...(identity ? { identity } : {}) }])),
     });
     const j = Journal.create(repo, runId);
-    j.append("run-start", undefined, { baseRef: await gitHead(repo), commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+    j.append("run-start", undefined, { baseRef: await gitHead(repo), commands: {}, testIntent: "declared-no-tests", graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
     j.append("task-dispatch", "T1", { assignment: { adapter: "fake", model: "fake-alias", channel: "api", tier: "frontier" }, attempt: 0 });
     j.append("channel-exclusion", "T1", { channel: excluded, reason: "auth-required", kind: "dead-channel" });
     writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: {} }));

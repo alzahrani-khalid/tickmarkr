@@ -226,12 +226,22 @@ run-end record keeps its old count; `outstanding unknown` never completes. An un
 graph says “not comparable” and supplies no borrowed denominator. Historical GATES RAN
 does not establish current completion.
 
+To reseat an owed review, use a clean checkout at the owed head and run
+`tickmarkr verify --record <runId> --task <T> --base <owed-base> --reviewer <adapter:model>`.
+The nominated seat must be installed and authenticated in doctor, have a matching vendor in the
+owed check's frozen declarations, meet the review floor, pass the global review deny check, and
+be independent of every recorded patch author. An approving verdict can discharge the original
+check without editing routing.
+
 A waived check whose defect is fixed later closes by supersede, never by the waive itself or an
 unverified fix (queue row 339; D-2181). Create a branch at the owed head with
 `git switch -c <branch> <owed head>`; commit the in-scope fix there; run
 `tickmarkr verify --record <runId> --task <T> --base <owed base> --supersede <check> --author <who wrote the fix>`
 on that branch; then merge that branch into the integration branch. `--author` is required on
-this path and names who wrote the fix. The fixing HEAD must contain the owed range, and the task's
+this path and names who wrote the fix. Add `--reviewer <adapter:model>` to nominate a reviewer
+under the same rules as reseating an owed review, even if the seat is outside the repository's
+review pool. The nominee must also be independent of `--author`. If the nomination is refused,
+the supersede stops before running the gates. The fixing HEAD must contain the owed range, and the task's
 recorded criteria and file scope plus a green independent battery (its reviewer outside both the
 original and the fixing authors) still gate it. A fix made above other tasks' later integration
 merges carries their files and is scope-red by design; the owed-head branch keeps the verified

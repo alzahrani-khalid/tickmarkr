@@ -235,16 +235,15 @@ test("test: an in-run scope amendment replays onto a graph where another task wa
   const released = replayScopeAmendments(repaired, events, true);
   expect(released.tasks.find((t) => t.id === "T1")!.files).toEqual(["owned.txt", "needed.txt"]);
   expect(released.tasks.find((t) => t.id === "T2")!.files).toEqual(["other.txt", "late.txt"]);
-  // Row 409 (D-2187 add.100 N1) replaces the release's refusal of the amended task's own drift with a lapse:
-  // a files[] drift is not applied (the loaded files stand) and the plain replay still refuses it
+  // A release over files[] drift requires evidence that the new definition covers the approval.
   const drifted = { ...repaired, tasks: repaired.tasks.map((t) => t.id === "T1" ? { ...t, files: ["renamed.txt"] } : t) };
-  expect(replayScopeAmendments(drifted, events, true).tasks.find((t) => t.id === "T1")!.files).toEqual(["renamed.txt"]);
+  expect(() => replayScopeAmendments(drifted, events, true)).toThrow(/T1.*owned.txt, needed.txt.*Fold/);
   expect(() => replayScopeAmendments(drifted, events)).toThrow(/T1 files\[\] changed beyond the approved amendment/);
-  // …and every non-files drift of the amended task's own definition lapses the grant under the release
+  // The same coverage test applies to a definition change with the original files[].
   const t1 = graph.tasks.find((t) => t.id === "T1")!;
   for (const change of [{ goal: "changed" }, { acceptance: ["changed"] }, { deps: ["T2"] }, { routingHints: { ...t1.routingHints, floor: "frontier" } }]) {
     const moved = { ...repaired, tasks: repaired.tasks.map((t) => t.id === "T1" ? { ...t, ...change } : t) };
-    expect(replayScopeAmendments(moved, events, true).tasks.find((t) => t.id === "T1")!.files).toEqual(["owned.txt"]);
+    expect(() => replayScopeAmendments(moved, events, true)).toThrow(/T1.*needed.txt.*Fold/);
     expect(() => replayScopeAmendments(moved, events)).toThrow(/definition changed beyond approval for T1/);
   }
   // an older approval row carries no fingerprint: the caller supplies the run snapshot's, and without one the release refuses

@@ -55,7 +55,14 @@ export const CliDriveSchema = z.object({
   listModels: ListModelsSchema.optional(),
   // Queue row 358; D-2184 add.14: only a measured buffering print mode may skip the pane review beat.
   paneReviewBuffersOutput: z.literal(true).optional(),
+  // Queue row SEAT-PROFILES-ACTIVATE: the flag that names the gate's owned activity log on the released print command,
+  // rendered directly after the binary so it precedes any option that consumes the next argv.
+  activityLogFlag: z.string().regex(/^--[a-z][a-z0-9-]*$/).optional(),
 }).strict().superRefine((drive, ctx) => {
+  // The renderer places the activity-log flag directly after the binary, so the template must start with it.
+  if (drive.activityLogFlag && !/^[a-z0-9-]+ /.test(drive.headless)) {
+    ctx.addIssue({ code: "custom", path: ["headless"], message: "an activityLogFlag template must start with its binary and a space" });
+  }
   for (const [field, template] of [["headless", drive.headless], ["interactive", drive.interactive]] as const) {
     if (template === null) continue;
     for (const placeholder of ["{promptFile}", "{model}"]) {
@@ -192,6 +199,9 @@ export const CLI_CATALOG: readonly CliEntry[] = [
       // Queue row 625: a pane review closed after 31 s with zero seat bytes as launch-never-started
       // while agy's transcript showed it reading the diff throughout. agy -p paints nothing until its verdict.
       paneReviewBuffersOutput: true,
+      // agy --log-file records the streamGenerateContent progress the review liveness reads (probed with the
+      // v2.34.0 seat probes; accepted by the released command, checked live on agy 1.5.29).
+      activityLogFlag: "--log-file",
       // No interactive probe is recorded (PROBE-agy-v190.md names the falsifier) — null keeps the
       // claim honest and the print fallback drives visible panes.
       interactive: null,

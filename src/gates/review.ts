@@ -22,7 +22,7 @@ import { resolveStateDir, stampStructuredInfra } from "./cache.js";
 import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, dewrapPaneVerdict, extractVerdictJson, generateVerdictNonce, type GateVia, parseAnchoredComments, runLlmDetailed, SeatLaunchError, verdictNonceLine } from "./llm.js";
 import type { GateResult } from "./types.js";
 import { reviewCostSection } from "./test-cost.js";
-import { classifyVerdictCause, type VerdictUnparseableCause } from "./verdict-cause.js";
+import { classifyVerdictCause, type ReviewActivityTimeout, type VerdictUnparseableCause } from "./verdict-cause.js";
 import { renderRulingsSection, type RuledTask } from "../run/rulings.js";
 import {
   captureDiffCapFor,
@@ -601,7 +601,7 @@ export function pickReviewer(
 // evidence about the WORK, which is why run-gates retries the review, never the worker (OBS-193).
 // OBS-1013 add.3: a parseable verdict whose closure ids match no carried fingerprint is a
 // `closure-mismatch` — a no-verdict about the carried materials (infra: re-route), never a parse defect.
-export type ReviewUnparseableCause = VerdictUnparseableCause | "launch-never-started" | "truncated" | "silent" | "closure-mismatch" | "seat-launch-failed"
+export type ReviewUnparseableCause = VerdictUnparseableCause | ReviewActivityTimeout | "launch-never-started" | "truncated" | "closure-mismatch" | "seat-launch-failed"
   // Row 417; D-2187 add.77: a reconnect-only stream (transport-death.ts), killed fast or ended so.
   | "transport";
 
@@ -1237,7 +1237,7 @@ ${responseRequirement}
   // a genuinely wrapped verdict behind it is reconstructed here, exactly as llm.ts would have.
   const echoFree = withoutExampleEcho(raw, nonce);
   const seat = via && llm.streamRaw === undefined ? dewrapPaneVerdict(echoFree, nonce) : echoFree;
-  const parsed = extractVerdictJson<ReviewVerdict>(seat, nonce);
+  const parsed = llm.activityTimeout ? null : extractVerdictJson<ReviewVerdict>(seat, nonce);
   // v2.6.8 T7: with zero carried ids nothing was asked to close, so volunteered closure ids are ignored —
   // a material red stays red, never no-verdict. With carried ids the closure protocol binds unchanged.
   const v = parsed && !priorMaterials.length ? { ...parsed, resolved: undefined, reraised: undefined } : parsed;
@@ -1250,18 +1250,19 @@ ${responseRequirement}
     // OBS-196: name the cause and persist the raw bytes — a ruled-on "unparseable" without its
     // evidence cannot be audited, and a cutoff must never be indistinguishable from a parse defect.
     const bytes = llm.seatAuthoredBytes ?? Buffer.byteLength(raw.trim(), "utf8");
-    const cause: ReviewUnparseableCause = closureMismatch ? "closure-mismatch" : closureInvalid ? "malformed-verdict"
+    const cause: ReviewUnparseableCause = llm.activityTimeout ?? (closureMismatch ? "closure-mismatch" : closureInvalid ? "malformed-verdict"
       : llm.transport ? "transport"
       : llm.launchNeverStarted ? "launch-never-started"
       : llm.silentAtBeat ? "silent"
       : llm.timedOut ? (bytes > 0 ? "timeout" : "silent")
-      : classifyVerdictCause(seat, nonce, "approve", llm);
+      : classifyVerdictCause(seat, nonce, "approve", llm));
     const failure = cause === "malformed-verdict"
       ? "review output unparseable"
       : cause === "closure-mismatch"
         ? "review verdict closes no carried fingerprint — closure ids match none of the carried materials"
         : "review dispatch failed — no structurally valid nonce-bound response";
-    const limit = llm.timedOut ? `; killed at review.timeoutMs ${cfg.review.timeoutMs} ms` : "";
+    const limit = llm.activityTimeout ? `; review timed out after ${seatMeta.seatDurationMs} ms (idle allowance ${cfg.review.timeoutMs} ms)`
+      : llm.timedOut ? `; killed at review.timeoutMs ${cfg.review.timeoutMs} ms` : "";
     const timeoutDetails = cause === "timeout"
       ? `${limit} after ${seatMeta.seatDurationMs} ms of a live seat. Increase review.timeoutMs to give the seat more time when the run is resumed`
       : limit;

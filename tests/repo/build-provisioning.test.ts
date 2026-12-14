@@ -6,6 +6,8 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { classifyRunnerOutput } from "../../src/gates/baseline.js";
+import { hostFaultSignature, isNpmCacheAccessDenial, splitNpmCacheAccessDenial } from "../../src/gates/host-fault.js";
 import { shq } from "../../src/adapters/types.js";
 import { resetSpawnForTests, setSpawnForTests, shell } from "../../src/run/git.js";
 import { NATIVE_PROCESS_TITLE_ENV, resetTitleEnvironmentForTests, setTitleEnvironmentForTests } from "../../src/run/title-environment.js";
@@ -247,13 +249,64 @@ test("Before default narrator cutover, changed docs/validation/screen-soak.md an
   } finally { rmSync(destination, { recursive: true, force: true }); }
 }, 30000);
 
+function packFiles(cwd: string, run = execFileSync): string[] {
+  const cache = mkdtempSync(join(tmpdir(), "tickmarkr-pack-cache-"));
+  try {
+    const output = run("npm", ["pack", "--dry-run", "--json", "--ignore-scripts", "--cache", cache], {
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000,
+    });
+    type PackEntry = { files: Array<{ path: string }> };
+    const packed = JSON.parse(String(output)) as PackEntry[] | Record<string, PackEntry>;
+    const [entry] = Array.isArray(packed) ? packed : Object.values(packed);
+    return entry!.files.map(file => file.path);
+  } catch (error) {
+    // Vitest's machine report keeps only the first error line. Retain npm's own
+    // cache diagnostic there when execFileSync wraps it in a multiline error.
+    const stderr = (error as { stderr?: string | Buffer }).stderr;
+    const lines = stderr?.toString().split(/\r?\n/) ?? [];
+    const denial = lines.find(isNpmCacheAccessDenial) ?? splitNpmCacheAccessDenial(lines);
+    if (denial) throw new Error(denial, { cause: error });
+    throw error;
+  } finally {
+    rmSync(cache, { recursive: true, force: true });
+  }
+}
+
+test("npm pack uses its own cache and npm access denial in that cache is infrastructure while an ordinary assertion is behavioral", () => {
+  let cache = "";
+  const pack = (fail: boolean) => packFiles(REPO, ((_command, args) => {
+    cache = args[args.indexOf("--cache") + 1];
+    expect(existsSync(cache)).toBe(true);
+    expect(cache).not.toBe(process.env.npm_config_cache);
+    if (fail) throw Object.assign(new Error("Command failed: npm pack"), {
+      stderr: `npm error code EACCES\nnpm error syscall mkdir\nnpm error path ${cache}/_cacache/tmp\n`,
+    });
+    return JSON.stringify([{ files: [{ path: "dist/run/title-preload.cjs" }] }]);
+  }) as typeof execFileSync);
+
+  expect(pack(false)).toEqual(["dist/run/title-preload.cjs"]);
+  const firstCache = cache;
+  expect(existsSync(firstCache)).toBe(false);
+  expect(() => pack(true)).toThrow(/EACCES.*_cacache/);
+  expect(cache).not.toBe(firstCache);
+  expect(existsSync(cache)).toBe(false);
+  const denial = "npm error Error: EACCES: permission denied, mkdir '/fixture/_cacache/tmp'";
+  expect(classifyRunnerOutput(denial, 1)).toBe("infra");
+  expect(classifyRunnerOutput("npm ERR! code EACCES\nnpm ERR! syscall mkdir\nnpm ERR! path /fixture/_cacache/tmp", 1)).toBe("infra");
+  expect(classifyRunnerOutput("npm ERR! code EACCES\nnpm ERR! path /fixture/output", 1)).toBeUndefined();
+  expect(hostFaultSignature({ name: "Error", message: denial })).toBe("npm-cache:EACCES");
+  const assertion = "AssertionError: expected fixture output to match";
+  expect(classifyRunnerOutput(`${denial}\n${assertion}`, 1)).toBe("regression");
+  expect(hostFaultSignature({ name: "AssertionError", message: denial })).toBeUndefined();
+  expect(hostFaultSignature({ name: "Error", message: "EACCES: permission denied, open '/fixture/data'" })).toBeUndefined();
+});
+
 // A2: the artifact the package ships, compiled by the real tsconfig into a test-owned tree (root dist may be
 // rebuilt by the serialized CLI tests) and loaded by the runner's own node through production shell.
 test("test: the shipped NodeNext preload loads as CommonJS through production shell under the runner's own node and the dist artifact is inside the package files set while a missing artifact selects one native payload", async () => {
   const build = isolatedBuild();
   const artifact = join(build, "dist/run/title-preload.cjs");
-  const packed = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: build, encoding: "utf8" })) as Array<{ files: Array<{ path: string }> }>;
-  expect(packed[0]!.files.map((f) => f.path)).toContain("dist/run/title-preload.cjs");
+  expect(packFiles(build)).toContain("dist/run/title-preload.cjs");
   const report = `${shq(process.execPath)} -e ${shq(`process.stdout.write(JSON.stringify({ node: process.execPath,
     cjs: Object.keys(require.cache).filter((k) => k.endsWith(".cjs")), options: process.env.NODE_OPTIONS ?? null,
     jsTitle: typeof Object.getOwnPropertyDescriptor(process, "title").get === "function" }))`)}`;

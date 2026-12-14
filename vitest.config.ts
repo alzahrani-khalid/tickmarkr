@@ -62,6 +62,7 @@ if (process.platform === "darwin" && existsSync(titlePreload) && !(process.env.N
 export const DIST_COUPLED_TESTS = [
   "tests/cli/bin.test.ts", // reader: builds a private entry, links each bin name to it and packs ROOT
   "tests/cli/cli.test.ts", // reader: spawns the helper's entry (ROOT when current, else private)
+  "tests/cli/focused-verify-exit.test.ts", // reader: sandboxed worker uses the helper's built entry
   "tests/cli/version.test.ts", // reader: as cli.test.ts
   // reader (OBS-965): pty-spawns the helper's entry. Its body is TICKMARKR_E2E-gated (skipped under `npm test`),
   // but the file is still collected, and `npm run e2e` runs it for real.

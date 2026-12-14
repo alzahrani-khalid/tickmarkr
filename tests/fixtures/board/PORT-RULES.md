@@ -66,7 +66,7 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
     of `now` (epoch seconds). `release` is always present: a card or null. `spec` is always present (queue row 335,
     D-2178 add.203): the base name of the run's `graph.json` `spec.paths[0]` without a final `.spec.md`, or null when
     the graph names no spec path. R12 adds `supersededBy`, R13 applies run truth, and R14 adds
-    `lastEventEpoch` and conditional `halted`. R18 adds `from` to a snapshot selected with a remote source.
+    `lastEventEpoch` and conditional `halted`. R18 adds `from` to a snapshot selected with a remote source. R19 adds `next`.
   - An empty answer: exactly `{ version: 1, empty: "no tickmarkr run under <roots>" }`, with the two texts
     combined under R18 when both sources are empty.
 - R2 Repository roots come first, from git's own files and never by running git, in this order:
@@ -93,12 +93,23 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
 - R4 Deliberate difference: every enumeration that Python leaves in native directory order (run folders, history
   journals, suite jobs) sorts by name. The newest journal by mtime wins, and the later name wins a tie. Journal lines
   split on LF only.
-- R5 The lock is the `graph.lock` of the root holding the run. It is compared with the run folder's name, not the
-  journal's runId.
-  - A match converts the pid with Python `int` semantics and probes `process.kill(pid, 0)`, zero and negative pids
-    included. Success is true; any throw is false.
-  - A mismatching readable lock gives pid null and alive null.
-  - A missing, unreadable or invalid matching lock gives pid null and alive false.
+- R5 (BOARD-HOST) The selected state root's `graph.lock` is matched to the run folder. Only an absent lock
+  permits liveness fallback to the newest durable `run-start` or `run-resume`. When both are present,
+  their qualified host IDs, positive integer PIDs and engagement IDs must agree. A lock belonging to another
+  run, an unreadable lock or PID, or disagreement yields unknown liveness without probing.
+  - A qualified ID matching the read-only machine-local identity establishes locality. Only then is the
+    bound PID probed with signal zero. Success and EPERM mean live, ESRCH means dead, and other errors mean unknown.
+  - A different qualified ID, or a qualified claim read against a verified empty local identity store, means
+    foreign. Unverifiable storage or a missing or invalid claim ID means unknown. Equal display names,
+    shared storage, root selection and elapsed time supply no locality evidence. Hostless legacy records
+    always yield unknown liveness and never authorize a probe.
+  - Foreign and unknown liveness are represented by `alive: null`. When the claim has a display name,
+    `host` carries `name`, `relation` (`foreign` or `unknown`) and `boundSec`. A complete beat matching
+    the current engagement and PID after its start sets the bound to 180 seconds. Otherwise an open test
+    span with a finite positive typical duration sets it to 1.5 times typical. The remaining cases use
+    600 seconds, including missing or invalid suite history.
+  - The frozen I/O goldens retain their original evidence. Reader assertions apply the hostless delta
+    explicitly, expecting null liveness, rejecting string PIDs, and omitting the halt record.
 - R6 History:
   - Exclude the current run, then take the newest six sibling journals.
   - p50 is the upper middle.
@@ -185,13 +196,12 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   - A session outside every repository counts every root and folder, as at the base (R3).
   - The reference searches every named root whatever project holds it, and reads paths through the kernel.
 - R12 Deliberate difference (queue row 393, D-2187 add.16): a full snapshot gains `supersededBy: string | null`, the
-  chosen release card's version (its folder name when the version is empty) when the run is ended and the card
-  folder's newest file is newer than the run's `endEpoch`; otherwise null (a live or reopened run, no card, or a card
-  no newer than the run's end). The reference has no such field.
+  chosen release card's version (its folder name when the version is empty) when its newest file is newer than
+  the run boundary in R19. Otherwise the field is null.
 - R13 Deliberate difference (queue row 398, D-2187 add.24): `src/board/run-truth.ts`, a pure module, is applied by
   `readRunBoard` after `summarize`; `summarize.ts` and the goldens are unchanged, and every golden layout (none holds a
-  failed or parked task, or an exclusion row naming a channel) keeps exact equality with the R14 fields removed
-  alongside the existing snapshot metadata. The R14 fields are checked separately.
+  failed or parked task, or an exclusion row naming a channel) keeps exact equality after the R5 delta and with the
+  R14 fields and snapshot metadata removed. The R14 fields are checked separately.
   - (a) A task is UNREACHABLE when it is not done and it is failed or parked, or its dependency closure reaches a
     failed or parked task. When any task is unreachable, a non-null `eta` gains `cannotFinish: true`, `stoppedBy`
     names the failed and parked roots (the unreachable tasks that are themselves failed or parked, in task order),
@@ -236,17 +246,18 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
     task under needs-you, read a task stranded behind a failed or parked task as pending (`waits on …`), showed no
     run-wide exclusion, and cut a failed task's error at 90 code points, mid-reason.
 
-- R14 (R239, reader half): after `summarize` succeeds, the pure `src/board/halt.ts` derives the full snapshot's
-  `lastEventEpoch` from the largest `tsEpoch` in the selected journal, independent of file mtime. A journal with no
-  events gives null. Invalid event timestamps still fail in `summarize`. The empty answer carries neither new field.
-  - `halted` is present only when `ended` is null, `alive` is not true and `lastEventEpoch` is a number. It uses R5's
-    existing verdict without another probe. A reused pid that probes successfully reads live, so there is no
-    `halted`. EPERM still reads false, and zero and negative pids still use R5's probe result.
+- R14 (R239, reader half, updated by BOARD-HOST): an open run's `lastEventEpoch` comes from the newest
+  eligible row in physical order in the current engagement. A daemon beat must be complete, match the
+  engagement and PID, and follow the engagement start. Without eligible evidence the value is null.
+  Ended runs retain the largest timestamp. Invalid timestamps still fail in the shared parser.
+  - A halt requires an open run, recency and a locally established dead PID under R5. An absent lock can
+    permit a halt when the qualified local lifecycle fallback proves death. The halt uses the existing verdict
+    without probing again.
   - The closed halt table has exactly `at`, `cause`, `signal`, and `line`. In both cases `at` is `lastEventEpoch`.
     A latest `exit-cause` row with `data.cause` equal to `deliberate` and no later `run-start` or `run-resume`
     gives cause `deliberate`, its nonblank string `data.signal` (otherwise null), and its 1-based journal line.
     Otherwise the cause is `unrecorded`, the signal is null, and the line is the newest timestamp's 1-based
-    journal line, with the later line winning ties. An `unclean` row describes an earlier leg.
+    journal line in physical order. An `unclean` row describes an earlier leg.
 
 - R15 (R239, shared wire validation): the pure, import-free `src/board/wire.ts` is canonical and
   `hooks/board/wire.ts` is its checked-in, byte-identical copy. The CLI can use the canonical module and the pane
@@ -262,7 +273,11 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
     number in the inclusive range −8640000000000 to 8640000000000 seconds. Optional `halted` has exactly
     `at`, `cause` (`deliberate` or `unrecorded`), `signal` (string or null) and `line` (positive integer).
     It requires `ended` null, `alive` false or null, and a numeric `lastEventEpoch` exactly equal to `at`.
-    Optional `from` accepts `local` or `remote`.
+    Optional `host` follows R5 and requires null liveness and an absent halt. The wire continues to accept
+    older reader snapshots with no host field. Optional `from` accepts `local` or `remote`.
+    Optional `next` accepts null or exactly `{ kind: "spec", name, atEpoch }`, with a versioned spec basename
+    and a finite file epoch in the same range as recency. A spec entry requires a finite end boundary or a halt
+    with false liveness, and no standing `supersededBy`. An absent field reads as null.
   - R15 supersedes B2's shape checks and B5's shape-validation and rejection-message clauses. `parseBoard`
     delegates shape validation to `checkBoard`, maps its codes to the existing pane messages, and displays
     `the board read was rejected` for a process rejection. B2's runtime import restriction still applies.
@@ -322,6 +337,27 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   | C6 | Remote empty, local reader throws | Exit 1 with the existing R9 local error. |
   | C7 | Remote snapshot fields | Preserve `alive`, `pid`, `halted`, `readAt`, `release` and `needsYou` as reported. The local release card has no role. |
 
+- R19 (BOARD-PHASE): `src/board/next.ts` decides the successor from the reader's journal and file observations.
+  The first applicable row wins:
+
+  | Row | Evidence | Result |
+  | --- | --- | --- |
+  | N1 | The chosen release card's newest file is strictly newer than the run boundary | Populate `supersededBy` (R12) and set `next` to null. |
+  | N2 | No finite end time for an ended run, and no finite halt time for an affirmatively local halted run | Set `next` to null. |
+  | N3 | Proven checkout and readable, versioned engagement spec, with an eligible successor file | Set `next` to `{ kind: "spec", name, atEpoch }` with the basename and its file mtime in epoch seconds. |
+  | N4 | Remaining cases | Set `next` to null. |
+
+  The boundary is `endEpoch` for an ended run or `halted.at` for an affirmatively local halted run.
+  N3 uses the validated engagement identity from the classified journal. A legacy run may use its per-run graph
+  snapshot when the definition hash matches its recorded origin and each graph change preserves provable spec
+  identity. An unproved legacy release gives no identity. The mutable root graph supplies no evidence.
+  The selected run must reside under the physical checkout's own `.tickmarkr` state root. Inspect only regular
+  direct children of that checkout's `specs` directory. The recorded spec must also resolve inside the
+  checkout. Symlinks and paths outside the checkout are ineligible. Candidate basenames match
+  `v<major>.<minor>.<patch>-<slug>.spec.md` with a strictly higher numeric version and mtime strictly after the
+  boundary. The greatest mtime wins, followed by the greatest basename in Unicode code-point order.
+  The timestamp describes the file's mtime only.
+
 ## B. Plugin board (`hooks/board/`)
 
 - B1 `board.tsx` is `reference/board.tsx` byte for byte except the types import reads from `"./state"`,
@@ -339,7 +375,7 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   the head, after contract S's stale line when that line is present, reads
   `no run live — showing the last run, <runId>, ended <age> ago` in `INK.warn`. When `supersededBy` is a non-empty
   string, the next line reads `older than release <supersededBy> — a newer run left no journal under these roots`
-  in `INK.warn`. A live or daemon-down head is unchanged and gains neither line. Contract S keeps precedence: at
+  in `INK.warn`. B14 extends the release notice to a proven halt. Contract S keeps precedence: at
   30 seconds the head is still exactly `STALE · read <readAt>` and the stale line still comes first. A task whose
   judge is `oracles` draws the seat `judge oracles` with no harness mark and no legend entry. Row 398 (D-2187
   add.24, R13) adds four pane rows:
@@ -366,7 +402,7 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   line. The reference test pins every other line.
 - B2 `state.d.ts` declares wire contract version 1 (R1), with no repository runtime import:
   - `RunSnapshot` gains `version: 1`, `readAt: string`, `release: ReleaseSnapshot | null` and `spec: string | null`,
-    and the optional `supersededBy?: string | null` (R12). Absent reads as null.
+    and optional `supersededBy` (R12) and `next` (R19) fields. Absent reads as null.
   - `eta` gains the optional `cannotFinish?: boolean` (R13, queue row 398, D-2187 add.24). Absent reads as false.
   - A task row's `state` may also read `blocked` (R13 (c), queue row 398, D-2187 add.24).
   - The snapshot gains the optional `exclusions?: { channel: string; cause: string; line: number }[]` (R13 (d),
@@ -507,3 +543,36 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
     without needs-you entries or a halted record differs from its local twin only by the M1 line
     whenever B10's shed output is unchanged. A change in shedding, including the omission count,
     is the exception.
+
+- B13 (BOARD-HOST): the pane keeps the head precedence of stale, proven halt, then ended. Only
+  `alive: false` permits the halted rendering in B11. A legacy halt alongside null liveness is ignored.
+  Below those precedence rows, the closed rendering table is:
+
+  | Snapshot | Life word | Colour |
+  | --- | --- | --- |
+  | Foreign with readable recency within its bound | `RUNNING ON <name> · last event <age> ago (<HH:MM>)` | `INK.pass` |
+  | Foreign with a future event | `ON <name> · last event <HH:MM> · clock ahead` | `INK.warn` |
+  | Foreign past its bound | `ON <name> · QUIET <age> · not proven down` | `INK.warn` |
+  | Foreign without readable recency | `ON <name> · last event time unavailable` | `INK.warn` |
+  | Remaining null liveness | `daemon liveness unknown` with ` · last event <age> ago` when readable | `INK.warn` |
+  | False liveness | `DAEMON DOWN` | `INK.fail` |
+  | True liveness | `LIVE` | `INK.pass` |
+
+  The age is the B1 frame clock minus `lastEventEpoch`, formatted with B1's age rule. Quiet adds
+  the wrapping hint `use the configured remote board source.` Open snapshots with null liveness keep
+  advancing their work clocks through stale frames and retain their normal cards and ETA. The shipped
+  hook passes the host and recency fields through B10 with the snapshot. The status line reads
+  `ended`, `daemon down`, or `live` for ended and true/false liveness as before; for null liveness it reads
+  `on <name>` for a named host (with ` quiet` past the bound) and `liveness unknown` otherwise.
+
+- B14 (BOARD-PHASE): an ended or proven halted snapshot with a spec successor prefixes its fresh life word
+  with `PREVIOUS RUN · `. It adds `NEXT · spec <name> · file updated <age> ago` in `INK.warn` before the merged
+  count, using the B1 frame clock minus the successor file mtime. Stale keeps the stale head and the NEXT line
+  continues to age. A standing release uses the R12 notice, including for a proven halt. With null or absent
+  `next`, the pane draws no previous-run prefix or NEXT line.
+
+### Residuals
+
+- ISOLATE-TRACKED covers escaped processes and writes that were restored before inspection.
+- SCRIPT-COMPLETENESS covers cached results and early green or baseline-matched exits.
+- STATE-TAMPER covers deliberate journal, state or reflog rewrites by repository writers.

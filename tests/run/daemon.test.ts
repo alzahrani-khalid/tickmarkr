@@ -21,7 +21,7 @@ import { runDaemon } from "../../src/run/daemon.js";
 import { gitHead, shOk, worktreePath } from "../../src/run/git.js";
 import { Journal, recordedTaskFailureKind } from "../../src/run/journal.js";
 import { normalizeGateOutcome } from "../../src/run/outcome.js";
-import { COMMIT, authedModels, setupRepo, T } from "../helpers/tmprepo.js";
+import { NO_TESTS_DECLARATION, COMMIT, authedModels, setupRepo, T } from "../helpers/tmprepo.js";
 import { sameBasePair } from "../helpers/worker-barrier.js";
 
 
@@ -181,12 +181,11 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
       // v2.6.7 T1 (closed order table): the fresh candidate's judge ‖ review precede its test gate
       "judge",
       "review",
-      "gate:test",
       "merge",
     ]);
     const gateStarts = starts.filter((event) => typeof event.data.gate === "string");
     expect(gateStarts.map((event) => event.data.gate)).toEqual(
-      events.filter((event) => event.event === "gate-result").map((event) => event.data.gate),
+      events.filter((event) => event.event === "gate-result" && !event.data.testProof).map((event) => event.data.gate),
     );
   });
 
@@ -418,7 +417,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
     appendFileSync(join(tickmarkrDir(repo), "config.yaml"), "integrationBranchPrefix: tickmarkr/\n");
     const j = Journal.create(repo, "run-resume");
     const baseRef = await gitHead(repo);
-    j.append("run-start", undefined, { baseRef, commands: {}, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+    j.append("run-start", undefined, { baseRef, commands: {}, testIntent: "declared-no-tests", graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
     j.append("task-dispatch", "T1");
     j.append("task-done", "T1");
     j.append("merge", "T1", { branch: `${legacyPrefix}/run-resume--T1` });
@@ -563,11 +562,15 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
 
     const evs = Journal.open(repo, "run-vacuous-inert").read();
     expect(evs.some((e) => e.event === "baseline-warning" && e.data.kind === "vacuous-oracle")).toBe(true);
-    // observational only: every gate still passes, the task still lands done, nothing parks or fails
+    // The warning is observational. The task still lands with every required gate satisfied.
     expect(s.done).toEqual(["T1"]);
     expect(s.failed).toEqual([]);
     expect(evs.filter((e) => e.event === "gate-result").length).toBeGreaterThan(0);
-    expect(evs.filter((e) => e.event === "gate-result").every((e) => e.data.pass === true)).toBe(true);
+    const gateRows = evs.filter((e) => e.event === "gate-result");
+    expect(gateRows.find((e) => e.data.gate === "test")?.data).toMatchObject({
+      skipped: true, testProof: { kind: "unconfigured" },
+    });
+    expect(gateRows.filter((e) => e.data.gate !== "test").every((e) => e.data.pass === true)).toBe(true);
     const g = JSON.parse(readFileSync(join(tickmarkrDir(repo), "graph.json"), "utf8"));
     expect(g.tasks.find((t: { id: string }) => t.id === "T1").status).toBe("done");
   });
@@ -797,7 +800,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
     );
     writeFileSync(
       join(tickmarkrDir(repo), "config.yaml"),
-      'judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1, prefer: ["fake3:f-1", "fake2:fake-9"] }\n',
+      `judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1, prefer: ["fake3:f-1", "fake2:fake-9"] }\ngates: ${JSON.stringify(NO_TESTS_DECLARATION)}\n`,
     );
     // doctor.json is the daemon's health source: fake3 is adapter-unauthed, so discoverChannels drops
     // its channels — a consult rebuilding candidates from config instead would have invoked it.

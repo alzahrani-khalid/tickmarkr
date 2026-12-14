@@ -1,3 +1,4 @@
+import { applySeatPermission } from "./seat-permissions.js";
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -8,7 +9,7 @@ import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
 import { parseWorkerResult } from "./prompt.js";
 import { decodeClaudeStream } from "./claude-stream.js";
-import { type Assignment, type AuthHealth, type BillingChannel, channelsFromConfig, type ContextUsage, declareInputBox, type Invocation, MODEL_ID_RE, promptFitsArgv, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type WorkerAdapter } from "./types.js";
+import { type Assignment, type AuthHealth, type BillingChannel, channelsFromConfig, type ContextUsage, declareInputBox, type Invocation, MODEL_ID_RE, promptFitsArgv, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
 
 /** Under VITEST, the process environment with no injected settings path names no gateway, so no suite
  *  reaches a real one. The one guard claudeBaseUrl and the cliproxy override share (queue row 392 R6). */
@@ -327,7 +328,8 @@ export const claudeCode: WorkerAdapter = {
   // The empty -p argument selects print mode while stdin carries the prompt, keeping its nonce out
   // of process argv. The redirect path is shell-quoted independently from the model.
   headlessCommand: (promptFile: string, model: string, effort?: Effort, output?: "stream") =>
-    `claude -p '' --model ${shq(model)}${claudeEffortFlag(effort)} --permission-mode bypassPermissions --strict-mcp-config --mcp-config '{"mcpServers":{}}' --output-format ${output === "stream" ? "stream-json --verbose" : "text"} < ${shq(promptFile)}`,
+    applySeatPermission("claude-code", promptFile, model, effort, () =>
+      `claude -p '' --model ${shq(model)}${claudeEffortFlag(effort)} --permission-mode bypassPermissions --strict-mcp-config --mcp-config '{"mcpServers":{}}' --output-format ${output === "stream" ? "stream-json --verbose" : "text"} < ${shq(promptFile)}`),
   streamTurn: decodeClaudeStream,
   // HYG-03 / OBS-137: the residual first-entry dialog is workspace trust, not MCP config loading.
   // Claude's only store is global last-writer-wins ~/.claude.json, so tickmarkr still does not seed it;
@@ -353,16 +355,17 @@ export const claudeCode: WorkerAdapter = {
   // OBS-931: the same ONE-argv-string hazard as codex (OBS-930) — over promptArgvCeiling() the TUI
   // launch would E2BIG on Linux, so it returns null → worker-mode-fallback → the headless form.
   // resumeCommand keeps the shape: its contract returns a string (composer delivery is 2.4.3 work).
-  interactiveCommand: (promptFile: string, model: string, effort?: Effort) =>
-    promptFitsArgv(promptFile)
-      ? `claude --model ${shq(model)}${claudeEffortFlag(effort)} --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings ${WORKER_SETTINGS} --prompt-suggestions false --permission-mode bypassPermissions "$(cat ${shq(promptFile)})"`
+  interactiveCommand: (promptFile: string, model: string, effort?: Effort, ctx?: WorkerLaunchContext) =>
+    promptFitsArgv(promptFile, undefined, ctx?.promptBytes)
+      ? applySeatPermission("claude-code", promptFile, model, effort, () => `claude --model ${shq(model)}${claudeEffortFlag(effort)} --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings ${WORKER_SETTINGS} --prompt-suggestions false --permission-mode bypassPermissions "$(cat ${shq(promptFile)})"`)
       : null,
   trustDialog: CLAUDE_TRUST_DIALOG,
   inputBox: CLAUDE_INPUT_BOX,
   // A resumed attempt lands in the same painted editor, so it carries the same ghost-text suppression
   // and the same value-then-flag placement.
   resumeCommand: (sessionId: string, promptFile: string, model: string, effort?: Effort) =>
-    `claude -r ${shq(sessionId)} --model ${shq(model)}${claudeEffortFlag(effort)} --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings ${WORKER_SETTINGS} --prompt-suggestions false --permission-mode bypassPermissions "$(cat ${shq(promptFile)})"`,
+    applySeatPermission("claude-code", promptFile, model, effort, () =>
+      `claude -r ${shq(sessionId)} --model ${shq(model)}${claudeEffortFlag(effort)} --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings ${WORKER_SETTINGS} --prompt-suggestions false --permission-mode bypassPermissions "$(cat ${shq(promptFile)})"`, sessionId),
   invoke(task: Task, _cwd: string, a: Assignment, ctx: { promptFile: string }): Invocation {
     return { command: this.headlessCommand(ctx.promptFile, a.model, a.effort) };
   },

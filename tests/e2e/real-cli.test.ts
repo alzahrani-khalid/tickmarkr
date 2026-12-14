@@ -9,7 +9,7 @@ import { compilePrd } from "../../src/compile/prd.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { marginalCostRank } from "../../src/route/router.js";
 import { shOk } from "../../src/run/git.js";
-import { makeRepo } from "../helpers/tmprepo.js";
+import { makeRepo, NO_TESTS_DECLARATION } from "../helpers/tmprepo.js";
 
 // Spends real tokens. Run with: TICKMARKR_E2E=1 npm run e2e
 describe.skipIf(process.env.TICKMARKR_E2E !== "1")("e2e: real CLI end-to-end", () => {
@@ -43,7 +43,7 @@ describe.skipIf(process.env.TICKMARKR_E2E !== "1")("e2e: real CLI end-to-end", (
     saveGraph(repo, compilePrd(join(repo, "feature.prd.md")));
     writeFileSync(
       join(tickmarkrDir(repo), "config.yaml"),
-      `judge: { adapter: ${cheapest.adapter}, model: ${cheapest.model} }\nconsult: { adapter: ${cheapest.adapter}, model: ${cheapest.model} }\ntaskTimeoutMinutes: 10\n`,
+      `judge: { adapter: ${cheapest.adapter}, model: ${cheapest.model} }\nconsult: { adapter: ${cheapest.adapter}, model: ${cheapest.model} }\ntaskTimeoutMinutes: 10\ngates: ${JSON.stringify(NO_TESTS_DECLARATION)}\n`,
     );
 
     const s = await runDaemon(repo, { driver: new SubprocessDriver(), runId: "run-e2e" });

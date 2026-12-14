@@ -12,7 +12,7 @@ import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { shq } from "../adapters/types.js";
 import { beginGateEvidence, redactGateOutput, type GateEvidenceOptions, type BaselineFileDuration } from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
-import { FORK_CAP_ENV, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, resolvedCapacity, verificationProtocol, type PhaseCapacityStamp } from "../run/git.js";
+import { FORK_CAP_ENV, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, verificationProtocol, withoutGitReplacements, type PhaseCapacityStamp } from "../run/git.js";
 
 // Outside the shared dependency symlink and ignored by the shipped repository.
 export const VITEST_CACHE_ENV = "TICKMARKR_VITEST_CACHE_DIR";
@@ -107,6 +107,27 @@ export function toManifestPath(file: string, cwd: string): string {
   let resolvedCwd = cwd;
   try { resolvedCwd = realpathSync(cwd); } catch { /* cwd unreadable — best effort with the given path */ }
   return relative(resolvedCwd, file).split(sep).join("/");
+}
+
+/** Attribute only destination paths in the committed candidate, with a proven common history. */
+export async function candidateChangedPaths(cwd: string, base: string | undefined, expectedHead?: string): Promise<ReadonlySet<string> | undefined> {
+  const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+  if (!base || !oid.test(base)) return;
+  return withoutGitReplacements(async () => {
+    const head = await shGit("git rev-parse --verify HEAD", cwd);
+    const candidate = head.stdout.trim();
+    if (head.code !== 0 || !oid.test(candidate) || (expectedHead !== undefined && candidate !== expectedHead)) return;
+    if (base === candidate) return;
+    const ancestry = await shGit(`git merge-base --is-ancestor ${base} ${candidate}`, cwd);
+    if (ancestry.code !== 0) return;
+    // A rename's destination also appears as an addition with rename detection disabled.
+    const diff = await shGit(`git diff --no-relative --no-renames --name-only --diff-filter=AM -z ${base} ${candidate} --`,
+      cwd, undefined, undefined, { bytes: true });
+    if (diff.code !== 0 || !diff.stdoutBytes) return;
+    const paths = diff.stdoutBytes.toString("utf8");
+    if ((paths && !paths.endsWith("\0")) || !Buffer.from(paths).equals(diff.stdoutBytes)) return;
+    return new Set(paths.split("\0").filter(Boolean));
+  });
 }
 
 export interface TestReportCompletion {
@@ -594,6 +615,7 @@ export function runManifestedTest(
     configuredCommand?: string;
     gate?: string;
     phase?: PhaseCapacityStamp["phase"];
+    changedPaths?: ReadonlySet<string>;
     baselineDurations?: readonly BaselineFileDuration[] | null;
     longestFile?: BaselineFileDuration | null;
     pollMs?: number;
@@ -639,7 +661,8 @@ export function runManifestedTest(
     for (const file of opts.manifest) {
       const startedAt = report.started[file];
       if (startedAt === undefined || file in report.completed) continue;
-      const budget = Math.min(overallCeilingMs, Math.max(hangBudgetFloorMs, fileHangBudgetMs(file, opts.baselineDurations, overallCeilingMs, opts.longestFile)));
+      const budget = opts.changedPaths?.has(file) ? overallCeilingMs
+        : Math.min(overallCeilingMs, Math.max(hangBudgetFloorMs, fileHangBudgetMs(file, opts.baselineDurations, overallCeilingMs, opts.longestFile)));
       const wallMs = at.wall - startedAt;
       const activeMs = wallMs - suspendedSince(credits, startedAt);
       if (activeMs >= budget || (atCeiling && budget === overallCeilingMs)) {
@@ -844,6 +867,7 @@ export function singleForkRetryCommand(base: string, cwd: string, stranded: read
 /** One configured runner execution, and its own collection under the same arguments and environment.
  * The installed runner is trusted (R28 add.1 option B); the nonce catches stale artifacts, not forgery. */
 export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
+  changedPaths?: ReadonlySet<string>;
   baselineDurations?: readonly BaselineFileDuration[] | null;
   longestFile?: BaselineFileDuration | null;
   overallCeilingMs?: number;
@@ -889,13 +913,17 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         }, null, 2) + "\n");
         writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
         spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
-        let invoked = await verificationPhase("first-pass", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
-          phase: "first-pass", configuredCommand,
-          evidence, manifest: files, nonce, reportPath, env,
-          baselineDurations: opts.baselineDurations?.map((d) => ({ ...d, file: toManifestPath(d.file, cwd) })),
+        const hangBudget = {
+          changedPaths: opts.changedPaths,
+          baselineDurations: opts.baselineDurations?.map(d => ({ ...d, file: toManifestPath(d.file, cwd) })),
           longestFile: opts.longestFile,
           overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS,
           pollMs: 20,
+        };
+        let invoked = await verificationPhase("first-pass", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
+          phase: "first-pass", configuredCommand,
+          evidence, manifest: files, nonce, reportPath, env,
+          ...hangBudget,
         }));
         if (invoked.capacityStamp) phaseCapacities.push(invoked.capacityStamp);
         let verdict = verifyManifestReport({ manifest: files, nonce, exitCode: invoked.exitCode,
@@ -924,8 +952,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           invoked = await verificationPhase("continuation", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
             phase: "continuation", configuredCommand,
             evidence, manifest: stranded, nonce, reportPath, env,
-            baselineDurations: opts.baselineDurations?.map(d => ({ ...d, file: toManifestPath(d.file, cwd) })),
-            longestFile: opts.longestFile, overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS, pollMs: 20,
+            ...hangBudget,
           }), recovery.firstNonce);
           if (invoked.capacityStamp) phaseCapacities.push(invoked.capacityStamp);
           evidenceReceipts.push(...invoked.evidenceReceipts);

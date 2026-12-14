@@ -1,12 +1,13 @@
+import { applySeatPermission } from "./seat-permissions.js";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { checkedAuthority } from "../run/git-trust.js";
 import type { TickmarkrConfig } from "../config/config.js";
 import type { Effort, Task } from "../graph/schema.js";
 import { probeVersion } from "./claude-code.js";
 import { parseWorkerResult } from "./prompt.js";
-import { type Assignment, type BillingChannel, channelsFromConfig, declareInputBox, type Invocation, MODEL_ID_RE, type ModelRetirement, promptFitsArgv, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type TrustVerdict, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
+import { type Assignment, type BillingChannel, channelsFromConfig, declareInputBox, type FocusedVerifyLaunch, type Invocation, MODEL_ID_RE, type ModelRetirement, promptFitsArgv, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type TrustVerdict, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
 
 // SPEND-07: codex writes per-session JSONL to ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl — date-partitioned,
 // NOT cwd-keyed. session_meta.payload.cwd is FILE-SCOPED (one codex exec per cwd). token_count events carry
@@ -111,7 +112,19 @@ export function renderCodexGitGrant(ctx?: Partial<WorkerLaunchContext>): string 
     }
     if (roots.some(root => /[\x00-\x1f\x7f"\\]/.test(root))) roots = [];
   } catch { roots = []; }
-  return `-c ${shq(`sandbox_workspace_write.writable_roots=[${roots.map(root => `"${root}"`).join(",")}]`)}`;
+  // The daemon provisions this leaf independently of Git authority.
+  const exchange = ctx?.focusedVerify?.dir;
+  if (exchange && isAbsolute(exchange) && !/[\x00-\x1f\x7f]/.test(exchange)) roots.push(exchange);
+  return `-c ${shq(`sandbox_workspace_write.writable_roots=[${roots.map(root => JSON.stringify(root)).join(",")}]`)}`;
+}
+
+// Codex filters inherited variables with names containing TOKEN from its tool shells.
+function focusedVerifyShellFlags(exchange?: FocusedVerifyLaunch): string {
+  if (!exchange) return "";
+  return Object.entries({
+    TICKMARKR_FOCUSED_VERIFY_DIR: exchange.dir,
+    TICKMARKR_FOCUSED_VERIFY_TOKEN: exchange.token,
+  }).map(([key, value]) => ` -c ${shq(`shell_environment_policy.set.${key}=${JSON.stringify(value)}`)}`).join("");
 }
 
 // OBS-125: codex 0.144.x gates enabled hooks behind PER-PROJECT-PATH hook trust — a NEW gate distinct
@@ -308,6 +321,16 @@ export const codexSeatCommand = (promptFile: string, model: string, effort: Effo
   return codexExec(promptFile, model, effort, leaf ? ` -c ${shq(`sandbox_workspace_write.writable_roots=["${leaf}"]`)}` : "");
 };
 
+/** Runtime options shared with the released launch, without replacing the probed sandbox mode. */
+export function codexProfileOptions(requirement: "W" | "R", context: Partial<WorkerLaunchContext> & { cwd: string }): string {
+  const mcp = codexMcpSuppressionFlags();
+  if (requirement === "W") {
+    return `${mcp} ${renderCodexGitGrant(context)}${focusedVerifyShellFlags(context.focusedVerify)}`.trim();
+  }
+  const leaf = codexSeatViteLeaf(context.cwd);
+  return [mcp, ...(leaf ? [`-c ${shq(`sandbox_workspace_write.writable_roots=["${leaf}"]`)}`] : [])].filter(Boolean).join(" ");
+}
+
 export const codex: WorkerAdapter = {
   id: "codex",
   vendor: "openai",
@@ -324,7 +347,11 @@ export const codex: WorkerAdapter = {
   // CODEX_HOOK_TRUST (OBS-125) clears the per-worktree "Hooks need review" gate while keeping the sandbox.
   // v2.6.7 T4 (D-1046): grantless — judge, review, consult and probe-model seats read the checkout and
   // never commit, so they get no writable git metadata. Workers launch through invoke() below.
-  headlessCommand: (promptFile: string, model: string, effort?: Effort) => codexExec(promptFile, model, effort, ""),
+  headlessCommand: (promptFile: string, model: string, effort?: Effort) =>
+    applySeatPermission("codex", promptFile, model, effort, (seat) =>
+      seat && (seat.role === "judge" || seat.role === "review")
+        ? codexSeatCommand(promptFile, model, effort, seat.invocation.cwd)
+        : codexExec(promptFile, model, effort, "")),
   // OBS-930: the visible pane runs the REAL TUI. Codex's TUI takes its prompt only as the [PROMPT]
   // positional (`codex --help`, 0.153.4 — no file/stdin form), so the launch inlines the file exactly
   // as the claude adapter does: the prompt is the LAST positional and every flag value is followed by
@@ -336,11 +363,12 @@ export const codex: WorkerAdapter = {
   // OBS-930 (Linux): the inlined prompt is ONE argv string and Linux caps one at 131072 bytes, so a
   // prompt over promptArgvCeiling() returns null → worker-mode-fallback → the headless form (types.ts).
   interactiveCommand: (promptFile: string, model: string, effort?: Effort, ctx?: WorkerLaunchContext) =>
-    promptFitsArgv(promptFile)
-      ? `codex -a never -s workspace-write ${CODEX_HOOK_TRUST} ${CODEX_NO_DAEMON} ${codexMcpSuppressionFlags()} ${renderCodexGitGrant(ctx)}${codexEffortFlag(effort)} --model ${shq(model)} "$(cat ${shq(promptFile)})"`
+    promptFitsArgv(promptFile, undefined, ctx?.promptBytes)
+      ? applySeatPermission("codex", promptFile, model, effort, () => `codex -a never -s workspace-write ${CODEX_HOOK_TRUST} ${CODEX_NO_DAEMON} ${codexMcpSuppressionFlags()} ${renderCodexGitGrant(ctx)}${focusedVerifyShellFlags(ctx?.focusedVerify)}${codexEffortFlag(effort)} --model ${shq(model)} "$(cat ${shq(promptFile)})"`)
       : null,
-  invoke(task: Task, cwd: string, a: Assignment, ctx: { promptFile: string; branch?: string; repoRoot?: string }): Invocation {
-    return { command: codexExec(ctx.promptFile, a.model, a.effort, ` ${renderCodexGitGrant({ ...ctx, cwd })}`) };
+  invoke(task: Task, cwd: string, a: Assignment, ctx: { promptFile: string; branch?: string; repoRoot?: string; focusedVerify?: FocusedVerifyLaunch }): Invocation {
+    return { command: applySeatPermission("codex", ctx.promptFile, a.model, a.effort, () =>
+      codexExec(ctx.promptFile, a.model, a.effort, ` ${renderCodexGitGrant({ ...ctx, cwd })}${focusedVerifyShellFlags(ctx.focusedVerify)}`)) };
   },
   parse: parseWorkerResult,
   // v1.22 T5: seed [projects."<repoRoot>"] trust_level="trusted" so fresh worktrees never stall on

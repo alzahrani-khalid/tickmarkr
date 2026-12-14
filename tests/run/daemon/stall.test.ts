@@ -231,7 +231,7 @@ describe("OBS-117 early-launch liveness (fake adapter, zero tokens)", () => {
     const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../src/run/daemon.ts"), "utf8");
     expect(src).not.toMatch(/\bsetInterval\s*\(/);
     expect(src).toMatch(/earlyLaunchLivenessMs/);
-    expect(src).toMatch(/!everHadOutput && Date\.now\(\) - attemptStart >= earlyLaunchLivenessMs/);
+    expect(src).toMatch(/!everHadOutput && !focused\?\.holdingInactivity && workerInactivity\(attemptStart\) >= earlyLaunchLivenessMs/);
     expect(src).not.toMatch(/setTimeout\([^)]*earlyLaunch/);
   });
 });

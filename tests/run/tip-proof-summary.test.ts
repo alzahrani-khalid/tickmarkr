@@ -66,7 +66,7 @@ test("test: a close whose latest cycle failed or was cancelled before completing
   // No delimited cycle at all is not evidence of anything.
   expect(runEndTipProof([pass("build"), pass("test")])).toEqual({ kind: "incomplete" });
 
-  // A close that never enters tip verification (nothing done) still records and announces exactly one proof.
+  // A command-free close records the declaration separately from the incomplete tip cycle.
   const { repo, fake } = setupRepo([T("T1", { humanGate: true })], {});
   const notifies: string[] = [];
   const driver = new SubprocessDriver();
@@ -76,7 +76,8 @@ test("test: a close whose latest cycle failed or was cancelled before completing
   expect(end.data.tipVerify).toBeUndefined();
   expect(end.data.tipProof).toEqual({ kind: "incomplete" });
   expect(summary.tipProof).toEqual(end.data.tipProof);
-  expect(notifies.at(-1)).toContain("tip proof: incomplete");
+  expect(end.data.testProof).toEqual({ kind: "unconfigured" });
+  expect(notifies.at(-1)).toContain("test: unconfigured proof");
 }, 60_000);
 
 test("test: a close after successful execution of every tip command records and announces fresh proof, so a successful fresh verification presented as reused fails", async () => {

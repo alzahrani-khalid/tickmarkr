@@ -5,6 +5,7 @@ import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
 import { parseWorkerResult, type ClassifiedWorkerResult } from "./prompt.js";
 import {
+  applySeatPermission,
   type Assignment,
   type AuthHealth,
   type BillingChannel,
@@ -183,7 +184,8 @@ export const qwen: WorkerAdapter = {
   channels: (cfg: TickmarkrConfig): BillingChannel[] => channelsFromConfig("qwen", cfg),
   hardcodedFlags: { binary: "qwen", flags: ["--safe-mode", "--approval-mode", "-m", "-o", "-p"] },
   headlessCommand: (promptFile: string, model: string) =>
-    `${QWEN_SKIP_UPDATE} qwen --safe-mode --approval-mode yolo -m ${shq(model)} -o json -p '' < ${shq(promptFile)}`,
+    `${QWEN_SKIP_UPDATE} ${applySeatPermission("qwen", promptFile, model, undefined, () =>
+      `qwen --safe-mode --approval-mode yolo -m ${shq(model)} -o json -p '' < ${shq(promptFile)}`)}`,
   harnessBannerRows: QWEN_HARNESS_BANNER_ROWS,
   // OBS-905: qwen has NO interactive form. The `-i "$(cat prompt)"` TUI launch put the whole prompt in
   // argv (the OBS-889 leak-and-census shape) and produced a rendered transcript the JSON decoder above

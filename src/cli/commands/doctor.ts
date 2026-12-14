@@ -1,3 +1,4 @@
+import { seatLaunchModes, seatPermissionLine, seatRoles } from "../../adapters/seat-permissions.js";
 import { writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { Script } from "node:vm";
@@ -2001,5 +2002,20 @@ export async function doctor(
   const lintSection = lintRows.length
     ? `\n${legend(`attention (${lintRows.length}):`)}\n${lintRows.join("\n")}`
     : "";
-  return containLines(`${header}\n${rows.join("\n")}${lintSection}${modelSummary}${drift}\nwrote ${stateDirName(cwd)}/doctor.json`, credential);
+  const permissionRows: string[] = [];
+  for (const adapter of adapters) {
+    if (!health[adapter.id]?.installed) continue;
+    for (const role of seatRoles) {
+      for (const launchMode of role === "worker" ? seatLaunchModes : ["headless", "pane"] as const) {
+        permissionRows.push(seatPermissionLine({
+          adapter: adapter.id, role, launchMode, installedRelease: health[adapter.id]?.version,
+          ...(adapter.streamTurn && (role === "judge" || role === "review") ? { output: "stream" } : {}),
+        }));
+      }
+    }
+  }
+  const permissionSection = permissionRows.length
+    ? `\n${legend("seat permissions:")}\n${permissionRows.join("\n")}`
+    : "";
+  return containLines(`${header}\n${rows.join("\n")}${lintSection}${modelSummary}${drift}${permissionSection}\nwrote ${stateDirName(cwd)}/doctor.json`, credential);
 }

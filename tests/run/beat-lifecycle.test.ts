@@ -6,10 +6,12 @@ import {
 import { release, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { beat } from "../../src/cli/commands/beat.js";
 import { dispatch } from "../../src/cli/index.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
+import { BEAT_LOOP_FIXTURE_DIR, beatLoopFixtureSource, teardownBeatFixture } from "../helpers/beat-loop.js";
+import { makeTestTempDir } from "../helpers/tmprepo.js";
 import { TeardownLedger } from "../helpers/owned-process.js";
 import { fakeProcessTable } from "../setup.js";
 import {
@@ -54,23 +56,15 @@ const BEAT_POLL_MS = 20;
 // child's timestamp with the parent's startedAt. Only sleeps use the shorter durations.
 const clockCli = join(realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-clock-"))), "cli.mjs");
 writeFileSync(clockCli, `
-import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { dispatch } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/index.ts")).href)};
 import { beat } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/commands/beat.ts")).href)};
 import { defaultBeatDeps } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/run/beat-lifecycle.ts")).href)};
+${beatLoopFixtureSource}
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const base = defaultBeatDeps();
-  const sleep = async (ms) => {
-    if (ms === ${SUPERVISION_BEAT_MS} && process.connected) {
-      const resume = once(process, "message");
-      process.send("first beat sleep");
-      await resume;
-      process.disconnect();
-      return;
-    }
-    await base.sleep(ms === ${SUPERVISION_BEAT_MS} ? ${SEAMED_BEAT_MS} : Math.min(ms, ${BEAT_POLL_MS}));
-  };
+  const sleep = (ms) => ms === ${SUPERVISION_BEAT_MS}
+    ? fixtureBeatSleep(${SEAMED_BEAT_MS}, loopRelease) : base.sleep(Math.min(ms, ${BEAT_POLL_MS}));
   const [command, ...args] = process.argv.slice(2);
   const { out, code } = await dispatch(command, args, { beat: (argv) => beat(argv, undefined, { ...base, sleep }) });
   if (out) (code === 1 ? console.error : console.log)(out);
@@ -90,7 +84,18 @@ const spawned = processes.children;
 // SCOPE-2290 A4: identity comes from a fake process table, not a blocking ps and lsof per read; the real reader keeps
 // its witness below ("the real-host witness ...") and every pid the table never spawned is still read for real.
 const table = fakeProcessTable(readProcessIdentity);
-afterEach(() => processes.teardown(cleanupKill));
+let loopDir: string;
+beforeEach(() => {
+  loopDir = makeTestTempDir("beat-loops-");
+  process.env[BEAT_LOOP_FIXTURE_DIR] = loopDir;
+});
+afterEach(async () => {
+  try {
+    await teardownBeatFixture(loopDir, processes, cleanupKill);
+  } finally {
+    delete process.env[BEAT_LOOP_FIXTURE_DIR];
+  }
+}, 20_000);
 
 const mkRepo = (state = true) => {
   const repo = realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-life-")));
@@ -280,7 +285,15 @@ test("the beat-lifecycle real-clock witness waits its real window and reds when 
   const repo = mkRepo();
   const env = { ...process.env };
   delete env[BEAT_GENERATION_ENV];
-  const real = deps({ env, cli: PRODUCTION_CLI, sleep: defaultBeatDeps().sleep });
+  const preload = join(loopDir, "real-clock-release.mjs");
+  writeFileSync(preload, beatLoopFixtureSource + `
+import { existsSync } from "node:fs";
+if (loopRelease) setInterval(() => {
+  if (existsSync(loopRelease)) process.exit(0);
+}, 25).unref();
+`);
+  const cli = [...PRODUCTION_CLI.slice(0, -1), "--import", pathToFileURL(preload).href, PRODUCTION_CLI.at(-1)!];
+  const real = deps({ env, cli, sleep: defaultBeatDeps().sleep });
   expect(await run(repo, ["start", "overseer", "--seat", "clock"], real)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as clock") });
   const { pid } = owner(repo, "overseer");
   const first = beatRecord(repo, "overseer");
@@ -765,7 +778,6 @@ describe("beat start", () => {
     expect(dead).toMatchObject({ code: 0, out: expect.stringContaining(`overseer recovered dead generation ${first.generation} (recorded pid ${first.pid} is gone)`) });
     expect(dead.out).toContain("ARMED as a:b");
     const second = owner(repo, "overseer");
-    processes.addPid(second.pid);
     expect(second.generation).not.toBe(first.generation);
     // old-seat stale record / new seat: refusal, then checked old-owner cleanup, then new-owner read-back
     process.kill(second.pid, "SIGKILL");
@@ -813,7 +825,6 @@ describe("beat start", () => {
     expect(pair.filter((code) => code === 0)).toHaveLength(1);
     const winner = owner(race, "overseer");
     expect(alive(winner.pid)).toBe(true);
-    processes.addPid(winner.pid);
 
     // Falsely successful launch: a child that never beats can never report started — the deadline
     // (fake clock, 60000 ms ceiling) refuses and rolls back only this generation.
@@ -1216,7 +1227,6 @@ describe("beat stop", () => {
     expect(alive(old.pid)).toBe(true);
     expect(supervisionStatus(barrier, "overseer").state).toBe("ARMED"); // no marker published either
     expect(kills.filter(([pid]) => pid === old.pid)).toEqual([]);
-    processes.addPid(old.pid);
 
     // A bound owner whose durable arm is ABSENT proves nothing — whether it was gone before the stop or removed
     // while stop read the identity: no signal, no marker, no deletion, and status names the mismatch.
@@ -1578,7 +1588,6 @@ test("test: production CLI recipes satisfy the closed detachment outcome table v
     const start = sh(shellOf(recipe.start, repo, "orchestrator", "seat:recipe"));
     expect(start.status, `${source} start: ${start.stderr}`).toBe(0);
     const child = owner(repo, "orchestrator");
-    processes.addPid(child.pid);
     expect(child.pgid).toBe(child.pid);
     const status = sh(shellOf(recipe.status, repo, "orchestrator", "seat:recipe"));
     expect(status.status, source).toBe(0);
@@ -1595,11 +1604,16 @@ test("test: production CLI recipes satisfy the closed detachment outcome table v
   const recipe = recipes(sources[0]);
   const repo = mkRepo();
   const out = mkdtempSync(join(tmpdir(), "tickmarkr-detach-"));
+  const sessionControl = join(loopDir, "session-control.mjs");
+  writeFileSync(sessionControl, beatLoopFixtureSource + `
+await fixtureBeatSleep(300_000, loopRelease);
+`);
+  const controlCommand = `'${process.execPath}' --import '${TSX}' '${sessionControl}' --loop`;
   const launcher = spawn("/bin/sh", ["-c", [
     shellOf(recipe.start, repo, "overseer", "receipt-seat"),
     `echo $? > '${out}/start'`,
-    `sleep 300 & echo $! > '${out}/control'`,
-    `( sleep 300 & echo $! > '${out}/orphan' )`,
+    `${controlCommand} & echo $! > '${out}/control'`,
+    `( ${controlCommand} & echo $! > '${out}/orphan' )`,
     `touch '${out}/ready'`,
     "wait",
   ].join("\n")], { detached: true, stdio: "ignore", env });
@@ -1608,10 +1622,12 @@ test("test: production CLI recipes satisfy the closed detachment outcome table v
   const launcherPgid = launcher.pid!;
   const control = Number(readFileSync(join(out, "control"), "utf8"));
   const orphan = Number(readFileSync(join(out, "orphan"), "utf8"));
-  processes.addPid(control, orphan);
+  await until(() => [control, orphan].every(pid => existsSync(join(loopDir, `loop-${pid}.json`))));
+  expect(launcher.exitCode).toBeNull();
+  expect(launcher.signalCode).toBeNull();
+  expect(psRow(launcherPgid)?.pgid).toBe(launcherPgid);
   expect(readFileSync(join(out, "start"), "utf8").trim()).toBe("0");
   const child = owner(repo, "overseer");
-  processes.addPid(child.pid);
   const before = { child: psRow(child.pid)!, control: psRow(control)!, orphan: psRow(orphan)! };
   const identity = readProcessIdentity(child.pid);
   const lastBeat = beatRecord(repo, "overseer").beatAt;

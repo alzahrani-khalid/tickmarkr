@@ -1,4 +1,5 @@
-import { matchesTrustDialog, type Assignment, type WorkerAdapter } from "../adapters/types.js";
+import { FOCUSED_VERIFY_DIR, FOCUSED_VERIFY_TOKEN, resolveSeatPermission, withSeatPermission, seatExchangeEnvironment } from "../adapters/seat-permissions.js";
+import { matchesTrustDialog, type Assignment, type FocusedVerifyLaunch, type WorkerAdapter } from "../adapters/types.js";
 import { paneLaunchCommand } from "../brand.js";
 import { agentShellCommand } from "../drivers/agent-env.js";
 import { DeliveryReadinessError } from "../drivers/herdr.js";
@@ -121,6 +122,9 @@ export async function runInteractiveSeed(opts: {
   assignment: Assignment;
   promptFile: string;
   taskTimeoutMinutes: number;
+  focusedVerify?: FocusedVerifyLaunch;
+  launchCommand?: string;
+  installedRelease?: string;
   // Fired the instant the trust key is spent, so a caller keeping a per-slot latch learns of the
   // answer even when this call ends by THROWING (the seed-line delivery below can) rather than
   // returning. `trustAnswered` on the result carries the same fact for every returning path; the
@@ -130,7 +134,19 @@ export async function runInteractiveSeed(opts: {
   const seed = opts.adapter.interactiveSeed!;
   // Queue row 439; D-2187 add.176: the seal travels with the launch, so a terminal created, adopted or recovered starts
   // the agent without the key; the recorded launch intent keeps a prefixed launch a shell line, never a typed turn.
-  await opts.driver.run(opts.slot, paneLaunchCommand(agentShellCommand(seed.launch(opts.assignment.model))));
+  const request = { adapter: opts.adapter.id, role: "worker", launchMode: "interactive-seed", installedRelease: opts.installedRelease } as const;
+  const command = opts.launchCommand ?? withSeatPermission({
+    ...request, profile: resolveSeatPermission(request),
+    invocation: { cwd: opts.slot.cwd, promptFile: opts.promptFile, focusedVerify: opts.focusedVerify },
+  }, () => seed.launch(opts.assignment.model));
+  // Real profiled adapters scrub reused panes. Legacy fake launches only need a wrapper
+  // when an exchange is supplied or the caller carries inherited credentials.
+  const needsExchangeEnvironment = opts.adapter.id === "codex" || opts.adapter.id === "claude-code" ||
+    opts.adapter.id === "agy" || opts.focusedVerify || FOCUSED_VERIFY_DIR in process.env || FOCUSED_VERIFY_TOKEN in process.env;
+  const launch = needsExchangeEnvironment
+    ? `( ${seatExchangeEnvironment("worker", opts.focusedVerify)}; ${command} )`
+    : command;
+  await opts.driver.run(opts.slot, paneLaunchCommand(agentShellCommand(launch)));
 
   // `trustAnswered` rides EVERY return below, including both early ones: the daemon initializes its
   // per-slot latch from it, and an omission there reads as "no key was sent" — the second-Enter defect.

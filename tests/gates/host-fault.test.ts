@@ -87,6 +87,17 @@ test("a red in which no single signature passes half of the failing tests stays 
   }
 });
 
+test("an npm cache permission denial survives the runner report while other access errors and assertions stay behavioral", async () => {
+  const cache = { name: "Error", message: "npm error Error: EACCES: permission denied, mkdir '/fixture/_cacache/tmp'" };
+  const unrelated = { name: "Error", message: "EACCES: permission denied, mkdir '/fixture/output'" };
+  expect(verify(await reportFor([[cache]])).meta).toMatchObject({
+    classification: "infra", signature: "npm-cache:EACCES",
+  });
+  for (const error of [unrelated, assertion, { ...cache, name: "AssertionError" }]) {
+    expect(verify(await reportFor([[error]])).meta.classification).toBe("regression");
+  }
+});
+
 function continued(first: TestReport, retry: TestReport) {
   const manifest = [file, "single.test.ts"];
   first.requested = manifest;

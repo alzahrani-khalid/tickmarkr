@@ -18,6 +18,7 @@ import { graphDefinitionHash, loadGraph, saveGraph, tickmarkrDir } from "../../.
 import { validateGraph } from "../../../src/graph/schema.js";
 import * as gateRunner from "../../../src/gates/run-gates.js";
 import { runDaemon } from "../../../src/run/daemon.js";
+import { parkDefinition } from "../../../src/run/split-release.js";
 import * as merge from "../../../src/run/merge.js";
 import { gitHead, sanitizeBranch, shOk, worktreePath, WORKTREES_DIR } from "../../../src/run/git.js";
 import { activeRetryBan, deferredReviewFindings, GATE_FINGERPRINT_CAP, journaledFailureBrief, Journal, normalizeGateFailure, GATE_SATISFIED_RELEASE, outstandingConsultGuidance, outstandingReviewFindings, pendingRepairFindings, recordedTaskFailureKind, REVIEW_UPHELD_RELEASE, structuredFindings, UNIDENTIFIED, upheldFeedbackByTask, type JournalEvent, type StructuredFinding } from "../../../src/run/journal.js";
@@ -2039,6 +2040,7 @@ test("test: a revival holding both an upheld review and consult guidance carries
     graphDefinitionHash: graphDefinitionHash(loadGraph(repo)),
   });
   writeFileSync(join(j.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+  j.append("task-dispatch", "T1", { attempt: 0, assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" } });
   j.append("gate-result", "T1", {
     gate: "review",
     pass: false,
@@ -2829,7 +2831,7 @@ describe("ES-2 daemon tier climb", () => {
       if (kind === "off") { expect(climbs).toHaveLength(0); continue; }
       expect(climbs).toHaveLength(1);
       const climb = climbs[0]!;
-      expect(climb.data).toMatchObject({ cause: kind === "repeat" ? "gate-fingerprint-cap" : kind === "repair" ? "repair-exhausted" : "gate-fail", gate: "acceptance", from: "fake:fake-1", to: "fake:fake-3", costDelta: 3 });
+      expect(climb.data).toMatchObject({ cause: kind === "repeat" ? "gate-fingerprint-cap" : "repair-exhausted", gate: "acceptance", from: "fake:fake-1", to: "fake:fake-3", costDelta: 3 });
       const red = rows.slice(0, rows.indexOf(climb)).reverse().find((e) => e.event === "gate-result" && e.data.gate === "acceptance")!;
       expect(climb.data.fingerprint).toBe(normalizeGateFailure(String(red.data.details)).slice(0, 500));
       expect(climb.data.fromTier).toBe("mid");
@@ -3024,3 +3026,94 @@ function reviewOnlySeat(repo: string, scriptPath: string): FakeAdapter {
 
 // Queue row 233 (D-2130): each small-window fixture owns its deadline seam.
 afterEach(resetAttemptHardTimeoutMsForTests);
+
+const BANNED_SEAT = { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" };
+const BANNED_CHANNEL = "fake:fake-1";
+
+async function parkedRetryBans(tag: string) {
+  const runId = `run-retry-definition-${tag}`;
+  const { repo, fake } = setupRepo([
+    T("T1", {
+      status: "human", files: ["repair.txt"], acceptance: [{ oracle: "command", command: "test -f repair.txt" }],
+      gates: ["build", "test", "lint", "evidence", "scope", "acceptance"],
+    }),
+    T("T2", { files: ["sibling.txt"] }),
+  ], { tasks: { T1: [{ shell: `echo fixed > repair.txt && ${COMMIT} fixed`, result: { ok: true, summary: "fixed" } }] } });
+  const base = loadGraph(repo);
+  const journal = Journal.create(repo, runId);
+  const baseRef = await gitHead(repo);
+  journal.append("run-start", undefined, { baseRef, commands: {}, graphDefinitionHash: graphDefinitionHash(base) });
+  writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: {} }));
+  writeFileSync(join(journal.dir, "graph.json"), JSON.stringify(base));
+  const definition = parkDefinition(base.tasks[0]!);
+  journal.append("task-dispatch", "T1", { assignment: BANNED_SEAT, attempt: 0 });
+  journal.append("gate-fingerprint-cap", "T1", { gate: "lint", channel: BANNED_CHANNEL, definition });
+  journal.append("consult-verdict", "T1", { action: "reroute", bannedChannel: BANNED_CHANNEL, definition });
+  journal.append("task-human", "T1", { kind: "reroute-exhausted", reason: "seat banned", definition });
+  journal.append("task-done", "T2");
+  journal.append("run-end", undefined, { human: ["T1"], done: ["T2"] });
+  const resume = (graphChanged = false) => runDaemon(repo, {
+    adapters: [fake], runId, resume: true, graphChanged, approvalWindowMs: 1,
+  });
+  const change = (id: string, patch: { files?: string[]; goal?: string }) => {
+    const graph = loadGraph(repo);
+    saveGraph(repo, { ...graph, tasks: graph.tasks.map((task) => task.id === id ? { ...task, ...patch } : task) });
+  };
+  const dispatches = () => journal.read().filter((row) => row.event === "task-dispatch" && row.taskId === "T1");
+  return { journal, resume, change, dispatches };
+}
+
+test("a proved task definition change resets both retry bans while ordinary restart unrelated graph change and unproved change retain them", async () => {
+  const run = await parkedRetryBans("goal");
+  const bans = () => [
+    activeRetryBan(run.journal.read(), "T1", BANNED_CHANNEL),
+    run.journal.replayResumeState().get("T1")?.rerouteBan,
+  ];
+  await run.resume();
+  expect(bans()).toEqual(["lint", BANNED_CHANNEL]);
+  run.change("T2", { goal: "updated sibling" });
+  await run.resume(true);
+  expect(bans()).toEqual(["lint", BANNED_CHANNEL]);
+
+  run.change("T1", { goal: "updated target" });
+  expect((await run.resume(true)).done).toContain("T1");
+  const history = run.journal.read();
+  const releaseAt = history.findIndex((row) => row.event === "task-approved" && row.taskId === "T1");
+  expect(releaseAt).toBeGreaterThan(0);
+  // Observe the folds at publication, before any dispatch could spend the bans.
+  const released = history.slice(0, releaseAt + 1);
+  const read = vi.spyOn(run.journal, "read");
+  try {
+    read.mockReturnValue(released);
+    expect(bans()).toEqual([undefined, undefined]);
+    expect(run.journal.replayResumeState().get("T1")?.attempts).toBe(1);
+    for (const unproved of [
+      released.slice(0, -1),
+      released.map((row) => row.event === "task-human" ? { ...row, data: { ...row.data, definition: undefined } } : row),
+      released.map((row) => ["consult-verdict", "gate-fingerprint-cap"].includes(row.event)
+        ? { ...row, data: { ...row.data, definition: undefined } } : row),
+    ]) {
+      read.mockReturnValue(unproved);
+      expect(bans()).toEqual(["lint", BANNED_CHANNEL]);
+    }
+  } finally { read.mockRestore(); }
+}, 180_000);
+
+test("a files-only widening permits one new dispatch while an unrelated task's widening or a repeated resume permits none", async () => {
+  const run = await parkedRetryBans("files");
+  expect(run.dispatches()).toHaveLength(1);
+  run.change("T2", { files: ["sibling.txt", "sibling-extra.txt"] });
+  await run.resume(true);
+  expect(run.dispatches()).toHaveLength(1);
+
+  // A files-only change is invisible to taskDefinitionFingerprint.
+  run.change("T1", { files: ["repair.txt", "extra.txt"] });
+  expect((await run.resume(true)).done).toContain("T1");
+  expect(run.dispatches()).toHaveLength(2);
+  await run.resume();
+  await run.resume(true);
+  expect(run.dispatches()).toHaveLength(2);
+  expect(run.journal.read().filter((row) => row.event === "task-approved" && row.taskId === "T1")).toHaveLength(1);
+  expect(run.journal.read().filter((row) => ["consult-verdict", "gate-fingerprint-cap"].includes(row.event) && row.taskId === "T1").map((row) => row.event))
+    .toEqual(["gate-fingerprint-cap", "consult-verdict"]);
+}, 180_000);

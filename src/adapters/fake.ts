@@ -3,14 +3,14 @@ import { dirname, join } from "node:path";
 import type { TickmarkrConfig } from "../config/config.js";
 import type { Task } from "../graph/schema.js";
 import { parseWorkerResult } from "./prompt.js";
-import { type Assignment, type AuthHealth, type BillingChannel, type ContextUsage, type Invocation, OPENCODE_BUSY_FRAME_MARKERS, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type WorkerAdapter, type WorkerResult } from "./types.js";
+import { applySeatPermission, type Assignment, type AuthHealth, type BillingChannel, type ContextUsage, type Invocation, OPENCODE_BUSY_FRAME_MARKERS, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type WorkerAdapter, type WorkerResult } from "./types.js";
 
 export interface FakeScript {
   // a step without `result` emits no trailer — scripts stall/quota scenarios.
   // `usage` (v1.7 SPEND-01): scripted synthetic token counts the step writes as a timestamped disk
   // record; collectUsage reads it POST-HOC, cursor-sliced. The whole suite trusts the fake, so it must
   // honor sinceMs exactly like a real adapter — ignoring the cursor is the bug this milestone fixes.
-  tasks: Record<string, Array<{ shell: string; result?: { ok: boolean; summary: string; deviations?: string[] }; usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; reasoning?: number } }>>;
+  tasks?: Record<string, Array<{ shell: string; result?: { ok: boolean; summary: string; deviations?: string[] }; usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; reasoning?: number } }>>;
   // Phase 47 (GATE-09): `judge` accepts a single value OR an array served sequentially per JUDGE
   // prompt (garbage-then-good / double-garbage fixtures). Scope drafting shares this fixture cursor;
   // a review/consult prompt between two judge calls never bumps it.
@@ -84,7 +84,12 @@ export class FakeAdapter implements WorkerAdapter {
 
   private judgeIdx = 0; // Phase 47: per-instance judge verdict cursor — advances only on TICKMARKR-JUDGE prompts
 
-  headlessCommand(promptFile: string, _model: string): string {
+  // A recording fixture can borrow a real adapter ID while its fake builders still run the script.
+  headlessCommand(promptFile: string, model: string): string {
+    return applySeatPermission("fake", promptFile, model, undefined, () => this.releasedHeadlessCommand(promptFile));
+  }
+
+  private releasedHeadlessCommand(promptFile: string): string {
     // Phase 47 (GATE-09): detect role at COMMAND-BUILD time. runHeadless/runViaDriver write the prompt
     // file BEFORE calling headlessCommand, so it exists here. The counter advances ONLY when the prompt
     // contains TICKMARKR-JUDGE — a review/consult prompt never touches it (research Pitfall 3).
@@ -155,12 +160,13 @@ export class FakeAdapter implements WorkerAdapter {
     return `bash -c 'grep -Eq "TICKMARKR-(JUDGE|SCOPE)" ${shq(promptFile)} && cat ${shq(serve("judge"))}; grep -q TICKMARKR-REVIEW ${shq(promptFile)} && cat ${shq(serve("review"))}; grep -q TICKMARKR-CONSULT ${shq(promptFile)} && cat ${shq(serve("consult"))}; true'`;
   }
 
-  resumeCommand(_sessionId: string, promptFile: string, model: string): string {
-    return this.interactiveCommand(promptFile, model) ?? this.headlessCommand(promptFile, model);
+  resumeCommand(sessionId: string, promptFile: string, model: string): string {
+    return applySeatPermission("fake", promptFile, model, undefined,
+      () => this.interactiveCommand(promptFile, model) ?? this.headlessCommand(promptFile, model), sessionId);
   }
 
   private stepCommand(taskId: string, n: number, nonce: string): string {
-    const steps = this.script.tasks[taskId] ?? [];
+    const steps = this.script.tasks?.[taskId] ?? [];
     const step = steps[Math.min(n, steps.length - 1)] ?? {
       shell: "true",
       result: { ok: false, summary: `fake script has no entry for ${taskId}` },
@@ -216,16 +222,20 @@ export class FakeAdapter implements WorkerAdapter {
     }
   }
 
-  invoke(task: Task, _cwd: string, _a: Assignment, ctx: { promptFile: string }): Invocation {
-    const n = this.attempts.get(task.id) ?? 0;
-    this.attempts.set(task.id, n + 1);
-    return { command: this.stepCommand(task.id, n, this.nonceFor(ctx.promptFile)) };
+  invoke(task: Task, _cwd: string, assignment: Assignment, ctx: { promptFile: string }): Invocation {
+    const command = applySeatPermission("fake", ctx.promptFile, assignment.model, assignment.effort, () => {
+      const n = this.attempts.get(task.id) ?? 0;
+      this.attempts.set(task.id, n + 1);
+      return this.stepCommand(task.id, n, this.nonceFor(ctx.promptFile));
+    });
+    return { command };
   }
 
   // task + attempt come from writePrompt's `<taskId>-a<n>.md` contract — interactiveCommand has no task arg
-  interactiveCommand(promptFile: string, _model: string): string | null {
+  interactiveCommand(promptFile: string, model: string): string | null {
     const m = /([A-Za-z0-9_-]+)-a(\d+)\.md$/.exec(promptFile);
-    return m ? this.stepCommand(m[1], Number(m[2]), this.nonceFor(promptFile)) : null;
+    return m ? applySeatPermission("fake", promptFile, model, undefined,
+      () => this.stepCommand(m[1], Number(m[2]), this.nonceFor(promptFile))) : null;
   }
 
   parse(output: string, nonce: string): WorkerResult {

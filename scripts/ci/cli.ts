@@ -269,16 +269,22 @@ const runAssert = async (args: readonly string[]): Promise<number> => {
   let actual: number | string = UNREADABLE;
   let verdict: "GREEN" | "RED" | "UNREADABLE" = "UNREADABLE";
   try {
-    if (args.length === 0) throw new Error("assert takes at least one record path");
+    const head = args[0] === "--head" ? args[1] : undefined;
+    if (args[0] === "--head" && !/^[0-9a-f]{40}$/.test(head ?? "")) throw new Error("assert --head needs a full commit SHA");
+    const sources = head === undefined ? args : args.slice(2);
+    if (sources.length === 0) throw new Error("assert takes at least one record path");
     const records: { source: string; record: CiRecord }[] = [];
-    for (const source of args) {
+    for (const source of sources) {
       try {
         records.push({ source, record: loadRecord(source) });
       } catch (error) {
         defects.push({ kind: "unreadable", source, error: message(error) });
       }
     }
-    const check = checkManifest(process.cwd(), records);
+    const root = process.cwd();
+    const check = head === undefined
+      ? checkManifest(root, records)
+      : manifestRules(commitManifest(root, head), head, records);
     expected = check.expected;
     if (defects.length === 0) {
       actual = check.actual;

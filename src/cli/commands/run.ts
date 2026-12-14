@@ -7,11 +7,11 @@ import { captureHost, parseDriverOverride, pickDriver, preflightHostDriver } fro
 import type { ExecutorDriver } from "../../drivers/types.js";
 import { loadGraph, onDiskSpecHash, readCompileRefusal } from "../../graph/graph.js";
 import { type TaskStatus } from "../../graph/schema.js";
-import { type RunSummary, formatSummary, resolveRunMode, runDaemon } from "../../run/daemon.js";
+import { type RunSummary, assertFreshGraphHasNoRunningTasks, formatSummary, resolveRunMode, runDaemon } from "../../run/daemon.js";
 import { isRunLockLive } from "../../run/lock.js";
 import { route, type ExploreContext, NO_EXPLORE_ENV } from "../../route/router.js";
 import { formatJournalNarration, Journal, loadRoutingProfile, newRunId, type JournalEvent, type OwedFold } from "../../run/journal.js";
-import { normalizeGateOutcome, type GateOutcomeKind } from "../../run/outcome.js";
+import { hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF_TEXT, type GateOutcomeKind } from "../../run/outcome.js";
 import { GLYPHS, LIVE } from "../../brand.js";
 import { cellWidth, fitCells } from "../../tui/cockpit/width.js";
 import { currentOwed, outstandingText } from "./report.js";
@@ -25,8 +25,7 @@ import { assertRefsWritable } from "../../run/git.js";
 // lifecycle step becomes ONE compact line — semantic glyph, task/run identity, short label, clipped
 // detail — measured through the cockpit width authority and coloured in the live palette.
 //
-// A pipe sees none of it: off a TTY every event returns formatJournalNarration's exact bytes, so the
-// machine-consumable surface is byte-identical to the raw journal formatter, suppression included.
+// Pipe narration retains the raw journal wording and adds the proof disposition where recorded.
 
 const onTty = (): boolean => process.stdout.isTTY === true;
 
@@ -290,6 +289,7 @@ const railSalient = (data: Record<string, unknown>): string[] =>
  */
 const gateResultDetail = (data: Record<string, unknown>): string | undefined => {
   if (typeof data.gate !== "string") return undefined;
+  if (hasUnconfiguredTestProof(data)) return `test ${UNCONFIGURED_PROOF_TEXT}`;
   switch (normalizeGateOutcome(data).kind) {
     case "passed":
       return `${data.gate} passed`;
@@ -311,10 +311,11 @@ const formatterDetail = ({ event, data }: JournalEvent): string | undefined => {
     return `done ${data.done.length}, failed ${Array.isArray(data.failed) ? data.failed.length : 0}`;
   }
   if (typeof data.gate === "string") {
+    const gate = data.tipOnly === true ? `tip-only ${data.gate}` : data.gate;
     if (event === "tip-verify-failed") {
-      return `${data.gate} failed${typeof data.lastMergedTask === "string" ? ` after ${data.lastMergedTask}` : ""}`;
+      return `${gate} failed${typeof data.lastMergedTask === "string" ? ` after ${data.lastMergedTask}` : ""}`;
     }
-    if (event === "tip-verify") return `${data.gate} passed`;
+    if (event === "tip-verify") return `${gate} passed`;
     if (event === "gate-result") return gateResultDetail(data);
     return `${data.gate}`;
   }
@@ -374,7 +375,7 @@ const RAIL_PROJECTION: Record<string, (data: Record<string, unknown>) => string 
       ? `gated ${d.gatedCommit.slice(0, 12)}, tip ${d.branchTip.slice(0, 12)}`
       : undefined,
   // CG2: the terminal row names its debt — a legacy record without a fold is unknown, never zero
-  "run-end": (d) => `outstanding ${recordedDebt(d) ?? "unknown"}`,
+  "run-end": (d) => `${isUnconfiguredProof(d.testProof) ? `test ${UNCONFIGURED_PROOF_TEXT} · ` : ""}outstanding ${recordedDebt(d) ?? "unknown"}`,
   "trust-auto-answer": (d) =>
     typeof d.adapter === "string" ? `${d.adapter}${typeof d.phase === "string" ? ` ${d.phase}` : ""}` : undefined,
   // SB-1: the census the ceiling released beside, and the budget the round ran under versus the one it
@@ -441,7 +442,20 @@ export function narrationRow(event: JournalEvent, runId: string, columns = proce
  *  (byte-identical, every event), the quiet rail on a TTY. Null means the rail suppressed it — the
  *  caller prints nothing. */
 export const narrationLine = (event: JournalEvent, runId: string): string | null =>
-  onTty() ? narrationRow(event, runId) : formatJournalNarration(event);
+  onTty() ? narrationRow(event, runId) : formatProofNarration(event);
+
+/** Preserve the journal formatter's legacy rows and extend proof-bearing rows. */
+export function formatProofNarration(event: JournalEvent): string {
+  const line = formatJournalNarration(event);
+  if (event.data.tipOnly === true && ["tip-verify", "tip-verify-failed"].includes(event.event)) {
+    return `${line} — tip-only test`;
+  }
+  if ((event.event === "gate-result" && hasUnconfiguredTestProof(event.data))
+      || (event.event === "run-end" && isUnconfiguredProof(event.data.testProof))) {
+    return `${line} — ${UNCONFIGURED_PROOF_TEXT}`;
+  }
+  return line;
+}
 
 /**
  * The daemon's narration sink, BOUND TO THE RUN IT NARRATES: the rail on a TTY, the raw journal
@@ -517,7 +531,9 @@ export const summaryGreen = (s: RunSummary) =>
 export function finalRail(s: RunSummary, cwd: string): string {
   if (!summaryGreen(s)) return "";
   const owed = currentOwed(Journal.open(cwd, s.runId).read(), cwd);
-  if (owed.known && owed.outstanding.length === 0) return `\nverified — execution complete, ${outstandingText(owed)}`;
+  if (owed.known && owed.outstanding.length === 0) {
+    return `\n${s.testProof ? "" : "verified — "}execution complete, ${outstandingText(owed)}`;
+  }
   const why = owed.known ? "" : ` (${owed.unknown[0]?.reason ?? "owed checks unreadable"})`;
   return `\nexecution complete; ${outstandingText(owed)}${why} — not green until outstanding is empty and known`;
 }
@@ -588,6 +604,8 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
     );
   }
   const graph = loadGraph(cwd);
+  const activeRun = isRunLockLive(cwd);
+  if (!activeRun) assertFreshGraphHasNoRunningTasks(graph);
   const diskSpec = onDiskSpecHash(cwd, graph);
   if (diskSpec && diskSpec.hash !== graph.spec.hash) {
     throw new Error(
@@ -606,7 +624,7 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
   // proceeds unchanged when anything is still dispatchable. When NOTHING is (all-terminal graph),
   // runDaemon's no-op refusal (GATE-FIX-4 defect 4) turns the old zero-work "finished" into an error.
   const TERMINAL_STATUSES: TaskStatus[] = ["done", "failed", "human"];
-  if (graph.tasks.some((t) => TERMINAL_STATUSES.includes(t.status)) && !isRunLockLive(cwd)) {
+  if (graph.tasks.some((t) => TERMINAL_STATUSES.includes(t.status)) && !activeRun) {
     console.warn(
       "tickmarkr: compiled graph carries terminal statuses from a prior run and no daemon is active — "
       + "run `tickmarkr compile <src>` to recompile; proceeding with stale graph",

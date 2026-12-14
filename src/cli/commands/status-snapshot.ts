@@ -3,11 +3,13 @@ import { join } from "node:path";
 import { z } from "zod";
 import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
+import { STALE_RUNNING_RECOVERY } from "../../run/daemon.js";
 import { decisionCommands } from "../../run/decision-verbs.js";
 import { effectiveEvents, fatalRunEndCause, Journal, type JournalEvent } from "../../run/journal.js";
+import { UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, readRunRecord, recordProjection, statusRunInputs } from "./status.js";
+import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, readRunRecord, recordProjection, statusRunInputs } from "./status.js";
 
 const instant = z.iso.datetime({ offset: true });
 const gate = z.enum(["unknown", "not-run", "disabled", "queued", "running", "passed", "failed"]);
@@ -91,7 +93,8 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const source = join(cwd, stateDirName(cwd), "runs", original.runId, "journal.jsonl");
   const { graph, record, operator, removed } = statusRunInputs(loaded, original, source);
   const events = effectiveEvents(record.events);
-  const daemon = daemonLiveness(events).state;
+  const liveness = daemonLiveness(events);
+  const daemon = liveness.state;
   const sequence = original.raw.split("\n").length - (original.raw.endsWith("\n") ? 1 : 0);
   const observedAt = Date.now();
   const basis = createHash("sha256").update(original.raw).digest("hex");
@@ -103,6 +106,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
     owed: { basis, fold }, basis,
   });
   const projection = recordProjection(record, graph, () => daemon !== "dead");
+  const ownerless = ownerlessRunningTasks(graph, record, liveness, projection.activity);
   const tasksById = new Map(state.tasks.map(task => [task.id, task]));
   const parks: StatusSnapshot["parks"] = [];
   const tasks = graph.tasks.map(task => {
@@ -124,8 +128,15 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
           token: parkToken(park) ?? null, commands: [...decision.commands], noDecision: decision.noDecision });
       }
     }
+    // The version-one wire schema has a closed gate-state enum. The disposition
+    // qualifies the task phase while the test cell retains its non-verdict state.
+    const phase = state?.gates.test?.testProof
+      ? [summary.phase, `test ${UNCONFIGURED_PROOF_TEXT}`].filter(Boolean).join(" · ")
+      : summary.phase;
+    const anomaly = ownerless.has(task.id);
     return {
-      id: task.id, title: task.title, deps: task.deps, state: state?.state ?? "unknown",
+      id: task.id, title: task.title, deps: task.deps,
+      state: anomaly && state?.state === "running" ? "unknown" : state?.state ?? "unknown",
       gates: Object.fromEntries(GATE_NAMES.map(name => [name, state?.gates[name]?.state ?? "unknown"])),
       tries: {
         round: Number.isInteger(dispatch?.data.attempt) ? Number(dispatch!.data.attempt) + 1 : null,
@@ -136,7 +147,9 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
         ? `${assignment.adapter}:${assignment.model}` : null, judge, reviewer },
       startedAt: own.find(row => row.event === "task-dispatch")?.ts ?? null,
       endedAt: last(own, "merge")?.ts ?? null,
-      now: { phase: summary.phase, since: summary.lastEvidenceAt, blocker: summary.blocker?.kind ?? null, nextAction: summary.blocker?.nextAction ?? null },
+      now: anomaly
+        ? { phase: OWNERLESS_RUNNING, since: null, blocker: "ownerless-running", nextAction: STALE_RUNNING_RECOVERY }
+        : { phase, since: summary.lastEvidenceAt, blocker: summary.blocker?.kind ?? null, nextAction: summary.blocker?.nextAction ?? null },
     };
   });
   const degraded = newestDegradedCapture(events);

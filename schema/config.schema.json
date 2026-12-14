@@ -690,6 +690,11 @@
         "test": {
           "type": "string"
         },
+        "noTests": {
+          "type": "boolean",
+          "const": true,
+          "description": "Declare that the project has no tests when no task test command is configured."
+        },
         "tipTest": {
           "type": "string"
         },

@@ -4,14 +4,16 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { beat } from "../../src/cli/commands/beat.js";
 import { dispatch } from "../../src/cli/index.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
+import { BEAT_LOOP_FIXTURE_DIR, beatLoopFixtureSource, releaseBeatLoops, teardownBeatFixture } from "../helpers/beat-loop.js";
+import { makeTestTempDir } from "../helpers/tmprepo.js";
 import { TeardownLedger } from "../helpers/owned-process.js";
 import { fakeProcessTable } from "../setup.js";
 import {
-  BEAT_CLAIM_WAIT, BEAT_GENERATION_ENV, acquireBeatClaim, beatClaimPath, beatOwnerPath, defaultBeatDeps, readProcessIdentity, releaseBeatClaim, withLegacyClaim,
+  BEAT_CLAIM_WAIT, BEAT_GENERATION_ENV, acquireBeatClaim, beatClaimPath, beatLogPath, beatOwnerPath, defaultBeatDeps, readProcessIdentity, releaseBeatClaim, withLegacyClaim,
   type BeatLifecycleDeps, type IdentityHost, type ProcessIdentity,
 } from "../../src/run/beat-lifecycle.js";
 import {
@@ -72,23 +74,15 @@ const BEAT_POLL_MS = 20;
 // child's timestamp with the parent's startedAt. Only sleeps use the shorter durations.
 const clockCli = join(realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-clock-"))), "cli.mjs");
 writeFileSync(clockCli, `
-import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { dispatch } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/index.ts")).href)};
 import { beat } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/cli/commands/beat.ts")).href)};
 import { defaultBeatDeps } from ${JSON.stringify(pathToFileURL(join(ROOT, "src/run/beat-lifecycle.ts")).href)};
+${beatLoopFixtureSource}
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const base = defaultBeatDeps();
-  const sleep = async (ms) => {
-    if (ms === ${SUPERVISION_BEAT_MS} && process.connected) {
-      const resume = once(process, "message");
-      process.send("first beat sleep");
-      await resume;
-      process.disconnect();
-      return;
-    }
-    await base.sleep(ms === ${SUPERVISION_BEAT_MS} ? ${SEAMED_BEAT_MS} : Math.min(ms, ${BEAT_POLL_MS}));
-  };
+  const sleep = (ms) => ms === ${SUPERVISION_BEAT_MS}
+    ? fixtureBeatSleep(${SEAMED_BEAT_MS}, loopRelease) : base.sleep(Math.min(ms, ${BEAT_POLL_MS}));
   const [command, ...args] = process.argv.slice(2);
   const { out, code } = await dispatch(command, args, { beat: (argv) => beat(argv, process.cwd(), { ...base, sleep }) });
   if (out) (code === 1 ? console.error : console.log)(out);
@@ -143,7 +137,18 @@ const spawned = processes.children;
 // SCOPE-2290 A4: identity comes from a fake process table, not a blocking ps and lsof per read; the real reader keeps
 // its witness below ("the real-host witness ...") and the lsof rows, and every pid the table never spawned is read for real.
 const table = fakeProcessTable(readProcessIdentity);
-afterEach(() => processes.teardown(cleanupKill));
+let loopDir: string;
+beforeEach(() => {
+  loopDir = makeTestTempDir("beat-loops-");
+  process.env[BEAT_LOOP_FIXTURE_DIR] = loopDir;
+});
+afterEach(async () => {
+  try {
+    await teardownBeatFixture(loopDir, processes, cleanupKill);
+  } finally {
+    delete process.env[BEAT_LOOP_FIXTURE_DIR];
+  }
+}, 20_000);
 
 const mkRepo = () => {
   const repo = realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-residual-")));
@@ -607,7 +612,6 @@ test("test: production beat start prints the recorded-seat legacy exit and migra
   expect(await run(repo, printed, watched)).toMatchObject({ code: 0, out: expect.stringContaining("DISARMED") });
   expect(await run(repo, ["start", "overseer", "--seat", "new:seat"], watched)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as new:seat") });
   const started = owner(repo, "overseer");
-  processes.addPid(started.pid);
   expect(await run(repo, ["status", "overseer", "--seat", "new:seat"], watched))
     .toMatchObject({ code: 0, out: `overseer ARMED (new:seat) — detached pid ${started.pid}, generation ${started.generation}` });
   expect(started.pid).not.toBe(legacy.pid);
@@ -643,7 +647,6 @@ test("test: production beat start prints the recorded-seat legacy exit and migra
   expect(migrated.out).toContain("overseer DISARMED — legacy:seat handed off");
   expect(existsSync(strandedClaim)).toBe(false);
   expect(await run(stranded, ["start", "overseer", "--seat", "new:seat"], watched)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as new:seat") });
-  processes.addPid(owner(stranded, "overseer").pid);
   expect(kills).toEqual([]);
   // POSITIVE COMPATIBILITY CONTROL: the unchanged old-format {tier, token, pid, claimedAt} bytes a pre-2.6.8 legacy
   // writer publishes, left by its real process killed holding them, are reclaimed by the same printed step on
@@ -673,7 +676,6 @@ test("test: production beat start prints the recorded-seat legacy exit and migra
   const dashStep = /`tickmarkr beat ([^`]+)`/.exec(dashExit.out)![1].split(" ");
   expect(await run(dashed, dashStep, watched)).toMatchObject({ code: 0, out: expect.stringContaining("DISARMED — --legacy handed off") });
   expect(await run(dashed, ["start", "overseer", "--seat", "new:seat"], watched)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as new:seat") });
-  processes.addPid(owner(dashed, "overseer").pid);
 
   // Missing seat: a seatless legacy arm gets no invented seat and no recipe.
   const seatless = mkRepo();
@@ -700,7 +702,6 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
   const started = await run(repo, ["start", "overseer", "--seat", "s"]);
   expect(started).toMatchObject({ code: 0, out: expect.stringContaining(`overseer reclaimed the claim of dead pid ${corpse} (token dead-token)`) });
   expect(started.out).toContain("ARMED as s");
-  processes.addPid(owner(repo, "overseer").pid);
   expect(existsSync(beatClaimPath(repo, "overseer"))).toBe(false);
   const stopCorpse = deadPid();
   put(beatClaimPath(repo, "overseer"), claimOf(stopCorpse, "stop-dead"));
@@ -859,7 +860,6 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
     expect([mode, step, recovered.code]).toEqual([mode, step, 0]);
     expect(recovered.out).toContain(`overseer recovered the removal lock of killed taker pid ${taker.pid}`);
     expect(recovered.out).toContain(verb === "stop" ? "overseer DISARMED" : "ARMED as s");
-    if (verb === "start") processes.addPid(owner(r, "overseer").pid);
     expect([mode, step, claimLeftovers(r), existsSync(beatClaimPath(r, "overseer"))]).toEqual([mode, step, [], false]);
   }
   // No ownerless instant: a removal lock first appears by the rename of a directory already holding its owner entry.
@@ -1020,8 +1020,7 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
       expect([shape, verb, result.code, result.out]).toEqual([shape, verb, 0, expect.stringContaining("overseer reclaimed the claim of dead pid")]);
       expect(result.out).toContain("overseer recovered dead generation gen-fixture");
       expect(result.out).toContain({ start: "ARMED as s", stop: "overseer DISARMED", legacy: "overseer DISARMED — s handed off", "one-shot": "overseer ARMED as s" }[verb]);
-      if (verb === "start") processes.addPid(owner(r, "overseer").pid);
-      else {
+      if (verb !== "start") {
         // The ordinary one-shot records the beat it was asked for (on the dead generation's arm, or a new initial one).
         expect([shape, verb, existsSync(beatOwnerPath(r, "overseer")), supervisionStatus(r, "overseer").state])
           .toEqual([shape, verb, false, verb === "one-shot" ? "ARMED" : "DISARMED"]);
@@ -1122,7 +1121,6 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
     expect(recoverer.out).toContain(`overseer reclaimed the claim of dead pid ${corpse2}`);
     expect(recoverer).toMatchObject({ code: 0, out: expect.stringContaining(verb === "start" ? "overseer ARMED as s" : "overseer DISARMED — published DISARMED") });
     const child = verb === "start" ? owner(resumed, "overseer").pid : undefined;
-    if (child) processes.addPid(child);
     expect(await deferred!).toMatchObject({ code: 0, out: expect.stringContaining(verb === "start" ? `retired detached pid ${child}` : "already stood down; checked no-op") });
     expect(existsSync(resumedClaim)).toBe(false);
     expect(existsSync(beatOwnerPath(resumed, "overseer"))).toBe(false);
@@ -1454,7 +1452,6 @@ test("test: production beat admits twelve concurrent one-shots and stop after ti
   const owned = mkRepo();
   expect((await run(owned, ["start", "overseer", "--seat", "s"])).code).toBe(0);
   const child = owner(owned, "overseer");
-  processes.addPid(child.pid);
   const ownedClaim = beatClaimPath(owned, "overseer");
   put(ownedClaim, JSON.stringify({ tier: "overseer", token: "tick", pid: child.pid, claimedAt: new Date().toISOString() }) + "\n");
   const stopWaits: number[] = [];
@@ -1568,7 +1565,6 @@ test("test: production beat readback reports confirmed death and missing Darwin 
   const restored = deps({ kill }, darwin);
   expect(await run(repo, ["start", "overseer", "--seat", "s"], restored)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as s") });
   const armed = owner(repo, "overseer");
-  processes.addPid(armed.pid);
   expect(await run(repo, ["status", "overseer", "--seat", "s"], restored)).toMatchObject({ code: 0, out: expect.stringContaining("ARMED (s)") });
   // lsof lost under a live owned beat: status and stop name lsof, nothing is signalled or removed.
   for (const verb of ["status", "stop"]) {
@@ -1607,7 +1603,7 @@ fs.rmSync = (path, ...rest) => {
   rmSync(path, ...rest);
   if (beat && !held && String(path).includes(".act.")) {
     held = true; fs.writeFileSync(gate + "/paused", "");
-    while (!fs.existsSync(gate + "/resume")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    while (!fs.existsSync(gate + "/resume") && !fs.existsSync(process.env.${BEAT_LOOP_FIXTURE_DIR} + "/release")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   }
 };
 syncBuiltinESMExports();`);
@@ -1615,7 +1611,6 @@ syncBuiltinESMExports();`);
   const handedOff = await run(handoff, ["start", "overseer", "--seat", "s"], handoffDeps);
   expect(handedOff).toMatchObject({ code: 0, out: expect.stringContaining("ARMED as s") });
   const handoffOwner = owner(handoff, "overseer");
-  processes.addPid(handoffOwner.pid);
   // start returned while its child sat between its first beat and that tick's return; the launch claim is released.
   expect([existsSync(join(gate, "paused")), existsSync(join(gate, "resume")), existsSync(beatClaimPath(handoff, "overseer"))]).toEqual([true, false, false]);
   const beatAt = () => JSON.parse(bytes(supervisionBeatPath(handoff, "overseer"))!) as { pid: number; beatAt: string };
@@ -1626,3 +1621,38 @@ syncBuiltinESMExports();`);
   expect(await run(handoff, ["status", "overseer", "--seat", "s"])).toMatchObject({ code: 0, out: expect.stringContaining(`ARMED (s) — detached pid ${handoffOwner.pid}`) });
   expect(await run(handoff, ["stop", "overseer", "--seat", "s"])).toMatchObject({ code: 0, out: expect.stringContaining(`retired detached pid ${handoffOwner.pid}`) });
 }, 120_000);
+
+test("beat teardown waits for every owned loop and reports a survivor without signalling a foreign or reused process", async () => {
+  const repos = [mkRepo(), mkRepo()];
+  const pids: number[] = [];
+  for (const repo of repos) {
+    const started = await run(repo, ["start", "overseer", "--seat", "cleanup"]);
+    const log = bytes(beatLogPath(repo, "overseer")) ?? "";
+    expect(started.code, `${started.out}\n${log}`).toBe(0);
+    pids.push(owner(repo, "overseer").pid);
+  }
+  expect(readdirSync(loopDir).sort()).toEqual(pids.map(pid => `loop-${pid}.json`).sort());
+
+  const foreign = processes.addChild(spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
+  const recycled = { pid: process.pid, birth: "previous holder", command: "previous loop" };
+  put(join(loopDir, `loop-${recycled.pid}.json`), JSON.stringify(recycled));
+
+  const recorded = JSON.parse(readFileSync(join(loopDir, `loop-${pids[1]}.json`), "utf8"));
+  const signal = vi.spyOn(process, "kill");
+  try {
+    await expect(releaseBeatLoops(loopDir, {
+      // Safe even on the slowest runner: the injected census reports a survivor on the first check, without waiting for a real process.
+      timeoutMs: 0,
+      inspect: owned => new Map(owned.map(pid => [pid, pid === recorded.pid ? recorded : "DEAD"])),
+    })).rejects.toThrow(`beat loop teardown survivors: ${recorded.pid} (birth ${recorded.birth})`);
+    await releaseBeatLoops(loopDir);
+    expect(signal).not.toHaveBeenCalled();
+  } finally {
+    signal.mockRestore();
+  }
+  for (const pid of pids) expect(readProcessIdentity(pid)).toBe("DEAD");
+  expect(foreign.exitCode).toBeNull();
+  expect(foreign.signalCode).toBeNull();
+  // The test owns the stand-in even though the loop ledger has no claim on it.
+  await killAndReap(foreign);
+}, 30_000);

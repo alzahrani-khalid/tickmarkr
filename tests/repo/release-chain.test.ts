@@ -4,7 +4,7 @@
 // the published tree are one tree. Both production entries run as the runbook calls them, from a synthetic source
 // repository carrying both scripts and the record tooling, against a scratch mirror whose raw origin is the public
 // URL with a repository-local insteadOf onto a local stand-in (tests/repo/release-docs.test.ts's mirror fixtures).
-// The candidate's npm is a stand-in: `ci` links the dependencies, `test` writes the record a green suite would.
+// The candidate's npm links dependencies and the npx stand-in writes each group's green CI record.
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -17,7 +17,13 @@ const VERIFY_SCRIPT = join(ROOT, "scripts/verify-export.sh");
 const MIRROR_HOOK_INSTALLER = join(ROOT, ".planning/install-mirror-hooks.sh");
 const PUBLIC_HTTPS = "https://github.com/alzahrani-khalid/tickmarkr.git";
 const PAGES = ["ARCHITECTURE.md", "CLI-DESIGN.md", "CONVENTIONS.md", "INTEGRATIONS.md", "STACK.md", "STRUCTURE.md", "TESTING.md"];
-const TESTS = ["tests/chain/a.test.ts", "tests/chain/b.test.ts"];
+const TESTS = [
+  ["tests/chain/a.test.ts", "suite"],
+  ["tests/chain/b.test.ts", "keys-ledger"],
+  ["tests/chain/c.test.ts", "built-cli"],
+  ["tests/chain/d.test.ts", "sync-heavy"],
+  ["tests/chain/e.test.ts", "signal-reaper"],
+] as const;
 const SKILL_TAGS = ["v9.9.8", "v9.9.9"];
 
 type Ran = { status: number | null; stdout: string; stderr: string };
@@ -47,7 +53,7 @@ function snapshot(dir: string): Record<string, string> {
   return files;
 }
 
-/** A synthetic source checkout (both release scripts, the record tooling, two tracked test files, the docs pages
+/** A synthetic source checkout (both release scripts, the record tooling, one tracked test file per project, the docs pages
  * the exporter ships), a scratch mirror with its identity guard installed, and the two production entries. */
 async function chain(root: string) {
   const source = join(root, "source");
@@ -71,8 +77,9 @@ async function chain(root: string) {
   write(join(source, ".gitignore"), "/node_modules\n");
   for (const page of PAGES) write(join(source, "docs/codebase", page), `# ${page}\n`);
   for (const script of [EXPORT_SCRIPT, VERIFY_SCRIPT]) write(join(source, "scripts", script.split("/").at(-1)!), readFileSync(script));
+  write(join(source, "scripts/run-ci-vitest.sh"), readFileSync(join(ROOT, "scripts/run-ci-vitest.sh")));
   cpSync(join(ROOT, "scripts/ci"), join(source, "scripts/ci"), { recursive: true });
-  for (const file of TESTS) write(join(source, file), "");
+  for (const [file] of TESTS) write(join(source, file), "");
   await out(source, "init", "-q");
   await out(source, "add", "-A");
   await out(source, "commit", "-qm", "source");
@@ -101,16 +108,33 @@ async function chain(root: string) {
 
   const bin = join(root, "bin");
   write(join(bin, "npm"), `#!/usr/bin/env bash
-case "$1" in
-  ci) ln -s "$NODE_MODULES_FIXTURE" node_modules ;;
-  test) sed "s/@HEAD@/$(git rev-parse HEAD)/" "$SUITE_RECORD" > "$TICKMARKR_CI_RECORD"; echo " Test Files  2 passed (2)" ;;
-esac
+if [ "$1" = ci ]; then ln -s "$NODE_MODULES_FIXTURE" node_modules; fi
 `);
-  chmodSync(join(bin, "npm"), 0o755);
-  write(join(root, "suite.record.json"), recordText("@HEAD@", TESTS.map((file) => [file, "suite"] as const)));
+  write(join(bin, "npx"), `#!/usr/bin/env node
+const { readFileSync, writeFileSync } = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const [, , tool, mode, ...args] = process.argv;
+if (tool !== "vitest") process.exit(99);
+const projects = args.filter((_, i) => args[i - 1] === "--project");
+const record = JSON.parse(readFileSync(process.env.RECORD_FIXTURE, "utf8"));
+record.files = record.files.filter(({ project }) => projects.includes(project));
+if (mode === "list") {
+  const output = args.find((arg) => arg.startsWith("--json=")).slice(7);
+  writeFileSync(output, JSON.stringify(record.files.map(({ file, project }) => ({
+    file: process.cwd() + "/" + file, projectName: project,
+  }))));
+} else if (mode === "run") {
+  record.head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  record.tests = record.tests.filter(({ project }) => projects.includes(project));
+  writeFileSync(process.env.TICKMARKR_CI_RECORD, JSON.stringify(record));
+} else process.exit(99);
+`);
+  for (const name of ["npm", "npx"]) chmodSync(join(bin, name), 0o755);
+  const records = join(root, "record.json");
+  write(records, recordText("@HEAD@", TESTS));
   const env = {
     PATH: `${bin}:${process.env.PATH}`, VITEST_MAX_FORKS: "1",
-    NODE_MODULES_FIXTURE: dependencies, SUITE_RECORD: join(root, "suite.record.json"),
+    NODE_MODULES_FIXTURE: dependencies, RECORD_FIXTURE: records,
   };
   const proofPath = await out(source, "rev-parse", "--path-format=absolute", "--git-path", "tickmarkr-release/export-proof.json");
   return {
@@ -157,10 +181,14 @@ describe.skipIf(!existsSync(MIRROR_HOOK_INSTALLER) || !existsSync(EXPORT_SCRIPT)
       const c = await chain(root);
       const verified = await c.verify();
       expect(verified.status, `${verified.stdout}${verified.stderr}`).toBe(0);
-      const decided = verified.stdout.split("\n").filter((line) => /^(RECORD_VERDICT|SET_ORACLE) /.test(line));
+      const lines = verified.stdout.split("\n");
+      const decided = [
+        lines.filter((line) => line.startsWith("RECORD_VERDICT ")).at(-1),
+        lines.find((line) => line.startsWith("SET_ORACLE ")),
+      ];
       expect(decided).toEqual([
-        "RECORD_VERDICT verdict=CLEAN files=2 tests=2 failed=0 unfinished=0 unhandled=0 rpc=0 reason=passed",
-        "SET_ORACLE verdict=GREEN expected=2 actual=2 defects=0",
+        "RECORD_VERDICT verdict=CLEAN files=5 tests=5 failed=0 unfinished=0 unhandled=0 rpc=0 reason=passed",
+        "SET_ORACLE verdict=GREEN expected=5 actual=5 defects=0",
       ]);
       const proof = c.proof();
       expect(proof).toEqual({

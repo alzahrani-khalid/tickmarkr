@@ -51,6 +51,16 @@ const golden = (name: string) => readFileSync(join(import.meta.dirname, "../fixt
 const PINNED_HARNESS = "/opt/tickmarkr/lib/node_modules/tickmarkr/dist/cli/index.js";
 const goldenPlan = (repo: string, argv: string[] = []) => plan(argv, repo, allAdapters(), PINNED_HARNESS);
 
+// The committed fixtures pin routing and layout. Check the appended permission diagnostics separately.
+function expectPlanGolden(output: string, fixture: string, rows: number): void {
+  const [routing, permissions] = output.split("\n\nseat permissions:\n");
+  expect(routing).toBe(fixture);
+  const permissionRows = permissions.split("\n");
+  expect(permissionRows).toHaveLength(rows);
+  expect(permissionRows).toContain("  claude-code worker headless permissions: confined");
+  expect(permissionRows).toContain("  claude-code review headless permissions: unconfined (no probe for the streaming invocation)");
+}
+
 const verifiedDefaultModels = (id: string) => authedModels(Object.keys(DEFAULT_CONFIG.tiers[id]?.models ?? {}));
 
 const DOCTOR5 = Object.fromEntries(
@@ -361,13 +371,13 @@ describe("T4 v1.50 brand pass — plan, run narration, report", () => {
     expect(fixture).toContain(expected);
     expect(output).not.toContain("auto-prefer is routing around it");
     expect(fixture).not.toContain("auto-prefer is routing around it");
-    expect(output).toBe(fixture);
+    expectPlanGolden(output, fixture, 4);
   });
 
   test("plan non-tty output is byte-identical to the golden fixture (regenerated for the v1.51 T4 mode header + derivation lines)", async () => {
     setTTY(false);
-    expect(await goldenPlan(mkBasicRepo())).toBe(golden("plan-basic.txt"));
-    expect(await goldenPlan(mkLintRepo())).toBe(golden("plan-lints.txt"));
+    expectPlanGolden(await goldenPlan(mkBasicRepo()), golden("plan-basic.txt"), 16);
+    expectPlanGolden(await goldenPlan(mkLintRepo()), golden("plan-lints.txt"), 4);
     // Rows 362 and 367 R5 (D-2187): the goldens carry the seat pools block, and the routed author
     // claude-code:haiku shares the configured judge's vendor, so the run's judge is the independent pick.
     expect(golden("plan-basic.txt")).toContain("\nseat pools:\n  worker: claude-code:fable, ");
@@ -389,12 +399,12 @@ describe("T4 v1.50 brand pass — plan, run narration, report", () => {
     expect(chainOf("C")).toBe("depth 0 · wave 4 at concurrency 2");
     // the committed bytes are the oracle; this test only reads them
     const before = golden("plan-chain.txt");
-    expect(out).toBe(before);
+    expectPlanGolden(out, before, 16);
     expect(golden("plan-chain.txt")).toBe(before);
     // no chains: every row is depth 0
     const flat = await goldenPlan(mkBasicRepo());
     expect(flat.match(/^    chain: depth (\d+)/gm)).toEqual(["    chain: depth 0"]);
-    expect(flat).toBe(golden("plan-basic.txt"));
+    expectPlanGolden(flat, golden("plan-basic.txt"), 16);
   });
 
   test("plan renders the real status for wave-less tasks: a pending task behind a running dependency is blocked, not 'not pending' (OBS-1018 review)", async () => {
@@ -873,3 +883,7 @@ describe("T4 v1.50 brand pass — plan, run narration, report", () => {
     expect(tty.replace(/\x1b\[[0-9;]*m/g, "").split("\n").filter((l) => !/^─+$/.test(l)).join("\n")).toBe(plain);
   });
 });
+
+// Launch confinement is opt-in (activeSeatConfinement, queue row SEAT-PROFILES-ACTIVATE); this file exercises confined launches.
+beforeEach(() => { vi.stubEnv("TICKMARKR_SEAT_CONFINEMENT", "all"); });
+afterEach(() => { vi.unstubAllEnvs(); });

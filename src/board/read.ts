@@ -2,14 +2,18 @@
 // tests/fixtures/board/reference/summarize.py lines 425–560 (history_p50, suite_progress, expand, release_status and
 // main), under tests/fixtures/board/PORT-RULES.md rules R1–R14. It reads files only: never git, never a process (R10).
 // The one call beyond the file system is the lock's `process.kill(pid, 0)` liveness probe (R5), which spawns nothing.
-import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, type Dirent } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readlinkSync, statfsSync, readdirSync, readFileSync, realpathSync, statSync, lstatSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
-import { readJournalSnapshot } from "../run/journal.js";
-import { TaskSchema } from "../graph/schema.js";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { readHostIdentity } from "../run/host-identity.js";
+import { probePid } from "../run/lock.js";
+import { readJournalSnapshot, type JournalSnapshot } from "../run/journal.js";
+import { TaskSchema, type RunGraph } from "../graph/schema.js";
 import { summarize, tsEpoch, type PhaseHistory, type SuiteProgress } from "./summarize.js";
 import { runTruth, type RunTruth } from "./run-truth.js";
 import { haltFields, type HaltFields } from "./halt.js";
+import { bindHost, engagementEvidence, isEngagementStart, qualifiedId, type BoardHost, type LockClaim, type ReaderIdentity } from "./host.js";
+import { byCodePoint, nextBoundary, runSpec, successorSpec, supersedingRelease, type NextSpec } from "./next.js";
 
 export type ReleaseStage = { name: string; state: "pending" | "running" | "done" | "failed"; detail: string };
 export type ReleaseSnapshot = {
@@ -18,9 +22,10 @@ export type ReleaseSnapshot = {
 };
 /** Wire contract version 1 (R1): a full snapshot, or exactly the empty answer. */
 export type RunBoard = (RunTruth & HaltFields & { // R13 (queue row 398): the summary with run-truth applied
-  version: 1; readAt: string; release: ReleaseSnapshot | null; spec: string | null;
-  /** R12 (queue row 393, D-2187 add.16): the release card's version when it is newer than this ended run, else null */
+  version: 1; readAt: string; host?: BoardHost; release: ReleaseSnapshot | null; spec: string | null;
+  /** R12 (queue row 393, D-2187 add.16): the release card's version when it is newer than this ended or halted run, else null */
   supersededBy: string | null;
+  next: NextSpec | null;
 }) | { version: 1; empty: string };
 
 // ---- Python semantics the reader needs (S1–S5; summarize.ts keeps its own copies private) ----
@@ -47,48 +52,12 @@ function pyLen(x: unknown): number {
   throw new TypeError("object has no len()");
 }
 
-/** Strings by code point, never localeCompare (S5). */
-function byCodePoint(a: string, b: string): number {
-  for (let i = 0; ; ) {
-    const x = a.codePointAt(i);
-    const y = b.codePointAt(i);
-    if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? -1 : 1;
-    if (x !== y) return x - y;
-    i += x > 0xffff ? 2 : 1;
-  }
-}
-
 // str.isspace(); `\S` and strip() follow it, never JavaScript's whitespace (which adds U+FEFF and drops U+001C–U+001F).
 const PY_WS = "\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
 const LEAD_WS = new RegExp(`^[${PY_WS}]+`, "u");
 const TRAIL_WS = new RegExp(`[${PY_WS}]+$`, "u");
 const NON_WS = `[^${PY_WS}]`;
-const IS_WS = new RegExp(`^[${PY_WS}]$`, "u");
 const startsJson = (l: string): boolean => l.replace(LEAD_WS, "").startsWith("{");
-
-/** A Unicode decimal digit's value: its offset in its run of ten consecutive Nd code points. */
-function digitValue(cp: number): number {
-  let k = 0;
-  while (cp - k > 0 && /\p{Nd}/u.test(String.fromCodePoint(cp - k - 1))) k++;
-  return k % 10;
-}
-
-/** Python `int()` (S2): numbers truncate toward zero; a string goes as CPython takes it (non-ASCII whitespace and
- *  decimal digits become ASCII, then ASCII whitespace around a sign and digits with single underscores). */
-function pyInt(x: unknown): number {
-  let n: number;
-  if (typeof x === "boolean") n = Number(x);
-  else if (typeof x === "number") n = Math.trunc(x);
-  else if (typeof x === "string") {
-    const ascii = x.replace(/[^\0-\x7e]/gu, (c) => IS_WS.test(c) ? " "
-      : /^\p{Nd}$/u.test(c) ? String(digitValue(c.codePointAt(0) as number)) : "?");
-    const m = /^[\t\n\v\f\r ]*([+-]?[0-9]+(?:_[0-9]+)*)[\t\n\v\f\r ]*$/.exec(ascii);
-    if (!m) throw new TypeError(`invalid literal for int(): ${JSON.stringify(x)}`);
-    n = Number(m[1].replaceAll("_", ""));
-  } else throw new TypeError(`int() cannot convert ${JSON.stringify(x)}`);
-  if (!Number.isSafeInteger(n)) throw new RangeError(`integer outside ±(2^53−1): ${n}`);
-  return n === 0 ? 0 : n;
-}
 
 // ---- times (S1) ----
 
@@ -421,7 +390,8 @@ function historyP50(pool: readonly string[], exclude: string): PhaseHistory {
         } else if (ev === "gate-result" && get(d, "gate") === "test" && truthy(get(d, "pass"))) {
           const ms = truthy(get(d, "durationMs")) ? get(d, "durationMs") : 0;
           if (typeof ms !== "number" && typeof ms !== "boolean") throw new TypeError("'>' not supported");
-          if (Number(ms) > 60000) test.push(Number(ms) / 1000);
+          t();
+          if (Number.isFinite(ms) && Number(ms) > 60000) test.push(Number(ms) / 1000);
         }
       } catch { continue; } // a malformed line is skipped whole: each branch reads what it uses before changing state (R6)
     }
@@ -453,20 +423,89 @@ function suiteProgress(runDir: string): Record<string, SuiteProgress> {
 
 // ---- R5: the lock, matched by the run folder's name ----
 
-function lockState(root: string, runName: string): { pid: number | null; alive: boolean | null } {
-  let lock: unknown;
-  try { lock = JSON.parse(read(join(root, "graph.lock"))); } catch { return { pid: null, alive: false }; }
-  if (!isDict(lock)) return { pid: null, alive: false };
-  // the folder name, never the journal's runId: a lock for another run says nothing about this one
-  if (get(lock, "runId") !== runName) return { pid: null, alive: null };
-  let pid: number;
-  try { pid = pyInt(Object.hasOwn(lock, "pid") ? lock.pid : undefined); } catch { return { pid: null, alive: false }; }
+const errno = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | null)?.code;
+
+function lockState(root: string): LockClaim {
+  let fd: number;
   try {
-    process.kill(pid, 0); // zero and negative pids are probed as Python's os.kill probes them
-    return { pid, alive: true };
-  } catch {
-    return { pid, alive: false };
+    fd = openSync(join(root, "graph.lock"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  } catch (error) {
+    return { state: errno(error) === "ENOENT" ? "absent" : "unreadable" };
   }
+  try {
+    if (!fstatSync(fd).isFile()) return { state: "unreadable" };
+    const data: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    return isDict(data) ? { state: "present", data } : { state: "unreadable" };
+  } catch {
+    return { state: "unreadable" };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function trustedIdentityParent(path: string, sticky = false): number {
+  const parent = dirname(path);
+  if (parent !== path) trustedIdentityParent(parent);
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || stat.uid !== 0
+    || ((stat.mode & 0o022) !== 0 && !(sticky && (stat.mode & 0o1000)))) {
+    throw new Error("untrusted host identity ancestor");
+  }
+  return stat.dev;
+}
+
+/** The identity reader collapses all failures into a null ID. Prove the empty-file
+ * case separately using the same store selection and trust checks as the writer. */
+function verifiedEmptyIdentityStore(): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined || uid !== process.geteuid?.()) return false;
+  try {
+    let path: string;
+    let device: number | undefined;
+    let tmpfs = false;
+    if (process.platform === "darwin") {
+      device = trustedIdentityParent("/private/var/db");
+      if (trustedIdentityParent("/private/var/tmp", true) !== device) return false;
+      path = `/private/var/tmp/tickmarkr-${uid}`;
+    } else if (process.platform === "linux") {
+      const bootPath = "/proc/sys/kernel/random/boot_id";
+      const namespace = "/proc/self/ns/pid";
+      trustedIdentityParent(dirname(bootPath));
+      if (statfsSync(bootPath).type !== 0x9fa0 || statfsSync(dirname(namespace)).type !== 0x9fa0) return false;
+      const boot = openSync(bootPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (!qualifiedId(readFileSync(boot, "utf8").trim()) || !/^pid:\[[1-9][0-9]*\]$/.test(readlinkSync(namespace))) return false;
+      } finally { closeSync(boot); }
+      path = `/run/user/${uid}`;
+      try {
+        trustedIdentityParent(dirname(path));
+        lstatSync(path);
+      } catch (error) {
+        if (errno(error) !== "ENOENT") return false;
+        device = trustedIdentityParent("/dev/shm", true);
+        if (statfsSync("/dev/shm").type !== 0x01021994) return false;
+        path = `/dev/shm/tickmarkr-${uid}`;
+      }
+      tmpfs = true;
+    } else return false;
+
+    let stat;
+    try { stat = lstatSync(path); }
+    catch (error) { return device !== undefined && errno(error) === "ENOENT"; }
+    if (tmpfs && statfsSync(path).type !== 0x01021994) return false;
+    if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o777) !== 0o700
+      || (device !== undefined && stat.dev !== device)) return false;
+    try { lstatSync(join(path, "tickmarkr-host-id")); }
+    catch (error) { return errno(error) === "ENOENT"; }
+  } catch { /* An unverified store cannot establish foreignness. */ }
+  return false;
+}
+
+function readerIdentity(): ReaderIdentity {
+  const identity = readHostIdentity();
+  const id = qualifiedId(identity.id);
+  if (id !== null) return { state: "identified", id };
+  return { state: identity.id === null && verifiedEmptyIdentityStore() ? "empty" : "unverifiable" };
 }
 
 // ---- R9: input validation, before summarizing ----
@@ -594,6 +633,45 @@ function specName(graph: unknown): string | null {
   return Array.isArray(paths) && typeof paths[0] === "string" ? basename(paths[0]).replace(/\.spec\.md$/, "") : null;
 }
 
+/** The run and its spec files must be physically inside the selected checkout. */
+function readNextSpec(root: string, runDir: string, journal: JournalSnapshot, graph: unknown, cutoff: bigint): NextSpec | null {
+  try {
+    const checkout = realpathSync.native(dirname(root));
+    const owner = enclosing(checkout);
+    if (owner?.checkout !== checkout || !owner.gitDir || !isDir(owner.gitDir)) return null;
+    const state = join(checkout, ".tickmarkr");
+    const physicalRun = join(state, "runs", basename(runDir));
+    if (realpathSync.native(root) !== state || realpathSync.native(runDir) !== physicalRun) return null;
+    const journalPath = join(physicalRun, "journal.jsonl");
+    if (realpathSync.native(journalPath) !== journalPath || journal.unreadableLines.length || journal.pendingLine !== undefined) return null;
+
+    const graphPath = join(physicalRun, "graph.json");
+    const snapshot = lstatSync(graphPath, { throwIfNoEntry: false })?.isFile() ? graph as RunGraph : undefined;
+    const spec = runSpec(journal.events, snapshot);
+    if (!spec?.specPath || !spec.specVersion) return null;
+    // Resolve the recorded spelling through the kernel before checking containment.
+    const recorded = join(checkout, spec.specPath);
+    const expected = resolve(recorded);
+    const inside = relative(checkout, expected);
+    if (!inside || inside === ".." || inside.startsWith("../") || isAbsolute(inside)
+      || recorded.split("/").includes("..") || realpathSync.native(recorded) !== expected
+      || !lstatSync(recorded).isFile()) return null;
+    const fd = openSync(recorded, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try { if (!fstatSync(fd).isFile()) return null; } finally { closeSync(fd); }
+
+    const specs = join(checkout, "specs");
+    if (realpathSync.native(specs) !== specs) return null;
+    const files = readdirSync(specs, { withFileTypes: true }).flatMap(entry => {
+      if (!entry.isFile()) return [];
+      const file = lstatSync(join(specs, entry.name), { bigint: true, throwIfNoEntry: false });
+      return file?.isFile() ? [{ name: entry.name, t: file.mtimeNs }] : [];
+    });
+    return successorSpec(cutoff, spec.specVersion, files);
+  } catch {
+    return null; // Missing or unprovable evidence leaves the run board readable.
+  }
+}
+
 /** The newest run across the state roots, as wire contract version 1 (R1), at `now` (epoch seconds). Invalid input
  *  throws a nonempty error (R9). */
 export function readRunBoard(cwd: string, roots: readonly string[], releases: readonly string[], now: number): RunBoard {
@@ -616,7 +694,8 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const runDir = join(best.runs, best.name);
   // The line is the --park token. The reader numbers every line itself, overriding any `_line` the journal carries, so
   // each park line is a positive integer before summarizing (R9).
-  const events: (Dict & { _line: number })[] = lfLines(readJournalSnapshot(join(runDir, "journal.jsonl")).classifiedRaw)
+  const journal = readJournalSnapshot(join(runDir, "journal.jsonl"));
+  const events: (Dict & { _line: number })[] = lfLines(journal.classifiedRaw)
     .flatMap((l, i) => (startsJson(l) ? [{ ...JSON.parse(l), _line: i + 1 }] : []));
   const graphPath = join(runDir, "graph.json");
   const graph: unknown = mtimeNs(graphPath) !== null ? JSON.parse(read(graphPath)) : { tasks: [] };
@@ -624,7 +703,13 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const telemetry = mtimeNs(telPath) !== null ? lfLines(read(telPath)).filter(startsJson).map((l) => JSON.parse(l)) : [];
   validateGraph(graph); // R9: task ids, dependencies and the run id are checked before summarize sees them
   const runId = validRunId(events, best.name);
-  const { pid, alive } = lockState(best.root, best.name);
+  const completeThrough = lfLines(journal.raw).length - 1;
+  const start = [...events].reverse().find((row) => isEngagementStart(row) && row._line <= completeThrough);
+  const startIndex = start ? events.indexOf(start) : -1;
+  const lock = lockState(best.root);
+  const owner = bindHost(lock, start, best.name, readerIdentity());
+  const { pid } = owner;
+  const alive = owner.relation === "local" ? probePid(owner.pid) : null;
   // R6a (queue row 334): a run in one of the repository's checkouts reads history from every checkout's runs folder, so
   // a fresh worktree still gets the repository's typical times; a run under a named root reads only its own folder.
   const pool = repo.includes(best.root) ? once(repo).map((r) => join(r, "runs")) : [best.runs];
@@ -641,8 +726,15 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const eta = summary.eta?.cannotFinish || (hist.worker !== null && hist.worker !== undefined) ? summary.eta : null;
   const chosen = chooseRelease(releaseDirs.counted);
   const release = chosen && releaseCard(chosen.dir, now);
-  // R12 (queue row 393): an ended run older than the chosen card's newest file is not the newest run the release made
-  const supersededBy = release && chosen && summary.ended && summary.endEpoch !== null
-    && chosen.t > BigInt(Math.round(summary.endEpoch * 1000)) * 1_000_000n ? release.version || chosen.name : null; // ms-exact ts
-  return { version: 1, ...summary, ...haltFields(events, summary), runId, needsYou, eta, readAt, release, spec: specName(graph), supersededBy };
+  const { latest, boundSec } = engagementEvidence(events, startIndex, completeThrough, hist.test);
+  const host: BoardHost | undefined = alive === null && owner.name
+    ? { name: owner.name, relation: owner.relation === "foreign" ? "foreign" : "unknown", boundSec }
+    : undefined;
+  const halt = haltFields(events, summary.ended, owner.relation === "local" && alive === false, latest);
+  const cutoff = nextBoundary(summary.ended !== null, summary.endEpoch, halt.halted?.at);
+  const supersededBy = supersedingRelease(cutoff, chosen, release?.version);
+  const next = cutoff !== null && supersededBy === null && repo.includes(best.root)
+    ? readNextSpec(best.root, runDir, journal, graph, cutoff) : null;
+  return { version: 1, ...summary, ...halt, ...(host && { host }),
+    runId, needsYou, eta, readAt, release, spec: specName(graph), supersededBy, next };
 }

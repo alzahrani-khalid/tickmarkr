@@ -3,26 +3,30 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { allAdapters, discoverChannelIdentities, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
+import { allAdapters, discoverChannelIdentities, discoverChannels, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
-import { loadConfig, type TickmarkrConfig } from "../../config/config.js";
-import { captureBaseline, detectGateCommands, staleFileCountCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
+import { globalConfigDir, loadConfig, loadConfigWithMode, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig } from "../../config/config.js";
+import { captureBaseline, staleFileCountCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
 import { getVerdictStore, lockfileKeyBytes, runnerInputsHash, type StoredVerdictRecord } from "../../gates/cache.js";
-import { modelProvider } from "../../gates/review.js";
+import { gateReviewerFloor, modelProvider } from "../../gates/review.js";
 import { runGates } from "../../gates/run-gates.js";
 import { isVitestTestCommand } from "../../gates/test-manifest.js";
 import type { GateResult } from "../../gates/types.js";
 import { getTask, loadGraph } from "../../graph/graph.js";
 import { GATE_NAMES, validateGraph, type AcceptanceItem, type GateName, type RunGraph, type Task } from "../../graph/schema.js";
+import { exclusionCollector } from "../../route/preference.js";
+import { effectiveReviewPool } from "../../route/seat-resolver.js";
 import { executionSignal } from "../../run/execution-budget.js";
 import { addDetachedWorktree, linkNodeModules, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
 import {
-  foldOwedChecks, integrationMapped, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
+  effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
   supersedeContainment, type OwedCheck, type OwedFold, type OwedSupersede,
 } from "../../run/journal.js";
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
-import { isPidLive } from "../../run/lock.js";
+import { isPidLive, withApprovalRecoveryLock } from "../../run/lock.js";
 import { LAUNCHSERVICES_PORT_STOP, probeLaunchServicesPorts, recordLaunchServices } from "../../run/launchservices-check.js";
+import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
+import { recordedTestIntent, resolveTestIntent } from "../../run/test-intent.js";
 import { withRulings } from "../../run/rulings.js";
 import { leaseOrphanFailure } from "../../run/verification-job.js";
 import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeiling, verdictlessCommands } from "../verify-speed.js";
@@ -189,6 +193,46 @@ function authorIdentity(claim: string, cfg: TickmarkrConfig, adapters: WorkerAda
   return seeded ?? { adapter, vendor: vendor!, model, channel: entry?.modelOverrides?.[model]?.channel ?? entry?.channel ?? "sub", tier: "frontier" };
 }
 
+/** Review proof must resolve against the declaration frozen with the obligation. */
+function declaredSeat(owed: OwedCheck, seat: BillingChannel): boolean {
+  const vendors = new Set(owed.declared.filter((fact) => fact.key === channelKey(seat)).map((fact) => fact.vendor));
+  return !!seat.vendor && seat.vendor !== "unknown" && vendors.size === 1 && vendors.has(seat.vendor);
+}
+
+function explicitReviewSeat(
+  key: string, cfg: TickmarkrConfig, adapters: WorkerAdapter[], health: Record<string, AuthHealth>,
+  owed: OwedCheck, tasks: Task[], identities: BillingChannel[], authors: BillingChannel[], author: Assignment,
+): BillingChannel | string {
+  const adapter = adapters.find((a) => key.startsWith(a.id + ":") && a.channels(cfg).some((c) => channelKey(c) === key));
+  if (!adapter) return "unknown reviewer channel";
+  const seat = identities.find((c) => channelKey(c) === key);
+  const h = health[adapter.id];
+  if (!h?.installed) return `${adapter.id} is unavailable (doctor does not record it as installed)`;
+  if (!h.authed) return `${adapter.id} is unavailable (doctor records it as unauthenticated)`;
+  const model = key.slice(adapter.id.length + 1);
+  if (!seat || h.modelAuth?.[model]?.authed !== true) {
+    return `model unavailable: ${h.modelAuth?.[model]?.reason ?? "doctor does not have a usable authenticated model"}`;
+  }
+
+  // Read only the global deny from its own layer. A repository replacement or tombstone
+  // must never mask it, and other global settings may depend on repository declarations.
+  const overlay = readOverlayFile(join(globalConfigDir(), "config.yaml"));
+  const routing = overlay.routing as { deny?: unknown } | undefined;
+  const deny = TickmarkrConfigSchema.shape.routing.shape.deny.parse(routing?.deny ?? undefined);
+  const denied = exclusionCollector(seat, { ...cfg.routing, allow: undefined, deny }, "review")[0];
+  if (denied) return `denied by global ${denied.path} (${denied.entry})`;
+  if (!declaredSeat(owed, seat)) return "reviewer has no matching known vendor in the owed check's declarations";
+
+  const floor = tasks.map((task) => gateReviewerFloor(task, cfg, author, [seat]).floor)
+    .reduce((a, b) => TIER_RANK[a] >= TIER_RANK[b] ? a : b);
+  const resolution = effectiveReviewPool({
+    role: "review", pool: [seat], prefer: [key], author, authors: authors.map(channelKey), authorChannels: authors,
+    floor, cfg: { ...cfg, routing: { ...cfg.routing, allow: undefined, deny: undefined } }, adapters, health,
+  });
+  const skip = resolution.skips[0];
+  return resolution.pick ?? skip?.detail ?? "reviewer is ineligible";
+}
+
 function recordedMerges(repoRoot: string): Array<{ runId: string; taskId: string; commit: string }> {
   const runs = join(repoRoot, ".tickmarkr", "runs");
   if (!existsSync(runs)) return [];
@@ -253,7 +297,9 @@ const supersedeRecipe = (o: OwedCheck, author: string): string[] => [
 ];
 
 export const VERIFY_HELP = `usage: tickmarkr verify [--base <ref>] [--criteria <file> | --task <id>] [--json]
-       tickmarkr verify --record <runId> --task <taskId> --base <ref> --supersede <checkId> --author <adapter:model|human>
+       tickmarkr verify --record <runId> --task <taskId> --base <ref> --supersede <checkId> --author <adapter:model|human> [--reviewer <adapter:model>]
+       tickmarkr verify --record <runId> --task <taskId> --base <owed-base> --reviewer <adapter:model>
+--reviewer selects an independent seat for one exact owed review or a supersede. For a supersede it must also be independent of --author.
 --supersede closes one owed check of the run with a verified fix on a range containing it; --author names who wrote the fix.
 The final verdict and JSON result are written to stdout; progress and diagnostics are written to stderr.
 Do not merge stdout and stderr (for example with 2>&1): doing so corrupts the verdict stream.`;
@@ -277,7 +323,9 @@ export function publicationUncertain(id: string, why: string, json: boolean): { 
 
 export async function verify(argv: string[], cwd = process.cwd(), options: { evidence?: GateEvidenceOptions } = {}): Promise<{ out: string; code: number }> {
   if (argv.some((arg) => arg === "--help" || arg === "-h")) return { out: VERIFY_HELP, code: 0 };
-  if (!argv.some((arg) => arg === "--supersede" || arg.startsWith("--supersede="))) return verifyCommand(argv, cwd, options);
+  const explicit = argv.some((arg) => /^--reviewer(?:=|$)/.test(arg));
+  const supersede = argv.some((arg) => /^--supersede(?:=|$)/.test(arg));
+  if (!explicit && !supersede) return verifyCommand(argv, cwd, options);
   // Row 339 (D-2181 D5): with --json, EVERY --supersede exit — a parse or usage refusal, a thrown refusal, an
   // already-closed answer, a battery verdict — is exactly one JSON document on stdout naming its superseded and
   // discharged checks, never plain text. (parseArgs refuses `--json` as another option's value, so the token is the flag.)
@@ -289,8 +337,13 @@ export async function verify(argv: string[], cwd = process.cwd(), options: { evi
     result = await verifyCommand(argv, cwd, options, (id) => { publishing = id; });
   } catch (error) {
     const why = error instanceof Error ? error.message : String(error);
-    if (publishing !== undefined) return publicationUncertain(publishing, why, json);
-    if (!json) throw error;
+    if (publishing !== undefined) {
+      if (supersede) return publicationUncertain(publishing, why, json);
+      const publication = `the discharge of check ${publishing} may already be recorded (${why.split("\n")[0]})`;
+      return { code: 1, out: json ? JSON.stringify({ owed: { mayAlreadyBeRecorded: [publishing], publication } }) : publication };
+    }
+    if (!json && !explicit) throw error;
+    if (!json) return { out: `verify ${supersede ? "--supersede" : "--reviewer"} refused: ${why}`, code: 1 };
     return { out: supersedeDoc({ refused: why }), code: 1 };
   }
   return !json || isJsonDocument(result.out) ? result : { out: supersedeDoc({ refused: result.out }), code: result.code };
@@ -306,6 +359,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       task: { type: "string" },
       files: { type: "string", multiple: true },
       author: { type: "string" },
+      reviewer: { type: "string" },
       baseline: { type: "string" },
       record: { type: "string" },
       supersede: { type: "string" },
@@ -315,6 +369,11 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     },
     allowPositionals: false,
   });
+  const reviewerKey = values.reviewer;
+  if (reviewerKey !== undefined && (!/^[^:\s]+:[^\s]+$/.test(reviewerKey) || !values.record || !values.task
+    || values["no-review"])) {
+    throw new Error("--reviewer <adapter:model> requires --record and --task for an exact owed review or a supersede, with review enabled");
+  }
   // Row 339 (D-2181 D5): a supersede names one owed check of one run's task and REQUIRES who wrote the fix.
   const noLazy = values.supersede !== undefined;
   const supersedeExit = (code: number, lines: string[], owed: SupersedeOwed) => ({ code, out: values.json ? supersedeDoc(owed) : lines.join("\n") });
@@ -336,20 +395,29 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   const stateRoot = await verifyStateRoot(cwd, noLazy);
   const fileRoot = (file: typeof STATE_FILES[number]) =>
     existsSync(join(cwd, ".tickmarkr", file)) ? cwd : stateRoot;
+  const configPath = join(cwd, ".tickmarkr", "config.yaml");
+  const exactReviewNomination = reviewerKey !== undefined && values.supersede === undefined;
   if (resolve(stateRoot) !== resolve(cwd)) {
     // Queue row 195 / D-2102: the fallback is no longer "read-only" — the one line names every
     // state file with the path it was read from and its origin, AND every path this invocation
     // writes: the shared verdict store always, doctor.json when present, the --record journal when given.
-    const reads = STATE_FILES.map(file => `${file}: ${join(fileRoot(file), ".tickmarkr", file)} (${fileRoot(file) === cwd ? "local" : "common root"})`).join("; ");
+    const reads = STATE_FILES.map(file => {
+      if (file === "config.yaml" && exactReviewNomination) {
+        return existsSync(configPath) ? `config.yaml: ${configPath} (local)` : "config.yaml: global config and defaults";
+      }
+      return `${file}: ${join(fileRoot(file), ".tickmarkr", file)} (${fileRoot(file) === cwd ? "local" : "common root"})`;
+    }).join("; ");
     const doctorPath = join(fileRoot("doctor.json"), ".tickmarkr", "doctor.json");
     const writes = [
       `verdict store ${getVerdictStore(join(stateRoot, ".tickmarkr")).dir}`,
-      ...(existsSync(doctorPath) ? [`doctor.json ${doctorPath}`] : []),
+      ...(reviewerKey === undefined && existsSync(doctorPath) ? [`doctor.json ${doctorPath}`] : []),
       ...(values.record ? [`record journal ${join(stateRoot, ".tickmarkr", "runs", parseRunId(values.record), "journal.jsonl")}`] : []),
     ].join("; ");
     console.error(`verify: linked worktree — state files resolve from ${join(stateRoot, ".tickmarkr")} (reads: ${reads}; writes: ${writes})`);
   }
-  const cfg = loadConfig(fileRoot("config.yaml"));
+  const cfg = !exactReviewNomination ? loadConfig(fileRoot("config.yaml")) : loadConfigWithMode(cwd, {
+    repoOverlayText: existsSync(configPath) ? readFileSync(configPath, "utf8") : "",
+  }).cfg;
   const debtLine = (fold: OwedFold) => `owed checks for ${values.record}: debt ${fold.debt}`
     + (fold.outstanding.length ? ` — outstanding ${fold.outstanding.map((o) => `${o.taskId}/${o.gate} ${o.id}`).join(", ")}` : "")
     + (fold.unknown.length ? ` — unknown: ${fold.unknown.map((u) => `${u.taskId ?? "?"}${u.gate ? `/${u.gate}` : ""} ${u.reason}`).join("; ")}` : "");
@@ -428,11 +496,12 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   let acceptance: AcceptanceItem[] = [];
   let files = values.files ?? [];
   let goal = `independent verification of the ${values.base}..HEAD diff`;
+  let compiledTask: Task | undefined;
   let outOfScope: string[] | undefined; // row 419 (D-2187 add.89): every verify of a task carries its spec's outOfScope
   if (sup) {
     ({ acceptance, files, goal, outOfScope } = sup.task);
   } else if (values.task) {
-    const t = getTask(loadGraph(fileRoot("graph.json")), values.task);
+    const t = compiledTask = getTask(loadGraph(fileRoot("graph.json")), values.task);
     acceptance = t.acceptance;
     if (!files.length) files = t.files;
     goal = t.goal;
@@ -469,7 +538,8 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   const ruled = values.record && values.task
     ? withRulings(task, (sup?.journal ?? Journal.open(stateRoot, values.record)).read(), values.task) : task;
 
-  const commands = detectGateCommands(cwd, cfg);
+  const resolvedTest = resolveTestIntent(cwd, cfg);
+  const { commands } = resolvedTest;
 
   // PRECONDITIONS (OBS-541) — every check that can refuse this candidate, evaluated together and
   // BEFORE the baseline capture below. Both read cheap local state (one `git status`, the doctor
@@ -499,15 +569,34 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   // range's validated integration merge), required gate and unchanged criteria — or it refuses with
   // exit 2 and the check stays outstanding. Unknown debt refuses outright: nothing proves it paid.
   const recordJournal = sup?.journal ?? (values.record ? Journal.open(stateRoot, values.record) : undefined);
-  const owedBefore = sup?.fold ?? (recordJournal ? foldOwedChecks(recordJournal.read(), cwd) : undefined);
-  const refuseDischarge = (why: string) => sup ? supersedeExit(2, [`verify --record refused: ${why}`, debtLine(owedBefore!)], { debt: owedBefore!.debt, refused: why })
+  const recordEvents = recordJournal?.read();
+  const owedBefore = sup?.fold ?? (recordEvents ? foldOwedChecks(recordEvents, cwd) : undefined);
+  const refuseDischarge = (why: string) => sup || reviewerKey !== undefined ? supersedeExit(2, [`verify --record refused: ${why}`, debtLine(owedBefore!)], { debt: owedBefore!.debt, refused: why })
     : { out: `verify --record refused: ${why}\n${debtLine(owedBefore!)}`, code: 2 };
+  const exactReviews = (fold: OwedFold) => fold.outstanding.filter((o) =>
+    o.runId === values.record && o.taskId === values.task && o.gate === "review" && o.base === mergeBase && o.head === head);
   let owed: OwedCheck[] = [];
   let mapping: "exact" | "integration" | "supersede" = "exact";
   if (sup) {
     owed = [sup.o];
     mapping = "supersede";
     if (!gates.includes(sup.o.gate)) return refuseDischarge(`check ${sup.o.id} requires the ${sup.o.gate} gate, which this invocation skips`);
+  } else if (reviewerKey !== undefined) {
+    if (!owedBefore?.known) return refuseDischarge("the run's owed-check debt is unknown (legacy, missing or malformed evidence)");
+    const reviews = owedBefore.outstanding.filter((o) => o.runId === values.record && o.taskId === values.task && o.gate === "review");
+    owed = exactReviews(owedBefore);
+    if (owed.length !== 1) return refuseDischarge(owed.length > 1 ? "ambiguous owed review for this exact range"
+      : reviews.length ? `owed review base or head mismatch (expected ${reviews.map((o) => `${o.base}..${o.head}`).join(", ")})`
+        : "no outstanding owed review for this run and task");
+
+    const obligation = owed[0]!;
+    const waiver = effectiveEvents(recordEvents!).reverse().find((row) =>
+      row.event === "task-approved" && row.data.obligation === obligation);
+    const authors = waiver ? owedAuthors(recordEvents!.slice(0, recordEvents!.indexOf(waiver)), obligation.taskId, cwd, mergeBase, head) : [];
+    if (!authors.length || authors.some((key) => key.startsWith("unknown"))
+      || JSON.stringify(authors) !== JSON.stringify([...obligation.authors].sort())) {
+      return refuseDischarge("the owed review's recorded patch authors could not all be bound to the subject");
+    }
   } else if (owedBefore && (!owedBefore.known || owedBefore.outstanding.length > 0)) {
     if (!owedBefore.known) return refuseDischarge("the run's owed-check debt is unknown (legacy, missing or malformed evidence)");
     const own = owedBefore.outstanding.filter((o) => o.runId === values.record && o.taskId === values.task);
@@ -519,6 +608,8 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       mapping = "integration";
     }
     if (!owed.length) return refuseDischarge(`${mergeBase.slice(0, 12)}..${head.slice(0, 12)} is neither an owed check's exact range nor a validated integration merge of it (ambiguous or rewritten history is refused)`);
+  }
+  if (owed.length && !sup) {
     // The evidence is the obligation's own: its task's scope against a baseline this invocation captures.
     if (values.files?.length) return refuseDischarge(`a discharge gates the recorded scope of ${values.task}; --files cannot replace it`);
     if (values.baseline) return refuseDischarge("a discharge captures its own baseline; --baseline cannot supply one");
@@ -528,6 +619,30 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       if (owedCriteria(acceptance) !== o.criteria) return refuseDischarge(`check ${o.id} bound other acceptance criteria than ${values.task}'s current ones`);
     }
   }
+
+  if (commands.test === undefined && owed.some(o => o.gate === "test")) {
+    return refuseDischarge("the owed test check requires an executable test command");
+  }
+
+  // The checkout supplies executable commands. Only the named journal and a bound
+  // subject can authorize the historical declaration.
+  const history = reviewerKey === undefined ? recordJournal?.read() : recordEvents;
+  const historicalIntent = history && recordedTestIntent(history, resolvedTest);
+  const start = history?.find(row => row.event === "run-start");
+  const merges = history?.filter(row => row.event === "merge");
+  const merge = merges?.find(row => row.data.commit === head && (!values.task || row.taskId === values.task));
+  const exactTask = values.task && history?.some((row, index) =>
+    row.taskId === values.task && row.event === "gate-result"
+    && hasUnconfiguredTestProof(row.data) && row.data.subjectHead === head
+    && history.slice(0, index).reverse().find(prior => prior.event === "task-dispatch" && prior.taskId === values.task)?.data.base === mergeBase);
+  const matchesSubject = exactTask || (merge && (values.task
+    ? merge.data.from === mergeBase
+    : merge === merges?.at(-1) && start?.data.baseRef === mergeBase))
+    || (mapping !== "supersede" && owed.length > 0);
+  const testIntent = historicalIntent
+    ? historicalIntent.kind === "declared-no-tests" && !matchesSubject ? { kind: "park", reason: "subject" } : historicalIntent
+    : { kind: resolvedTest.intent ?? "absent" };
+  const testProof = testIntent.kind === "declared-no-tests" ? UNCONFIGURED_PROOF : undefined;
 
   // LLM seats only when a semantic gate will run.
   let channels: BillingChannel[] = [];
@@ -539,16 +654,24 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   let fixer: BillingChannel | undefined;
   const adapters = allAdapters();
   if (wantAcceptance || wantReview || sup) {
-    const health = readDoctor(fileRoot("doctor.json")) ?? (await probeAll(adapters));
-    const pools = rolePools(cfg, adapters, health);
-    judgeChannels = pools.judge;
-    channels = pools.review;
-    reviewModelAuthExclusions = modelAuthExclusions(cfg, adapters, health);
+    const cachedHealth = readDoctor(fileRoot("doctor.json"));
+    if (reviewerKey !== undefined && !cachedHealth) return refuseDischarge("doctor health is unavailable; run tickmarkr doctor");
+    const health = cachedHealth ?? (await probeAll(adapters));
+    if (reviewerKey === undefined) {
+      const pools = rolePools(cfg, adapters, health);
+      judgeChannels = pools.judge;
+      channels = pools.review;
+      reviewModelAuthExclusions = modelAuthExclusions(cfg, adapters, health);
+    } else if (wantAcceptance) {
+      judgeChannels = discoverChannels(cfg, adapters, health, "judge");
+    }
+    const discoveredIdentities = reviewerKey !== undefined ? discoverChannelIdentities(cfg, adapters, health) : undefined;
     // Resolved before either branch so an undiscoverable claim refuses here, ahead of any capture —
     // even where recorded authors bind and the claim is otherwise ignored.
     let claimed: BillingChannel | undefined;
     try {
-      claimed = values.author && values.author !== "human" ? authorIdentity(values.author, cfg, adapters, health, channels) : undefined;
+      claimed = (sup || reviewerKey === undefined) && values.author && values.author !== "human"
+        ? authorIdentity(values.author, cfg, adapters, health, discoveredIdentities ?? channels) : undefined;
     } catch (error) {
       if (!sup) throw error;
       return refuseDischarge(`unresolved fixing author: ${(error as Error).message}`);
@@ -556,21 +679,42 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     if (owed.length) {
       // The run's lifetime patch authors bind the reviewer's exclusions; --author never overrides
       // them. Queue row 624(b): resolve those authors before filtering review candidates.
-      recordedAuthorChannels = discoverChannelIdentities(cfg, adapters, health);
+      recordedAuthorChannels = discoveredIdentities ?? discoverChannelIdentities(cfg, adapters, health);
       carriedAuthors = [...new Set(owed.flatMap((o) => o.authors))];
-      if (sup) {
+      if (sup) fixer = claimed ?? HUMAN_CHANNEL;
+      if (fixer && reviewerKey === undefined) {
         // Row 339 (D-2181 D5): the declared fixer of owedHead..HEAD JOINS the recorded authors in every exclusion,
         // resolved once here (human is the sentinel channel) and recorded apart from them as fixAuthors.
-        const fix = claimed ?? HUMAN_CHANNEL;
-        fixer = fix;
-        const fixKey = channelKey(fix);
+        const fixKey = channelKey(fixer);
         if (!carriedAuthors.includes(fixKey) || !recordedAuthorChannels.some((c) => channelKey(c) === fixKey)) {
-          recordedAuthorChannels = [fix, ...recordedAuthorChannels.filter((c) => channelKey(c) !== fixKey)];
+          recordedAuthorChannels = [fixer, ...recordedAuthorChannels.filter((c) => channelKey(c) !== fixKey)];
         }
-        if (!channels.some((c) => channelKey(c) === fixKey)) channels = [...channels, fix];
+        if (!channels.some((c) => channelKey(c) === fixKey)) channels = [...channels, fixer];
         carriedAuthors = [...new Set([...carriedAuthors, fixKey])];
-      } else if (values.author) console.error(`verify: --author ${values.author} ignored — ${values.record}'s recorded patch authors (${carriedAuthors.join(", ")}) bind this discharge`);
-      const first = recordedAuthorChannels.find((c) => channelKey(c) === carriedAuthors[0]);
+      } else if (!sup && values.author) console.error(`verify: --author ${values.author} ignored — ${values.record}'s recorded patch authors (${carriedAuthors.join(", ")}) bind this discharge`);
+      let first = recordedAuthorChannels.find((c) => channelKey(c) === carriedAuthors[0]);
+      if (reviewerKey !== undefined) {
+        // Historical authors need a resolved identity, even when they can no longer run a turn.
+        const configured = adapters.flatMap((adapter) => adapter.channels(cfg));
+        const identities = recordedAuthorChannels;
+        const authorIdentities: BillingChannel[] = [];
+        for (const key of carriedAuthors) {
+          const identity = identities.find((c) => channelKey(c) === key)
+            ?? configured.find((c) => channelKey(c) === key);
+          if (!identity || !declaredSeat(owed[0]!, identity)) return refuseDischarge(`unresolved owed author ${key}`);
+          authorIdentities.push(identity);
+          if (!first || TIER_RANK[identity.tier] > TIER_RANK[first.tier]) first = identity;
+        }
+        // The fixer joins the independence check. The owed authors still determine the reviewer floor.
+        if (fixer && !carriedAuthors.includes(channelKey(fixer))) {
+          carriedAuthors.push(channelKey(fixer));
+          authorIdentities.push(fixer);
+        }
+        recordedAuthorChannels = [...identities, ...authorIdentities.filter((c) => !identities.includes(c))];
+        const seat = explicitReviewSeat(reviewerKey, cfg, adapters, health, owed[0]!, [ruled, sup?.task ?? compiledTask!], identities, authorIdentities, first!);
+        if (typeof seat === "string") return refuseDischarge(`reviewer ${reviewerKey}: ${seat}`);
+        channels = [seat];
+      }
       if (first) author = { adapter: first.adapter, model: first.model, channel: first.channel, tier: first.tier };
     } else if (claimed) {
       author = { adapter: claimed.adapter, model: claimed.model, channel: claimed.channel, tier: claimed.tier };
@@ -685,20 +829,41 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     }
   }
 
+  let explicitReviewMissed = false;
+  const reviewResult = (row: GateResult): GateResult => {
+    if (reviewerKey === undefined || row.gate !== "review" || !row.pass) return row;
+    const duration = row.meta?.seatDurationMs;
+    // The shared review gate can parse an approving object written before the process timed out.
+    // Its seat clock encloses the timeout, so require a completed review within the live ceiling.
+    if (typeof duration === "number" && duration >= cfg.review.timeoutMs) {
+      return { ...row, pass: false, details: `explicit reviewer exceeded the review timeout (${cfg.review.timeoutMs} ms)\n${row.details}` };
+    }
+    if (row.meta?.reviewer === reviewerKey && !explicitReviewMissed) return row;
+    return { ...row, pass: false, details: `explicit reviewer did not return a passing verdict on its first invocation\n${row.details}` };
+  };
   const gateRun = async (phaseGates: GateName[], baseline: Baseline): Promise<GateResult[]> => (await runGates({ ...ruled, gates: phaseGates }, {
     worktree: cwd, baseRef: mergeBase,
     result: { ok: true, summary: "standalone verify — no worker claims to trust", deviations: [], raw: "" },
     author, authorChannels: recordedAuthorChannels, ...(carriedAuthors.length ? { carriedAuthors } : {}), commands, baseline, channels, modelAuthExclusions: reviewModelAuthExclusions, ...(judgeChannels ? { judgeChannels } : {}), adapters, cfg,
     evidence: options.evidence,
-    verificationScope: "standalone", artifactDir, stateDir: stagedStateDir,
+    verificationScope: "standalone", testProof, artifactDir, stateDir: stagedStateDir,
+    ...(reviewerKey !== undefined ? { reviewHead: head } : {}),
     onGate: async (e) => {
       // Every gate boundary re-validates (and latches) the subject: see subjectChange below.
-      if (e.phase !== "note") await subjectChange();
+      if (e.phase !== "note") {
+        const changed = await subjectChange();
+        if (reviewerKey !== undefined && changed && e.phase === "start") throw new Error(refusedSubject(changed));
+      }
       if (e.phase === "start") console.error(`verify: → ${e.gate} (${e.index}/${e.total})`);
-      else if (e.phase === "note") console.error(`verify: note ${e.gate} ${e.name} ${JSON.stringify(e.payload)}`);
-      else console.error(`verify: ${e.result.pass ? "✓" : "✗"} ${e.result.gate} — ${e.result.details.split("\n")[0] ?? ""}`);
+      else if (e.phase === "note") {
+        if (reviewerKey !== undefined && e.gate === "review" && e.name === "review-no-verdict") explicitReviewMissed = true;
+        console.error(`verify: note ${e.gate} ${e.name} ${JSON.stringify(e.payload)}`);
+      } else {
+        const result = reviewResult(e.result);
+        console.error(`verify: ${e.gate === "test" && result.meta?.skipped === true ? "·" : result.pass ? "✓" : "✗"} ${result.gate} — ${result.details.split("\n")[0] ?? ""}`);
+      }
     },
-  })).results;
+  })).results.map(reviewResult);
   const isGreen = (rows: GateResult[]) => rows.length > 0 && rows.every((r) => r.pass || r.meta?.skipped === true);
 
   const cheapBaseline = await baselineFor(cheapCommands);
@@ -747,10 +912,10 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   let results: GateResult[] = changedBefore
     ? [{ gate: cheapGates[0]!, pass: false, details: refusedSubject(changedBefore), meta: { subjectChanged: changedBefore } }]
     : await gateRun(cheapGates, cheapBaseline);
-  const changedAfter = changedBefore ? undefined : await subjectChange();
-  if (changedAfter) results = results.map((r) => ({ ...r, pass: false, details: `${refusedSubject(changedAfter)}\n${r.details}`, meta: { ...r.meta, subjectChanged: changedAfter } }));
+  // Latch a change before the leased phase. The final boundary withdraws all affected rows.
+  await subjectChange();
 
-  if (leased.length && isGreen(results)) {
+  if (leased.length && !subjectLatch && isGreen(results)) {
     // ...and the suite must measure those same bytes: its green may only join the AND verdict if they still hold.
     const refused = (why: string) => `refusing the suite verdict: the candidate changed between semantic completion and suite completion, so no one subject carries every gate — ${why}`;
     // OBS-1042: one runner root per repository across every linked worktree — the suite baseline and
@@ -781,7 +946,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
         console.error(`verify: waiting for the repository's runner lease ${describeLeaseWait(holder, blockers)}`);
         const wait = { holderPid: holder.pid, holderCwd: holder.cwd, ...(blockers ? { blockers } : {}) };
         // Row 339 (D-2181 D5): a supersede's audit rows wait for its closure; a refusal leaves the journal byte-identical.
-        if (sup) deferred.push(["suite-wait", wait]);
+        if (sup || reviewerKey !== undefined) deferred.push(["suite-wait", wait]);
         else recordJournal?.append("suite-wait", values.task ?? "VERIFY", wait);
       },
     }).catch((error: unknown): GateResult[] => {
@@ -796,7 +961,13 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   // fresh verdicts are published, stamped with the subject they were validated against.
   const changedAtEnd = await subjectChange();
   if (changedAtEnd) {
-    results = results.map((r) => r.meta?.subjectChanged ? r : { ...r, pass: false, details: `${refusedSubject(changedAtEnd)}\n${r.details}`, meta: { ...r.meta, subjectChanged: changedAtEnd } });
+    results = results.map(r => {
+      if (r.meta?.subjectChanged) return r;
+      const unconfigured = isUnconfiguredProof(r.meta?.testProof);
+      return { ...r, pass: false,
+        details: unconfigured ? refusedSubject(changedAtEnd) : `${refusedSubject(changedAtEnd)}\n${r.details}`,
+        meta: { ...r.meta, ...(unconfigured ? { testProof: undefined, skipped: undefined } : {}), subjectChanged: changedAtEnd } };
+    });
   } else {
     for (const { record } of storedRows(staged.dir)) {
       if (record.verdict?.meta?.runDir === artifactDir) sharedVerdicts.set(record.identity, { ...record.verdict, meta: { ...record.verdict.meta, validatedSubject: head } });
@@ -804,7 +975,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   }
   rmSync(stagedStateDir, { recursive: true, force: true });
 
-  const green = isGreen(results);
+  const green = !changedAtEnd && isGreen(results);
   const reviewRows = results.filter((result) => result.gate === "review");
   const reviewFindings = reviewRows.flatMap((result) => result.details.split("\n").flatMap((line) => {
     const match = /^- \[([^\]]+)\] (.*)$/.exec(line);
@@ -813,7 +984,14 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   const artifactPath = join(artifactDir, "verify-results.json");
   // `criteria` is the digest of the acceptance this invocation measured: a discharge's fold binds it.
   const fixAuthors = fixer ? [{ key: channelKey(fixer), vendor: fixer.vendor }] : undefined;
-  const artifactBytes = Buffer.from(JSON.stringify({ base: baseTip, head, mergeBase, green, files, criteria: owedCriteria(acceptance), gateRows: results, reviewFindings,
+  const gateRows = results.map(r => isUnconfiguredProof(r.meta?.testProof)
+    ? { gate: r.gate, details: r.details, meta: { testProof: UNCONFIGURED_PROOF } } : r);
+  const testDisposition = {
+    testIntent,
+    ...(recordJournal ? { runId: recordJournal.runId } : {}),
+    ...(gateRows.some(r => isUnconfiguredProof(r.meta?.testProof)) ? { testProof } : {}),
+  };
+  const artifactBytes = Buffer.from(JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, green, files, criteria: owedCriteria(acceptance), gateRows, reviewFindings,
     ...(fixAuthors ? { fixAuthors } : {}) }, null, 2) + "\n");
   let artifactSha256: string | null = null;
   let artifactAvailability: "available" | "capture-failed" = "capture-failed";
@@ -893,6 +1071,22 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
           published = true;
           recordJournal.append(OWED_SUPERSEDE_EVENT, values.task, row.data);
         }
+      } else if (!dischargeRefusal && reviewerKey !== undefined) {
+        withApprovalRecoveryLock(stateRoot, recordJournal.runId, () => {
+          const current = recordJournal.read();
+          const now = foldOwedChecks(current, cwd);
+          const row = { ts: new Date().toISOString(), event, taskId: values.task, data: { ...data, artifactPath: relativePath } };
+          const currentReviews = exactReviews(now);
+          if (now.known && closes(now)) priorClosure = true;
+          else if (!now.known || currentReviews.length !== 1 || JSON.stringify(currentReviews[0]) !== JSON.stringify(owed[0])) dischargeRefusal = "the owed review changed before publication";
+          else if (!closes(foldOwedChecks([...current, row], cwd))) dischargeRefusal = "the durable proof does not discharge the owed review";
+          else if (readFileSync(join(recordJournal.dir, "journal.jsonl")).at(-1) !== 0x0a) dischargeRefusal = "the run journal ends in an incomplete line";
+          else {
+            recordedArtifactPath = relativePath;
+            onPublish(owed[0]!.id);
+            recordJournal.append(OWED_DISCHARGE_EVENT, values.task, row.data);
+          }
+        });
       } else if (!dischargeRefusal) {
         recordedArtifactPath = relativePath;
         recordJournal.append(OWED_DISCHARGE_EVENT, values.task, { ...data, artifactPath: recordedArtifactPath });
@@ -915,7 +1109,12 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   // They are appended AFTER the publication boundary, so an error writing one is the boundary's answer (verify()
   // returns publicationUncertain: nonzero, the closure may already be recorded), never a refusal and never exit 0.
   if (closure && !priorClosure) for (const [name, wait] of deferred) recordJournal!.append(name, values.task!, wait);
-  if (recordJournal && review && (!sup || (closure && !priorClosure))) {
+  const explicitClosure = exactReviewNomination && !dischargeRefusal && !priorClosure;
+  if (explicitClosure && (!owedAfter?.known || !owedAfter.discharged.includes(owed[0]!.id))) {
+    throw new Error("journal reread did not confirm the discharge");
+  }
+  if (explicitClosure) for (const [name, wait] of deferred) recordJournal!.append(name, values.task!, wait);
+  if (recordJournal && review && (sup ? closure && !priorClosure : reviewerKey === undefined || explicitClosure)) {
     recordJournal.append("review-leg2", values.task ?? "VERIFY", {
       base: baseTip, head, mergeBase, author: channelKey(author), artifactPath: recordedArtifactPath, artifactSha256, artifactAvailability,
       ...review,
@@ -925,7 +1124,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   // that restarted the daemon is caught and the verdict, exit code and retries never depend on it.
   // It rides the doctor.json verify read; with none there it creates no state file.
   const doctorRoot = fileRoot("doctor.json");
-  const priorDoctor = readDoctor(doctorRoot);
+  const priorDoctor = reviewerKey === undefined ? readDoctor(doctorRoot) : null;
   const launchServices = priorDoctor ? await recordLaunchServices(priorDoctor, priorDoctor) : undefined;
   if (launchServices && launchServices.health !== priorDoctor) {
     // Evidence only, not a probe: keep doctor.json's mtime (the auth-cache freshness signal, doctorAgeMs),
@@ -941,16 +1140,17 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   }
   if (launchServices?.line) console.error(`verify: ${launchServices.line}`);
   if (values.json) {
-    return { out: JSON.stringify({ base: baseTip, head, mergeBase, green, artifactPath, artifactSha256, artifactAvailability, results,
+    return { out: JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, green, artifactPath, artifactSha256, artifactAvailability, results: gateRows,
       ...(owedAfter && owedLines.length ? { owed: sup
         ? { debt: owedAfter.debt, discharged: priorClosure && !closure ? [sup.o.id] : [], superseded: closure ? [closure] : [], ...(dischargeRefusal ? { refused: dischargeRefusal } : {}), ...(supLines.length && dischargeRefusal ? { recover: supLines } : {}) }
         : { debt: owedAfter.debt, discharged: dischargeRefusal ? [] : owed.map((o) => o.id), ...(dischargeRefusal ? { refused: dischargeRefusal } : {}) } } : {}),
     }, null, 2), code };
   }
   const lines = results.map((r: GateResult) =>
-    `${r.pass ? "PASS" : "FAIL"} ${r.gate}\n${r.details.split("\n").map((l) => `  ${l}`).join("\n")}`);
+    isUnconfiguredProof(r.meta?.testProof) ? `test — ${UNCONFIGURED_PROOF_TEXT}`
+      : `${r.gate === "test" && r.meta?.skipped === true && !r.meta.subjectChanged ? "SKIP" : r.pass ? "PASS" : "FAIL"} ${r.gate}\n${r.details.split("\n").map((l) => `  ${l}`).join("\n")}`);
   const verdict = green
-    ? `verify GREEN — ${results.length} gate(s) passed on ${mergeBase.slice(0, 12)}..${head.slice(0, 12)} (merge is a human decision; artifacts: ${artifactPath})`
+    ? `verify GREEN — ${results.filter(r => r.gate !== "test" || r.meta?.skipped !== true).length} gate(s) passed on ${mergeBase.slice(0, 12)}..${head.slice(0, 12)} (merge is a human decision; artifacts: ${artifactPath})`
     : `verify RED — first failure decides; artifacts: ${artifactPath}`;
   return { out: [...lines, "", verdict, ...owedLines].join("\n"), code };
 }

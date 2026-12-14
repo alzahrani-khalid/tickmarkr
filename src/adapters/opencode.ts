@@ -8,7 +8,7 @@ import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
 import { probeVersion } from "./claude-code.js";
 import { parseWorkerResult } from "./prompt.js";
-import { type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, OPENCODE_BUSY_FRAME_MARKERS, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter } from "./types.js";
+import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, OPENCODE_BUSY_FRAME_MARKERS, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter } from "./types.js";
 
 // v1.5 MODEL-01: pure parser for `opencode models` (one provider/model id per line, no header).
 // Live-verified 2026-07-10, opencode 1.17.15. Lines are already the seed id format; drop blanks.
@@ -33,9 +33,11 @@ export const opencode: WorkerAdapter = {
   // per the 2026-07-10 live verification, opencode 1.17.15.
   hardcodedFlags: { binary: "opencode", flags: ["-m", "--prompt"] },
   headlessCommand: (promptFile: string, model: string) =>
-    `opencode run -m ${shq(model)} "$(cat ${shq(promptFile)})"`,
+    applySeatPermission("opencode", promptFile, model, undefined, () =>
+      `opencode run -m ${shq(model)} "$(cat ${shq(promptFile)})"`),
   interactiveCommand: (promptFile: string, model: string) =>
-    `opencode -m ${shq(model)} --prompt "$(cat ${shq(promptFile)})"`,
+    applySeatPermission("opencode", promptFile, model, undefined, () =>
+      `opencode -m ${shq(model)} --prompt "$(cat ${shq(promptFile)})"`),
   invoke(task: Task, _cwd: string, a: Assignment, ctx: { promptFile: string }): Invocation {
     return { command: this.headlessCommand(ctx.promptFile, a.model) };
   },

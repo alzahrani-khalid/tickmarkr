@@ -1,3 +1,4 @@
+import { applySeatPermission } from "./seat-permissions.js";
 import { FIRST_SEEN_KEY, type FirstSeen, withFirstSeen } from "../fleet/seen.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -303,8 +304,13 @@ export function flagDriftWarnings(
   return out;
 }
 
-function renderDriveTemplate(template: string, promptFile: string, model: string): string {
-  return template.replaceAll("{promptFile}", shq(promptFile)).replaceAll("{model}", shq(model));
+function renderDriveTemplate(template: string, promptFile: string, model: string,
+  activityLog?: { flag: string; path: string }): string {
+  const rendered = template.replaceAll("{promptFile}", shq(promptFile)).replaceAll("{model}", shq(model));
+  // The template starts with its validated binary; the owned log goes directly after it.
+  return activityLog
+    ? rendered.replace(/^[a-z0-9-]+ /, (binary) => `${binary}${activityLog.flag} ${shq(activityLog.path)} `)
+    : rendered;
 }
 
 function valueAtPath(value: unknown, path: string | undefined): unknown {
@@ -431,10 +437,15 @@ export function declarativeAdapter(
     // which is the only way this factory cannot reintroduce the optionality the type just removed.
     trustDialog: drive.trustDialog,
     ...(drive.paneReviewBuffersOutput === true ? { paneReviewBuffersOutput: true } : {}),
-    headlessCommand: (promptFile, model) => renderDriveTemplate(drive.headless, promptFile, model),
-    interactiveCommand: (promptFile, model) => drive.interactive === null
-      ? null
-      : renderDriveTemplate(drive.interactive, promptFile, model),
+    headlessCommand: (promptFile, model) =>
+      applySeatPermission(entry.id, promptFile, model, undefined, (seat) => renderDriveTemplate(drive.headless, promptFile, model,
+        drive.activityLogFlag && seat?.invocation.activityLog
+          ? { flag: drive.activityLogFlag, path: seat.invocation.activityLog } : undefined)),
+    interactiveCommand: (promptFile, model) => {
+      const template = drive.interactive;
+      return template === null ? null
+        : applySeatPermission(entry.id, promptFile, model, undefined, () => renderDriveTemplate(template, promptFile, model));
+    },
     invoke(_task, _cwd, assignment, ctx) {
       return { command: this.headlessCommand(ctx.promptFile, assignment.model) };
     },

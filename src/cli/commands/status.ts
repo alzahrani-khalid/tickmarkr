@@ -14,18 +14,19 @@ import {
 import { blockedTasks, graphDefinitionHash, loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES, type GateName, type RunGraph, type Task, type TaskStatus } from "../../graph/schema.js";
 import { projectActivity } from "../../run/activity.js";
+import { STALE_RUNNING_RECOVERY } from "../../run/daemon.js";
 import { authorsNote, doneAuthors, foldOperatorState, type RemovedTask } from "../../run/operator-state.js";
 import { projectOperatorSummary, type OperatorTaskSummary } from "../../run/operator-summary.js";
 import { trackJournalRows } from "../../run/protocol.js";
 import { newestPark, permittedDecisionVerbs } from "./approve.js";
 import { decisionCommands } from "../../run/decision-verbs.js";
+import { formatProofNarration } from "./run.js";
 import { currentOwed, endToEndFirstPass, firstPassText, leadLines, leadRows, needsYouText, wallText } from "./report.js";
 import { boardSummaryText, storyNext, supervisionQuiet } from "./status-story.js";
 import {
   Journal,
   bindingToken,
   effectiveEvents,
-  formatJournalNarration,
   readJournalSnapshot,
   hasAdjacentScopeAudit,
   replayScopeAmendments,
@@ -47,7 +48,7 @@ import {
 import { ADJUDICATOR_INDEPENDENCE_CAUSE } from "../../run/recheck-disposition.js";
 import { poolExcludedPark } from "../../run/pool-exclusion.js";
 import { isPidLive, runLockRunId, runStatusLine } from "../../run/lock.js";
-import { normalizeGateOutcome, type GateOutcomeKind } from "../../run/outcome.js";
+import { hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF_TEXT, type GateOutcomeKind } from "../../run/outcome.js";
 import { desiredPanes } from "../../run/reconcile.js";
 import { normalizeStallSnapshot } from "../../run/stall.js";
 import { formatSpan, wallBudget, wallBudgetFacts } from "../../run/wall-budget.js";
@@ -231,6 +232,7 @@ export const decisionEventsFromJournal = (
       tier: verdict === "failed" ? "decision" as const : "routine" as const,
       gate: event.data.gate,
       verdict,
+      ...(hasUnconfiguredTestProof(event.data) ? { kind: "unconfigured", reason: UNCONFIGURED_PROOF_TEXT } : {}),
     }];
   }
   if (event.event === "escalation") {
@@ -496,7 +498,8 @@ const surfaceTaskBox = (state: SurfaceTaskState, merged: boolean): string => {
   return "[ ]";
 };
 
-export const gateBox = (state: "open" | "pass" | "fail" | "skip", unicode: boolean): string => {
+export const gateBox = (state: GateState, unicode: boolean): string => {
+  if (state === UNCONFIGURED_PROOF_TEXT) state = "skip";
   if (unicode) {
     // shared glyph vocabulary: pass/fail verdicts, dash for skip, dim circle for not-yet-run
     return state === "pass" ? GLYPHS.pass : state === "fail" ? GLYPHS.fail : state === "skip" ? GLYPHS.neutral : GLYPHS.toggleInactive;
@@ -504,7 +507,7 @@ export const gateBox = (state: "open" | "pass" | "fail" | "skip", unicode: boole
   return state === "pass" ? "[x]" : state === "fail" ? "[!]" : state === "skip" ? "." : "[ ]";
 };
 
-export type GateState = "open" | "pass" | "fail" | "skip";
+export type GateState = "open" | "pass" | "fail" | "skip" | typeof UNCONFIGURED_PROOF_TEXT;
 
 export const defaultGateStates = (task: Task): GateState[] =>
   GATE_NAMES.map((gate) => task.gates.includes(gate) ? "open" : "skip");
@@ -523,13 +526,13 @@ const GATE_OUTCOME_STATES: Partial<Record<GateOutcomeKind, "pass" | "fail" | "sk
 };
 
 const gateSnapshot = (task: Task, events: JournalEvent[], rehashAt?: number): GateSnapshot => {
-  const outcomes = new Map<string, { state: "pass" | "fail" | "skip"; eventIndex: number }>();
+  const outcomes = new Map<string, { state: GateState; eventIndex: number }>();
   const start = attemptStartIdx(events, task.id);
   if (start >= 0) {
     for (let eventIndex = start; eventIndex < events.length; eventIndex++) {
       const e = events[eventIndex]!;
       if (e.taskId !== task.id || e.event !== "gate-result" || typeof e.data.gate !== "string") continue;
-      const state = GATE_OUTCOME_STATES[normalizeGateOutcome(e.data).kind];
+      const state = hasUnconfiguredTestProof(e.data) ? UNCONFIGURED_PROOF_TEXT : GATE_OUTCOME_STATES[normalizeGateOutcome(e.data).kind];
       if (state) outcomes.set(e.data.gate, { state, eventIndex });
     }
   }
@@ -543,7 +546,7 @@ export const gateStates = (task: Task, events: JournalEvent[]): GateState[] =>
   gateSnapshot(task, events).states;
 
 // Verdict semantics only: pass uses brand teal, failure uses amethyst, and skip/open use chrome.
-const GATE_STATE_TOKEN: Record<GateState, (s: string) => string> = { pass: ok, fail, skip: dim, open: dim };
+const GATE_STATE_TOKEN: Record<GateState, (s: string) => string> = { pass: ok, fail, skip: dim, open: dim, [UNCONFIGURED_PROOF_TEXT]: dim };
 
 // TTY cells are bare glyphs in fixed GATE_NAMES order — gate identity lives once in the frame
 // legend, and in words on a failing row; non-TTY keeps the letter+box chips (byte-pinned surface)
@@ -864,7 +867,9 @@ const tipFailureEvidence = (events: JournalEvent[], start: number, end: number):
   for (let i = start; i <= end; i++) {
     const event = events[i]!;
     if (event.event !== "tip-verify-failed") continue;
-    if (typeof event.data.gate === "string" && event.data.gate.trim()) gates.add(event.data.gate.trim());
+    if (typeof event.data.gate === "string" && event.data.gate.trim()) {
+      gates.add(event.data.tipOnly === true ? "tip-only test" : event.data.gate.trim());
+    }
     if (Array.isArray(event.data.fingerprints)) {
       fingerprints += event.data.fingerprints.length;
       hasFingerprintCount = true;
@@ -976,9 +981,17 @@ const verifyClaim = (
   tipPhase: TipVerifyPhase | undefined,
 ): string | undefined => {
   if (!comparable) return "verify unavailable";
-  if (tipPhase) return tipVerifyText(tipPhase);
-  if (!runHasEnded(events)) return undefined;
-  return `verify ${recordedVerify(events)}`;
+  const end = runHasEnded(events) ? [...events].reverse().find(row => row.event === "run-end") : undefined;
+  const raw = end?.data.tipProof;
+  const proof = raw && typeof raw === "object" ? raw as { gates?: Array<{ tipOnly?: true }>; tipOnlyTestFailed?: unknown } : undefined;
+  const verdict = end ? recordedVerify(events) : undefined;
+  const tip = tipPhase ? tipVerifyText(tipPhase) : verdict === "passed" && Array.isArray(proof?.gates)
+    && proof.gates.some(g => g?.tipOnly === true) ? "tip-only test passed"
+    : verdict === "failed" && proof?.tipOnlyTestFailed === true ? "tip-only test failed"
+    : verdict ? `verify ${verdict}` : undefined;
+  if (!isUnconfiguredProof(end?.data.testProof)) return tip;
+  if (verdict === "unrecorded" && !tipPhase) return `test ${UNCONFIGURED_PROOF_TEXT}`;
+  return `test ${UNCONFIGURED_PROOF_TEXT}${tip ? ` · ${tip}` : ""}`;
 };
 
 /**
@@ -1023,8 +1036,15 @@ const keepPanesSetting = (cwd: string): TickmarkrConfig["visibility"]["keepPanes
   }
 };
 
-const liveness = (events: JournalEvent[], daemon: DaemonLiveness, now = Date.now()): string => {
-  const last = events.at(-1);
+const newestNonBeat = (events: JournalEvent[]): JournalEvent | undefined => {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row = events[i]!;
+    if (row.event !== "daemon-beat" && row.event !== "run-beat") return row;
+  }
+};
+
+const liveness = (events: JournalEvent[], daemon: DaemonLiveness, now: number): string => {
+  const last = newestNonBeat(events);
   if (!last) return "last event unknown · daemon pid unknown";
   const age = fmtAge(now - Date.parse(last.ts));
   const cause = terminalFailureCause(events);
@@ -1195,6 +1215,38 @@ export const recordProjection = (record: RunRecord | undefined, graph: RunGraph,
   return { rows, activity, summaries: new Map(projectOperatorSummary(tasks, decisions).map(task => [task.taskId, task])) };
 };
 
+export const OWNERLESS_RUNNING = "ownerless running";
+
+export function ownerlessRunningTasks(graph: RunGraph, record: RunRecord | undefined, daemon: DaemonLiveness,
+  activity: ReturnType<typeof projectActivity>): Set<string> {
+  const running = graph.tasks.filter(task => task.status === "running");
+  if (!running.length) return new Set();
+  const events = record?.comparable ? effectiveEvents(record.events) : [];
+  const boundary = events.reduce((index, event, at) =>
+    ["run-start", "run-resume", "run-end", "superseded"].includes(event.event) ? at : index, -1);
+  const engagement = events[boundary]?.event;
+  const open = daemon.state !== "dead" && (engagement === "run-start" || engagement === "run-resume");
+  if (!open) return new Set(running.map(task => task.id));
+  const currentEvents = events.slice(boundary + 1).filter(event =>
+    typeof event.data.runId !== "string" || event.data.runId === record?.runId);
+  const phases = livePhases(currentEvents);
+  const dispatched = new Set(currentEvents.filter(event => event.event === "task-dispatch").map(event => event.taskId));
+  return new Set(running.filter(task => {
+    const phase = phases.get(task.id);
+    const current = activity.get(task.id);
+    const state = current?.state;
+    // The daemon owns the dispatch throughout worktree creation and setup, before a worker exists.
+    const preparing = state === "preparing" && dispatched.has(task.id);
+    const owned = preparing || state === "implementing" || state === "returned-for-verification"
+      || state === "validating" || state === "reviewing" || state === "merging" || current?.build.state === "started";
+    return !owned && (phase === undefined || phase.phase === "worker");
+  }).map(task => task.id));
+}
+
+const runningAnomaly = (ids: ReadonlySet<string>): string[] => ids.size
+  ? [`anomaly — ${OWNERLESS_RUNNING} tasks ${[...ids].join(", ")}. ${STALE_RUNNING_RECOVERY}`]
+  : [];
+
 export const DegradedCaptureSchema = z.strictObject({
   at: z.iso.datetime({ offset: true }),
   command: z.string(),
@@ -1356,6 +1408,7 @@ const renderFrame = (
   const record = inputs?.record;
   const runId = record?.runId;
   const events = record?.events ?? [];
+  const newestEvidence = newestNonBeat(events);
   const g = inputs?.graph ?? loaded;
   const judgeNotes = statusNotes(events);
   const runLine = runId && record ? runStatusLine(cwd, runId, events) : null;
@@ -1393,13 +1446,15 @@ const renderFrame = (
     }
   }
   const projection = recordProjection(record, g, () => daemon.state !== "dead");
+  const ownerless = ownerlessRunningTasks(g, record, daemon, projection.activity);
+  const anomalies = runningAnomaly(ownerless).map(sanitizeTaskText);
   const taskRows = projection.rows;
   // Preserve the plain table's compact status vocabulary using the same snapshot as its evidence.
   const replayed = new Map([...taskRows].flatMap(([id, row]) => row.state === undefined ? [] : [[id,
     row.state === "running" || row.state === "interrupted" ? "pending" : graphTaskStatus(row.state, "pending"),
   ] as const]));
   const clockFallback = new Date(now);
-  const recordedClock = new Date(events.at(-1)?.ts ?? now);
+  const recordedClock = new Date(newestEvidence?.ts ?? now);
   const zoneReference = Number.isFinite(recordedClock.getTime()) ? recordedClock : clockFallback;
   const effective: RunGraph = {
     ...g,
@@ -1439,7 +1494,7 @@ const renderFrame = (
     : new Map<string, string>();
   const taskIds = new Set(g.tasks.map((task) => task.id));
   const phases = comparable && daemon.state !== "dead" ? livePhases(events) : new Map<string, LivePhase>();
-  for (const taskId of phases.keys()) if (!taskIds.has(taskId)) phases.delete(taskId);
+  for (const taskId of phases.keys()) if (!taskIds.has(taskId) || ownerless.has(taskId)) phases.delete(taskId);
   const hotPhase = [...phases.values()].sort((a, b) => a.order - b.order).at(-1);
   // CG1: the three lead lines — finished, wall, needs you from the CURRENT owed-check fold — open
   // every frame, plain and terminal; the header below keeps every comparability, supersession and verify fact.
@@ -1448,7 +1503,7 @@ const renderFrame = (
     ? leadLines(events, owed, {
       // The header's own rule: while the tip is unverified the tally never reads as a finished run.
       tally: comparable ? tipPhase ? `${done}/${total} tasks done` : `${done}/${total} done` : NOT_COMPARABLE_CLAIM,
-      tip: verify ? `tip ${verify}` : "tip verify pending",
+      tip: verify?.startsWith("test ") ? verify : verify ? `tip ${verify}` : "tip verify pending",
       notes: supersededBy ? [`superseded by ${supersededBy}`] : [],
     }).map(sanitizeTaskText)
     : [];
@@ -1508,7 +1563,9 @@ const renderFrame = (
     );
     const livePhase = phases.get(t.id);
     const isStarved = !livePhase && starved.has(t.id);
-    const summary = projection.summaries.get(t.id)!;
+    const recordedSummary = projection.summaries.get(t.id)!;
+    const anomaly = ownerless.has(t.id);
+    const summary = anomaly ? { ...recordedSummary, phase: OWNERLESS_RUNNING } : recordedSummary;
     // Attempt labels can restart at zero in legacy engagements. Pair the preparing caption's
     // counter and timestamp from the same dispatch, rather than retaining a prior higher label.
     const dispatch = [...events].reverse().find(event => event.taskId === t.id && event.event === "task-dispatch");
@@ -1519,7 +1576,8 @@ const renderFrame = (
         : summary.phase === "preparing" && dispatch
           ? `preparing · attempt ${(Number.isInteger(dispatch.data.attempt) ? dispatch.data.attempt as number : 0) + 1} since ${dispatch.ts.slice(11, 19)}`
           : summary.phase ?? undefined;
-    const rawPhrase = livePhase ? phaseDetail(livePhase, now, workerLiveness.get(t.id)) : projectedPhrase;
+    const rawPhrase = anomaly ? OWNERLESS_RUNNING
+      : livePhase ? phaseDetail(livePhase, now, workerLiveness.get(t.id)) : projectedPhrase;
     const phrase = rawPhrase === undefined
       ? undefined
       : journalRowsOnly
@@ -1537,17 +1595,18 @@ const renderFrame = (
     const gates = comparable
       ? gateSnapshot(t, events, rehashAt)
       : { states: defaultGateStates(t), priorGraph: false };
-    const pane = panes.get(t.id);
-    return { t, st, merged, failureKind, redTier, label, assignCol, isStarved, phrase, channel, ctx, authors, livePhase, pane, summary, ...gates };
+    const pane = anomaly ? undefined : panes.get(t.id);
+    return { t, st, merged, failureKind, redTier, label, assignCol, isStarved, phrase, channel, ctx, authors, livePhase, pane, summary, anomaly, ...gates };
   });
 
   if (!unicode) {
     // Keep the machine task-title columns intact; projection details occupy their own line.
     // Phase-aware frames use ASCII spinners so pipes never receive terminal-only braille/ANSI.
-    const rows = cells.flatMap(({ t, st, merged, label, assignCol, livePhase, states, priorGraph, pane, summary }) => {
+    const rows = cells.flatMap(({ t, st, merged, label, assignCol, livePhase, states, priorGraph, pane, summary, anomaly }) => {
       const chain = gateChain(states, false);
       const prefix = livePhase ? `  ${ASCII_SPINNER[animationFrame % ASCII_SPINNER.length]} ${t.id} ` : `  ${surfaceTaskBox(st, merged)} ${t.id} `;
-      const suffix = `  ${chain}${priorGraph ? ` ${PRIOR_GRAPH_MARKER}` : ""}  ${livePhase ? "running" : surfaceStatusWord(st)}${label}  ${assignCol}${pane ? `  pane ${pane}` : ""}`;
+      const statusWord = livePhase ? "running" : st === "running" && anomaly ? "anomaly" : surfaceStatusWord(st);
+      const suffix = `  ${chain}${priorGraph ? ` ${PRIOR_GRAPH_MARKER}` : ""}  ${statusWord}${label}  ${assignCol}${pane ? `  pane ${pane}` : ""}`;
       // The machine row carries the cockpit's own law (see LAYOUT_PRIORITY and the two-line card):
       // identity is never what a crowded row sheds. `dep-waiting on …` grows with fan-in and alone
       // can exceed the terminal width, and the pre-floor math paid for it out of the TITLE — 20 of
@@ -1556,6 +1615,7 @@ const renderFrame = (
       return [
         `${prefix}${shortGoal(t.title, Math.max(MACHINE_TITLE_FLOOR, width - prefix.length - suffix.length))}${suffix}`,
         `    ${summaryText(summary)}`,
+        ...(states.includes(UNCONFIGURED_PROOF_TEXT) ? [`    test ${UNCONFIGURED_PROOF_TEXT}`] : []),
         ...rerunRows(t.id),
         ...recoveryLinesForTask(t.id).map((line) => `    ${line}`),
       ];
@@ -1568,7 +1628,7 @@ const renderFrame = (
     // At its machine width and wider the plain print keeps each machine row whole — one row per task and
     // its evidence line after it, which consumers parse. A configured width narrower than that holds for
     // EVERY row: one that overflows wraps beneath its own indent, its identity kept on the first.
-    const body = [header, legendLine, `  ${supervisionText(supervision, divider)}`, ...rows, ...judgeNotes.map((note) => `  ${note}`)];
+    const body = [header, ...anomalies, legendLine, `  ${supervisionText(supervision, divider)}`, ...rows, ...judgeNotes.map((note) => `  ${note}`)];
     const wrapRow = (line: string): string[] => wrapCells(line, width, { continuationPrefix: `${/^ */u.exec(line)![0]}  ` });
     return {
       content: [
@@ -1613,7 +1673,7 @@ const renderFrame = (
     ...(runId && !comparable ? [warn(NOT_COMPARABLE_NOTICE)] : []),
     ...(verify === undefined
       ? []
-      : [verify === "verify passed"
+      : [ended && !tipPhase && recordedVerify(events) === "passed"
         ? ok(verify)
         : tipFailed ? fail(`${GLYPHS.fail} ${verify}`) : warn(`${GLYPHS.attention} ${verify}`)]),
     ...(runId ? [live] : []),
@@ -1644,8 +1704,8 @@ const renderFrame = (
     besideLockup(fillLockup(dim(versionText), versionCells), factLines[1]),
     ...factLines.slice(2).map((line) => `${" ".repeat(lockupCells + lockupGapCells)}${line}`),
   ];
-  const lastEvent = comparable ? events.at(-1) : undefined;
-  const nowLine = lastEvent ? [legend(`   now: ${formatJournalNarration(lastEvent)}`)] : [];
+  const lastEvent = comparable ? newestEvidence : undefined;
+  const nowLine = lastEvent ? [legend(`   now: ${formatProofNarration(lastEvent)}`)] : [];
   const supervisionLegend = legend(`   ${supervisionText(supervision)}`);
   const taskSectionSummary = `${done} of ${total} merged · rows in graph order · gates left→right in pipeline order`;
   const taskSection = `  ${ok("▌")} ${title("TASKS")}   ${dim(taskSectionSummary)}`;
@@ -1679,6 +1739,7 @@ const renderFrame = (
       redTier && phrase ? phrase : "",
       priorGraph ? PRIOR_GRAPH_MARKER : "",
       failed.length ? `failed · ${failed.join(", ")}` : "",
+      states.includes(UNCONFIGURED_PROOF_TEXT) ? `test ${UNCONFIGURED_PROOF_TEXT}` : "",
       human ? "awaiting approval" : "",
       !merged && failureKind && !phrase?.includes(failureKind) ? failureKind : "",
       (effort?.parks ?? 0) >= 3 ? `parked ×${effort!.parks}` : "",
@@ -1718,7 +1779,7 @@ const renderFrame = (
           ? fail
           : cell.merged
             ? ok
-            : staleWorker(cell) || cell.st === "failed" || cell.st === "human"
+            : cell.anomaly || staleWorker(cell) || cell.st === "failed" || cell.st === "human"
               ? warn
               : cell.livePhase || cell.st === "running"
                 ? running
@@ -1760,7 +1821,7 @@ const renderFrame = (
         ? fail
         : cell.merged
           ? ok
-          : staleWorker(cell) || cell.st === "failed" || cell.st === "human"
+          : cell.anomaly || staleWorker(cell) || cell.st === "failed" || cell.st === "human"
             ? warn
             : cell.livePhase || cell.st === "running"
               ? running
@@ -1798,7 +1859,7 @@ const renderFrame = (
     daemonAlive: daemon.state === "alive",
     ...(ended && typeof endBranch === "string" && endBranch !== "" ? { runEnd: { branch: endBranch } } : {}),
     allDone: done === total,
-    tipPassed: verify === "verify passed",
+    tipPassed: ended && !tipPhase && recordedVerify(events) === "passed",
   });
   return {
     content: boardRows(
@@ -1806,6 +1867,7 @@ const renderFrame = (
         ...leadRows(lead, boardColumns),
         ...closedLines.flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "  " })),
         ...removedRows.flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "  " })),
+        ...anomalies.flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "  " })),
         ...(next === undefined ? [] : [sanitizeTaskText(next)]),
         ...headerRows,
         ...nowLine,
@@ -1873,13 +1935,17 @@ const wallBudgetLines = (events: readonly JournalEvent[]): string[] => {
 const oneLine = (cwd: string, namedRunId?: string): string => {
   const loaded = loadGraph(cwd);
   const original = readRunRecord(cwd, loaded, namedRunId);
-  if (!original) return sanitizeTaskText(`tickmarkr · no runs yet · 0/${loaded.tasks.length} done`);
+  if (!original) {
+    const ownerless = ownerlessRunningTasks(loaded, undefined, { state: "unknown" }, new Map());
+    return sanitizeTaskText([`tickmarkr · no runs yet · 0/${loaded.tasks.length} done`, ...runningAnomaly(ownerless)].join(" · "));
+  }
   const { graph, record, removed } = statusRunInputs(loaded, original);
-  const { rows } = recordProjection(record, graph);
+  const { rows, activity } = recordProjection(record, graph);
+  const anomalies = runningAnomaly(ownerlessRunningTasks(graph, record, daemonLiveness(record.events), activity));
   const claims = record.comparable
     ? [
       `${recordedDone(recordedTasks(graph, rows), rows)}/${graph.tasks.length} done`,
-      `verify ${recordedVerify(record.events)}`,
+      verifyClaim(record.events, true, undefined) ?? `verify ${recordedVerify(record.events)}`,
     ]
     : [NOT_COMPARABLE_CLAIM, "verify unavailable"];
   // CG1: the lead's facts in one line — lineage first pass, the wall window, and what needs you from
@@ -1889,7 +1955,7 @@ const oneLine = (cwd: string, namedRunId?: string): string => {
   const crash = fatalRunEndCause(events);
   return sanitizeTaskText([
     record.runId, ...(crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd)),
-    ...removedLines(removed), ...statusNotes(events),
+    ...removedLines(removed), ...statusNotes(events), ...anomalies,
   ].join(" · "));
 };
 

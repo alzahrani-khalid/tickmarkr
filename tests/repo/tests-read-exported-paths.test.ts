@@ -64,6 +64,7 @@ const EXPECTED_EXCLUDED_PATHS = [
   "CLAUDE.md",
   "scripts/export-public.sh",
   "scripts/verify-export.sh",
+  "scripts/verify-export-linux.sh",
   "tests/scripts/verify-export.test.ts",
   "scripts/check-analysis.mjs",
   "scripts/atlas.mjs",

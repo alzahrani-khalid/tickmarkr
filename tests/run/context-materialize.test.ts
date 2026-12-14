@@ -20,7 +20,7 @@ import { saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { Journal } from "../../src/run/journal.js";
-import { makeRepo, makeTestTempDir, T } from "../helpers/tmprepo.js";
+import { NO_TESTS_DECLARATION, makeRepo, makeTestTempDir, T } from "../helpers/tmprepo.js";
 
 const git = (repo: string, args: string[]): string =>
   execFileSync("git", args, { cwd: repo, encoding: "utf8" });
@@ -62,7 +62,7 @@ const setupContextRepo = (
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks }));
   writeFileSync(
     join(tickmarkrDir(repo), "config.yaml"),
-    "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n",
+    `judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\ngates: ${JSON.stringify(NO_TESTS_DECLARATION)}\n`,
   );
   return { repo, fake: new FakeAdapter(scriptPath(buildScript(repo))) };
 };

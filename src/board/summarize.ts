@@ -1,3 +1,6 @@
+import type { TipProof } from "../run/daemon.js";
+import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../run/outcome.js";
+
 // The run board's summarizer (queue rows 331 and 332): a port of the operator's run board summarizer, the frozen oracle
 // tests/fixtures/board/reference/summarize.py lines 15–422 (constants through summarize), under tests/fixtures/board/PORT-RULES.md
 // rules S1–S8. It is pure: no file, process or clock — the caller passes events, graph, lock, now, history and suites.
@@ -15,6 +18,7 @@ export type TaskRow = {
   budget: number;
   launches: number;
   gates: Record<string, "pass" | "fail">;
+  testProof?: typeof UNCONFIGURED_PROOF;
   note: string;
   deps: string[];
   blocks: string[];
@@ -37,7 +41,7 @@ export type RunSummary = {
   alive: boolean | null;
   pid: number | null;
   elapsedMin: number;
-  ended: { done: string[]; failed: string[]; human: string[]; blocked: string[]; pending: string[]; tipVerify: string | null; owed: number | null } | null;
+  ended: { done: string[]; failed: string[]; human: string[]; blocked: string[]; pending: string[]; tipVerify: string | null; testProof?: typeof UNCONFIGURED_PROOF; tipProof?: TipProof; owed: number | null } | null;
   tasks: TaskRow[];
   needsYou: NeedsYou[];
   approvalWindow: { closesAt: number; parked: string[] } | null;
@@ -394,6 +398,7 @@ class Track {
       this.stop(tid, "suitewait", t);
     } else if (ev === "gate-result") {
       const g = get(d, "gate");
+      if (d && typeof d === "object" && hasUnconfiguredTestProof(d)) return;
       const ok = truthy(get(d, "pass"));
       if (CHECKS.includes(g) && !ok) this.stop(tid, "checks", t, "fail", { note: `${str(g)} ✖ ${firstRedLine(d)}` });
       const kind = get(SEMANTIC_KIND, key(g));
@@ -686,6 +691,12 @@ export function summarize(events: readonly unknown[], graph: unknown, lockPid: n
     if (ev === "run-end") {
       ended = Object.fromEntries(["done", "failed", "human", "blocked", "pending"].map((k) => [k, get(d, k, [])]));
       ended.tipVerify = get(d, "tipVerify");
+      if (isUnconfiguredProof(get(d, "testProof"))) {
+        ended.testProof = UNCONFIGURED_PROOF;
+        ended.tipVerify ??= UNCONFIGURED_PROOF_TEXT;
+        const proof = get(d, "tipProof");
+        if (isDict(proof) && ["fresh", "reused", "failed", "incomplete"].includes(get(proof, "kind"))) ended.tipProof = proof;
+      }
       const oc = or(get(d, "owedChecks"), {});
       ended.owed = truthy(get(oc, "known")) ? len(or(get(oc, "outstanding"), [])) : null;
       runId = get(d, "runId", runId);
@@ -695,6 +706,7 @@ export function summarize(events: readonly unknown[], graph: unknown, lockPid: n
     const row = truthy(tid) ? mapGet(rows, tid, undefined) : undefined;
     if (row === undefined) return;
     if (ev === "task-dispatch" || ev === "repair-dispatch") {
+      delete row.testProof;
       Object.assign(row, { state: "worker", note: ev === "repair-dispatch" ? "repair" : "", dispatched: true });
       if (ev === "task-dispatch") {
         row.startEpoch = row.startEpoch || tsEpoch(item(e, "ts"));
@@ -707,10 +719,18 @@ export function summarize(events: readonly unknown[], graph: unknown, lockPid: n
     } else if (ev === "worker-result") {
       Object.assign(row, { state: "waiting", note: "" });
     } else if (ev === "phase-start" && get(d, "phase") === "gates") {
+      delete row.testProof;
       Object.assign(row, { state: "gates", gates: {}, note: "" });
     } else if (ev === "gate-result" && GATES.includes(get(d, "gate"))) {
       const gate: string = item(d, "gate");
       if (row.state !== "done" && row.state !== "failed") row.state = "gates";
+      if (d && typeof d === "object" && hasUnconfiguredTestProof(d)) {
+        row.testProof = UNCONFIGURED_PROOF;
+        delete row.gates.test;
+        row.suiteWaiting = false;
+        return;
+      }
+      if (gate === "test") delete row.testProof;
       row.gates[gate] = truthy(get(d, "pass")) ? "pass" : "fail";
       if (gate === "test") row.suiteWaiting = false;
       if (!truthy(get(d, "pass"))) lastFail.set(tid, cut(`${gate} ✖ ${firstRedLine(d)}`, 70));
@@ -748,6 +768,7 @@ export function summarize(events: readonly unknown[], graph: unknown, lockPid: n
   }
   for (const [k, r] of rows) {
     [r.now, r.nowSince] = nowSentence(r, must(tr.spans, k), rows, openByTask, at, h, tr.conc, busy, get(or(suites, {}), k));
+    if (r.testProof) r.now = [r.now, `test ${UNCONFIGURED_PROOF_TEXT}`].filter(Boolean).join(" · ");
     r.history = attemptLines(must(tr.spans, k), at);
     if (!Object.hasOwn(r, "tokens")) r.tokens = null;
     // local wall-clock text for the card (the board's module has no time zone of its own)

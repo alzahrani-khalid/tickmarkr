@@ -11,6 +11,7 @@ import type { ExecutorDriver, Slot } from "../../src/drivers/types.js";
 import { buildDossierPrompt, consult, augmentRetryBrief, renderRetryGuidance, type Dossier } from "../../src/run/consult.js";
 import { extractPromptNonce, extractVerdictJson, gateExitTrailer, gatePaneName } from "../../src/gates/llm.js";
 import { sh } from "../../src/run/git.js";
+import { FOCUSED_VERIFY_DIR, FOCUSED_VERIFY_TOKEN } from "../../src/run/focused-verify.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { nextChannel } from "../../src/route/router.js";
 import { processLivenessHost } from "../../src/run/process-liveness.js";
@@ -376,11 +377,34 @@ describe("consult", () => {
     expect(shMock).toHaveBeenCalledTimes(1);
     expect(shMock).toHaveBeenCalledWith(built!.command, "/tmp", cfg.consult.stallMinutes * 60_000 * 4 + 30_000, {
       onSpawn: expect.any(Function), onOutput: expect.any(Function), ownsLeader: expect.any(Function), signal: expect.any(AbortSignal), seat: "consult",
+      env: expect.any(Object),
     });
     expect(readdirSync(join(runDir, "consults")).some((f) => f.endsWith(".sh"))).toBe(false);
     const promptFile = join(runDir, "consults", readdirSync(join(runDir, "consults")).find((f) => f.endsWith(".md"))!);
     expect(built).toMatchObject({ promptFile, model: cfg.consult.model });
     expect(readFileSync(promptFile, "utf8")).toContain("VERDICT_NONCE:");
+  });
+
+  test("headless consult keeps adapter command bytes and excludes inherited worker exchange credentials", async () => {
+    const keys = [FOCUSED_VERIFY_DIR, FOCUSED_VERIFY_TOKEN] as const;
+    try {
+      for (const inherited of [[], [keys[0]], [keys[1]], keys]) {
+        for (const key of keys) vi.stubEnv(key, inherited.includes(key) ? "other-worker" : undefined);
+        const { cfg, fake, runDir } = setup({ action: "retry", notes: "clean environment" });
+        const released = fake.headlessCommand.bind(fake);
+        const build = vi.spyOn(fake, "headlessCommand").mockImplementation((...args) =>
+          `test -z "\${${FOCUSED_VERIFY_DIR}+set}\${${FOCUSED_VERIFY_TOKEN}+set}" && ${released(...args)}`);
+        shMock.mockClear();
+
+        const verdict = await consult(dossier, cfg, [fake], new SubprocessDriver(), "/tmp", runDir);
+
+        expect(shMock.mock.calls.map(([command]) => command)).toEqual([build.mock.results[0]?.value]);
+        expect(verdict).toMatchObject({ action: "retry", notes: "clean environment" });
+        for (const key of keys) expect(process.env[key]).toBe(inherited.includes(key) ? "other-worker" : undefined);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test("waitOutput deadline tracks cfg.consult.stallMinutes", async () => {

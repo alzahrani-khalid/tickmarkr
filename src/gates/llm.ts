@@ -1,21 +1,24 @@
+import { resolveSeatPermission, withSeatPermission, seatExchangeEnvironment, seatReadEnvironment, SeatPermissionLaunchError, type SeatLaunchMode } from "../adapters/seat-permissions.js";
 import { stripVTControlCharacters } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:buffer";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { matchesTrustDialog, shq, type WorkerAdapter } from "../adapters/types.js";
+import { dirname, join } from "node:path";
+import { matchesTrustDialog, shq, type AuthHealth, type WorkerAdapter } from "../adapters/types.js";
+import { readDoctor } from "../adapters/registry.js";
 import { answerTrustDialog } from "../run/trust-dialog.js";
 import type { Effort } from "../graph/schema.js";
 import { formatOwnedName, parseOwnedName, type ExecutorDriver, type Slot } from "../drivers/types.js";
 import { SEAT_MARKER_ENV } from "../drivers/host-env.js";
 import { agentEnvShellPrefix } from "../drivers/agent-env.js";
-import { codexSeatCommand } from "../adapters/codex.js";
 import { HcReadUnavailableError } from "../drivers/hc-client.js";
 import { CHECKOUT_MARK, checkoutProofLine, type SeatLaunchCause } from "../drivers/orca.js";
 import { bannerShell, paneDispatchCommand, PLAIN_BANNER } from "../brand.js";
 import { sh } from "../run/git.js";
+import { executionSignal, remainingExecutionMs } from "../run/execution-budget.js";
+import type { ReviewActivityTimeout } from "./verdict-cause.js";
 import {
   harvestCpuFlatWindowMs,
   normalizeStallSnapshot,
@@ -206,6 +209,7 @@ export interface LlmRunResult {
   streamRaw?: string;
   exitCode?: number;
   timedOut: boolean;
+  activityTimeout?: ReviewActivityTimeout;
   launchNeverStarted?: boolean;
   /** OBS-1039: seat-authored bytes stayed under REVIEW_SILENT_BYTE_FLOOR at the first liveness beat. */
   silentAtBeat?: boolean;
@@ -444,15 +448,134 @@ function seatRoleFromPrompt(prompt: string): "judge" | "review" | "scope" | unde
   return undefined;
 }
 
-// Queue row 406; D-2187 add.99 and add.100: a codex judge or review seat carries only its checked Vite temp leaf grant
-// (codexSeatViteLeaf); a refused leaf is a seat-launch failure. Every other seat launches exactly as before.
-function seatLaunchCommand(adapter: WorkerAdapter, role: string | undefined, cwd: string, pf: string, model: string,
-  effort: Effort | undefined, decode: unknown): string {
-  if (adapter.id === "codex" && (role === "judge" || role === "review")) {
-    try { return codexSeatCommand(pf, model, effort, cwd); }
-    catch (error) { throw new SeatLaunchError(`${adapter.id}:${model}`, error); }
+const seatHealth = new AsyncLocalStorage<Readonly<Record<string, AuthHealth>>>();
+
+export function withSeatHealth<T>(health: Readonly<Record<string, AuthHealth>>, run: () => T): T {
+  return seatHealth.run(health, run);
+}
+
+// OBSERVER recorded one private --log-file per print invocation. The "x3" in the
+// evidence is the observed count of streamGenerateContent occurrences.
+class ReviewActivity {
+  private readonly hardDeadline: number;
+  private lastProgress?: number;
+
+  constructor(private readonly idleMs: number, private readonly readProgress?: () => boolean | undefined,
+    private readonly startedAt = performance.now()) {
+    const outer = remainingExecutionMs() ?? Infinity;
+    this.hardDeadline = startedAt + Math.min(readProgress ? 3 * idleMs : idleMs, outer);
   }
-  return decode ? adapter.headlessCommand(pf, model, effort, "stream") : adapter.headlessCommand(pf, model, effort);
+
+  get deadline(): number {
+    return Math.min(this.hardDeadline, (this.lastProgress ?? this.startedAt) + this.idleMs);
+  }
+
+  waitMs(): number {
+    const remaining = this.deadline - performance.now();
+    return Math.max(0, this.readProgress ? Math.min(remaining, Math.ceil(this.idleMs / 4), 1000) : remaining);
+  }
+
+  poll(): ReviewActivityTimeout | undefined {
+    const now = performance.now();
+    const deadline = this.deadline;
+    const progress = this.readProgress?.();
+    if (progress === undefined) this.lastProgress = undefined;
+    else if (progress && now < deadline) this.lastProgress = now;
+    if (performance.now() < this.deadline) return undefined;
+    if (this.lastProgress === undefined) return "unknown-timeout";
+    return now - this.lastProgress >= this.idleMs ? "silent" : "progressing-timeout";
+  }
+}
+
+const MAX_ACTIVITY_LOG_BYTES = 4 * 1024 * 1024;
+
+function ownedLogProgress(path: string, markers: readonly RegExp[]): () => boolean | undefined {
+  writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+  const owned = lstatSync(path);
+  let previous = Buffer.alloc(0);
+  let completeThrough = 0;
+  let invalid = false;
+  return () => {
+    if (invalid) return undefined;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.dev !== owned.dev || stat.ino !== owned.ino || stat.birthtimeMs !== owned.birthtimeMs
+        || stat.uid !== owned.uid || stat.nlink !== 1 || stat.size < previous.length || stat.size > MAX_ACTIVITY_LOG_BYTES) {
+        invalid = true;
+        return undefined;
+      }
+      if (stat.size === 0) return false;
+      const snapshot = Buffer.alloc(stat.size);
+      if (readSync(fd, snapshot, 0, snapshot.length, 0) !== snapshot.length) return undefined;
+      if (!snapshot.subarray(0, previous.length).equals(previous)) {
+        invalid = true;
+        return undefined;
+      }
+      previous = snapshot;
+      const end = snapshot.lastIndexOf(10) + 1;
+      const fresh = snapshot.toString("utf8", completeThrough, end);
+      completeThrough = end;
+      return markers.some((marker) => marker.test(fresh));
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  };
+}
+
+// Queue row 406; D-2187 add.99 and add.100: a codex judge or review seat carries only its checked Vite temp leaf grant
+// (codexSeatViteLeaf). A refused leaf or unavailable permission profile is a seat-launch failure.
+function seatLaunchCommand(adapter: WorkerAdapter, role: string | undefined, cwd: string, pf: string, model: string,
+  effort: Effort | undefined, decode: unknown, launchMode: SeatLaunchMode, timeoutMs: number):
+  { command: string; bufferedReview?: true; readProgress?: () => boolean | undefined } {
+  const build = () => decode
+    ? adapter.headlessCommand(pf, model, effort, "stream")
+    : adapter.headlessCommand(pf, model, effort);
+  if (role !== "judge" && role !== "review" && role !== "consult") return { command: build() };
+  const installedRelease = (seatHealth.getStore() ?? readDoctor(cwd))?.[adapter.id]?.version;
+  const bufferedReview = adapter.id === "agy" && role === "review" && !decode;
+  const request = { adapter: adapter.id, role, launchMode, installedRelease } as const;
+  // The resolver maps a visible agy review onto its headless probe when no pane-specific row exists.
+  let profile = resolveSeatPermission({ ...request, ...(decode ? { output: "stream" } : {}) });
+  const evidence = profile.state !== "unavailable" && installedRelease && !profile.drift ? profile.agyActivity : undefined;
+  let log: string | undefined;
+  let markers: RegExp[] = [];
+  if (bufferedReview && evidence?.source === "agy --log-file"
+    && evidence.invocationIdentity === "one --log-file path per launch"
+    && (profile.state === "legacy"
+      || (profile.state === "confined" && profile.argv[profile.argv.indexOf("--log-file") + 1] === "@AGYLOG@"))) {
+    markers = evidence.progressMarkers.flatMap((marker) => {
+      const event = /^([a-zA-Z][a-zA-Z0-9]*)(?: x[1-9][0-9]*)?$/.exec(marker)?.[1];
+      return event ? [new RegExp(String.raw`\b${event}\b`)] : [];
+    });
+    if (markers.length === evidence.progressMarkers.length) {
+      log = join(dirname(pf), `agy-${randomBytes(16).toString("hex")}.log`);
+      const path = log;
+      if (profile.state === "confined") {
+        profile = { ...profile, argv: profile.argv.map((arg, index, argv) => arg === "@AGYLOG@" ? path
+          : argv[index - 1] === "--print-timeout" ? `${Math.ceil(3 * timeoutMs / 1000) + 1}s` : arg) };
+      }
+    }
+  }
+  try {
+    // An inactive profile launches agy's released print command; the adapter renders the owned log from the seat context.
+    const command = withSeatPermission({ ...request, profile, invocation: {
+      cwd, promptFile: pf, ...(log && profile.state === "legacy" ? { activityLog: log } : {}),
+    } }, build);
+    let readProgress: (() => boolean | undefined) | undefined;
+    if (log && command.includes(`--log-file ${shq(log)}`)) {
+      try { readProgress = ownedLogProgress(log, markers); } catch { /* no verifiable activity source */ }
+    }
+    return { command, ...(bufferedReview ? { bufferedReview, readProgress } : {}) };
+  } catch (error) {
+    if (!(error instanceof SeatLaunchError) && (error instanceof SeatPermissionLaunchError || adapter.id === "codex")) {
+      throw new SeatLaunchError(`${adapter.id}:${model}`, error);
+    }
+    throw error;
+  }
 }
 
 async function runHeadlessDetailed(
@@ -469,14 +592,28 @@ async function runHeadlessDetailed(
     writeFileSync(pf, prompt);
     const decode = gateStreamDecoder(adapter, prompt);
     const role = seatRoleFromPrompt(prompt);
-    const command = seatLaunchCommand(adapter, role, cwd, pf, model, effort, decode);
-    const ceiling = seatShellCeiling(timeoutMs);
+    const { command, bufferedReview, readProgress } = seatLaunchCommand(
+      adapter, prompt.startsWith("TICKMARKR-CONSULT") ? "consult" : role, cwd, pf, model, effort, decode, "headless", timeoutMs);
+    const hardMs = readProgress ? 3 * timeoutMs : timeoutMs;
+    const ceiling = seatShellCeiling(hardMs);
+    let activity: ReviewActivity | undefined;
+    let activityTimeout: ReviewActivityTimeout | undefined;
+    let activityTimer: ReturnType<typeof setTimeout> | undefined;
     const nonce = extractPromptNonce(prompt) ?? "";
     // Row 417; D-2187 add.77: a judge/review seat's pipes are teed to a log the fail-fast check reads while it runs.
     const watch = role === "judge" || role === "review" ? new TransportWatch(prompt, adapter.harnessBannerRows) : undefined;
     const log = join(dir, "seat.log");
     if (watch) writeFileSync(log, "");
     const kill = new AbortController();
+    const activityKill = new AbortController();
+    const sampleActivity = () => {
+      if (!activity) return;
+      activityTimeout = activity.poll();
+      if (activityTimeout) activityKill.abort();
+      else activityTimer = setTimeout(sampleActivity, activity.waitMs());
+    };
+    // The buffered print path can drain its tee in the dispatch pipeline before reporting exit.
+    const dispatch = watch ? (bufferedReview ? teePaneSeatCommand : teeSeatCommand)(command, log) : command;
     const r = await (async () => {
       const stopWatch = watch
         ? pollTransport(watch, () => readFileSync(log, "utf8"),
@@ -484,11 +621,24 @@ async function runHeadlessDetailed(
         : undefined;
       // Queue row 340 (D-2180): every agent this launches is sealed from the caller's host addressing, including a
       // role-less caller the prompt cannot name a seat for; only a seat role (judge, review, scope) sets its marker.
-      try { return await sh(watch ? teeSeatCommand(command, log) : command, cwd, timeoutMs + 30_000, {
-        onSpawn: ceiling.onSpawn, ownsLeader: ceiling.ownsLeader, agent: true, signal: kill.signal,
+      try { return await sh(dispatch, cwd, hardMs + 30_000, {
+        onSpawn: (pid) => {
+          ceiling.onSpawn(pid);
+          if (bufferedReview) {
+            activity = new ReviewActivity(timeoutMs, readProgress);
+            activityTimer = setTimeout(sampleActivity, activity.waitMs());
+          }
+        },
+        ownsLeader: ceiling.ownsLeader, agent: true,
+        signal: bufferedReview ? AbortSignal.any([kill.signal, activityKill.signal]) : kill.signal,
+        env: seatReadEnvironment(),
         ...(role ? { seat: role } : {}),
       }); }
-      finally { stopWatch?.(); await ceiling.stop(); }
+      finally {
+        clearTimeout(activityTimer);
+        stopWatch?.();
+        await ceiling.stop();
+      }
     })();
     // The ended reading is the same append-only seat log the live checks read, in its write order — never the
     // pipes concatenated, which reorder an echo split across stdout and stderr (row 417; D-2187 add.77).
@@ -503,7 +653,9 @@ async function runHeadlessDetailed(
         exitCode: r.code, timedOut: ceiling.timedOut || r.timedOut === true, ...transport };
     }
     const output = r.stdout + "\n" + r.stderr;
-    return { output, exitCode: r.code, timedOut: ceiling.timedOut || r.timedOut === true,
+    const timedOut = activityTimeout !== undefined || ceiling.timedOut || r.timedOut === true;
+    if (bufferedReview && timedOut) activityTimeout ??= activity?.poll() ?? "unknown-timeout";
+    return { output, exitCode: r.code, timedOut, ...(activityTimeout ? { activityTimeout } : {}),
       seatAuthoredBytes: Buffer.byteLength(reviewSeatOutput(output, nonce, adapter.harnessBannerRows).trim()), ...transport };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -558,13 +710,17 @@ async function runViaDriverDetailed(
     // Row 417; D-2187 add.77: a judge/review seat's pipes are teed to an append-only log the fail-fast check reads.
     const seatLog = join(dir, "seat.log");
     const gateSeat = prompt.startsWith("TICKMARKR-JUDGE") || prompt.startsWith("TICKMARKR-REVIEW");
-    const launch = seatLaunchCommand(adapter, role, cwd, pf, model, effort, decode);
+    const { command: launch, bufferedReview, readProgress } = seatLaunchCommand(
+      adapter, prompt.startsWith("TICKMARKR-CONSULT") ? "consult" : role, cwd, pf, model, effort, decode, "pane", timeoutMs);
+    let activity: ReviewActivity | undefined;
+    let activityTimeout: ReviewActivityTimeout | undefined;
     const seatCommand = decode ? `( ${launch} ) | tee ${shq(streamPath)}` : launch;
     if (gateSeat) writeFileSync(seatLog, "");
     const readSeatLog = () => { try { return readFileSync(seatLog, "utf8"); } catch { return ""; } };
     writeFileSync(scriptPath, [
       "export BASH_SILENCE_DEPRECATION_WARNING=1",
       // D-2174: the pane shell's host may carry an inherited marker; only a judge, review or scope seat names a role.
+      seatExchangeEnvironment("review"),
       `unset ${SEAT_MARKER_ENV}`,
       ...(role ? [`export ${SEAT_MARKER_ENV}=${role}`] : []),
       bannerShell(),
@@ -577,6 +733,10 @@ async function runViaDriverDetailed(
     try {
       slot = await via.driver.slot(cwd, rolePaneNameFromPrompt(prompt, via.name), via.label ? { label: via.label } : undefined);
       via.onSlot?.(slot);
+      if (bufferedReview) {
+        executionSignal()?.throwIfAborted();
+        activity = new ReviewActivity(timeoutMs, readProgress);
+      }
       await via.driver.run(slot, paneDispatchCommand(scriptPath));
     } catch (error) {
       forceClose = true; // a half-launched pane is closed, never kept
@@ -642,8 +802,12 @@ async function runViaDriverDetailed(
       let priorCpuMs = initialCpu.cpu?.ms;
       let priorGaps = initialCpu.gaps;
       let cpuFlatSince = initialCpu.cpu === undefined ? undefined : anchoredAt;
-      while (Date.now() - startedAt < timeoutMs) {
-        const remaining = timeoutMs - (Date.now() - startedAt);
+      while (activity || Date.now() - startedAt < timeoutMs) {
+        if (activity) {
+          activityTimeout = activity.poll();
+          if (activityTimeout) break;
+        }
+        const remaining = activity ? activity.waitMs() : timeoutMs - (Date.now() - startedAt);
         const sliceMs = gateWaitSliceMs(remaining);
         const matched = await via.driver.waitOutput(slot, exitPattern, sliceMs, { regex: true });
         const raw = await via.driver.read(slot, 400);
@@ -653,7 +817,10 @@ async function runViaDriverDetailed(
         // waitOutput is the driver's authoritative marker match. The raw check covers drivers whose
         // wait timed out at the same boundary the marker landed; either way a trailer completes
         // normally and is never mistaken for inactivity.
-        if (matched || new RegExp(exitPattern).test(raw)) break;
+        if (matched || new RegExp(exitPattern).test(raw)) {
+          if (activity && performance.now() > activity.deadline) activityTimeout = activity.poll();
+          break;
+        }
         watch.observe(readSeatLog());
         if (watch.dead) {
           forceClose = true;
@@ -663,6 +830,7 @@ async function runViaDriverDetailed(
         const now = Date.now();
         // The ceiling wins if it coincides with the first beat (or the read crosses it).
         // That seat was killed by its configured timeout, not an early launch reroute.
+        if (activity) continue;
         if (now - startedAt >= timeoutMs) break;
         // Stream judge/review seats prove launch with init, not a byte floor: a thinking seat can
         // legitimately emit nothing after init until its verdict. Other adapters retain their beat.
@@ -714,7 +882,8 @@ async function runViaDriverDetailed(
           break;
         }
       }
-      timedOut = Date.now() - startedAt >= timeoutMs && !new RegExp(exitPattern).test(out);
+      timedOut = activity ? activityTimeout !== undefined
+        : Date.now() - startedAt >= timeoutMs && !new RegExp(exitPattern).test(out);
       if (timedOut && (reviewing || decode)) forceClose = true;
       watch.observe(readSeatLog(), true);
       transport = watch.reconnectOnly;
@@ -730,6 +899,7 @@ async function runViaDriverDetailed(
       ...(turn ? { streamRaw: turn.raw } : {}),
       ...(Number.isFinite(exitCode) ? { exitCode } : {}),
       timedOut,
+      ...(activityTimeout ? { activityTimeout } : {}),
       launchNeverStarted,
       silentAtBeat,
       seatAuthoredBytes: turn?.seatAuthoredBytes ?? seatAuthoredBytes,

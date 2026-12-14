@@ -20,7 +20,14 @@ function snapshot(at: number): RunSnapshot {
   try {
     mkdirSync(join(cwd, ".git"));
     cpSync(fixture, join(cwd, ".tickmarkr"), { recursive: true });
-    const state = parseBoard({ exitCode: 0, stdout: JSON.stringify(readRunBoard(cwd, [], [], at)) });
+    const board = readRunBoard(cwd, [], [], at);
+    if ("empty" in board) throw new Error(board.empty);
+    // Exercise an older reader's wire payload. The copied journal itself has no host identity.
+    const stopped = {
+      ...board, alive: false,
+      halted: { at: STOP, cause: "deliberate", signal: "SIGTERM", line: 8 },
+    };
+    const state = parseBoard({ exitCode: 0, stdout: JSON.stringify(stopped) });
     if (!state.snapshot?.halted) throw new Error(state.error ?? "expected a halted snapshot");
     return state.snapshot;
   } finally {

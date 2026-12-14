@@ -78,6 +78,11 @@ const hmOf = (epoch: number): string => {
   const two = (n: number) => String(n).padStart(2, '0')
   return `${two(d.getHours())}:${two(d.getMinutes())}`
 }
+
+export const readableLastEvent = (s: RunSnapshot): number | null => {
+  const at = s.lastEventEpoch
+  return typeof at === 'number' && Math.abs(at) <= 8640000000000 ? at : null
+}
 const fill = (text: string, since: number | null | undefined, now: number): string => (since == null ? text : text.replace('{since}', dur(now - since)))
 const sentence = (s: string): string => s.toLowerCase().replace(/^\w/, c => c.toUpperCase())
 
@@ -280,14 +285,21 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
   }
   const stale = st.unreadSec >= 30
   // R239, PORT-RULES B11: work stops at the last journal evidence. Age and staleness use the ticking frame clock.
-  const halt = s.halted
-  const now = halt?.at ?? s.atEpoch + (live ? stale ? st.readTicks : st.ticks : 0)
+  const halt = s.alive === false ? s.halted : undefined
+  const now = halt?.at ?? s.atEpoch + (live ? stale && s.alive !== null ? st.readTicks : st.ticks : 0)
   const stoppedAt = halt ? hmOf(halt.at) : ''
   const stopped = (t: TaskRow): boolean => halt !== undefined && (t.state === 'worker' || t.state === 'waiting' || t.state === 'gates')
   // queue row 393 (D-2187 add.16): atEpoch is the run's end once ended, so the age clock is wall time
   // anchored at this read plus the frame timer.
   const frame = st.anchor + st.unreadSec
   const age = ageOf(frame - (s.endEpoch ?? frame))
+  const cutoff = s.ended ? s.endEpoch : halt?.at
+  const past = typeof cutoff === 'number' && Number.isFinite(cutoff)
+  const next = past && !s.supersededBy ? s.next ?? null : null
+  const eventAt = readableLastEvent(s)
+  const event = eventAt === null ? null : { at: eventAt, age: frame - eventAt }
+  const foreign = live && s.alive === null && s.host?.relation === 'foreign' ? s.host : undefined
+  const quiet = foreign !== undefined && event !== null && event.age > foreign.boundSec
   const cols = surface.columns
   const layout = layoutFor(cols)
   const W = Math.max(30, (cols || 110) - 2) // the room inside the 1-cell side padding
@@ -309,6 +321,13 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
         color: s.ended.failed.length || s.ended.human.length || s.ended.blocked.length || s.ended.pending.length
           || s.ended.tipVerify !== 'passed' || s.ended.owed !== 0 ? INK.fail : INK.pass,
       }
+    : foreign
+    ? event === null ? { word: `ON ${foreign.name} · last event time unavailable`, color: INK.warn }
+      : event.age < 0 ? { word: `ON ${foreign.name} · last event ${hmOf(event.at)} · clock ahead`, color: INK.warn }
+      : quiet ? { word: `ON ${foreign.name} · QUIET ${ageOf(event.age)} · not proven down`, color: INK.warn }
+      : { word: `RUNNING ON ${foreign.name} · last event ${ageOf(event.age)} ago (${hmOf(event.at)})`, color: INK.pass }
+    : s.alive === null
+    ? { word: `daemon liveness unknown${event === null ? '' : ` · last event ${ageOf(event.age)} ago`}`, color: INK.warn }
     : s.alive ? { word: 'LIVE', color: INK.pass } : { word: 'DAEMON DOWN', color: INK.fail }
   // queue row 398 (D-2187 add.24): a run that cannot finish names its stopped roots instead of promising a time
   const eta = halt ? 'no ETA · daemon down'
@@ -438,13 +457,15 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
           <Box key="chip" flexShrink={0}><Text backgroundColor={INK.brand} color={INK.ink} bold>{' tickmarkr '}</Text></Box>
           <Text bold>{s.spec ? `${s.spec} · ${s.runId.replace(/^.*-0*(?=\d+$)/, '#')}` : s.runId.replace(/^run-/, '').replace(/-0+(\d+)$/, ' · #$1')}</Text>
           <Text color={INK.chrome}>│</Text>
-          <Text color={life.color} bold>● {life.word}</Text>
+          <Text color={life.color} bold {...(live && s.alive === null && !stale ? { wrap: 'wrap' as const } : {})}>● {next && !stale ? 'PREVIOUS RUN · ' : ''}{life.word}</Text>
         </Box>
         {remote ? <Text color="subtle">read from the remote board source</Text> : null}
         {stale ? <Text color={INK.warn}>not refreshed since {s.readAt} — /tickmarkr-board reloads it</Text> : null}
+        {quiet ? <Text color={INK.warn} wrap="wrap">use the configured remote board source.</Text> : null}
         {halt ? <Text color={INK.warn} wrap="wrap">{`daemon stopped at ${stoppedAt} (${halt.cause === 'deliberate' ? (halt.signal === null ? 'deliberate exit' : `deliberate exit, ${halt.signal}`) : 'no exit cause recorded'}) — work times stop at its last journal event${remote ? '; resume it on the remote board source' : `; tickmarkr resume ${s.runId} continues the run`}`}</Text> : null}
         {s.ended ? <Text color={INK.warn}>{`no run live — showing the last run, ${s.runId}, ended ${age} ago`}</Text> : null}
-        {s.ended && s.supersededBy ? <Text color={INK.warn}>{`older than release ${s.supersededBy} — a newer run left no journal under these roots`}</Text> : null}
+        {(s.ended || halt) && s.supersededBy ? <Text color={INK.warn}>{`older than release ${s.supersededBy} — a newer run left no journal under these roots`}</Text> : null}
+        {next ? <Text color={INK.warn} wrap="wrap">{`NEXT · spec ${next.name} · file updated ${ageOf(frame - next.atEpoch)} ago`}</Text> : null}
         {/* queue row 398 (D-2187 add.24): one line per channel excluded run-wide; none without an entry */}
         {(s.exclusions ?? []).map(x => <Text color={INK.warn}>{`excluded run-wide: ${x.channel} — ${x.cause} (journal line ${x.line})`}</Text>)}
         <Box key="head-2" flexDirection={layout === 'narrow' ? 'column' : 'row'} columnGap={1}>

@@ -11,7 +11,7 @@ import { parseWorkerResult } from "./prompt.js";
 import type { ExecutorDriver, Slot } from "../drivers/types.js";
 import { runInteractiveSeed } from "../run/interactive-seed.js";
 import { sh, type ShResult } from "../run/git.js";
-import { type Assignment, type BillingChannel, channelsFromConfig, declareInputBox, type InteractiveSeed, type Invocation, MODEL_ID_RE, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type WorkerAdapter, type WorkerResult } from "./types.js";
+import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, declareInputBox, type InteractiveSeed, type Invocation, MODEL_ID_RE, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type WorkerAdapter, type WorkerResult } from "./types.js";
 
 // KIMI-03 → v1.58 T5: the "no harness-readable counter" block (research F-6, 2026-07-17) is
 // LIFTED for collectUsage — kimi 0.27.0 writes a wire journal per agent at
@@ -285,7 +285,7 @@ export const KIMI_INPUT_BOX = declareInputBox("kimi", {
 // property and the daemon's generic runInteractiveSeed path cannot drift.
 const KIMI_SEED: InteractiveSeed = {
   // v1.76 T2 / OBS-141: 0.29.0 resolves only the full config.toml model key on the first turn.
-  launch: kimiTuiLaunch,
+  launch: (model) => applySeatPermission("kimi", undefined, model, undefined, () => kimiTuiLaunch(model)),
   readinessMatch: "Send /help for help information.",
   seedLine: (promptFile: string) => `Read ${promptFile} and do exactly what it says.`,
   confirmBanner: (banner, assignedModel) => {
@@ -372,7 +372,8 @@ export const kimi: WorkerAdapter = {
   // OBS-67 — doctor probes all failed on it), and prompt mode is already non-interactive with
   // tool actions auto-approved (live-verified 2026-07-17: unattended file write succeeded).
   headlessCommand: (promptFile: string, model: string) =>
-    `kimi -p "$(cat ${shq(promptFile)})" --model ${shq(model)} --output-format text`,
+    applySeatPermission("kimi", promptFile, model, undefined, () =>
+      `kimi -p "$(cat ${shq(promptFile)})" --model ${shq(model)} --output-format text`),
   // kimi 0.26.0 has NO TUI argv-seeding surface: a positional prompt parses as a subcommand
   // ("unknown command '…'", live-verified 2026-07-17, OBS-67) and -p is non-interactive-only.
   // null → the daemon's print fallback (types.ts:101) keeps kimi workers visible without a TUI.
@@ -387,7 +388,8 @@ export const kimi: WorkerAdapter = {
   // deterministic form; `-c` rejected as primary — cwd-keyed, nondeterministic under worktree
   // recreation (probe finding 4). Never bare `-S` (it launches the interactive session picker).
   resumeCommand: (sessionId: string, promptFile: string, model: string) =>
-    `kimi -S ${shq(sessionId)} -p "$(cat ${shq(promptFile)})" --model ${shq(model)} --output-format text`,
+    applySeatPermission("kimi", promptFile, model, undefined, () =>
+      `kimi -S ${shq(sessionId)} -p "$(cat ${shq(promptFile)})" --model ${shq(model)} --output-format text`, sessionId),
   sessionIdFrom: kimiSessionId,
   // KIMI-03: no contextUsage surface exists, so a known-context requirement would leave resume
   // dead code — declare the unknown-context opt-in the daemon retry seam enforces.

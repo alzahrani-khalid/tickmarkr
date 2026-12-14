@@ -17,7 +17,7 @@ import { tickmarkrDir } from "../../../src/graph/graph.js";
 import type { Effort, Task } from "../../../src/graph/schema.js";
 import { runDaemon } from "../../../src/run/daemon.js";
 import { Journal } from "../../../src/run/journal.js";
-import { COMMIT, authedModels, setupRepo, T } from "../../helpers/tmprepo.js";
+import { NO_TESTS_DECLARATION, COMMIT, authedModels, setupRepo, T } from "../../helpers/tmprepo.js";
 
 type Transport = "headless" | "interactive" | "resume";
 interface Launch { task: string; transport: Transport; command: string }
@@ -142,6 +142,7 @@ describe("OBS-1182 consult invocation journal", () => {
     );
     writeFileSync(join(tickmarkrDir(repo), "config.yaml"), [
       "judge: { adapter: fake, model: fake-1 }",
+      `gates: ${JSON.stringify(NO_TESTS_DECLARATION)}`,
       "taskTimeoutMinutes: 0.02",
       "consult: { adapter: claude-code, model: sonnet, prefer: [\"claude-code:opus\"] }",
       "tiers:\n  claude-code:\n    modelOverrides:\n      opus: { effort: high }",

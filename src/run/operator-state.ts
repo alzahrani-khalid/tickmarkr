@@ -1,3 +1,4 @@
+import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF } from "./outcome.js";
 import { graphDefinitionHash } from "../graph/graph.js";
 import { GATE_NAMES, type RunGraph } from "../graph/schema.js";
 import { engagementComparable, removedTasks, type JournalEvent, type OwedFold } from "./journal.js";
@@ -7,7 +8,7 @@ export interface EvidenceIdentity { source: string; line: number; id: string; ge
 export interface OperatorRecord extends EvidenceIdentity { event: JournalEvent }
 export type OperatorTaskState = "unknown" | "pending" | "running" | "completed" | "merged" | "failed" | "human" | "blocked";
 export type OperatorGateState = "unknown" | "not-run" | "disabled" | "queued" | "running" | "passed" | "failed";
-export interface OperatorGate { state: OperatorGateState; evidence?: EvidenceIdentity }
+export interface OperatorGate { state: OperatorGateState; testProof?: typeof UNCONFIGURED_PROOF; evidence?: EvidenceIdentity }
 export interface GateActivity {
   state: "queued" | "running"; gate?: string; reason?: "suite-wait" | "host-degraded";
   count?: number; evidence: EvidenceIdentity;
@@ -31,6 +32,7 @@ export interface OperatorSnapshot {
   lifecycle: "PENDING" | "RUNNING" | "PARTIAL" | "APPROVED" | "COMPLETE" | "UNKNOWN";
   label: string; green: boolean; currentTip: "passed" | "not required" | "pending" | "failed" | "unknown";
   graphAvailability?: { status: "readable" | "absent" | "unreadable"; error?: string };
+  testProof?: typeof UNCONFIGURED_PROOF;
   comparable: boolean; comparison: "matching graph" | "not comparable";
   merged: number; planned?: number; tasks: readonly OperatorTask[];
   buckets: Record<"failed" | "human" | "blocked" | "pending", readonly string[] | undefined>;
@@ -75,6 +77,7 @@ export class OperatorStateFold {
   private rehashes: JournalEvent[] = [];
   private end?: { evidence: EvidenceIdentity; buckets: OperatorSnapshot["buckets"]; tip: OperatorSnapshot["currentTip"] };
   private active = false;
+  private testProof?: typeof UNCONFIGURED_PROOF;
   private approved = false;
   private tipFailed = false;
   private lastEventAt?: string;
@@ -99,6 +102,7 @@ export class OperatorStateFold {
         this.startEvent = startEvent;
       }
       this.end = undefined;
+      this.testProof = isUnconfiguredProof(e.data.testProof) ? UNCONFIGURED_PROOF : undefined;
       this.active = true;
       this.approved = false;
       this.tipFailed = false;
@@ -107,10 +111,11 @@ export class OperatorStateFold {
     if (e.event === "tip-verify-failed" || (e.event === "tip-verify" && e.data.pass === false)) this.tipFailed = true;
     if (e.event === "run-end") {
       const tip = e.data.tipVerify;
+      this.testProof = isUnconfiguredProof(e.data.testProof) ? UNCONFIGURED_PROOF : undefined;
       this.end = {
         evidence: ref,
         buckets: Object.fromEntries(bucketNames.map(k => [k, strings(e.data[k])])) as OperatorSnapshot["buckets"],
-        tip: tip === "passed" ? "passed" : tip === "failed" ? "failed" : tip === "not required" || tip === "not-required" || tip === "skipped" ? "not required" : "unknown",
+        tip: tip === "passed" ? "passed" : tip === "failed" ? "failed" : (this.testProof && typeof e.data.commandFreeTip === "string") || tip === "not required" || tip === "not-required" || tip === "skipped" ? "not required" : "unknown",
       };
       this.active = false;
       this.approved = false;
@@ -176,6 +181,7 @@ export class OperatorStateFold {
       if (e.event === "gate-result" && t.gateActivity?.gate === gate) t.gateActivity = undefined;
       if (e.event === "gate-result" && gate === "review") t.reviewRounds++;
       if (e.event === "gate-result") t.gates[gate] = {
+        ...(hasUnconfiguredTestProof(e.data) ? { testProof: UNCONFIGURED_PROOF } : {}),
         state: e.data.disabled === true ? "disabled" : e.data.skipped === true ? "not-run" : e.data.pass === true ? "passed" : e.data.pass === false ? "failed" : "unknown", evidence: ref,
       };
     }
@@ -219,7 +225,7 @@ export class OperatorStateFold {
     return {
       sequence, observedAt, lastEventAt: this.lastEventAt, firstEventAt: this.firstEventAt, resumes: this.resumes, escalations: this.escalations, lifecycle,
       label: this.approved ? "approved; resume required" : lifecycle,
-      green, currentTip, graphAvailability, comparable, comparison: comparable ? "matching graph" : "not comparable",
+      green, currentTip, ...(this.testProof ? { testProof: this.testProof } : {}), graphAvailability, comparable, comparison: comparable ? "matching graph" : "not comparable",
       merged,
       planned, tasks, buckets,
       gatesRan: { passed: this.passed, total: this.total }, latestRunEnd: this.end?.evidence,

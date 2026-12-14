@@ -423,16 +423,18 @@ describe("reviewer floor — max(author tier, task floor, review.floor, prior re
     ]);
     // RESUME with seat-a gone from the fleet: the pool is rebuilt without it, but its journaled dispatch
     // tier still holds the floor. The repair round's pool holds only mid channels (whichever of fake-1 or
-    // seat-b authors it, the other is a mid cross-vendor seat), so no reviewer is seated and it fails closed
+    // seat-b authors it, the other is a mid cross-vendor seat), so no reviewer can be seated: the uphold is
+    // refused before any worker is funded, naming the floor that strands review
     await approve(["run-rf1-round2", "T1", "--uphold", "--review-rounds", "1", "--by", "operator"], daemonRun.repo);
+    const resumedFrom = Journal.open(daemonRun.repo, "run-rf1-round2").read().length;
     const resumed = await runDaemon(daemonRun.repo, { adapters: [new MidAuthor(daemonRun.scriptPath), seatB], runId: "run-rf1-round2", resume: true });
     expect(resumed.done).not.toContain("T1");
     expect(seatB.calls).toBe(0);
-    const resumedReview = Journal.open(daemonRun.repo, "run-rf1-round2").read()
-      .filter((row) => row.event === "gate-result" && row.data.gate === "review").at(-1)!;
-    expect(resumedReview.data.pass).toBe(false);
-    expect(resumedReview.data.reviewer).toBeUndefined();
-    expect(JSON.stringify(resumedReview.data)).toMatch(/at or above frontier floor \(prior-reviewer/);
+    const resumedRows = Journal.open(daemonRun.repo, "run-rf1-round2").read().slice(resumedFrom);
+    expect(resumedRows.filter((row) => ["task-dispatch", "worker-launch", "repair-attempt"].includes(row.event))).toEqual([]);
+    const refusedRoute = resumedRows.find((row) => row.event === "repair-route")!;
+    expect(refusedRoute.data).toMatchObject({ uphold: true, channel: null });
+    expect(String(refusedRoute.data.reason)).toMatch(/at or above frontier floor \(prior-reviewer/);
 
     // retry after an unparseable verdict under default review.floor: frontier fake-b flakes; mid fake-c is
     // refused (the flaked reviewer's tier holds the floor), frontier fake-c seats

@@ -1,3 +1,4 @@
+import { resolveSeatPermission, withSeatPermission, seatExchangeEnvironment, seatReadEnvironment } from "../adapters/seat-permissions.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAdapter } from "../adapters/registry.js";
@@ -230,6 +231,12 @@ export async function consult(
   // the classifier's cause when extraction failed; parsed content rejections deliberately have none.
   const invokeSeat = async (seatAdapter: string, seatModel: string, seatIdx: number, effort: Effort | undefined): Promise<ConsultParseResult> => {
     const adapter = getAdapter(seatAdapter, adapters);
+    const launchMode = cfg.visibility.llm === "headless" ? "headless" : "pane";
+    const request = { adapter: adapter.id, role: "consult", launchMode, installedRelease: opts.health?.[adapter.id]?.version } as const;
+    const command = withSeatPermission({
+      ...request, profile: resolveSeatPermission(request),
+      invocation: { cwd, promptFile },
+    }, () => adapter.headlessCommand(promptFile, seatModel, effort));
     let out: string;
     let cut = false;
     const time = opts.time ?? livenessTime;
@@ -250,7 +257,8 @@ export async function consult(
       const launch = new Promise<void>((resolve) => { launched = resolve; });
       const accountant = new WorkerTreeCpuAccountant(promptFile, cwd, () => group);
       const r = await (async () => {
-        const pending = sh(adapter.headlessCommand(promptFile, seatModel, effort), cwd, hardMs + 30_000, {
+        const pending = sh(command, cwd, hardMs + 30_000, {
+          env: seatReadEnvironment(),
           onSpawn: (pid) => { group = pid; startedAt = lastProgressAt = time.now(); ceiling.onSpawn(pid); launched(); },
           onOutput: () => { lastProgressAt = time.now(); },
           ownsLeader: ceiling.ownsLeader, signal: stop.signal, seat: "consult",
@@ -290,7 +298,6 @@ export async function consult(
       // but never exits, so the exit trailer after it never runs, the wait runs to the stall cap and
       // the 300-line read is a TUI frame. The headless command exits, the trailer prints, and the
       // pane is harvested through dewrap exactly like a judge or review seat.
-      const command = adapter.headlessCommand(promptFile, seatModel, effort);
       // T8: role-first pane name for fleet visibility (consult · T2); consultSeq stays on the dossier artifact only
       const slot = await driver.slot(cwd, gatePaneName("consult", d.taskId), {
         label: `CONSULT ${d.taskId}`,
@@ -304,6 +311,7 @@ export async function consult(
       writeFileSync(scriptPath, [
         "export BASH_SILENCE_DEPRECATION_WARNING=1",
         "export TICKMARKR_SEAT=consult",
+        seatExchangeEnvironment("consult"),
         `seat_pgid=$(ps -o pgid= -p $$ 2>/dev/null); daemon_pgid=$(ps -o pgid= -p ${process.pid} 2>/dev/null)`,
         `if [ -n "$seat_pgid" ] && [ -n "$daemon_pgid" ] && [ "$seat_pgid" != "$daemon_pgid" ]; then printf '%s\\n' "$seat_pgid" > ${shq(groupFile)}; fi`,
         bannerShell(),

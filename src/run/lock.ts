@@ -4,13 +4,18 @@ import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { tickmarkrDir, stateDirName } from "../graph/graph.js";
 import { GitTrustRefusal, trustedCommonDir } from "./git-trust.js";
+import type { HostIdentity } from "./host-identity.js";
 import { parseRunId } from "./journal.js";
 
 export const HEARTBEAT_MS = 10_000;
 export const STALE_MS = 60_000; // 6× heartbeat headroom; PITFALLS floor is ≥5s beat / ~30s staleness
 
-// T-10-01: the payload is a trust boundary — parse with zod, fail closed on garbage. Only
-// pid/runId/startedAt are ever read; anything else is ignored (info-disclosure surface).
+export interface DaemonEngagement {
+  host: HostIdentity;
+  engagementId: string;
+}
+
+// T-10-01: validate the ownership fields and fail closed on garbage.
 const PayloadSchema = z.object({ pid: z.number().int().positive(), runId: z.string(), startedAt: z.number() });
 
 // Queue row 194 (D-2102): graph.lock lives per CHECKOUT, so a run in a linked worktree (Claude Desktop
@@ -131,12 +136,12 @@ function inspectOwner(path: string): Inspection | undefined {
   }
 }
 
-function publishOwner(path: string, runId: string): Generation {
+function publishOwner(path: string, runId: string, engagement?: DaemonEngagement): Generation {
   const tmp = `${path}.tmp`;
   try { unlinkSync(tmp); } // a crash can leave this private link behind
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const fd = openSync(tmp, "wx+", 0o600);
-  const raw = Buffer.from(JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }));
+  const raw = Buffer.from(JSON.stringify({ ...engagement, pid: process.pid, runId, startedAt: Date.now() }));
   try {
     try {
       writeFileSync(fd, raw);
@@ -198,8 +203,16 @@ export function shouldRefuse(i: Pick<Inspection, "garbage" | "dead">): boolean {
 // only proof-positive death; ANY other errno (EPERM = alive-but-not-ours, EINVAL, …) ⇒ ALIVE,
 // because none of them is evidence of death and this table fails closed toward alive.
 export function isPidLive(pid: number): boolean {
+  return probePid(pid) !== false;
+}
+
+/** A signal-zero probe, preserving uncertainty for readers that can report it. */
+export function probePid(pid: number): boolean | null {
   try { process.kill(pid, 0); return true; }
-  catch (k) { return (k as NodeJS.ErrnoException).code !== "ESRCH"; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return code === "ESRCH" ? false : code === "EPERM" ? true : null;
+  }
 }
 
 // openSync throws ENOENT when no lock exists — callers treat that as "not held".
@@ -356,19 +369,15 @@ function refuseClaim(p: string, insp: Inspection): never {
 
 // Run and resume (runDaemon) take graph.lock, then the repository claim; a claim refusal releases the
 // graph.lock just taken, before any journal exists. compile's holders take graph.lock alone.
-export function acquireRunLock(repoRoot: string, runId: string): { reclaimed?: { pid: number; mtimeMs: number } } {
-  const acquired = acquireGraphLock(repoRoot, runId);
+export function acquireRunLock(repoRoot: string, runId: string, engagement?: DaemonEngagement): { reclaimed?: { pid: number; mtimeMs: number } } {
+  const acquired = tryAcquireGraphLock(lockPath(repoRoot), runId, true, engagement)!;
   if (COMPILE_HOLDERS.has(runId)) return acquired;
   try { takeRepositoryClaim(repoRoot, runId); }
   catch (e) { releaseRunLock(repoRoot); throw e; }
   return acquired;
 }
 
-function acquireGraphLock(repoRoot: string, runId: string): { reclaimed?: { pid: number; mtimeMs: number } } {
-  return tryAcquireGraphLock(lockPath(repoRoot), runId, true)!;
-}
-
-function tryAcquireGraphLock(path: string, runId: string, wait: boolean): { reclaimed?: { pid: number; mtimeMs: number } } | undefined {
+function tryAcquireGraphLock(path: string, runId: string, wait: boolean, engagement?: DaemonEngagement): { reclaimed?: { pid: number; mtimeMs: number } } | undefined {
   return withMutationGuard(path, wait, () => {
     const owner = inspectOwner(path);
     if (owner && shouldRefuse(owner)) {
@@ -378,7 +387,7 @@ function tryAcquireGraphLock(path: string, runId: string, wait: boolean): { recl
       throw new Error(`${label} held by pid ${owner.pid} (run ${owner.runId}) — another tickmarkr run? (operator escape: \`tickmarkr unlock ${owner.runId}\`)`);
     }
     if (owner) unlinkSync(path);
-    const generation = publishOwner(path, runId);
+    const generation = publishOwner(path, runId, engagement);
     const heartbeat = setInterval(() => {
       try {
         withMutationGuard(path, false, () => {

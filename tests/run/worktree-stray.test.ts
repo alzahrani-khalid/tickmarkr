@@ -427,35 +427,23 @@ test("a stray that cannot be moved or whose single retry fails parks the task as
     // SCOPE-2290 A5: this reap case is the file's real-clock liveness witness. The hard-timeout setter
     // sets its duration. The production loop journals the verdict, and the planted control below checks its timing.
     const hardMs = 1_200;
-    let slotStartedAt: number | undefined, attemptStart: number | undefined;
-    const realNow = Date.now;
-    const clock = shape === "reap" ? vi.spyOn(Date, "now") : undefined;
-    if (clock) {
+    let slotStartedAt: number | undefined, slotReadyAt: number | undefined;
+    if (shape === "reap") {
       setAttemptHardTimeoutMsForTests(hardMs);
       const open = driver.slot.bind(driver);
       driver.slot = async (cwd, name) => {
-        if (name.includes("-worker-")) {
-          slotStartedAt = Date.now();
-          // Exercise a slot whose setup alone could satisfy a clock anchored before the attempt.
-          await new Promise((resolve) => setTimeout(resolve, hardMs + 100));
-        }
-        return open(cwd, name);
-      };
-      const invoke = run.fake.invoke.bind(run.fake);
-      run.fake.invoke = (...args) => {
-        const invocation = invoke(...args);
-        // Dispatch setup is synchronous from invoke to attemptStart. The preserve failure
-        // returns before collectUsage can report that cursor, so record the real read here.
-        clock.mockImplementationOnce(() => {
-          attemptStart = realNow();
-          return attemptStart;
-        });
-        return invocation;
+        if (!name.includes("-worker-")) return open(cwd, name);
+        slotStartedAt = Date.now();
+        // A clock anchored before slot allocation would expire before the worker starts.
+        await new Promise((resolve) => setTimeout(resolve, hardMs + 100));
+        const slot = await open(cwd, name);
+        slotReadyAt = Date.now();
+        return slot;
       };
     }
     let parked10: Awaited<ReturnType<typeof runDaemon>>;
     try { parked10 = await runDaemon(run.repo, { runId: id10, adapters: [run.fake], driver, approvalWindowMs: 0 }); }
-    finally { clock?.mockRestore(); resetAttemptHardTimeoutMsForTests(); vi.unstubAllEnvs(); }
+    finally { resetAttemptHardTimeoutMsForTests(); vi.unstubAllEnvs(); }
     expect(parked10.human).toEqual(["T1"]);
     const rows10 = Journal.open(run.repo, id10).read();
     expect(rows10.filter((e) => e.event === "task-failed")).toEqual([]);
@@ -467,9 +455,9 @@ test("a stray that cannot be moved or whose single retry fails parks the task as
       // precedes the attempt and must be excluded from the elapsed window.
       const hardTimeouts = rows10.filter((e) => e.event === "worker-hard-timeout" && e.taskId === "T1");
       expect(hardTimeouts).toHaveLength(1);
-      expect(attemptStart).toBeTypeOf("number");
+      expect(slotReadyAt).toBeTypeOf("number");
       expect(slotStartedAt).toBeTypeOf("number");
-      const deadline = attemptStart! + hardMs;
+      const deadline = slotReadyAt! + hardMs;
       const check = (decidedAt: number): void => {
         expect(decidedAt).toBeGreaterThanOrEqual(deadline);
       };

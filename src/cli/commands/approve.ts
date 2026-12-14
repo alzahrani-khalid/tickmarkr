@@ -9,7 +9,7 @@ import { integrationAnchor } from "../../run/daemon.js";
 import { grantableRepairPath } from "../../run/repair-disposition.js";
 import { separabilityConflicts, surfaceErrors, taskBudgetErrors } from "../../compile/collateral.js";
 import { GATE_NAMES, type GateName, type Task } from "../../graph/schema.js";
-import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, noVerdictReview, parseBindingToken, physicalLine, removedTasks, replayScopeAmendments, snapshotDefinitions, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
+import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, foldDecisions, parseBindingToken, physicalLine, removedTasks, replayScopeAmendments, scopeDefinitionHash, snapshotDefinitions, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
 
 export const APPROVAL_DISPOSITIONS = ["dispatch", "waive-gate", "re-dispatch", "fund-fixed-attempt", "fresh-budget"] as const;
 export type ApprovalDisposition = (typeof APPROVAL_DISPOSITIONS)[number];
@@ -47,6 +47,30 @@ export { DECISION_VERBS, permittedDecisionVerbs, type DecisionVerb } from "../..
 /** Row 418: the enabled gates an infra park recorded; absent or malformed → every gate (the strictest proof). */
 const parkGates = (v: unknown): readonly string[] =>
   Array.isArray(v) && v.length > 0 && v.every((g) => typeof g === "string") ? v as string[] : GATE_NAMES;
+
+/** A refused recheck can reprint a park without running anything. Re-read its original
+ * proof only across withdrawn decisions, never across new work or measurements. */
+function reviewProofAtPark(events: readonly JournalEvent[], taskId: string, park: number, proofPark: number) {
+  if (proofPark < park) {
+    const { refused } = foldDecisions(events.slice(0, park + 1));
+    const changed = { ok: false, missing: "review", reason: "the original review proof no longer applies to this park" } as const;
+    let withdrawn = false;
+    for (let i = proofPark + 1; i < park; i++) {
+      const row = events[i]!;
+      if (row.taskId !== taskId) continue;
+      if (row.event === "task-approved") {
+        if (row.data.release !== RECHECK_RELEASE || !refused.has(physicalLine(events, i))) return changed;
+        withdrawn = true;
+      } else if (row.event === "task-human") {
+        if (!withdrawn || !row.data.decisionRefusal) return changed;
+        withdrawn = false;
+      } else if (["task-dispatch", "worker-launch", "worker-result", "worker-result-harvested",
+        "recheck-battery", "gate-result", "task-done", "task-failed"].includes(row.event)) return changed;
+    }
+    if (!withdrawn) return changed;
+  }
+  return waiveProof(events.slice(0, proofPark + 1), taskId, parkGates(events[proofPark]!.data.enabledGates));
+}
 
 /** The newest park a decision binds to, read the one way this command reads it. */
 export interface NewestPark {
@@ -104,8 +128,8 @@ export function newestPark(
       // Only the row the park's failed gate was read from, and only a no-verdict one (a pass:false review
       // of an infra park keeps approve and recheck); the enabled gates are the ones the park recorded,
       // so every surface reads one proof — unrecorded → every gate, never a laxer proof.
-      ...(kind === "infra" && failed?.gate === "review" && noVerdictReview(events[failed.index]!.data)
-        ? { reviewWaiveProof: waiveProof(events.slice(0, i + 1), taskId, parkGates(e.data.enabledGates)) } : {}),
+      ...(kind === "infra" && failed?.proofPark !== undefined
+        ? { reviewWaiveProof: reviewProofAtPark(events, taskId, i, failed.proofPark) } : {}),
     };
   }
   return undefined;
@@ -344,7 +368,8 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     if (!task) return refuseGrant(`unknown task ${taskId}`);
     const amendedFiles = [...new Set([...task.files, ...grantFiles.map((file) => scopeRequest ? file.trim() : file)])];
     if (amendedFiles.length === task.files.length) refuseGrant("--files must extend the parked files[] revision");
-    const amended = { ...graph, tasks: graph.tasks.map((t) => t.id === taskId ? { ...t, files: amendedFiles } : t) };
+    const widened = { ...task, files: amendedFiles };
+    const amended = { ...graph, tasks: graph.tasks.map((t) => t.id === taskId ? widened : t) };
     const conflicts = scopeGrantConflicts(cwd, journal, runId, taskId, amended.tasks, events);
     if (conflicts.length) refuseGrant(`refusing scope-request approval for ${taskId}: ${conflicts.join("\n")}`);
     // C4: a live grant may not take a task past the bounds that fail every compile. The exception
@@ -357,7 +382,10 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
         + `remedy: close the run, split the task in its spec, recompile, then \`tickmarkr resume ${runId} --graph-changed\``);
     }
     const to = graphDefinitionHash(amended);
-    amendment = { from, to, beforeFiles: task.files, files: amendedFiles, parkLine: park!.line, definition: taskDefinitionFingerprint(task) };
+    amendment = {
+      from, to, beforeFiles: task.files, files: amendedFiles, parkLine: park!.line, definition: taskDefinitionFingerprint(task),
+      taskHashes: { from: scopeDefinitionHash(task), to: scopeDefinitionHash(widened) },
+    };
     materializeAmendment = () => {
       const releaseGraph = tryAcquireGraphProjection(cwd);
       if (!releaseGraph) return;

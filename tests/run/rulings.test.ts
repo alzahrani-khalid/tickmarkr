@@ -92,7 +92,7 @@ test("rulings recorded through approve on one decision and a later one appear ve
   const resume = () => runDaemon(repo, { adapters, runId, resume: true });
   const [R1, R2, R3] = ["Ruling one: t1.txt holds a single line.", "Ruling two:\n  keep the trailing newline.", "Ruling three: the recheck changes nothing."];
   const [reason, recheckReason] = ["Reason one never reaches a reviewer.", "Recheck reason never reaches a reviewer."];
-  const rulingsBlock = (...rulings: string[]) => `## Out of scope\nThe task declares these items out of scope. A finding inside these declared bounds is not material and must not block approval.\n- Never touch base.txt.\n\n${HEADING}\n${rulings.map((r) => `- ${r}`).join("\n")}\n\n## Diff`;
+  const rulingsBlock = (...rulings: string[]) => `## Out of scope\nThe task declares these items out of scope. A finding inside these declared bounds is not material and must not block approval.\n- Never touch base.txt.\n\n${HEADING}\n${rulings.map((r) => `- ${r}`).join("\n")}\n\n`;
 
   expect((await runDaemon(repo, { adapters, runId })).human).toEqual(["T1"]);
   // Two rulings on one decision (the repeatable flag), recorded apart from its reason.

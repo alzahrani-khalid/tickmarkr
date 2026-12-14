@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { allAdapters } from "../../src/adapters/registry.js";
 import { claudeCode } from "../../src/adapters/claude-code.js";
 import { shq, type Assignment, type BillingChannel, type WorkerAdapter } from "../../src/adapters/types.js";
 import { DEFAULT_CONFIG } from "../../src/config/config.js";
@@ -164,6 +165,68 @@ test("text LLM calls preserve three adapter arguments directly and through both 
   }
 });
 
+test("confined gate dispatch records invocations and withdraws reviewers retired before launch", async () => {
+  const bin = makeTestTempDir("seat-tripwire-");
+  const receipt = join(bin, "unexpected-launch");
+  for (const binary of ["agy", "codex", "claude"]) {
+    writeFileSync(join(bin, binary), `#!/bin/sh
+printf '%s\n' "$0" >> ${shq(receipt)}
+exit 99
+`, { mode: 0o755 });
+  }
+  const responder = join(bin, "respond.cjs");
+  writeFileSync(responder, `
+const args = process.argv.slice(2);
+const prompt = args.includes("--log-file") ? args.at(-1) : require("node:fs").readFileSync(0, "utf8");
+const nonce = /VERDICT_NONCE: *([a-f0-9]+)/.exec(prompt)[1];
+console.log(JSON.stringify(prompt.startsWith("TICKMARKR-JUDGE")
+  ? { nonce, pass: true, criteria: [{ criterion: "c1", met: true, reason: "checked", evidence: { path: "src/work.ts", line: 1 } }] }
+  : { nonce, approve: true, findings: [] }));
+`);
+  const startup = join(bin, "startup.sh");
+  writeFileSync(startup, `export PATH=${shq(bin)}:"$PATH"\n`);
+  vi.stubEnv("BASH_ENV", startup);
+  try {
+    for (const id of ["agy", "codex", "claude-code"]) {
+      const shipped = allAdapters().find((entry) => entry.id === id)!;
+      const binary = id === "claude-code" ? "claude" : id;
+      const build = vi.fn((...args: Parameters<WorkerAdapter["headlessCommand"]>) => {
+        const command = shipped.headlessCommand(...args);
+        expect(command).toMatch(id === "codex" ? /--sandbox read-only/ : /--(?:permission-)?mode plan/);
+        expect(command.startsWith(`${binary} `)).toBe(true);
+        return `${shq(process.execPath)} ${shq(responder)}${command.slice(binary.length)}`;
+      });
+      const value = { ...shipped, headlessCommand: build, streamTurn: undefined } as WorkerAdapter;
+      const ctx = await context(value);
+      const channel = { ...seat, adapter: id, vendor: shipped.vendor };
+      ctx.channels = [{ ...author, vendor: "other" }, channel];
+      ctx.judgeChannels = [channel];
+      ctx.cfg.judge = { ...ctx.cfg.judge, adapter: id, model: channel.model };
+      ctx.cfg.review.prefer = [`${id}:${channel.model}`];
+      for (const gate of ["acceptance", "review"] as const) {
+        const { results } = await runGates({ ...task, gates: [gate] }, ctx);
+        expect(existsSync(receipt), id).toBe(false);
+        const result = results.find((row) => row.gate === gate);
+        expect(result?.pass, result?.details).toBe(true);
+        expect(result?.meta?.invocations).toEqual([expect.objectContaining({ channel: `${id}:${channel.model}` })]);
+      }
+      expect(build).toHaveBeenCalledTimes(2);
+      Object.defineProperty(value, "streamTurn", { get() {
+        // The decoder is selected after the reviewer is picked and before its command is built.
+        ctx.reviewNoVerdicts!.set(`${id}:${channel.model}`, ["timeout", "timeout"]);
+        return undefined;
+      } });
+      const { results } = await runGates(task, ctx);
+      expect(results.find((row) => row.gate === "review")?.details).toContain(
+        `review dispatch withdrawn: ${id}:${channel.model} was retired for the run`);
+      expect(build).toHaveBeenCalledTimes(2);
+      expect(existsSync(receipt), id).toBe(false);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 test("test: a claude judge or review seat launched through the gates' instrumented and retirement-guarded adapters runs the verbose stream json output headless and in a pane and answers with the final successful result text, while a claude worker and a claude consult keep text output, so a gate seat reading text or a worker reading the stream fails", async () => {
   for (const paneMode of [false, true]) {
     const a = adapter();
@@ -202,6 +265,7 @@ test("test: a claude judge or review seat launched through the gates' instrument
     expect(consultCall).toBeDefined();
     expect(consultCall!.output).toBeUndefined();
     expect(consultCall!.command).toContain("--output-format text");
+    expect(consultCall!.command).toContain(paneMode ? "--permission-mode bypassPermissions" : "--permission-mode plan");
   }
 });
 
@@ -283,3 +347,7 @@ test("test: the persisted raw capture of a claude review seat holds its stream f
     expect(raw).not.toContain("hook_response");
   }
 });
+
+// Launch confinement is opt-in (activeSeatConfinement, queue row SEAT-PROFILES-ACTIVATE); this file exercises confined launches.
+beforeEach(() => { vi.stubEnv("TICKMARKR_SEAT_CONFINEMENT", "all"); });
+afterEach(() => { vi.unstubAllEnvs(); });

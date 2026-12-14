@@ -1,6 +1,13 @@
 export type VerdictDiscriminator = "approve" | "pass" | "ok" | "action";
 export type VerdictUnparseableCause = "empty-output" | "no-verdict" | "malformed-verdict" | "timeout" | "startup-failure";
 
+export type ReviewActivityTimeout = "silent" | "unknown-timeout" | "progressing-timeout";
+
+export function isSilentReviewFailure(cause: unknown, seatAuthoredBytes: unknown): boolean {
+  if (cause === "progressing-timeout" || cause === "unknown-timeout") return false;
+  return cause === "silent" || cause === "launch-never-started" || seatAuthoredBytes === 0;
+}
+
 export interface VerdictProcessFacts {
   timedOut?: boolean;
   exitCode?: number;

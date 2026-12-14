@@ -8,6 +8,11 @@ const AA_KEY_RECIPE = "Artificial Analysis key (free key: artificialanalysis.ai)
 // Descriptions live beside dispatch, not in mutating command bodies. The parser/registry drift
 // test checks these option names against production source; adding a command requires help here.
 export const COMMAND_HELP = {
+  "focused-verify": {
+    usage: "focused-verify <test-path>...",
+    description: "Request up to eight exact tracked Vitest test paths at the active worker's committed HEAD. Prints JSON and exits 0 for green, 1 for red or 2 for inconclusive. Focused results are advisory.",
+    options: {}, examples: ["focused-verify tests/run/focused-verify.test.ts"],
+  },
   acp: {
     usage: "acp", description: "Serve Agent Client Protocol v1 over stdio. Stdout contains protocol lines only; diagnostics go to stderr. End of input exits without stopping any run.",
     options: {}, examples: ["acp"],
@@ -143,7 +148,7 @@ export const COMMAND_HELP = {
     options: {
       // Queue row 372 (D-2186): the flag still accepts and journals the changed graph identity. The
       // sentences after that name only the release src/run/split-release.ts ships.
-      "--graph-changed": "Accept and journal a changed graph identity for this run. A parked task whose definition changed is released at that resume as a new engagement with reset round counters when the change is proved, the read of its work proves a committed head or no commits, and the park is not a human-gate or an attempt-cap park. Its committed head is re-gated with no worker or, with no commits, a fresh worker is dispatched. A human-gate park whose definition keeps the gate, an attempt-cap park, an open park whose own definition did not change and an unproved change (a definition unrecorded at the park, or a task-work read that proves neither a committed head nor that there are no commits) keep their park and say so. The release output names the stop path: the run had ended, or the run was stopped before it ended. A scope grant whose task definition or files changed lapses at that resume instead of refusing: it is not applied, one scope-amendment-lapsed row is journaled, and no later resume replays it, so a lapsed path is granted again through a scope request and approve --files.",
+      "--graph-changed": "Accept and journal a changed graph identity for this run. A parked task whose definition changed is released at that resume as a new engagement with reset round counters when the change is proved, the read of its work proves a committed head or no commits, and the park is not a human-gate or an attempt-cap park. Its committed head is re-gated with no worker or, with no commits, a fresh worker is dispatched. A human-gate park whose definition keeps the gate, an attempt-cap park, an open park whose own definition did not change and an unproved change (a definition unrecorded at the park, or a task-work read that proves neither a committed head nor that there are no commits) keep their park and say so. The release output names the stop path: the run had ended, or the run was stopped before it ended. A grant on a changed task is recorded as incorporated when the loaded files[] cover the full approved scope. If coverage is missing or unproved, fold the named paths into the task’s files[] in the spec, recompile, and resume with --graph-changed.",
       "--retry-failed": "Retry failed tasks.",
       "--readmit <adapter:model>": "Readmit a channel this run excluded run-wide (a no-trailer demotion, a channel exclusion or a dead-channel failover): one channel-readmit journal row per channel is written before the exclusion replay, so the channel routes again and its no-trailer streak starts at zero. Every resume re-queues a task parked because those exclusions emptied its routing pool; a pool still empty parks it again. Repeatable.",
       "--driver <auto|herdr|subprocess|orca|herdr-app>": "Choose the execution driver; auto picks herdr, then herdr-app, then orca from host markers, else subprocess.",
@@ -240,6 +245,7 @@ export const COMMAND_HELP = {
       "--task <id>": "Read acceptance criteria and default file scope from a compiled task.",
       "--files <glob>": "Declare file scope; repeat for multiple globs (overrides task scope).",
       "--author <adapter:model|human>": "Identify the author channel for independent reviewer selection; with --supersede it is required and names who wrote the fix.",
+      "--reviewer <adapter:model>": "Nominate an independent reviewer for one exact owed review or a supersede. Requires --record, --task and review enabled. Global review denies apply. On a supersede, the reviewer must also be independent of --author.",
       "--baseline <path>": "Read an existing baseline JSON file instead of capturing one.",
       "--record <run-id>": "Append verification results to the named run journal.",
       "--supersede <check-id>": "Close one owed check of the --record run and --task with a verified fix whose range contains the owed range. Requires --author; the task's recorded criteria and scope still gate it, and a refusal appends nothing.",
@@ -247,7 +253,8 @@ export const COMMAND_HELP = {
       "--no-review": "Disable semantic review; deterministic gates remain mandatory.",
       "--no-acceptance": "Disable semantic acceptance even when criteria are supplied.",
     }, examples: ["verify --base main --task T1 --files 'src/**' --files 'tests/**' --author fake:fake-1 --json", "verify --base main --baseline baseline.json --record run-example --no-review --no-acceptance",
-      "verify --record run-example --task T1 --base <owed-base> --supersede <check-id> --author human"],
+      "verify --record run-example --task T1 --base <owed-base> --supersede <check-id> --author human --reviewer <adapter:model>",
+      "verify --record run-example --task T1 --base <owed-base> --reviewer <adapter:model>"],
   },
   eval: {
     usage: "eval [<fixtures-root>]", description: "Discover and validate fixture start/solution directories, seed valid fixtures into temporary git repositories, then clean them up. Defaults to fixtures/eval in the current directory.",

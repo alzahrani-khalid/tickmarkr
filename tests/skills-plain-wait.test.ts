@@ -121,10 +121,14 @@ test("Cite the replaced watcher line in each of the three plain-host sections, v
   // Row 419, D-2187 add.89: the overseer's park-verb paragraph teaches approve --ruling; overseer pin only.
   // Row 608: rule 7 names all six packaged trees.
   // The Rex route and shared tab and watcher guidance move all three pins.
+  // The overseer recipe now includes reseating a review on its original owed range.
+  // v2.34.0 T11: loop and auto describe the effective role profile and the legacy launch.
+  // BOARD-HOST: loop shortens the operator status instruction to fit its shipped size cap, keeping the status --watch --plain token.
+  // SEAT-PROFILES-ACTIVATE (2.34.0 hotfix): loop and auto say launch confinement is opt-in; moves the loop and auto pins.
   const baseline = {
-    loop: "89da5e623ed5e76349fa3f83fff82234ff62d45d4cbdbec88d1f82d5b61c5406",
-    auto: "6ec7405dbbee495118294d84bb8dc0f3da5ef08b50a33db7011e910aadea7278",
-    overseer: "9dbf20b2a8a8d2ca2568c5e1ad7cc0535a784714e4fedfc4dd20ede41876e172",
+    loop: "1c5a4a289c2250df90e38d12066c3aec0a9439b1e2187992a3ebd3cc91104acc",
+    auto: "331ee2de284674d9770ef4a35d60576d1ff095f4ba6ab3fe3f5ffc061734df65",
+    overseer: "4deb17b3f4c80be93d3b03c7b26154ae1fe9879d7a0f1a7270d9fdaad4c30a20",
   };
   for (const name of SKILLS) {
     const markdown = readSkill(name);

@@ -43,7 +43,7 @@ function materialize(tmp: string, layout: Layout[]): void {
   }
 }
 /** Find the selected golden journal by its reported id and newest mtime, then inspect its materialized prefix. */
-function selectedJournal(tmp: string, c: Io, runId: string): { ts: string; line: number }[] {
+function selectedJournal(tmp: string, c: Io, runId: string): { ts: string; event: string }[] {
   const candidates = c.layout.filter((f) => f.path.endsWith("/journal.jsonl")).map((f) => {
     const events = lfLines(readFileSync(join(tmp, f.path), "utf8"))
       .flatMap((line, i) => line.startsWith("{") ? [{ ...JSON.parse(line), line: i + 1 }] : []);
@@ -71,23 +71,23 @@ function runGolden(read: typeof readRunBoard, c: Io): void {
   const got = read(tmp, roots, releases, c.now) as Record<string, unknown>;
   expect(got.version, c.name).toBe(1);
   expect(got.readAt, c.name).toMatch(/^\d\d:\d\d:\d\d$/);
-  const { version: _v, readAt: _r, lastEventEpoch, halted, spec, supersededBy, ...rest } = got;
-  expect(spec, c.name).toBeNull(); // the fixture graphs record no spec path (R1, queue row 335)
-  expect(supersededBy, c.name).toBeNull(); // no golden run ended before its card's newest file (R12, queue row 393)
-  expect(placeholder(rest, tmp), c.name).toStrictEqual(c.expected);
+  const { version: _v, readAt: _r, lastEventEpoch, halted, spec, supersededBy, next, ...rest } = got;
+  expect(spec, c.name).toBeNull();
+  expect(supersededBy, c.name).toBeNull();
+  expect(next, c.name).toBeNull();
+  // Frozen layouts contain legacy claims only. R5 drops their liveness and string PIDs.
+  expect(placeholder(rest, tmp), c.name).toStrictEqual({ ...c.expected, alive: null, pid: null });
   const events = selectedJournal(tmp, c, got.runId as string);
-  const newest = Math.max(...events.map((e) => Date.parse(e.ts))) / 1000;
+  const start = events.map((e) => e.event).lastIndexOf("run-resume");
+  const startIndex = Math.max(start, events.map((e) => e.event).lastIndexOf("run-start"));
+  const newest = c.expected.ended !== null ? Math.max(...events.map((e) => Date.parse(e.ts))) / 1000
+    : startIndex === -1 ? null : Date.parse(events.at(-1)!.ts) / 1000;
   expect(lastEventEpoch, c.name).toBe(newest);
-  if (c.expected.ended !== null || c.expected.alive === true) {
-    expect(got, c.name).not.toHaveProperty("halted");
-  } else {
-    const line = events.filter((e) => Date.parse(e.ts) / 1000 === newest).at(-1)?.line;
-    expect(halted, c.name).toStrictEqual({ at: newest, cause: "unrecorded", signal: null, line });
-  }
+  expect(halted, c.name).toBeUndefined();
 }
 const journal = (runId: string, ts = "2026-11-01T00:00:00Z") => JSON.stringify({ ts, event: "run-start", data: { runId } }) + "\n";
 
-test("every golden io case keeps exact equality once lastEventEpoch and halted are removed and carries the newest timestamp of its selected journal", () => {
+test("every golden io case remains exact after the documented hostless liveness and recency deltas", () => {
   expect(goldens.io).toHaveLength(5);
   for (const c of goldens.io) runGolden(readRunBoard, c);
 });
@@ -153,33 +153,20 @@ test("plain-file repositories select the newest run starting from either checkou
   expect(readRunBoard(sub, [], [], 1793000000)).toStrictEqual({ version: 1, empty: `no tickmarkr run under ${join(sub, ".tickmarkr")}` });
 });
 
-test("a lock for another run gives null pid and alive, a missing or malformed lock gives alive false, and a matching lock with a numeric-string pid, zero or a negative pid probes the mocked kill, where a throw gives false", () => {
+test("a mismatched lock or an invalid PID yields unknown liveness without a probe", () => {
   const tmp = temp();
   const root = join(tmp, "s", ".tickmarkr");
-  // the folder's name differs from the journal's runId: the lock is matched by the folder's
   put(join(root, "runs", "run-folder", "journal.jsonl"), journal("run-journal-id"));
-  const probed: Array<[number, unknown]> = [];
-  vi.spyOn(process, "kill").mockImplementation(((pid: number, signal: unknown) => {
-    probed.push([pid, signal]);
-    if (pid < 0) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
-    return true;
-  }) as typeof process.kill);
-  const lockWith = (text: string | null) => {
+  const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+  for (const text of [null, "{", "[1]", JSON.stringify({ runId: "run-journal-id", pid: 5 }),
+    ...[undefined, null, " 4_2\n", 0, -7].map((pid) => JSON.stringify({ runId: "run-folder", pid }))]) {
     rmSync(join(root, "graph.lock"), { force: true });
     if (text !== null) put(join(root, "graph.lock"), text);
-    const got = readRunBoard(tmp, [root], [], 1793000000) as { pid: unknown; alive: unknown };
-    return [got.pid, got.alive];
-  };
-  expect(lockWith(JSON.stringify({ runId: "run-journal-id", pid: 5 }))).toEqual([null, null]);
-  expect(lockWith(JSON.stringify({ runId: "run-other", pid: 5 }))).toEqual([null, null]);
-  expect(probed).toEqual([]);
-  for (const bad of [null, "{", "[1]", JSON.stringify({ runId: "run-folder" }), JSON.stringify({ runId: "run-folder", pid: "4x2" }),
-    JSON.stringify({ runId: "run-folder", pid: null })]) expect(lockWith(bad), String(bad)).toEqual([null, false]);
-  expect(probed).toEqual([]);
-  expect(lockWith(JSON.stringify({ runId: "run-folder", pid: " 4_2\n" }))).toEqual([42, true]);
-  expect(lockWith(JSON.stringify({ runId: "run-folder", pid: 0 }))).toEqual([0, true]);
-  expect(lockWith(JSON.stringify({ runId: "run-folder", pid: -7 }))).toEqual([-7, false]);
-  expect(probed).toEqual([[42, 0], [0, 0], [-7, 0]]);
+    const got = readRunBoard(tmp, [root], [], 1793000000);
+    expect(got, String(text)).toMatchObject({ pid: null, alive: null });
+    expect(got).not.toHaveProperty("halted");
+  }
+  expect(kill).not.toHaveBeenCalled();
 });
 
 test("with every process-spawning export of the node built-in mocked to throw, readRunBoard over the golden main layout still returns its snapshot, while an unsafe task id, an unsafe run id and a cyclic graph each give an error without hanging", async () => {

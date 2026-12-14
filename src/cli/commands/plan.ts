@@ -1,3 +1,5 @@
+import { buildTaskPrompt } from "../../adapters/prompt.js";
+import { seatPermissionLine, selectWorkerLaunch, type SeatRole } from "../../adapters/seat-permissions.js";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -555,6 +557,26 @@ export async function plan(
     return fallback ? `${channelKey(c)} (${fallback})` : channelKey(c);
   });
   const consultPool = resolveSeats({ role: "consult", pool: pools.consult, pin: { adapter: cfg.consult.adapter, model: cfg.consult.model }, ...view });
+  const interactive = cfg.visibility.worker === "interactive" && selectedDriver.interactive;
+  const workerBriefs = interactive ? g.tasks.map((task) => ({
+    promptFile: join(cwd, "prompts", `${task.id}-a0.md`),
+    promptBytes: Buffer.byteLength(buildTaskPrompt(task)),
+  })) : [];
+  const permissions = (role: SeatRole, seats: readonly { adapter: string; model: string }[]) =>
+    [...new Map(seats.map((seat) => [seat.adapter, seat])).values()].flatMap(({ adapter, model }) => {
+      const entry = adapters.find((candidate) => candidate.id === adapter);
+      const modes = role === "worker"
+        ? new Set((workerBriefs.length ? workerBriefs : [{ promptFile: "T1-a0.md", promptBytes: 0 }])
+          .map(({ promptFile, promptBytes }) => selectWorkerLaunch(interactive, false, !!entry?.interactiveSeed,
+            () => entry?.interactiveCommand?.(promptFile, model, undefined, {
+              cwd, branch: "", repoRoot: cwd, promptBytes,
+            }) ?? null).launchMode))
+        : [cfg.visibility.llm === "headless" ? "headless" : "pane"] as const;
+      return [...modes].map((launchMode) => seatPermissionLine({
+        adapter, role, launchMode, installedRelease: health?.[adapter]?.version,
+        ...(entry?.streamTurn && (role === "judge" || role === "review") ? { output: "stream" } : {}),
+      }));
+    });
   lines.push(
     "seat pools:",
     `  worker: ${seatList(resolveSeats({ role: "worker", pool: pools.worker }).ranked)}`,
@@ -645,6 +667,13 @@ export async function plan(
   // OBS-12/13/14/21 + OBS-76: advisory only — never blocks --route-strict (run refuses on routing lints only)
   const scopeLints = [...collateralLints(g.tasks, cwd), ...sourceScopeLints(g.tasks, cwd)];
   if (scopeLints.length) lines.push("", "scope lints:", ...scopeLints.map((l) => `  ! ${l}`));
+  const permissionRows = [
+    ...permissions("worker", pools.worker),
+    ...permissions("judge", judgePool.ranked),
+    ...permissions("review", reviewPool.ranked),
+    ...permissions("consult", consultPool.ranked),
+  ];
+  if (permissionRows.length) lines.push("", "seat permissions:", ...permissionRows);
   return stylizePlan(lines.join("\n"));
 }
 

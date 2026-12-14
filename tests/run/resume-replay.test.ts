@@ -648,10 +648,10 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
   };
   const rowsAfterLastResume = (rows: JournalEvent[]) => rows.slice(rows.map((e) => e.event).lastIndexOf("run-resume") + 1);
   const finishedPane = `TICKMARKR_RESULT_${nonce} {"ok":true,"summary":"t1 finished","deviations":[]}\n`;
-  const killed = async (repo: string, fake: FakeAdapter, runId: string, driver: () => ExecutorDriver) => {
+  const killed = async (repo: string, fake: FakeAdapter, runId: string, driver: () => ExecutorDriver, extra: FakeAdapter[] = []) => {
     let exited!: (code: number) => void;
     const exitCode = new Promise<number>((resolve) => { exited = resolve; });
-    await expect(runDaemon(repo, { adapters: [fake], runId, resume: true, driver: driver(), exit: exited })).rejects.toThrow("terminated by SIGTERM");
+    await expect(runDaemon(repo, { adapters: [fake, ...extra], runId, resume: true, driver: driver(), exit: exited })).rejects.toThrow("terminated by SIGTERM");
     expect(await exitCode).toBe(143);
   };
   // the second resume gates the one recorded harvest under its producer: nothing is redone or recorded twice
@@ -725,7 +725,13 @@ describe("OBS-1109 resume harvest across repeated resumes (fake adapter, zero to
         { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] },
       ]);
       interruptAt("in-progress"); // after the gate results, before any new dispatch
-      await killed(repo, fake, runId, driver);
+      // The funded repair moves off the benched producer. A third vendor keeps review independent of both authors.
+      const reviewSeat = new FakeAdapter(scriptPath);
+      reviewSeat.id = reviewSeat.vendor = "fixture-review";
+      reviewSeat.probe = async () => ({ installed: true, authed: true, version: "fake", models: ["review"], modelAuth: authedModels(["review"]) });
+      reviewSeat.channels = () => [{ adapter: "fixture-review", model: "review", vendor: "fixture-review", channel: "api", tier: "frontier" }];
+      reviewSeat.headlessCommand = fake.headlessCommand.bind(fake);
+      await killed(repo, fake, runId, driver, [reviewSeat]);
       const first = rowsAfterLastResume(Journal.open(repo, runId).read());
       expect(first.filter((e) => e.event === "worker-result-harvested")).toHaveLength(1);
       expect(first.some((e) => e.event === "gate-result" && e.data.gate === "acceptance" && e.data.pass === false)).toBe(true);

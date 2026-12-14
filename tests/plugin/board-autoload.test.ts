@@ -123,7 +123,7 @@ test("eligible start opens once for a run without an end whether its daemon is a
     expect(opens(h), String(alive)).toBe(1);
     expect(h.timers.map(timer => timer.ms), String(alive)).toEqual([POLL_MS]);
     expect(h.published.at(-1)?.snapshot, String(alive)).toMatchObject({ runId: run.runId, alive, ended: null });
-    expect(h.statuses.at(-1), String(alive)).toMatch(alive === true ? / live · / : / daemon down · /);
+    expect(h.statuses.at(-1), String(alive)).toMatch(alive === true ? / live · / : alive === false ? / daemon down · / : / liveness unknown · /);
     if (alive === true) {
       expect(h.runs[0]!.argv).toEqual(["tickmarkr", "board", "--json", "--root", "/elsewhere/.tickmarkr"]);
       expect(h.runs[0]!.cwd).toBe("/work/repo/");

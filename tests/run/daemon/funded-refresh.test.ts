@@ -142,8 +142,27 @@ async function upholdFixture({ outside = false, cacheOnly = false, previousRound
       commit: retained.data.commit, reviewedCommit: retained.data.subjectHead, attempt: retained.data.attempt });
     journal.append("task-human", "T1", { kind: "gate-fail", failedGate: "review", reason: "review asked for changes" });
   }
+  if (cacheOnly) {
+    // Earlier test repairs may have left work from both worker channels. Keep a third
+    // independent seat available for the next review without adding a worker candidate.
+    const config = join(f.repo, ".tickmarkr", "config.yaml");
+    writeFileSync(config, readFileSync(config, "utf8") + "\nrouting: { deny: { workers: { models: [fake-3] } } }\n");
+    addThirdSeat(f.fake);
+  }
   expect(await approve([RUN_ID, "T1", "--uphold", "--by", "operator"], f.repo)).toContain("upheld the reviewer");
   return { ...f, retained };
+}
+
+function addThirdSeat(fake: Awaited<ReturnType<typeof fixture>>["fake"]) {
+  const channels = fake.channels.bind(fake);
+  vi.spyOn(fake, "channels").mockImplementation((cfg) => [...channels(cfg),
+    { adapter: "fake", model: "fake-3", vendor: "fake-c", tier: "frontier", channel: "api" }]);
+  const probe = fake.probe.bind(fake);
+  vi.spyOn(fake, "probe").mockImplementation(async () => {
+    const health = await probe();
+    return { ...health, models: [...health.models!, "fake-3"],
+      modelAuth: { ...health.modelAuth, ...authedModels(["fake-3"]) } };
+  });
 }
 
 describe("row 587 (b) through the daemon", { timeout: 120_000 }, () => {
@@ -207,13 +226,8 @@ describe("row 587 (b) through the daemon", { timeout: 120_000 }, () => {
       writeFileSync(f.timing, "timeout in the recheck battery\n");
       await approve([RUN_ID, "T1", "--recheck", "--on-red", "repair", "--by", "operator"], f.repo);
     }
-    // Resume chooses an untried seat. Supply one more so the first funded dispatch can fail over.
-    const channels = f.fake.channels.bind(f.fake);
-    vi.spyOn(f.fake, "channels").mockImplementation((cfg) => [...channels(cfg),
-      { adapter: "fake", model: "fake-3", vendor: "fake-c", tier: "frontier", channel: "api" }]);
-    const health = await f.fake.probe();
-    vi.spyOn(f.fake, "probe").mockResolvedValue({ ...health, models: [...health.models!, "fake-3"],
-      modelAuth: { ...health.modelAuth, ...authedModels(["fake-3"]) } });
+    // Keep the current author for the funded round. Provide a separate worker for quota failover.
+    addThirdSeat(f.fake);
     const before = f.calls().length;
     const invoke = f.fake.invoke.bind(f.fake);
     vi.spyOn(f.fake, "invoke").mockImplementationOnce(() => {
@@ -225,7 +239,9 @@ describe("row 587 (b) through the daemon", { timeout: 120_000 }, () => {
     const approval = of(rows, "task-approved").at(-1)!;
     const post = rows.slice(rows.indexOf(approval) + 1);
     const failovers = of(post, "quota-failover");
-    expect(failovers.map((e) => e.data)).toMatchObject([{ from: "fake:fake-2", to: "fake:fake-3" }]);
+    const fundedRoute = of(post, "repair-route").find((e) => e.data.phase === "dispatch");
+    expect(fundedRoute?.data).toMatchObject({ source: "fake:fake-1", channel: "fake:fake-1" });
+    expect(failovers.map((e) => e.data)).toMatchObject([{ from: "fake:fake-1", to: expect.stringMatching(/^fake:fake-[23]$/) }]);
     const [firstLaunch, nextLaunch] = of(post, "worker-launch");
     expect(post.indexOf(firstLaunch!)).toBeLessThan(post.indexOf(failovers[0]!));
     expect(post.indexOf(nextLaunch!)).toBeGreaterThan(post.indexOf(failovers[0]!));

@@ -13,7 +13,7 @@ import { run } from "../../src/cli/commands/run.js";
 import { graphDefinitionHash, loadGraph, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { Journal } from "../../src/run/journal.js";
 import { validateGraph } from "../../src/graph/schema.js";
-import { authedModels, makeRepo } from "../helpers/tmprepo.js";
+import { authedModels, makeRepo, NO_TESTS_DECLARATION } from "../helpers/tmprepo.js";
 import { collateralHits } from "../../src/compile/collateral.js";
 
 const verifiedDefaultModels = (id: string) => authedModels(Object.keys(DEFAULT_CONFIG.tiers[id]?.models ?? {}));
@@ -677,7 +677,7 @@ consult: { adapter: fake, model: fake-1 }
         context: ["big-context.txt"],
       }],
     }));
-    withOverlay(repo, FAKE_TIERS_WINDOWS);
+    withOverlay(repo, FAKE_TIERS_WINDOWS + `gates: ${JSON.stringify(NO_TESTS_DECLARATION)}\n`);
     const scriptPath = join(tickmarkrDir(repo), "fake.json");
     writeFileSync(scriptPath, JSON.stringify({ tasks: { T1: [{ shell: "true", result: { ok: true, summary: "ok" } }] } }));
     const fake = new FakeAdapter(scriptPath);

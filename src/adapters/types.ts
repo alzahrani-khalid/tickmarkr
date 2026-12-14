@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { SeatCommandContext } from "./seat-permissions.js";
 import { statSync } from "node:fs";
 import { z } from "zod";
 import type { TickmarkrConfig, Tier } from "../config/config.js";
@@ -434,8 +436,31 @@ export class SettledTrailerTracker {
   }
 }
 
+export const seatCommandContext = new AsyncLocalStorage<{
+  context: SeatCommandContext;
+  render: (model: string, effort: Effort | undefined, released: (context?: SeatCommandContext) => string,
+    sessionId?: string) => string;
+}>();
+
+/** Apply the dispatcher's profile only when this builder owns the selected adapter and prompt. */
+export function applySeatPermission(adapter: string, promptFile: string | undefined, model: string, effort: Effort | undefined,
+  released: (context?: SeatCommandContext) => string, sessionId?: string): string {
+  const seat = seatCommandContext.getStore();
+  if (seat?.context.adapter !== adapter || (promptFile && seat.context.invocation.promptFile !== promptFile)) return released();
+  return seat.render(model, effort, released, sessionId);
+}
+
+export interface FocusedVerifyLaunch { dir: string; token: string }
+
 /** Queue row 2 item a (D-2112, D-2114): context owned by the task dispatcher. */
-export interface WorkerLaunchContext { cwd: string; branch: string; repoRoot: string }
+export interface WorkerLaunchContext {
+  /** Size of the base brief when previewing a launch without writing a prompt file. */
+  promptBytes?: number;
+  cwd: string;
+  branch: string;
+  repoRoot: string;
+  focusedVerify?: FocusedVerifyLaunch;
+}
 
 /** One captured stream snapshot, decoded only by the adapter's streamTurn implementation. */
 export interface StreamTurn {
@@ -486,7 +511,7 @@ export interface WorkerAdapter {
   // ONLY the contextTokens-known requirement at the daemon retry seam: a KNOWN over-threshold
   // context still dispatches fresh, and the escalation ladder bounds the resume chain.
   resumeUnknownContext?: boolean;
-  invoke(task: Task, cwd: string, a: Assignment, ctx: { promptFile: string; branch?: string; repoRoot?: string }): Invocation;
+  invoke(task: Task, cwd: string, a: Assignment, ctx: { promptFile: string; branch?: string; repoRoot?: string; focusedVerify?: FocusedVerifyLaunch }): Invocation;
   parse(output: string, nonce: string): WorkerResult;
   // v1.5 MODEL-01: non-interactive model-list surface; absent = adapter can't list (claude-code#12612).
   // Called ONLY by `tickmarkr doctor` — never probe/plan/run/daemon (zero-token tests, no dispatch blocking).
@@ -601,10 +626,10 @@ export function promptArgvCeiling(platform: string = process.platform): number {
   return platform === "linux" ? PROMPT_ARGV_CEILING_LINUX : PROMPT_ARGV_CEILING_DEFAULT;
 }
 
-export function promptFitsArgv(promptFile: string, platform: string = process.platform): boolean {
+export function promptFitsArgv(promptFile: string, platform: string = process.platform, promptBytes?: number): boolean {
   let bytes: number;
   try {
-    bytes = statSync(promptFile).size;
+    bytes = promptBytes ?? statSync(promptFile).size;
   } catch {
     return true;
   }

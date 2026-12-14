@@ -70,6 +70,7 @@ export type RunSnapshot = {
   version: 1;
   runId: string;
   alive: boolean | null;
+  host?: { name: string; relation: "foreign" | "unknown"; boundSec: number };
   pid: number | null;
   elapsedMin: number;
   ended: { done: string[]; failed: string[]; human: string[]; blocked: string[]; pending: string[]; tipVerify: string | null; owed: number | null } | null;
@@ -98,6 +99,7 @@ export type RunSnapshot = {
   /** queue row 393 (D-2187 add.16): the release card's version (or folder name) when the release is newer than this ended
    *  run, else null. Absent from an older CLI's snapshot, where it reads as null. */
   supersededBy?: string | null;
+  next?: { kind: "spec"; name: string; atEpoch: number } | null;
   /** queue row 398 (D-2187 add.24): one entry per worker channel a channel-demotion (cause `no-trailer streak <n>`),
    *  channel-exclusion or dead-channel-failover row (cause its reason) excluded run-wide and no later channel-readmit
    *  row readmitted, at the journal line of its latest excluding row. Sent only while one stands; absent reads as none. */

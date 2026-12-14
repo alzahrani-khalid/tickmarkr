@@ -121,6 +121,15 @@ async function workerCase(reading: Reading, options: {
   } finally { for (const mock of reapMocks) mock.mockRestore(); census.mockRestore(); restore(); clock.mockRestore(); resetAttemptHardTimeoutMsForTests(); resetCapacityBackoffMsForTests(); }
 }
 
+function expectSuccessfulGateRound(gates: JournalEvent[]) {
+  const testRows = gates.filter(row => row.data.gate === "test");
+  expect(testRows).toHaveLength(1);
+  expect(testRows[0]!.data).toMatchObject({ skipped: true, testProof: { kind: "unconfigured" } });
+  expect(testRows[0]!.data).not.toHaveProperty("pass");
+  expect(testRows[0]!.data).not.toHaveProperty("testExecution");
+  expect(gates.filter(row => row.data.gate !== "test").every(row => row.data.pass === true)).toBe(true);
+}
+
 async function silentControl() {
   const control = await workerCase("silent");
   expect(control.worker.data.cause).toBe("stall-timeout");
@@ -197,7 +206,7 @@ test("row 364 r8: a printed trailer releases connection, CPU and unmeasurable ho
       expect(done.survivors).toEqual([]);
       const gates = done.rows.filter(row => row.event === "gate-result");
       expect(gates.length).toBeGreaterThan(0);
-      expect(gates.every(row => row.data.pass === true)).toBe(true);
+      expectSuccessfulGateRound(gates);
       expect(done.rows.indexOf(reap)).toBeLessThan(done.rows.indexOf(gates[0]!));
     }
   }
@@ -224,7 +233,7 @@ test("row 364 r8c exit cell: print and interactive workers exiting zero during t
     expect(done.rows.filter(row => row.event === "task-dispatch")).toHaveLength(1);
     const gates = done.rows.filter(row => row.event === "gate-result");
     expect(gates.length).toBeGreaterThan(0);
-    expect(gates.every(row => row.data.pass === true)).toBe(true);
+    expectSuccessfulGateRound(gates);
     expect(done.result.done).toEqual(["T1"]);
   }
 }, 40_000); // 3,264 ms with isolated coverage at load 11.0 (row 508).
@@ -252,7 +261,7 @@ test("row 364 r8c quota guard: a trailer-finished print or interactive worker li
     expect(done.rows.filter(row => row.event === "task-dispatch")).toHaveLength(1);
     const gates = done.rows.filter(row => row.event === "gate-result");
     expect(gates.length).toBeGreaterThan(0);
-    expect(gates.every(row => row.data.pass === true)).toBe(true);
+    expectSuccessfulGateRound(gates);
     expect(done.result.done).toEqual(["T1"]);
   }
 }, 40_000); // 3,284 ms with isolated coverage at load 11.0 (row 508).
@@ -270,7 +279,7 @@ test("row 364 r8c capacity guard: a trailer-finished print worker lingering past
     expect(done.rows.filter(row => row.event === "task-dispatch")).toHaveLength(1);
     const gates = done.rows.filter(row => row.event === "gate-result");
     expect(gates.length).toBeGreaterThan(0);
-    expect(gates.every(row => row.data.pass === true)).toBe(true);
+    expectSuccessfulGateRound(gates);
     expect(done.result.done).toEqual(["T1"]);
   }
 }, 40_000); // 3,307 ms with isolated coverage at load 11.0 (row 508).

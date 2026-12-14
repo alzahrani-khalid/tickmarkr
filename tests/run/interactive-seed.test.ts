@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
@@ -7,6 +7,7 @@ import { kimi, KIMI_TRUST_DIALOG } from "../../src/adapters/kimi.js";
 import { KIMI_TRUST_PANE, matchesTrustDialog } from "../../src/adapters/types.js";
 import type { Assignment, InteractiveSeed, WorkerAdapter } from "../../src/adapters/types.js";
 import { agentShellCommand } from "../../src/drivers/agent-env.js";
+import * as transportDeath from "../../src/gates/transport-death.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import type { ExecutorDriver, Slot } from "../../src/drivers/types.js";
 import { runDaemon, resetEarlyLaunchLivenessMsForTests, setEarlyLaunchLivenessMsForTests } from "../../src/run/daemon.js";
@@ -307,18 +308,50 @@ describe("runInteractiveSeed launch banner confirmation", () => {
     const promptFile = "/tmp/prompt-match.md";
     const banner = "Model: 1\n";
     const { driver, slot, runs, seedCmd } = makeBannerSeedDriver(banner, promptFile);
-    const r = await runInteractiveSeed({
-      driver,
-      slot,
-      adapter: bannerSeedAdapter() as WorkerAdapter,
-      assignment: BANNER_ASSIGNMENT,
-      promptFile,
-      taskTimeoutMinutes: 0.1,
-    });
-    expect(r.seedFailed).toBe(false);
-    expect(runs).toHaveLength(2);
-    expect(runs[0]).toBe(agentShellCommand(SEED.launch("fake-1")));
-    expect(runs[1]).toBe(seedCmd);
+    vi.stubEnv("TICKMARKR_FOCUSED_VERIFY_DIR", undefined);
+    vi.stubEnv("TICKMARKR_FOCUSED_VERIFY_TOKEN", undefined);
+    try {
+      const r = await runInteractiveSeed({
+        driver,
+        slot,
+        adapter: { ...bannerSeedAdapter(), id: "fake" } as WorkerAdapter,
+        assignment: BANNER_ASSIGNMENT,
+        promptFile,
+        taskTimeoutMinutes: 0.1,
+      });
+      expect(r.seedFailed).toBe(false);
+      expect(runs).toEqual([agentShellCommand(SEED.launch("fake-1")), seedCmd]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("a seeded worker only receives its own exchange credentials", async () => {
+    const promptFile = "/tmp/prompt-exchange.md";
+    vi.stubEnv("TICKMARKR_FOCUSED_VERIFY_DIR", "/tmp/foreign");
+    vi.stubEnv("TICKMARKR_FOCUSED_VERIFY_TOKEN", "foreign");
+    try {
+      for (const focusedVerify of [undefined, { dir: "/tmp/worker's exchange", token: "worker" }]) {
+        const { driver, slot, runs } = makeBannerSeedDriver("Model: 1", promptFile);
+        const adapter = {
+          ...bannerSeedAdapter(),
+          id: "fake",
+          interactiveSeed: {
+            ...SEED,
+            launch: () => 'printf "%s|%s" "$TICKMARKR_FOCUSED_VERIFY_DIR" "$TICKMARKR_FOCUSED_VERIFY_TOKEN"',
+          },
+        } as WorkerAdapter;
+        const result = await runInteractiveSeed({
+          driver, slot, adapter, assignment: BANNER_ASSIGNMENT, promptFile, taskTimeoutMinutes: 0.1, focusedVerify,
+        });
+        expect(result.seedFailed).toBe(false);
+        expect(execSync(runs[0], { encoding: "utf8" })).toBe(focusedVerify ? `${focusedVerify.dir}|${focusedVerify.token}` : "|");
+        expect(process.env.TICKMARKR_FOCUSED_VERIFY_DIR).toBe("/tmp/foreign");
+        expect(process.env.TICKMARKR_FOCUSED_VERIFY_TOKEN).toBe("foreign");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test("a launch banner naming a different model than the assignment fails the attempt closed before any seed line is injected", async () => {
@@ -368,8 +401,20 @@ describe("daemon interactive seed path (fake adapter, zero tokens)", () => {
     const promptFile = `${repo}/.tickmarkr/runs/run-seed/prompts/T1-a0.md`;
     const { driver, runs, waits } = makeSeedDriver(promptFile);
 
-    const s = await runDaemon(repo, { adapters: [new SeedFakeAdapter(scriptPath)], runId: "run-seed", driver });
-    expect(s.done).toEqual(["T1"]);
+    // The worker sandbox can deny Bash process substitution via /dev/fd. Use the existing
+    // pipeline transport there so both semantic gates still execute and parse real fake verdicts.
+    const supportsProcessSubstitution = spawnSync("bash", ["-c", "printf ok > >(cat)"]).status === 0;
+    const tee = supportsProcessSubstitution ? undefined
+      : vi.spyOn(transportDeath, "teeSeatCommand").mockImplementation(transportDeath.teePaneSeatCommand);
+    const s = await runDaemon(repo, { adapters: [new SeedFakeAdapter(scriptPath)], runId: "run-seed", driver })
+      .finally(() => tee?.mockRestore());
+    const events = Journal.open(repo, "run-seed").read();
+    const verdicts = events.filter(({ event, data }) =>
+      event === "gate-result" && (data.gate === "acceptance" || data.gate === "review"));
+    expect(s.done, JSON.stringify(verdicts.map(({ data }) => data.details))).toEqual(["T1"]);
+    expect(verdicts.map(({ data }) => [data.gate, data.pass]).sort()).toEqual([
+      ["acceptance", true], ["review", true],
+    ]);
     expect(runs[0]).toBe(agentShellCommand(SEED.launch("fake-1")));
     expect(runs[1]).toBe(SEED.seedLine(promptFile));
     expect(runs.some((r) => r.startsWith("bash "))).toBe(false);

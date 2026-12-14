@@ -65,13 +65,13 @@ function recordRemoval(journal: Journal, task: Task, graph: string) {
 
 test("a refused removal appends nothing even when the resume would reclaim a dead lock or replay a scope amendment", async () => {
   const { repo, original, journal, bytes, resume } = await fixture();
-  const { amended } = grantScope(journal, original, "T1", "approved-t1.txt");
+  const { amended, park } = grantScope(journal, original, "T1", "approved-t1.txt");
   grantScope(journal, amended, "T3", "approved-t3.txt", false);
   for (const { id } of original.tasks) journal.append("task-done", id);
   journal.append("task-approved", "T3", { by: "operator" }); // an open unbound decision
   const pid = spawnSync("true").pid!;
   const leaveDeadLock = () => writeFileSync(join(tickmarkrDir(repo), "graph.lock"), JSON.stringify({ pid, runId, startedAt: Date.now() }));
-  const changed = { ...original, tasks: original.tasks.map((task) => task.id === "T1" ? { ...task, goal: "new goal" } : task) };
+  const changed = { ...original, tasks: original.tasks.map((task) => task.id === "T1" ? { ...task, goal: "new goal", files: amended.tasks[0]!.files } : task) };
   saveGraph(repo, { ...changed, tasks: changed.tasks.filter((task) => task.id !== "T2") });
   leaveDeadLock();
 
@@ -86,8 +86,9 @@ test("a refused removal appends nothing even when the resume would reclaim a dea
   await resume();
   const rows = journal.read().slice(launchAt);
   expect(rows.map((row) => row.event)).toEqual(expect.arrayContaining([
-    "exit-cause", "lock-reclaimed", "approval-refused", "scope-amendment-lapsed",
+    "exit-cause", "lock-reclaimed", "approval-refused",
   ]));
+  expect(rows.find((row) => row.data.releaseComplete === true)?.data.incorporatedScope).toEqual([{ taskId: "T1", park: park.line }]);
   expect(rows).toContainEqual(expect.objectContaining({
     event: "graph-rehash", taskId: "T3", data: expect.objectContaining({ source: "approval" }),
   }));

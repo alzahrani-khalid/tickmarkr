@@ -21,7 +21,7 @@ import {
   fingerprint,
   freshFailures,
 } from "../gates/baseline.js";
-import { evaluateManifestedTest, isVitestTestCommand } from "../gates/test-manifest.js";
+import { candidateChangedPaths, evaluateManifestedTest, isVitestTestCommand } from "../gates/test-manifest.js";
 import {
   computeVerificationIdentity,
   formatReusedDetails,
@@ -327,7 +327,8 @@ export async function verifyIntegrationTip(
   const record = (row: TipVerifyResult) => results.push(stampStructuredInfra(row));
   const logPrefix = candidate ? `candidate-verify-${randomUUID()}` : "tip-verify";
   const logPath = (gate: string) => join(runDir, `${logPrefix}-${gate}.log`);
-  const { runStartCommands, journalFound, hasRunEvidenceOrMalformed } = candidate ? {} : readVerificationCommandRecord(runDir);
+  const commandRecord = readVerificationCommandRecord(runDir);
+  const { runStartCommands, journalFound, hasRunEvidenceOrMalformed } = candidate ? {} : commandRecord;
   const gatesToRun: Array<[string, string]> = [];
   for (const [gate, cmd] of Object.entries(commands)) {
     if (gate === "tipTest") continue;
@@ -463,7 +464,10 @@ export async function verifyIntegrationTip(
       const evidence = beginGateEvidence(intWt, gate, cmd, evidenceSetup);
       const manifestedEvidence: GateEvidenceOptions = { ...evidenceSetup, artifactDir: evidence.root };
       evidenceRoots.set(gate, evidence.root);
+      const changedPaths = await candidateChangedPaths(intWt, commandRecord.runStartBaseRef,
+        candidate ? evidenceOptions.subjectCommit : undefined);
       const outcome = await evaluateManifestedTest(cmd, intWt, {
+        changedPaths,
         baselineDurations: classifiedFileDurations(entry),
         longestFile: entry?.longestFile,
         overallCeilingMs: effectiveCeilingMs(entry),

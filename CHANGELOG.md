@@ -2,6 +2,17 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.34.0 — focused verification, owed reviews, and board liveness
+
+- Workers can request focused verification of their own committed candidate. Fresh runs require a runnable test command or an explicit no-tests declaration. A declaration appears as unconfigured test proof, and changed test files use the existing hang ceiling.
+- Resume preserves valid scope grants and resets stale retry bans on a proved definition change. Fresh admission refuses stale running state, and repair routing accounts for every patch author when preserving an independent review seat.
+- T7 ships with independent review **outstanding** as an operator-accepted risk (R389, check `5a6958abcbc69361`). Repair rounds 1–9 fixed defects found by the T7 review in uphold routing, refusal handling, scope rollback, and refund and charge accounting. Two known findings remain. Closed or superseded upholds and rechecks can reopen on resume and unpark a task without a new approval. A cancelled repair can become pending again when a later fresh worker launch is refunded. These two fixes are queued first for 2.35.0.
+- `verify --supersede` accepts `--reviewer` to nominate a reviewer independent of both the original patch authors and the fix author (SUPERSEDE-REVIEWER).
+- The T10/T11 seat permission profiles ship recorded and inactive. Opt in per role with `TICKMARKR_SEAT_CONFINEMENT=<roles|all>`. Default activation is planned for 2.35.0 after role-workload probes.
+- T12 observes buffered agy review activity through the owned log on the released command. With confinement inactive, the R358 T7 review ran for 22m 26s with the adapter’s owned `--log-file` and returned a valid verdict with two material findings.
+- T14–T18 record the daemon’s host identity and quiet beats, probe process liveness only on the local host, and show foreign, quiet or unknown state in the board without labeling it down. The board also labels a completed or locally halted run when it sees its successor spec.
+- Export verification isolates the three test groups and checks their combined file set. The private release runbook includes a Linux export check tied to the exact candidate.
+
 ## v2.33.0 — candidate verification and recovery
 
 - Candidate verification records the exact invocation and keeps authenticated completion proof outside the run journal. Gate control can defer a full job separately from the gate result and account for a witnessed execution before repair.

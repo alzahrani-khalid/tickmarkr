@@ -168,7 +168,7 @@ async function recheckPark(kind: "gate-fail" | "infra") {
   return { events: journal.read(), declared: loadGraph(repo).tasks[0]!.gates };
 }
 
-test("test: a recheck release of a gate-fail park and of an infra park each re-run the whole declared battery on the parked commit before any worker with a recheck-battery journal row and no worker-launch and a red battery then dispatches on the banned channel's alternative with the fingerprint ban spent by the release whereas the shipped path that journals retry-same-banned before any gate-result or refuses the infra park fails", async () => {
+test("test: a recheck release of a gate-fail park and of an infra park each re-run the whole declared battery on the parked commit before any worker with a recheck-battery journal row and no worker-launch and a red battery then repairs on the current author after the release clears its fingerprint ban whereas the shipped path that journals retry-same-banned before any gate-result or refuses the infra park fails", async () => {
   for (const kind of ["gate-fail", "infra"] as const) {
     const { events, declared } = await recheckPark(kind);
     const approvedAt = events.findIndex((e) => e.event === "task-approved" && e.taskId === "T1");
@@ -179,7 +179,7 @@ test("test: a recheck release of a gate-fail park and of an infra park each re-r
     expect(events.slice(approvedAt + 1, recheckAt).some((e) => e.event === "worker-launch")).toBe(false);
     expect(events[recheckAt]!.data).toMatchObject({ pass: false, gates: declared });
     const dispatch = events.slice(recheckAt + 1).find((e) => e.event === "task-dispatch" && e.taskId === "T1")!;
-    expect((dispatch.data.assignment as typeof assignment).model).toBe("fake-2");
+    expect(dispatch.data.assignment).toMatchObject(assignment);
     expect(events.slice(approvedAt).some((e) => e.event === "retry-same-banned")).toBe(false);
   }
 }, 240_000);

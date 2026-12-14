@@ -4,6 +4,28 @@ import { MODEL_PROBE_ERRORS } from "../adapters/types.js";
 export interface FailureHead { name: string; message: string; truncated?: true }
 export const FAILURE_HEAD_BYTES = 256;
 
+const NPM_CACHE_COMPONENT = /[/\\]_cacache(?:[/\\]|['"`\s]|$)/;
+
+/** npm's permission diagnostic must identify a path inside its content-addressable cache. */
+export const isNpmCacheAccessDenial = (line: string): boolean =>
+  /^\s*(?:npm (?:error|ERR!)\s+)?(?:Error:\s+)?EACCES: permission denied, [^\r\n]*$/.test(line)
+  && NPM_CACHE_COMPONENT.test(line);
+
+/** npm can emit the code, syscall and path as separate fields in one diagnostic. */
+export function splitNpmCacheAccessDenial(lines: readonly string[]): string | undefined {
+  for (const [index, line] of lines.entries()) {
+    const prefix = /^\s*(npm (?:error|ERR!))\s+code EACCES\s*$/.exec(line)?.[1];
+    if (!prefix) continue;
+    const next = lines[index + 1]?.trim() ?? "";
+    const syscall = next.startsWith(prefix + " syscall ");
+    const pathLine = (syscall ? lines[index + 2]?.trim() : next) ?? "";
+    const pathKey = prefix + " path ";
+    if (pathLine.startsWith(pathKey) && NPM_CACHE_COMPONENT.test(pathLine.slice(pathKey.length))) {
+      return `${prefix} EACCES: permission denied, ${pathLine.slice(pathKey.length)}`;
+    }
+  }
+}
+
 export function hostFaultSignature(head: unknown): string | undefined {
   if (typeof head !== "object" || head === null || !("name" in head) || !("message" in head)) return;
   const { name, message } = head;
@@ -13,6 +35,7 @@ export function hostFaultSignature(head: unknown): string | undefined {
   // A cut after an apparent terminal code cannot establish where that code ended.
   const truncated = "truncated" in head;
   if (truncated && head.truncated !== true) return;
+  if (name === "Error" && isNpmCacheAccessDenial(message)) return "npm-cache:EACCES";
   if (name === "SystemError") {
     // Node can append the parenthesized libuv description and path after the code.
     const match = /^A system error occurred: (uv_[a-z][a-z0-9_]*) returned ([A-Z][A-Z0-9_]*)(?=$| \()/.exec(message);

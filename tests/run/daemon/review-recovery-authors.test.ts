@@ -34,7 +34,7 @@ class Seat extends FakeAdapter {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
 test("runDaemon recovery with two carried authors from two vendors selects an eligible third-vendor reviewer while candidates matching either carried author identity or vendor are excluded despite a different current assignment", async () => {
-  // An openai attempt's preserved commit, upheld and repaired by an anthropic seat: the subject carries both.
+  // An openai attempt's preserved commit, carried by an anthropic seat and upheld on it: the subject carries both.
   const seats = ["other-openai", "other-anthropic", "third-b", "third-review"];
   const commands = { test: "test -e .git" };
   const made = setupRepo([T("T1", { files: ["work.txt", "fix.txt"], gates: ["build", "test", "lint", "evidence", "scope", "review"] })], {
@@ -55,6 +55,10 @@ test("runDaemon recovery with two carried authors from two vendors selects an el
   journal.append("run-start", undefined, { baseRef, branch, commands, graphDefinitionHash: graphDefinitionHash(loadGraph(made.repo)) });
   journal.append("task-dispatch", "T1", { attempt: 0, assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" } });
   journal.append("worker-result", "T1", { ok: true, summary: "original work", deviations: [] });
+  // The anthropic seat carried that work into the reviewed subject, so it is the author an uphold funds.
+  journal.append("task-dispatch", "T1", { attempt: 1, assignment: { adapter: "fake", model: "fake-2", channel: "api", tier: "frontier" } });
+  journal.append("worktree-recreation", "T1", { carried: [git(wt, "rev-parse", "HEAD")] });
+  journal.append("worker-result", "T1", { ok: true, summary: "carried work", deviations: [] });
   journal.phaseStart("T1", "gates");
   journal.append("gate-result", "T1", { gate: "review", pass: false, details: "request changes: work.txt needs correction" });
   journal.append("task-human", "T1", { kind: "gate-fail", reason: "review needs correction" });

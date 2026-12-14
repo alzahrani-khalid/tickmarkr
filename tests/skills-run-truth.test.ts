@@ -12,6 +12,7 @@ const HOSTS = ["herdr", "orca", "app", "plain"] as const;
 const installedRoot = fileURLToPath(new URL("../.claude/skills", import.meta.url));
 const TREES: string[] = ["skills"];
 if (existsSync(installedRoot)) TREES.push(".claude/skills");
+const RESEAT = "`tickmarkr verify --record <runId> --task <T> --base <owed-base> --reviewer <adapter:model>`";
 const SKILLS = ["loop", "overseer"] as const;
 const skillDir = (tree: string, skill: string) => fileURLToPath(new URL(`../${tree}/tickmarkr-${skill}`, import.meta.url));
 const flat = (text: string) => text.replace(/\s+/g, " ");
@@ -95,6 +96,7 @@ describe("later-fix supersede guidance (queue row 339; D-2181 D6)", () => {
         const reading = flat(skillDirReading(skillDir(tree, "overseer"), host));
         for (const line of evidence) expect(reading, `${label}: ${line}`).toContain(line);
         // Inside the waive-debt paragraph: after the executed-evidence law, before the record example.
+        expect(reading, label).toContain(RESEAT);
         assertRecipe(reading, "A waive is funded by EXECUTED evidence", "Record example:", label);
       }
     }
@@ -106,6 +108,7 @@ describe("later-fix supersede guidance (queue row 339; D-2181 D6)", () => {
     expect(readme).toContain(discharge);
     expect(readme).toContain("Historical GATES RAN does not establish current completion.");
     const span = assertRecipe(readme, discharge, "The CLI twin for the same decision is", "README");
+    expect(span).toContain(RESEAT);
     expect(span).toContain("`--author` is required on this path and names who wrote the fix");
     expect(span).toContain("superseded rather than discharged");
     if (existsSync(installedRoot)) {

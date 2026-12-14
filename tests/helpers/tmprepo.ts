@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { isMap, isNode, parseDocument } from "yaml";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
@@ -129,15 +130,41 @@ export function reapTestTempDirs(): void {
   try { rmdirSync(temps.root ?? TEST_TEMP_ROOT); } catch { /* not empty (unrecorded siblings) or never created — leave it */ }
 }
 
+export const NO_TESTS_DECLARATION = { noTests: true } as const;
+
 // one fixture for every daemon suite: graph + config overlay + scripted fake adapter
-export function setupRepo(tasks: unknown[], script: object, extraCfg = ""): { repo: string; fake: FakeAdapter; scriptPath: string } {
+export function setupRepo(tasks: unknown[], script: object, extraCfg = "", { declareNoTests = true } = {}): { repo: string; fake: FakeAdapter; scriptPath: string } {
   const repo = makeRepo();
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks }));
   // fake adapter is judge+reviewer+consult too
-  writeFileSync(
-    join(tickmarkrDir(repo), "config.yaml"),
-    `judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n${extraCfg}`,
-  );
+  const yaml = `judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\n${extraCfg}`;
+  let configYaml = yaml;
+  if (declareNoTests) {
+    const config = parseDocument(yaml);
+    if (config.errors.length) throw config.errors[0];
+    if (!config.has("gates")) {
+      // Some fixtures append their own gates mapping later. An explicit YAML merge gives them
+      // a default without introducing a duplicate key when they append an override.
+      configYaml = `${yaml.trimEnd()}\n!!merge <<: ${JSON.stringify({ gates: NO_TESTS_DECLARATION })}\n`;
+    } else if (!config.hasIn(["gates", "noTests"])) {
+      // Preserve fixture text that callers edit between runs.
+      const gates = config.get("gates", true);
+      if (!isMap(gates) || !gates.range) throw new Error("Expected a fixture gates mapping");
+      const declaration = `noTests: ${NO_TESTS_DECLARATION.noTests}`;
+      if (gates.flow) {
+        const offset = gates.range[0] + 1;
+        configYaml = yaml.slice(0, offset) + declaration + (gates.items.length ? ", " : "") + yaml.slice(offset);
+      } else {
+        const key = gates.items[0]?.key;
+        if (!isNode(key) || !key.range) throw new Error("Expected a fixture gate key");
+        const offset = key.range[0];
+        const lineStart = yaml.lastIndexOf("\n", offset - 1) + 1;
+        const indent = yaml.slice(lineStart, offset);
+        configYaml = yaml.slice(0, offset) + declaration + "\n" + indent + yaml.slice(offset);
+      }
+    }
+  }
+  writeFileSync(join(tickmarkrDir(repo), "config.yaml"), configYaml);
   const sdir = makeTestTempDir("tickmarkr-script-");
   const scriptPath = join(sdir, "s.json");
   writeFileSync(scriptPath, JSON.stringify({ judge: { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] }, review: { approve: true, issues: [] }, ...script }));

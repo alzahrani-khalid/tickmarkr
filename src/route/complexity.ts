@@ -81,7 +81,7 @@ function rangeWords(i: number, n: number, ranges: readonly ([number, number] | n
   return r[0] === r[1] ? `complexity ${r[0]}` : `complexity ${r[0]}-${r[1]}`;
 }
 
-export interface ComplexityPick { chosen: BillingChannel; phrase: string }
+export interface ComplexityPick { chosen: BillingChannel; phrase: string; candidates: BillingChannel[] }
 
 /**
  * Rules 1 to 7 of the contract. `members` are the line's admitted entries the probe offered, in written
@@ -113,7 +113,11 @@ export function pickByComplexity(opts: {
     const none = groups.flat().filter((u) => u.score === undefined).map((u) => channelKey(u.entries[0]));
     parts.push(`grouped by level: ${none.join(", ")} has no score`);
   }
-  return { chosen: firstLive(unit)!, phrase: parts.join("; ") };
+  // Keep every live transport of each eligible model. Turn-taking picks one
+  // representative, but a stand-in already working on the task remains eligible.
+  const candidates = groups.slice(0, at + 1).reverse().flatMap((group) =>
+    group.flatMap((u) => u.entries.filter((c) => !excluded(c))));
+  return { chosen: firstLive(unit)!, phrase: parts.join("; "), candidates };
 }
 
 // The task's place among its peers in graph order: same shape, same own bar, a complexity in the same

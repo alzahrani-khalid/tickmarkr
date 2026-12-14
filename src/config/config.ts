@@ -547,6 +547,7 @@ export const TickmarkrConfigSchema = z.object({
   gates: z.object({
     build: z.string(),
     test: z.string(),
+    noTests: z.literal(true).describe("Declare that the project has no tests when no task test command is configured."),
     tipTest: z.string(),
     lint: z.string(),
     diffCap: z.number().int().positive(),

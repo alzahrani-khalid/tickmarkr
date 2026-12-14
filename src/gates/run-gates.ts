@@ -1,3 +1,5 @@
+import { isSilentReviewFailure } from "./verdict-cause.js";
+import { isUnconfiguredProof, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../run/outcome.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
@@ -20,7 +22,7 @@ import type { Slot } from "../drivers/types.js";
 import { isIndependentJudge, type JudgeStage, resolveSeats, unresolvedAuthorKeys } from "../route/seat-resolver.js";
 import { carriedAuthorVendors, gateReviewerFloor, pickReviewer, type PriorReviewer, type ReviewClosure, reviewGate } from "./review.js";
 import { scopeGate } from "./scope.js";
-import { discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv } from "./test-manifest.js";
+import { candidateChangedPaths, discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv } from "./test-manifest.js";
 import { meanLoadReached, RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "./timeout-shaped.js";
 import { buildTestCostRow, persistTestCost } from "./test-cost.js";
 import type { GateResult } from "./types.js";
@@ -204,6 +206,9 @@ export interface GateContext {
    * and no stale-proof replacement job: a stale green fails closed instead. */
   singleExecution?: true;
   verificationScope?: VerificationScope;
+  testProof?: typeof UNCONFIGURED_PROOF;
+  /** A recorded test intent that no longer matches (mismatch, drift): a commandless test is refused, never skipped green. */
+  testIntentRefusal?: string;
   worktree: string;
   /** Only the daemon may clear preserved seat litter from its own task checkout. */
   ownsWorktree?: true;
@@ -615,12 +620,13 @@ async function runVitestManifestGate(
   baseline: Baseline,
   selected: readonly string[] | undefined,
   artifactDir?: string,
-  retry: RetryOptions & { evidence?: GateEvidenceOptions; retryBaseCommand?: string; onGate?: GateContext["onGate"] } = {},
+  retry: RetryOptions & { evidence?: GateEvidenceOptions; changedPaths?: ReadonlySet<string>; retryBaseCommand?: string; onGate?: GateContext["onGate"] } = {},
   retried = false,
 ): Promise<GateResult> {
   const entry = baseline.commands.test;
   const startedAt = performance.now();
   const outcome = await evaluateManifestedTest(cmd, worktree, {
+    changedPaths: retry.changedPaths,
     baselineDurations: classifiedFileDurations(entry),
     longestFile: entry?.longestFile,
     overallCeilingMs: effectiveCeilingMs(entry),
@@ -965,7 +971,7 @@ export async function runGates(
   // Row 486: stamp the tree sampled for the cache lookup, before the test command can change it.
   // Rows without a test identity (for example a skipped gate) record the current tree if readable.
   const withTestTree = async (result: GateResult, measuredTree?: string): Promise<GateResult> => {
-    if (!ctx.journalTestTree || result.gate !== "test") return result;
+    if (!ctx.journalTestTree || result.gate !== "test" || isUnconfiguredProof(result.meta?.testProof)) return result;
     const tree = measuredTree ?? await getWorktreeTree(ctx.worktree);
     return tree ? { ...result, meta: { ...result.meta, tree } } : result;
   };
@@ -1520,9 +1526,11 @@ export async function runGates(
   const runTest = (commands: Record<string, string>, identity: VerificationIdentity | undefined, selected?: string[]) =>
     observeTestLoad((onReceipt, onSample) => measure("test", async () => {
       const opts = { ...retryOptions(identity), evidence };
-      if (commands.test !== undefined && isVitestTestCommand(commands.test, ctx.worktree))
+      if (commands.test !== undefined && isVitestTestCommand(commands.test, ctx.worktree)) {
+        const changedPaths = selected === undefined ? await candidateChangedPaths(ctx.worktree, ctx.baseRef) : undefined;
         return runVitestManifestGate(ctx.worktree, commands.test, ctx.baseline, selected, ctx.artifactDir,
-          { ...opts, onGate: ctx.onGate, ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
+          { ...opts, changedPaths, onGate: ctx.onGate, ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
+      }
       return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, onReceipt }))[0]!;
     }, onSample));
 
@@ -1531,8 +1539,27 @@ export async function runGates(
     // T4 (OBS-265): one command at a time, stopping at the first red — a failed build no longer buys
     // any later tool before anyone reads its verdict.
     for (const g of gates) {
-      await emitStart(g);
       const cmd = commands[g];
+      if (g === "test" && cmd === undefined && ctx.testProof) {
+        // Measure the disposition itself without starting a test job. A pending fresh force still projects
+        // the disposition: the daemon refuses unconfigured proof wherever a real full execution is owed.
+        const result = await measure<GateResult>(g, async () => ({
+          gate: g, pass: false, details: UNCONFIGURED_PROOF_TEXT,
+          meta: { skipped: true, testProof: ctx.testProof },
+        }));
+        await record(result);
+        continue;
+      }
+      if (g === "test" && cmd === undefined && ctx.testIntentRefusal !== undefined) {
+        // A mismatched or drifted intent has no exemption: no baseline skip may journal a green test row.
+        const result = await measure<GateResult>(g, async () => ({
+          gate: g, pass: false, details: ctx.testIntentRefusal!,
+          meta: { skipped: true, infra: true, testIntentRefused: true },
+        }));
+        await record(result);
+        return;
+      }
+      await emitStart(g);
       let r: GateResult | undefined;
       let ownSamples: number[] | undefined;
       let cached = false;
@@ -1975,7 +2002,7 @@ export async function runGates(
           if (causes) ctx.reviewNoVerdicts!.set(reviewer, causes);
           await noted;
           // OBS-1039: a seat below the byte floor at the beat is silent — demoted like a zero-byte seat.
-          const silent = rv.meta.seatAuthoredBytes === 0 || cause === "silent" || cause === "launch-never-started";
+          const silent = isSilentReviewFailure(cause, rv.meta.seatAuthoredBytes);
           const twice = (causes?.length ?? 0) >= 2;
           if ((silent || twice) && !ctx.demotedReviewers?.has(reviewer)) {
             ctx.demotedReviewers?.add(reviewer);
