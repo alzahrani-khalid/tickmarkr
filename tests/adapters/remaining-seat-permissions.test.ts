@@ -82,14 +82,18 @@ test("every remaining adapter renders confined argv from its own recorded role a
         if (arg === "@@PROMPT_FILE@") return "@" + promptFile;
         return arg;
       });
-      // A shell function records argv without looking up or executing the real CLI.
-      const stub = row.adapter === "qwen" ? 'cat >&2' : ':';
+      // A shell function records argv without looking up or executing the real CLI. qwen reads its
+      // prompt on stdin: capture that stream in a file, since a host shell may add its own stderr lines
+      // (a macOS runner printed Homebrew's missing-HOME error there, 2.34.0 public CI).
+      const stdinCapture = join(cwd, "qwen.stdin");
+      // A fixed relative name: the command runs in cwd, and no path text reaches the shell to expand.
+      const stub = row.adapter === "qwen" ? 'cat > qwen.stdin' : ':';
       const capture = spawnSync("/bin/bash", ["-c",
         'cat() { /bin/cat "$@"; }\n' + row.adapter + '() { printf "%s\\0" "' + row.adapter + '" "$@"; ' + stub + '; }\n' + command],
         { cwd, encoding: "utf8", env: { PATH: "/nonexistent" } });
       expect(capture.status, command!).toBe(0);
       expect(capture.stdout.split("\0").slice(0, -1)).toEqual(expected);
-      if (row.adapter === "qwen") expect(capture.stderr).toBe(prompt);
+      if (row.adapter === "qwen") expect(readFileSync(stdinCapture, "utf8")).toBe(prompt);
     }
   } finally {
     rmSync(cwd, { recursive: true, force: true });
