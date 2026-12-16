@@ -219,6 +219,7 @@ describe("a review round that produced nothing spends no worker", () => {
       const { repo, base } = repoWithCommit();
       const pane = new ClockedPane(text);
       const clock = vi.spyOn(Date, "now").mockImplementation(() => 1_800_000_000_000 + pane.elapsed);
+      const mono = vi.spyOn(performance, "now").mockImplementation(() => pane.elapsed);
       setGateCpuAccountantFactoryForTests(() => ({ async start() {}, async stop() {}, read: () => ({ cpu: { ms: 40, resolutionMs: 10 }, gaps: 0 }) }));
       try {
         const seats = replacement ? [paneSeat, replacement] : [paneSeat];
@@ -226,7 +227,7 @@ describe("a review round that produced nothing spends no worker", () => {
         const demotedReviewers = new Set<string>();
         const round = await runGates({ ...mkTask(), gates: ["review"] }, await ctxFor(repo, base, seats, { via: via(pane), carriedFindings: [], demotedReviewers }, events));
         return { row: round.results[0]!, pane, events, demotedReviewers };
-      } finally { clock.mockRestore(); resetGateCpuAccountantFactoryForTests(); }
+      } finally { clock.mockRestore(); mono.mockRestore(); resetGateCpuAccountantFactoryForTests(); }
     };
     // ten bytes by the beat: silent, demoted, re-routed at the beat
     const ten = await clocked(PREAMBLE + "ten bytes!", new Seat("seat-c", "approve"));
@@ -289,13 +290,14 @@ TICKMARKR_EXIT_${this.nonce}:0
       const { repo, base } = repoWithCommit();
       const seat = new BufferingSeat(interactive);
       const clock = vi.spyOn(Date, "now").mockImplementation(() => 1_800_000_000_000 + seat.elapsed);
+      const mono = vi.spyOn(performance, "now").mockImplementation(() => seat.elapsed);
       setGateCpuAccountantFactoryForTests(() => ({ async start() {}, async stop() {}, read: () => ({ cpu: { ms: 40, resolutionMs: 10 }, gaps: 0 }) }));
       try {
         const events: GateEvent[] = [];
         const via: GateVia = { driver: seat, nameFor: () => "review-liveness", labelFor: () => "REVIEW T1" };
         const result = await runGates({ ...mkTask(), gates: ["review"] }, await ctxFor(repo, base, [new Seat("seat-b", "approve"), new Seat("seat-c", "approve")], { via, carriedFindings: [], demotedReviewers: new Set() }, events));
         return { row: result.results[0]!, seat, events };
-      } finally { clock.mockRestore(); resetGateCpuAccountantFactoryForTests(); }
+      } finally { clock.mockRestore(); mono.mockRestore(); resetGateCpuAccountantFactoryForTests(); }
     };
     const subprocess = await round(false);
     expect(subprocess.seat.elapsed).toBeGreaterThanOrEqual(2 * REVIEW_FIRST_LIVENESS_MS);

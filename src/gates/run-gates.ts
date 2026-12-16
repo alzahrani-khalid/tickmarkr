@@ -30,7 +30,7 @@ import { executionSignal } from "../run/execution-budget.js";
 import { failureDisposition, LISTING_INVOCATION_SUFFIX, type VerificationRetryCause } from "../run/recovery.js";
 import type { VerificationJobReport } from "../run/verification-job.js";
 import { combinePhaseCapacities, dependencyLinkRefusal, type ManifestCapacityStamp, preserveWorktree, type PreserveProducer, producerFields, readCapacity, reflogWitness, shGit, resolvedCapacity, sameCapacity, verificationProtocol } from "../run/git.js";
-import { type StructuredFinding, type JudgeInvocationEvidence, withJudgeInvocationEvidence } from "../run/journal.js";
+import { type GateRerunReason, type StructuredFinding, type JudgeInvocationEvidence, withJudgeInvocationEvidence } from "../run/journal.js";
 import {
   computeVerificationIdentity,
   verificationIdentityKey,
@@ -183,7 +183,7 @@ export type GateEvent =
   // T4 (OBS-265): `parentAt` stamps the two verdict gates that a round launches TOGETHER — judge and
   // review share one parent timestamp, so a surface can tell "ran in parallel" from "ran in sequence"
   // without inferring it from wall-clock. Deterministic gates carry no parent: they are the sequence.
-  | { phase: "start"; gate: GateName; index: number; total: number; parentAt?: number }
+  | { phase: "start"; gate: GateName; index: number; total: number; parentAt?: number; awaitingSeat?: true; rerunReason?: GateRerunReason }
   | { phase: "end"; gate: GateName; result: GateResult }
   | { phase: "note"; gate: GateName; name: string; payload: Record<string, unknown>; result?: GateResult };
 
@@ -228,6 +228,7 @@ export interface GateContext {
   health?: Record<string, AuthHealth> | null;
   adapters: WorkerAdapter[];
   cfg: TickmarkrConfig;
+  onReviewCeiling?: (reviewer: string, ceilingMs: number) => void;
   via?: GateVia; // v1.1: present → judge/review run as visible named agents through the driver
   carriedFindings?: readonly StructuredFinding[];
   reviewClosure?: ReviewClosure;
@@ -257,7 +258,11 @@ export interface GateContext {
   /** Row 337 (D-2181 D3): the subject's fresh test force is still pending — no cached test verdict answers
    * it, green or red, until a full execution is journaled; every other gate keeps its existing reuse. */
   pendingFreshForce?: true;
-  /** Same-run greens selected by the daemon for a test recovery. Check their tree at the semantic gates. */
+  /** Same-run greens selected by the daemon. Check their tree and base at the semantic gates. */
+  explainRerun?: true;
+  worktreeRebuilt?: boolean;
+  operatorRerun?: boolean;
+  rerunReason?: (gate: GateName, identity?: VerificationIdentity, semanticTree?: string) => GateRerunReason;
   reusedSemantics?: Partial<Record<"acceptance" | "review", GateResult>>;
   /** The daemon's reuse key, including the findings a delivered review leaves open. */
   semanticVerdictKey?: (result: GateResult) => string;
@@ -1002,10 +1007,12 @@ export async function runGates(
   // OBS-1055: on a recheck a cached red is the answer the operator just said was wrongly given; it is
   // journaled as discarded and the gate runs. Returns true when the hit must NOT be reused.
   // Row 337 (D-2181 D3): a pending fresh force refuses every cached TEST verdict, a green one included.
+  const operatorDiscarded = new Set<GateName>();
   const discardCachedRed = async (gate: GateName, hit: GateResult): Promise<boolean> => {
     const forced = gate === "test" && ctx.pendingFreshForce === true;
     const reason = ctx.recheck ? "recheck" : ctx.cachedRedBypass ?? (forced ? "pending-fresh-force" : undefined);
     if (!reason || (hit.pass && !forced)) return false;
+    if (reason === "recheck" || reason === "operator-rerun") operatorDiscarded.add(gate);
     await ctx.onGate?.({ phase: "note", gate, name: reason === "recheck" ? "recheck-rerun" : "gate-rerun",
       payload: { gate, reason: hit.pass ? "cached-green-discarded" : "cached-red-discarded", ...(reason === "recheck" ? {} : { bypass: reason }) }, result: hit });
     return true;
@@ -1166,8 +1173,25 @@ export async function runGates(
     return row;
   };
 
-  const emitStart = async (gate: GateName, parentAt?: number) => {
-    await ctx.onGate?.({ phase: "start", gate, index: indexOf(gate), total, ...(parentAt === undefined ? {} : { parentAt }) });
+  const emitStart = async (gate: GateName, parentAt?: number, reason?: GateRerunReason, awaitingSeat?: true) => {
+    operatorDiscarded.delete(gate);
+    await ctx.onGate?.({ phase: "start", gate, index: indexOf(gate), total,
+      ...(parentAt === undefined ? {} : { parentAt }),
+      ...(reason === undefined ? {} : { rerunReason: reason }),
+      ...(awaitingSeat === undefined ? {} : { awaitingSeat }),
+    });
+  };
+
+  // Record the same identity the cache just used. The reason is decided only on the execution path.
+  const toolOutcome = (gate: GateName, result: GateResult, identity?: VerificationIdentity, intermediate = false): GateResult => {
+    if (!ctx.journalTestTree || result.meta?.skipped === true || result.evidenceReceipt?.termination.kind === "not-started") return result;
+    const reason = intermediate || result.meta?.reused === true ? undefined : ctx.rerunReason?.(gate, identity);
+    const rerunReason = reason && reason !== "forced" && reason !== "worktree rebuilt" && operatorDiscarded.has(gate)
+      ? "operator rerun" : reason;
+    return { ...result, meta: { ...result.meta,
+      ...(identity && { verificationKey: verificationIdentityKey(identity), verificationTree: identity.tree }),
+      ...(rerunReason && { rerunReason }),
+    } };
   };
 
   // The returned array stays in GATE_NAMES order however few gates a short-circuiting round reached.
@@ -1617,7 +1641,7 @@ export async function runGates(
         const dirt = await dirtyWorktree();
         if (dirt) {
           const refusal = await dirtyRefusal(g, dirt, commands[g]!);
-          const withdrawn = withdrawResult(refusal, r!);
+          const withdrawn = toolOutcome(g, withdrawResult(refusal, r!), identity);
           if (g === "test" && selected) return recordSelected(withdrawn, selected, tree);
           await record(withdrawn, tree);
           return;
@@ -1635,8 +1659,10 @@ export async function runGates(
       else if (!cached && identity && r && !isInfraResult(r)) {
         verdictStore.set(identity, stored(r));
       }
-      if (g === "test" && selected) return recordSelected(r!, selected, tree, cached);
-      await record(r!, tree);
+      const intermediate = g === "test" && (rerunFull || (selected !== undefined && r!.pass));
+      const outcome = toolOutcome(g, r!, identity, intermediate);
+      if (g === "test" && selected) return recordSelected(outcome, selected, tree, cached);
+      await record(outcome, tree);
       if (failed()) return;
     }
   };
@@ -1672,7 +1698,7 @@ export async function runGates(
       ctx.collateral ? { taskId: task.id, predicted: ctx.collateral } : undefined);
 
   const runGate = async (gate: GateName, compute: () => Promise<GateResult>): Promise<void> => {
-    await emitStart(gate);
+    await emitStart(gate, undefined, ctx.rerunReason?.(gate));
     await record(await measure(gate, compute));
   };
 
@@ -1699,7 +1725,7 @@ export async function runGates(
       screened.push(await measure(gate, compute));
       if (screened[screened.length - 1]!.pass) continue;
       for (const r of screened) {
-        await emitStart(r.gate as GateName);
+        await emitStart(r.gate as GateName, undefined, ctx.rerunReason?.(r.gate as GateName));
         await record(r);
       }
       return true;
@@ -1708,7 +1734,7 @@ export async function runGates(
   };
 
   // acceptance judge — LLM spend, so everything deterministic has already passed when this runs
-  const runAcceptance = async (): Promise<{ result: GateResult; invocations: JudgeInvocationEvidence[] }> => {
+  const runAcceptance = async (announce?: (ran: boolean) => Promise<void>): Promise<{ result: GateResult; invocations: JudgeInvocationEvidence[] }> => {
     const authors = ctx.carriedAuthors?.length ? ctx.carriedAuthors : [channelKey(ctx.author)];
     // Use one identity snapshot for the draw, verdict annotation and adjudication.
     const authorChannels = ctx.authorChannels && [...ctx.authorChannels];
@@ -1720,6 +1746,7 @@ export async function runGates(
     const { pick: primary, disallowed: judgeDenied, judgeRoleDeny } = judgeSeats({ kind: "primary" });
     const authorVendors = carriedAuthorVendors(channels, authors);
     const independent = (seat: BillingChannel) => !missing.length && isIndependentJudge(seat, authorVendors, authors);
+    if (announce) await announce(!!primary || task.acceptance.every(item => typeof item !== "string" && item.oracle !== "judge"));
     if (!primary) {
       // Queue row 624(b): preserve deterministic oracles when policy or missing identity blocks the draw.
       const acceptance = task.acceptance.filter((item) => typeof item !== "string" && item.oracle !== "judge");
@@ -1742,8 +1769,8 @@ export async function runGates(
         result: {
           gate: "acceptance", pass: false,
           details: acceptance.length ? `${deterministic.details}\n${details}` : details,
-          meta: judgeDenied ? { judgeDisallowed: { by: judgeDenied.by, entry: judgeDenied.entry } }
-            : { classification: "infra", infra: true, retryable: false, judgeIndependent: false, ...(judgeRoleDeny ? { judgeRoleDeny } : {}) },
+          meta: { unseated: true, ...(judgeDenied ? { judgeDisallowed: { by: judgeDenied.by, entry: judgeDenied.entry } }
+            : { classification: "infra", infra: true, retryable: false, judgeIndependent: false, ...(judgeRoleDeny ? { judgeRoleDeny } : {}) }) },
         },
         invocations: [],
       };
@@ -1925,7 +1952,7 @@ export async function runGates(
   };
 
   // cross-vendor review
-  const runReview = async (): Promise<GateResult> => {
+  const runReview = async (announce?: (ran: boolean) => Promise<void>): Promise<GateResult> => {
     // v2.0 T2: per-dispatch spans, exactly as the judge keeps them. A round that re-asks a second
     // seat spends two invocations, and one blended span cannot tell a slow reviewer from two.
     // A pick that found NO eligible seat dispatched nothing, so it contributes no invocation.
@@ -2039,7 +2066,9 @@ export async function runGates(
         seatVia, exclude, ctx.artifactDir, ctx.reviewHistory, ctx.demotedReviewers, ctx.carriedFindings, prior, carriedAuthors,
         ctx.operatorContext, ctx.modelAuthExclusions, ctx.reviewMedians, {
           closure: ctx.reviewClosure, head: ctx.reviewHead, retired: retiredNow, authorChannels: ctx.authorChannels,
+          onCeiling: ctx.onReviewCeiling,
           onPick: async (decision, pick) => {
+            if (announce) await announce(!!pick);
             if (pick) {
               const fallbackReason = [retry, ...withdrawn.map((key) => `replaced ${key}: retired before launch`),
                 pick.fallbackReason].filter(Boolean).join("; ");
@@ -2052,6 +2081,8 @@ export async function runGates(
         },
       ));
     let rv = await dispatchReview(reviewVia, exclusions, priorReviewers, ctx.reviewFallbackReason);
+    // A policy decline or pre-seat refusal still has a phase marker, without an execution reason.
+    if (announce) await announce(false);
     // OBS-193/574: an unparseable review verdict retries the REVIEW, preferring a different adapter. Only
     // a single-adapter eligible pool may fall back to another channel on the flaked adapter. The flaked
     // verdict never enters results; an exhausted pool preserves its cause.
@@ -2215,17 +2246,18 @@ export async function runGates(
     const head = tip && tip.code === 0 ? tip.stdout.trim() : undefined;
     const tree = head && (!ctx.reviewHead || head === ctx.reviewHead) ? await getWorktreeTree(ctx.worktree) : "";
     const semanticResult = (r: GateResult) => tree ? {
-      ...r, meta: { ...r.meta, subjectHead: head, tree,
-        ...(ctx.semanticVerdictKey && { semanticInputs: ctx.semanticVerdictKey(r) }) },
+      ...r, meta: { ...r.meta, subjectHead: head, subjectBase: ctx.baseRef, tree,
+        ...(r.meta?.reused !== true && ctx.semanticVerdictKey && { semanticInputs: ctx.semanticVerdictKey(r) }) },
     } : r;
     const recordSemantic = (r: GateResult) => record(semanticResult(r));
     const needsExecution = async (gate: "acceptance" | "review") => {
       if (!enabled(gate)) return false;
       const hit = ctx.reusedSemantics?.[gate];
-      if (!tree || !hit?.pass || hit.gate !== gate || hit.meta?.tree !== tree || hit.meta.subjectHead !== head) return true;
+      if (!tree || !hit?.pass || hit.gate !== gate || hit.meta?.tree !== tree || hit.meta.subjectBase !== ctx.baseRef) return true;
       const reused = { ...hit, meta: { ...hit.meta, reused: true } };
       await ctx.onGate?.({ phase: "note", gate, name: "gate-reused-verdict", result: reused, payload: {
-        gate, pass: hit.pass, subject: hit.meta.commit, tree, sourceAttempt: hit.meta.sourceAttempt, sourceTs: hit.meta.sourceTs,
+        gate, reason: "identity", pass: hit.pass, subject: hit.meta.commit, subjectHead: head, subjectBase: ctx.baseRef, tree,
+        sourceHead: hit.meta.sourceHead, sourceAttempt: hit.meta.sourceAttempt, sourceTs: hit.meta.sourceTs,
       } });
       await recordSemantic(reused);
       return false;
@@ -2235,15 +2267,25 @@ export async function runGates(
     // verdict: each gets the same commit and the same brief it always got, and neither promise is
     // reachable from inside the other. Only the waiting is gone.
     const parentAt = Date.now();
-    // Both starts are emitted before either gate is launched, so the stream's order is the round's
-    // order and not a race between two dispatches. BOTH ARE IN FLIGHT BEFORE EITHER IS AWAITED:
-    // whichever adapter is slower no longer decides when the other one runs.
+    // Register both pending gates before launching either. On a retry, emit the journal start
+    // once the gate knows whether it can execute, so a declined or unseated gate carries no reason.
+    const semanticStart = async (gate: "acceptance" | "review") => {
+      const rerunReason = ctx.rerunReason?.(gate, undefined, tree || undefined);
+      await emitStart(gate, parentAt, undefined, rerunReason && true);
+      if (!rerunReason) return;
+      let started = false;
+      return async (ran: boolean) => {
+        if (started || cancelled) return;
+        started = true;
+        await emitStart(gate, parentAt, ran ? rerunReason : undefined);
+      };
+    };
     const judge = await needsExecution("acceptance");
-    if (judge) await emitStart("acceptance", parentAt);
+    const announceJudge = judge ? await semanticStart("acceptance") : undefined;
     const review = await needsExecution("review");
-    if (review) await emitStart("review", parentAt);
-    const judging = judge ? measure("acceptance", runAcceptance) : undefined;
-    const reviewing = review ? measure("review", runReview) : undefined;
+    const announceReview = review ? await semanticStart("review") : undefined;
+    const judging = judge ? measure("acceptance", () => runAcceptance(announceJudge)) : undefined;
+    const reviewing = review ? measure("review", () => runReview(announceReview)) : undefined;
     // Attach BOTH publication handlers before awaiting either. Dispatch concurrency alone is not
     // enough: an acceptance-first await withholds a completed review behind a slow/hung judge and a
     // process death can lose that already-earned verdict. The returned result is still sorted into
@@ -2442,7 +2484,8 @@ export async function runGates(
     }
     const spoke = stale ? staleProof(full!, spare > 0) : full!;
     const result = dirt ? withdrawResult(await dirtyRefusal("test", dirt, ctx.commands.test!), spoke) : spoke;
-    const merged = await withTelemetry({ ...result, meta: { ...result.meta, fullSuite: true },
+    const outcome = toolOutcome("test", result, identity, stale && spare > 0);
+    const merged = await withTelemetry({ ...outcome, meta: { ...outcome.meta, fullSuite: true },
       evidenceReceipts: [...(result.evidenceReceipts ?? [])] }, ctx.commands.test === undefined ? undefined : identity?.tree ?? "");
     if (stale && spare-- > 0) {
       await ctx.onGate?.({ phase: "end", gate: "test", result: merged });

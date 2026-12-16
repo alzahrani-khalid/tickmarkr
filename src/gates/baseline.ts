@@ -1,3 +1,4 @@
+import { describeTimeout } from "../run/host-interruption.js";
 import { isNpmCacheAccessDenial, splitNpmCacheAccessDenial } from "./host-fault.js";
 import { createHash, randomUUID } from "node:crypto";
 import { type EvidenceArtifact, type GateEvidenceReceipt, type ShellReceipt } from "../run/protocol.js";
@@ -1044,9 +1045,10 @@ export function ceilingKillResult(gate: string, r: ShResult, ceilingMs: number):
   return stampStructuredInfra({
     gate,
     pass: false,
-    details: `ceiling-kill: SIGKILLed after ${durationMs}ms at the configured ${ceilingMs}ms ceiling — `
+    details: `ceiling-kill: SIGKILLed after ${durationMs}ms at the configured ${ceilingMs}ms ceiling`
+      + (r.timeout ? ` (${describeTimeout(r.timeout)})` : "") + " — "
       + `the battery never returned a verdict, so this gate verified nothing (exit ${r.code} is the kill, not a test result)`,
-    meta: { classification: "infra" satisfies FailureClassification, infra: true, kind: "ceiling-kill", durationMs, ceilingMs },
+    meta: { classification: "infra" satisfies FailureClassification, infra: true, kind: "ceiling-kill", durationMs, ceilingMs, ...(r.timeout ? { timeout: r.timeout } : {}) },
   });
 }
 
@@ -1270,7 +1272,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     // C2 reruns a floor kill once at its own measured ceiling (R241 implied 5400114ms).
     // C3 settles a kill above the floor. Only C2 changes the armed ceiling, and its rerun settles.
     if (capture.result.timedOut === true && ceilingMs === CAPTURE_CEILING_MS) {
-      const killed = invalidCaptureEntry(capture.result.durationMs ?? ceilingMs, "ceiling-kill");
+      const killed = invalidCaptureEntry(Math.round(capture.result.activeDurationMs ?? capture.result.durationMs ?? ceilingMs), "ceiling-kill");
       const rerunCeilingMs = captureCeilingMs(killed);
       console.error(`tickmarkr: baseline capture for "${name}" was killed at its ${ceilingMs}ms ceiling — rerunning once at ${rerunCeilingMs}ms.`);
       ceilingMs = rerunCeilingMs;
@@ -1286,7 +1288,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     // ponytail: strip the executing cwd so repo-root capture and worktree compare fingerprint identically; /private-vs-/tmp symlink variance is out of scope
     // ponytail: a capture that was itself killed records the ceiling as its "measurement", which
     // scales the next ceiling up — the right direction for a suite that never finished once.
-    const durationMs = r.durationMs ?? (r.timedOut === true ? ceilingMs : 0);
+    const durationMs = Math.round(r.activeDurationMs ?? r.durationMs ?? (r.timedOut === true ? ceilingMs : 0));
     measured[name] = { durationMs, capacity: r.capacity, signalExit: r.signalExit };
     const combinedOutput = r.stdout + "\n" + r.stderr;
     const raw = combinedOutput.split(cwd).join("");

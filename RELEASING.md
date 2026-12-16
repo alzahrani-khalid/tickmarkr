@@ -86,8 +86,10 @@ Per release:
    preserves the previous proof.
 
    Before the release cut, require a green Linux export check for the exact private candidate SHA.
-   On a Linux host with Node 22, run from a clean checkout at that SHA. Supply a new evidence directory
-   outside the checkout with an existing parent.
+   Run from a clean checkout at that SHA on Linux with Node 22 and Git 2.56.1 (the measured version)
+   or newer. Use `ubuntu:24.04` with Git from the git-core PPA (`ppa:git-core/ppa`). To try an older
+   Git version, pass `--allow-untested-git` before the source SHA and evidence directory. Supply a new
+   evidence directory outside the checkout with an existing parent.
 
    ```bash
    bash scripts/verify-export-linux.sh "$(git rev-parse HEAD)" /path/outside/checkout/linux-export-evidence
@@ -96,7 +98,8 @@ Per release:
    You can also dispatch the private **CI** workflow with that SHA as `source_sha` and download its
    `linux-export-evidence` artifact. For the cohort check, retain the three `*.log.record.json` files,
    `identity.json` binding their exported HEAD and tree to the private source SHA, and the green
-   `result.txt`. Check the source SHA against the candidate and the tree against the local export proof
+   `result.txt`. Both files record the installed and measured Git versions and whether the override
+   flag was passed. Check the source SHA against the candidate and the tree against the local export proof
    before exporting into the persistent mirror. A new candidate SHA requires a new green Linux run.
 
    ```bash
@@ -130,7 +133,7 @@ Per release:
    in-progress run — with the shipped tri-state grader, giving it the mirror clone that holds the commit:
 
    ```bash
-   bash skills/tickmarkr-overseer/scripts/grade-ci.sh <run-id> "$MIRROR_COMMIT" /path/to/tickmarkr-public-mirror v2.34.0
+   bash skills/tickmarkr-overseer/scripts/grade-ci.sh <run-id> "$MIRROR_COMMIT" /path/to/tickmarkr-public-mirror v2.35.0
    ```
 
    The grader is bound to that head: a run of any other commit, or one not yet at run-end, reads
@@ -151,7 +154,7 @@ Per release:
 
    ```bash
    npx --no-install tsx scripts/ci/cli.ts release subject /path/to/tickmarkr-public-mirror "$MIRROR_COMMIT"
-   npx --no-install tsx scripts/ci/cli.ts release tag-absent /path/to/tickmarkr-public-mirror v2.34.0
+   npx --no-install tsx scripts/ci/cli.ts release tag-absent /path/to/tickmarkr-public-mirror v2.35.0
    ```
 
    Only after the grader prints `VERDICT rc=0` (GREEN for every job of the inventory), tag `MIRROR_COMMIT` in the **public**
@@ -160,8 +163,8 @@ Per release:
 
    ```bash
    cd /path/to/tickmarkr-public-mirror
-   git tag -a v2.34.0 "$MIRROR_COMMIT" -m "v2.34.0"
-   git push origin v2.34.0
+   git tag -a v2.35.0 "$MIRROR_COMMIT" -m "v2.35.0"
+   git push origin v2.35.0
    ```
 
 5. The tag push runs `release.yml` in the public repository:
@@ -219,8 +222,8 @@ Per release:
    ```bash
    cd /path/to/tickmarkr-private-main
    PRIVATE_RELEASE_COMMIT=$(git -C /path/to/tickmarkr-private-main rev-parse main)
-   npx --no-install tsx scripts/ci/cli.ts release trees-equal /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" /path/to/tickmarkr-public-mirror v2.34.0
-   git -C /path/to/tickmarkr-private-main tag -a v2.34.0 "$PRIVATE_RELEASE_COMMIT" -m "v2.34.0"
+   npx --no-install tsx scripts/ci/cli.ts release trees-equal /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" /path/to/tickmarkr-public-mirror v2.35.0
+   git -C /path/to/tickmarkr-private-main tag -a v2.35.0 "$PRIVATE_RELEASE_COMMIT" -m "v2.35.0"
    ```
 
 ### 8. Branch deletion after the private tag
@@ -232,7 +235,7 @@ Per release:
    by hand only after `GREEN` (exit 0):
 
    ```bash
-   BRANCHES_TO_DELETE=(spec/v2.34.0 tickmarkr/run-<run-id>)
+   BRANCHES_TO_DELETE=(spec/v2.35.0 tickmarkr/run-<run-id>)
    npx --no-install tsx scripts/ci/cli.ts release prune-safe /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" "${BRANCHES_TO_DELETE[@]}"
    git -C /path/to/tickmarkr-private-main branch -d "${BRANCHES_TO_DELETE[@]}"
    ```
@@ -251,7 +254,7 @@ registry shows the new version:
 
    ```bash
    cd /path/to/tickmarkr-private-main
-   npx --no-install tsx scripts/ci/cli.ts release installed-version tickmarkr 2.34.0
+   npx --no-install tsx scripts/ci/cli.ts release installed-version tickmarkr 2.35.0
    ```
 
    `tickmarkr version` must report exactly the just-published version. A mismatch is a hard

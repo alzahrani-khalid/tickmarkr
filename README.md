@@ -286,9 +286,17 @@ changed parks refuse; no success receipt is claimed without reading back the app
 unlocking or resetting history. Help flags are recognized before `--`; arguments after
 it are literal data. Help examples describe operations; printing them never executes them.
 
-Recovery remains explicit: `unlock <runId>` targets a matching provably dead lock;
-`unlock --garbage` handles malformed lock bytes without inventing a run ID. Both require
-confirmation (`--yes` for non-TTY) and refuse live, inaccessible or changed holders.
+`tickmarkr unlock <runId>` targets a matching, provably dead run lock.
+`tickmarkr unlock --garbage` handles malformed run lock bytes.
+`tickmarkr unlock --runner-lease` previews a dead or released holder's repository runner lease
+and lists any protected processes by PID, executable and working directory. After confirmation,
+it checks the lease and processes again, sends TERM to proved processes, and sends KILL
+only if they still have the same birth identity after a short wait. Once the protected
+processes have exited, it moves the lease aside and preserves its bytes. If a protected
+process is unproved, unreadable, changed or still running, end it and rerun the command.
+Recovery requires confirmation and `--yes` for non-interactive use. The runner lease form
+refuses live or unreadable holders and malformed or changed leases. Use it on its own,
+without a run ID or `--garbage`.
 `doctor --cached` reads cached diagnostics; `doctor --probe-preflight` discloses probe
 counts/files; `doctor --fix-only` repairs locally without model probes or catalog refresh.
 Default doctor and `--fix` still probe. `doctor --refresh-catalog` refreshes only the catalog.

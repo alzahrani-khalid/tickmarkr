@@ -22,6 +22,11 @@ interface Budget {
   check: () => void;
 }
 const context = new AsyncLocalStorage<Budget>();
+const clock = new AsyncLocalStorage<() => number>();
+
+/** Override elapsed time for execution budgets created within a test. */
+export const withExecutionBudgetClockForTests = <T>(now: () => number, run: () => T): T => clock.run(now, run);
+
 const MIN_SLICE_MS = 60_000;
 const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 
@@ -79,11 +84,12 @@ export async function withExecutionBudget<T>(opts: ExecutionBudgetOptions, run: 
   const sliceMs = Math.max(MIN_SLICE_MS, opts.limitMs / 100);
   if (available <= 0) throw new ExecutionBudgetExceeded(opts.taskId);
   const controller = new AbortController();
-  const start = performance.now();
+  const now = clock.getStore() ?? (() => performance.now());
+  const start = now();
   let reserved = 0;
   let current: { id: string; before: number; amount: number } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const elapsed = () => Math.max(0, performance.now() - start);
+  const elapsed = () => Math.max(0, now() - start);
   const remaining = () => Math.max(0, available - elapsed());
   const stop = (error: unknown) => controller.abort(error instanceof Error ? error : new ExecutionBudgetExceeded(opts.taskId));
   const buy = (amount: number) => {

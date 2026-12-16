@@ -411,8 +411,8 @@ test("an approved task that fails before any dispatch stays outstanding, and the
   expect(outstandingApprovals([at("task-approved", "T1"), at("task-dispatch", "T1"), at("task-failed", "T1")])).toEqual([]);
   // gate-satisfied is the one release that enacts with NO worker: it resumes the persisted task branch
   expect(outstandingApprovals([at("task-approved", "T2", { release: GATE_SATISFIED_RELEASE }), at("worktree-recreation", "T2")])).toEqual([]);
-  // ...and that no-worker proof is scoped to that release — an ordinary approval still needs a dispatch
-  expect(outstandingApprovals([at("task-approved", "T3"), at("worktree-recreation", "T3")])).toEqual(["T3"]);
+  // Recreation also consumes an ordinary release in the journal's historical replay.
+  expect(outstandingApprovals([at("task-approved", "T3"), at("worktree-recreation", "T3")])).toEqual([]);
 
   const base = { runId: "r", branch: "b", done: [], pending: [], blocked: [], approvalDisposition: "outstanding" as const };
   // T1 failed pre-dispatch, T2 is still parked: the command is claimed over T2 and withheld from T1

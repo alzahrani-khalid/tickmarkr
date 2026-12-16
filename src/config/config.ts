@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { filesGlob } from "../graph/files-glob.js";
-import { Document, isScalar, parse } from "yaml";
+import { Document, isAlias, isMap, isScalar, parse, parseDocument } from "yaml";
 import { z } from "zod";
 import { CITED_MODEL_WINDOWS } from "../adapters/model-windows.js";
 import { stateDirName } from "../graph/graph.js";
@@ -901,6 +901,71 @@ function readYaml(path: string): unknown {
   return parse(readFileSync(path, "utf8"));
 }
 
+const VERIFY_OVERLAY_KEYS = { gates: "diffCap", review: "timeoutMs" } as const;
+type VerifyOverlayKey = "gates.diffCap" | "review.timeoutMs";
+type VerifyOverlayValues = Partial<Record<VerifyOverlayKey, number>>;
+export interface VerifyOverlay {
+  sha256: string;
+  values: VerifyOverlayValues;
+}
+interface VerifySetting {
+  value: number;
+  source: "defaults" | "global" | "repo" | "overlay";
+}
+export type VerifyOverlayRecord = Record<VerifyOverlayKey, VerifySetting> & { sha256: string };
+
+/** Validate the YAML nodes directly so merge keys cannot expand the allowed table. */
+export function parseVerifyOverlay(text: string, file: string): VerifyOverlayValues {
+  const allowed = Object.entries(VERIFY_OVERLAY_KEYS).map(([group, leaf]) => `${group}.${leaf}`).join(", ");
+  const fault = (why: string): never => {
+    throw new ConfigError(`--config-overlay ${JSON.stringify(file)}: ${why}; allowed keys: ${allowed}`);
+  };
+  const doc = parseDocument(text);
+  const problem = doc.errors[0] ?? doc.warnings[0];
+  if (problem) fault(`${problem.code === "DUPLICATE_KEY" ? "duplicate key" : "malformed YAML"}: ${problem.message}`);
+  if (doc.contents === null || (isScalar(doc.contents) && doc.contents.source === "" && doc.contents.value === null)) {
+    fault("empty file");
+  }
+  if (!isMap(doc.contents)) return fault("wrong type: expected a YAML mapping");
+
+  const values: VerifyOverlayValues = {};
+  const seen = new Set<string>();
+  const dereference = (node: unknown) => {
+    if (!isAlias(node)) return node;
+    return node.resolve(doc) ?? fault(`malformed YAML: unknown anchor ${JSON.stringify(node.source)}`);
+  };
+  const keyName = (node: unknown) => {
+    const key = dereference(node);
+    return isScalar(key) ? String(key.value) : String(key);
+  };
+  const unique = (path: string) => {
+    if (seen.has(path)) fault(`duplicate key ${JSON.stringify(path)}`);
+    seen.add(path);
+  };
+  for (const section of doc.contents.items) {
+    const group = keyName(section.key);
+    if (group !== "gates" && group !== "review") return fault(`disallowed key ${JSON.stringify(group)}`);
+    unique(group);
+    const members = dereference(section.value);
+    if (!isMap(members)) return fault(`wrong type for ${group}: expected a YAML mapping`);
+    const leaf = VERIFY_OVERLAY_KEYS[group];
+    for (const entry of members.items) {
+      const key = keyName(entry.key);
+      const path = `${group}.${key}`;
+      if (key !== leaf) fault(`disallowed key ${JSON.stringify(path)}`);
+      unique(path);
+      const node = dereference(entry.value);
+      const value = isScalar(node) ? node.value : undefined;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+        const child = isMap(node) && node.items[0];
+        return fault(`wrong type for ${path}: expected a positive whole number${child ? `; disallowed key ${JSON.stringify(`${path}.${keyName(child.key)}`)}` : ""}`);
+      }
+      values[`${group}.${leaf}` as VerifyOverlayKey] = value;
+    }
+  }
+  return values;
+}
+
 export function globalConfigDir(): string {
   const base = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
   return join(base, "tickmarkr");
@@ -997,8 +1062,8 @@ function resolveRoutingMode(cfg: TickmarkrConfig, layers: unknown[]): ModeResolu
  *  already applied to cfg.routing.floors — route() consumes floors only and never sees the mode. */
 export function loadConfigWithMode(
   repoRoot: string,
-  opts: { globalDir?: string; repoOverlayText?: string; userOverlayText?: string } = {},
-): { cfg: TickmarkrConfig; mode: ModeResolution } {
+  opts: { globalDir?: string; repoOverlayText?: string; userOverlayText?: string; verifyOverlay?: VerifyOverlay } = {},
+): { cfg: TickmarkrConfig; mode: ModeResolution; configOverlay?: VerifyOverlayRecord } {
   // B2: userOverlayText substitutes candidate bytes for the on-disk USER layer — the fleet's save
   // destination — so a preview and the write guard load exactly the bytes a save would land.
   const globalCfg = opts.userOverlayText === undefined
@@ -1023,6 +1088,10 @@ export function loadConfigWithMode(
   const { compile: _globalCompile, ...globalSettings } = globalCfg as Record<string, unknown> | null | undefined ?? {};
   const { compile: repoCompile, ...repoSettings } = repoCfg as Record<string, unknown> | null | undefined ?? {};
   const merged = deepMerge(deepMerge(structuredClone(DEFAULT_CONFIG), globalSettings), repoSettings);
+  const diffCapOverride = opts.verifyOverlay?.values["gates.diffCap"];
+  const timeoutOverride = opts.verifyOverlay?.values["review.timeoutMs"];
+  if (diffCapOverride !== undefined && isPlainMap(merged.gates)) merged.gates.diffCap = diffCapOverride;
+  if (timeoutOverride !== undefined && isPlainMap(merged.review)) merged.review.timeoutMs = timeoutOverride;
   const followers = repositoryFollowers(repoCfg);
   const r = TickmarkrConfigSchema.safeParse(merged);
   if (!r.success) throw new ConfigError(z.prettifyError(r.error));
@@ -1030,7 +1099,19 @@ export function loadConfigWithMode(
   // declare private/future models and deliberately smaller test windows without pretending T20 cited them.
   assertSeededModelWindows();
   const cfg: TickmarkrConfig = repoCompile === undefined ? r.data : { ...r.data, compile: { followers } };
-  return { cfg, mode: resolveRoutingMode(cfg, [globalCfg, repoCfg]) };
+  const mode = resolveRoutingMode(cfg, [globalCfg, repoCfg]);
+  if (!opts.verifyOverlay) return { cfg, mode };
+  const setting = (group: keyof typeof VERIFY_OVERLAY_KEYS, value: number, override?: number): VerifySetting => {
+    if (override !== undefined) return { value: override, source: "overlay" };
+    const hasValue = (layer: Record<string, unknown>) =>
+      typeof (layer[group] as Record<string, unknown> | undefined)?.[VERIFY_OVERLAY_KEYS[group]] === "number";
+    return { value, source: hasValue(repoSettings) ? "repo" : hasValue(globalSettings) ? "global" : "defaults" };
+  };
+  const diffCap = cfg.gates.diffCap === undefined
+    ? { value: DEFAULT_DIFF_CAP, source: "defaults" as const }
+    : setting("gates", cfg.gates.diffCap, diffCapOverride);
+  const timeout = setting("review", cfg.review.timeoutMs, timeoutOverride);
+  return { cfg, mode, configOverlay: { sha256: opts.verifyOverlay.sha256, "gates.diffCap": diffCap, "review.timeoutMs": timeout } };
 }
 
 /** OBS-1182: tiers.<adapter>.modelOverrides as the layers under the written overlay resolve them. */

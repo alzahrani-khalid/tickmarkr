@@ -8,7 +8,8 @@ import { graphSpecIdentity } from "./engagement-spec.js";
 import { cancellableTipBattery, checkoutChange, closeVerificationCheckout, openVerificationCheckout } from "./verification-checkout.js";
 import { z } from "zod";
 import { HOST_PROBE_SAMPLE_MS, HOST_PROBE_SAMPLES, HostDegradedError, hostDegraded, observeHost, type HostObservation } from "./host-health.js";
-import { isVitestTestCommand, runWithInterruptionSink, VITEST_CACHE_ENV, worktreeVitestCache, type HostInterruption } from "../gates/test-manifest.js";
+import { isVitestTestCommand, VITEST_CACHE_ENV, worktreeVitestCache } from "../gates/test-manifest.js";
+import { journalInterruption, runWithInterruptionSink } from "./host-interruption.js";
 import { COMMAND_LEASE_TOKEN_ENV, CommandLeases, isRunnerCommand, runWithCommandLease } from "./lease.js";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, type Hash, randomBytes, randomUUID } from "node:crypto";
@@ -38,9 +39,10 @@ import { driverEvidence, type DriverChoice } from "../drivers/index.js";
 import { OrcaError } from "../drivers/orca.js";
 import { herdrSealShellPrefix, MAX_BUF, SubprocessDriver } from "../drivers/subprocess.js";
 import { formatOwnedName, type ExecutorDriver, type Slot } from "../drivers/types.js";
-import { type Baseline, type BaselineProvenance, captureBaseline, detectVacuousOracles, type GateEvidenceOptions, hostStarvedRerunNote } from "../gates/baseline.js";
+import { type Baseline, type BaselineProvenance, captureBaseline, detectVacuousOracles, effectiveCeilingMs, type GateEvidenceOptions, hostStarvedRerunNote } from "../gates/baseline.js";
+import { JUDGE_TIMEOUT_MS } from "../gates/acceptance.js";
 import { reobserveTestFiles, runGates, type GateContext, type GateEvent } from "../gates/run-gates.js";
-import { canonicalJson, computeVerificationIdentity, environmentFingerprint, getVerdictStore, getWorktreeTree, isInfraResult, resolveStateDir, stampStructuredInfra, verdictOrigin, type StructuredInfraStamp } from "../gates/cache.js";
+import { canonicalJson, computeVerificationIdentity, environmentFingerprint, getVerdictStore, getWorktreeTree, isInfraResult, resolveStateDir, stampStructuredInfra, verdictOrigin, verificationIdentityKey, type StructuredInfraStamp } from "../gates/cache.js";
 import { ATTRIBUTED_FILE_RE, isolatedRerunTrigger, outsideScopeRed as attributedOutsideScopeRed, RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "../gates/timeout-shaped.js";
 import type { GateResult } from "../gates/types.js";
 import { filesGlob } from "../graph/files-glob.js";
@@ -62,10 +64,10 @@ import { answerTrustDialog, type TrustAnswer } from "./trust-dialog.js";
 import { classifyRepairDisposition, grantableRepairPath, namedPaths, resolveScopeHints } from "./repair-disposition.js";
 import { poolExcludedPark, poolExclusionPark } from "./pool-exclusion.js";
 import { ADJUDICATOR_INDEPENDENCE_CAUSE, adjudicatorParkHasMaterialReview, firstRedGate, recheckParkInForce } from "./recheck-disposition.js";
-import { applyScopeAmendments, activeRetryBan, interruptedAttempt, RESUME_HARVEST_SOURCE, approvalAction, APPROVAL_REFUSED, ATTEMPT_CAP_RELEASE, REVIEW_UPHELD_RELEASE, effectiveEvents, foldDecisions, physicalLine, staleApprovals, classifyTaskFailure, classifyWorkerResultCause, deferredReviewFindings, formatPriorFindingEvidence, GATE_FINGERPRINT_CAP, GATE_SATISFIED_RELEASE, identicalGateFailures, isDeferredFinding, journaledFailureBrief, Journal, loadRoutingProfile, newRunId, normalizeGateFailure, outstandingConsultGuidance, readableExcerpt, receiptOrigin, recordedBinding, outstandingReviewFindings, pendingApprovalActions, pendingRechecks, pendingRepairFunding, phaseForGate, priorJudgments, readPriorRunEvidence, recordedTaskFailureKind, reraisedReviewChains, RECHECK_RELEASE, renderStructuredReviewFinding, repairApprovalLine, repairReachSinceApproval, repairsSinceApproval, reviewRoundsSinceApproval, runHasEnded, standingRulings, structuredFindings, upheldFeedbackByTask, upheldVerdictIndex, type CurrentAttemptGateReplay, type JournalEvent, type ParkKind, type ResumeState, type RetryMode, type StructuredFinding } from "./journal.js";
+import { admitScopeGrant, applyScopeAmendments, pendingScopeGrantLines, pendingScopeGrants, projectScopeGrant, activeRetryBan, interruptedAttempt, RESUME_HARVEST_SOURCE, approvalAction, APPROVAL_REFUSED, ATTEMPT_CAP_RELEASE, REVIEW_UPHELD_RELEASE, effectiveEvents, foldDecisions, physicalLine, staleApprovals, classifyTaskFailure, classifyWorkerResultCause, deferredReviewFindings, formatPriorFindingEvidence, GATE_FINGERPRINT_CAP, identicalGateFailures, isDeferredFinding, journaledFailureBrief, Journal, loadRoutingProfile, newRunId, normalizeGateFailure, outstandingConsultGuidance, readableExcerpt, receiptOrigin, recordedBinding, outstandingReviewFindings, pendingApprovalActions, pendingRepairFunding, phaseForGate, priorJudgments, readPriorRunEvidence, recordedTaskFailureKind, replayStoppedFailures, stoppedBeforeDispatch, reraisedReviewChains, RECHECK_RELEASE, renderStructuredReviewFinding, repairApprovalLine, repairReachSinceApproval, repairsSinceApproval, reviewRoundsSinceApproval, runHasEnded, standingRulings, structuredFindings, upheldFeedbackByTask, upheldVerdictIndex, type GateLimit, type CurrentAttemptGateReplay, type JournalEvent, type ParkKind, type ResumeState, type RetryMode, type StructuredFinding } from "./journal.js";
 import { waiveProof } from "./waive-proof.js";
 import { decisionCommands, type DecisionPark } from "./decision-verbs.js";
-import { decisionEvents, DispatchAssignmentSchema, heldSplitParks, lastRoutedDispatch, pendingConsultReroute, pendingRemovalTransition, pendingReviewUphold, planResumeGraph, REMOVAL_SPLIT_COMPLETE, removedTasks, foldOwedChecks, readJournalSnapshot, readReviewDurationHistory, REVIEW_DURATION_SAMPLES, routedAssignment, workerLaunchSpent, workerRoutingEvents, workerRetryDispositions } from "./journal.js";
+import { decisionEvents, DispatchAssignmentSchema, heldSplitParks, lastRoutedDispatch, pendingConsultReroute, pendingRemovalTransition, planResumeGraph, REMOVAL_SPLIT_COMPLETE, removedTasks, foldOwedChecks, readJournalSnapshot, readReviewDurationHistory, REVIEW_DURATION_SAMPLES, routedAssignment, workerLaunchSpent, workerRoutingEvents, workerRetryDispositions } from "./journal.js";
 import { withRulings, type RuledTask } from "./rulings.js";
 import { isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "./outcome.js";
 import { productionSeatProbes, readmitRetiredSeats, readmittedSeat, recordReadmitVerdict, retiredSeats as retiredReviewSeats, type SeatProbes } from "./seat-readmit.js";
@@ -349,6 +351,9 @@ export interface RunSummary {
   approvalDisposition?: "complete" | "outstanding";
   /** the accepted approvals that never reached a dispatch — named, never left to the park buckets */
   outstandingApprovals?: string[];
+  stoppedBeforeDispatch?: string[];
+  pendingScopeGrants?: string[];
+  resumedPendingScopeGrants?: string[];
   /** OBS-1123: every baseline-recorded red a standing green carried, with the capture that recorded it */
   forgiven?: ForgivenFingerprints[];
 }
@@ -419,64 +424,19 @@ function approvalReviewContext(events: JournalEvent[], taskId: string): string |
   return rulings.length ? rulings.map((ruling) => `- ${ruling}`).join("\n") : undefined;
 }
 
-// T14: the events that prove an approval was ENACTED — narrowly causal, never merely subsequent.
-// Ordinary and attempt-cap approvals use dispatch. An uphold waits for a surviving worker launch.
-// recheck has its own battery enactment below. Generic terminal events are deliberately NOT proof: an approved human-gate
-// task can fail in routing before task-dispatch, and the catch appends task-failed — treating that
-// as enactment reports "complete" over an approval that never ran (the exact silent-completion this
-// task exists to kill).
-const DISPATCH_ENACTMENT = new Set(["task-dispatch", "repair-dispatch", "resume-restore"]);
 const RECHECK_ENACTMENT = "recheck-battery";
 // Row 337 (D-2181 D2): the rows that settle an operator recheck's round, or fund work beyond it. Not
 // resume-restore: every restart writes it, before any settlement.
 const RECHECK_SETTLED = new Set(["task-human", "task-done", "task-dispatch", "repair-dispatch", "worker-launch", "repair-attempt"]);
 
-// The ONE approval that enacts without buying a worker: GATE_SATISFIED_RELEASE resumes from the
-// persisted task branch after the approved gate (execTask's satisfiedGate branch), whose first act
-// for the task is worktree-recreation. That event is causal for this path, not incidental.
-const GATE_SATISFIED_ENACTMENT = "worktree-recreation";
-
-// Older daemons enacted rechecks through worker-launch, before recheck-battery existed.
-// Preserve that consumption at every scheduling read without changing continuing permission.
-// OBS-1158: exported so plan folds battery priority through the SAME consumption-aware seam.
+// OBS-1158: plan and daemon admission share the journal's battery priority.
 export function pendingDaemonApprovalActions(events: JournalEvent[]) {
-  const actions = pendingApprovalActions(events);
-  const rechecks = pendingRechecks(events);
-  for (const [id, action] of actions) {
-    if (action.authority === "battery" && !rechecks.has(id)) actions.delete(id);
-  }
-  return actions;
+  return pendingApprovalActions(events);
 }
 
-/**
- * T14, amended by v2.2 T3: approvals the run accepted and never acted on. `approved` above is still
- * built ONCE at startup — replay determinism depends on it — but a live approval is no longer inert:
- * the boundary sweep in the task loop releases what lands while the daemon runs, so an approval
- * written mid-run is enacted at a boundary, during the approval window, or by cancelling tip verify.
- * This fold still exposes decisions that could not enact, including a failure before dispatch.
- * Without this the run-end record stated only buckets and tipVerify, both accurate, over a milestone
- * that was silently incomplete: run …230 ended tipVerify "passed" with two upheld approvals and zero
- * subsequent dispatches. Scored per task on its NEWEST approval: a later approval is the live
- * decision, and the events that answer it are the ones after it.
- */
+/** Unanswered decisions, including stale lines still awaiting a refusal. */
 export function outstandingApprovals(history: JournalEvent[]): string[] {
-  const newest = new Map<string, number>();
-  // OBS-1178: this reports ANSWERS, not effects — a refused row was answered; an unsound one the daemon
-  // has not yet refused (approved, then failed before any dispatch) is still an unanswered decision.
-  const events = workerRoutingEvents(decisionEvents(history, "unrefused"));
-  events.forEach((e, i) => { if (e.event === "task-approved" && e.taskId) newest.set(e.taskId, i); });
-  return [...newest]
-    .filter(([taskId, i]) => {
-      const release = events[i]!.data.release;
-      return !events.slice(i + 1).some((e) => {
-        if (e.taskId !== taskId) return false;
-        if (release === REVIEW_UPHELD_RELEASE) return e.event === "worker-launch";
-        if (release === RECHECK_RELEASE) return e.event === RECHECK_ENACTMENT || e.event === "worker-launch";
-        return DISPATCH_ENACTMENT.has(e.event) || (release === GATE_SATISFIED_RELEASE && e.event === GATE_SATISFIED_ENACTMENT);
-      });
-    })
-    .map(([taskId]) => taskId)
-    .sort();
+  return [...foldDecisions(history).outstanding].sort();
 }
 
 // VIS-01: one formatter, four readers (run-end journal event, run/resume CLI, run-end notify).
@@ -490,22 +450,23 @@ export function formatSummary(s: RunSummary): string {
   // T14: an accepted decision this run never enacted is part of the outcome, not a footnote the
   // operator has to reconstruct from the journal — every reader of the record gets it.
   //
-  // The recovery command is NOT advertised over all of them (reviewer finding 3). An approval whose
-  // task then FAILED before any dispatch replays as `failed`, which plain resume leaves parked, and
-  // `--retry-failed` skips it too: classifyTaskFailure returns "infra" when no task-dispatch precedes
-  // the failure, and only kind "dispatch" is re-opened (daemon.ts, opts.retryFailed). Naming a command
-  // that cannot enact the approval is worse than naming none, so those ids are listed as what they
-  // are and the command is claimed only over the ids it actually releases.
-  const stalled = s.outstandingApprovals?.filter((id) => s.failed.includes(id)) ?? [];
+  const stalled = s.outstandingApprovals?.filter((id) => s.failed.includes(id) && !s.stoppedBeforeDispatch?.includes(id)) ?? [];
   const resumable = s.outstandingApprovals?.filter((id) => !s.failed.includes(id)) ?? [];
+  const stopped = s.stoppedBeforeDispatch?.length
+    ? `\n${s.stoppedBeforeDispatch.join(", ")} stopped before dispatch — retry with \`tickmarkr resume ${s.runId} --retry-failed\``
+    : "";
   const outstanding = s.approvalDisposition === "outstanding" && s.outstandingApprovals?.length
     ? `\napprovals outstanding: ${s.outstandingApprovals.join(", ")} — accepted, never dispatched`
       + (resumable.length ? `; \`tickmarkr resume ${s.runId}\` enacts ${resumable.join(", ")}` : "")
       + (stalled.length ? `; ${stalled.join(", ")} failed before any dispatch — neither resume nor \`--retry-failed\` re-dispatches that` : "")
     : "";
   // OBS-1123: a green that carried baseline reds names each one and the capture that recorded it.
+  const pendingScope = [
+    ...(s.resumedPendingScopeGrants ?? []).filter((line) => !s.pendingScopeGrants?.includes(line)).map((line) => `at resume, ${line}`),
+    ...(s.pendingScopeGrants ?? []),
+  ].map((line) => `\n${line}`).join("");
   const forgiven = (s.forgiven ?? []).map((f) => `\nforgiven vs baseline — ${formatForgiven(f)}`).join("");
-  return `done: ${s.done.length}, failed: ${s.failed.length}, human: ${s.human.length}, blocked: ${s.blocked.length}, pending: ${s.pending.length}\nintegration branch: ${s.branch}${test}${tip}${outstanding}${forgiven}`;
+  return `done: ${s.done.length}, failed: ${s.failed.length}, human: ${s.human.length}, blocked: ${s.blocked.length}, pending: ${s.pending.length}\nintegration branch: ${s.branch}${test}${tip}${outstanding}${stopped}${pendingScope}${forgiven}`;
 }
 
 /** The narrator enters the production Run cockpit for this exact run. The
@@ -738,7 +699,8 @@ export function resolveTestHistory(events: readonly unknown[], runId: string,
     const task = named(e.taskId) ? e.taskId : undefined;
     if (task && routed.has(e) && ["task-dispatch", "task-done", "task-failed", "task-human"].includes(e.event)) failedByDispatch.delete(task);
     if (task && routed.has(e) && e.event === "task-dispatch") redSinceDispatch.set(task, false);
-    if (task && e.event === "task-failed" && redSinceDispatch.get(task) === false) failedByDispatch.add(task);
+    if (task && e.event === "task-failed" && redSinceDispatch.get(task) === false
+        && !stoppedBeforeDispatch(events as JournalEvent[], { event: e.event, taskId: task }, at)) failedByDispatch.add(task);
     if (task && e.event === "gate-result" && isRecord(e.data) && e.data.pass === false && redSinceDispatch.has(task)) redSinceDispatch.set(task, true);
     if (task && e.event === "task-approved" && effective.has(physicalLine(events as JournalEvent[], at))) {
       failedByDispatch.delete(task);
@@ -1313,7 +1275,9 @@ function taskReviewers(events: JournalEvent[], taskId: string, omitCandidate = f
   return rows.map(e => ({ reviewer: e.data.reviewer as string, tier: e.data.reviewerTier }));
 }
 
-function semanticInputs(task: RuledTask, ctx: GateContext, events: JournalEvent[]) {
+function semanticInputs(task: RuledTask, ctx: Pick<GateContext,
+  "author" | "authorChannels" | "carriedAuthors" | "cfg" | "commands" | "channels" |
+  "carriedFindings" | "reviewClosure" | "excludeReviewers">, events: JournalEvent[]) {
   const authors = [...new Set(ctx.carriedAuthors?.length ? ctx.carriedAuthors : [channelKey(ctx.author)])].sort();
   const common = { authors, title: task.title, goal: task.goal, acceptance: task.acceptance,
     files: task.files, outOfScope: task.outOfScope, diffCap: ctx.cfg.gates.diffCap,
@@ -1345,27 +1309,75 @@ function semanticInputs(task: RuledTask, ctx: GateContext, events: JournalEvent[
   };
 }
 
-function reusableSemanticGreens(events: JournalEvent[], taskId: string, subject: { commit: string; head?: string },
+function reusableSemanticGreens(events: JournalEvent[], taskId: string, subject: { commit: string; base: string },
   inputs: ReturnType<typeof semanticInputs>): GateContext["reusedSemantics"] {
   const greens: NonNullable<GateContext["reusedSemantics"]> = {};
   for (const gate of semanticGates) {
     // Find the newest row BEFORE testing its identity or outcome. An approval neither supplies
     // a verdict nor erases one. A newer red, decline or unverifiable row retracts an older green.
-    const row = events.filter((e) => e.taskId === taskId && e.event === "gate-result" && e.data.gate === gate).at(-1);
-    if (!row) continue;
+    const index = events.map(e => e.taskId === taskId && e.event === "gate-result" && e.data.gate === gate).lastIndexOf(true);
+    const row = events[index];
+    if (!row || events.slice(index + 1).some(e => e.taskId === taskId &&
+      ((e.event === "phase-start" && e.data.gate === gate) || (gate === "review" && e.event === "review-no-verdict")))) continue;
     const d = row.data;
-    if (!subject.head || d.commit !== subject.commit || d.subjectHead !== subject.head || !named(d.tree)
+    if (d.commit !== subject.commit || d.subjectBase !== subject.base || !named(d.subjectHead) || !named(d.tree)
       || d.semanticInputs !== inputs[gate] || d.pass !== true || normalizeGateOutcome(d).kind !== "passed"
-      || d.skipped === true || d.verdict === "skipped"
+      || d.skipped === true || d.verdict === "skipped" || d.partial === true || d.notReusable === true
       || d.noVerdict === true || d.unparseable === true || d.noEligibleReviewer === true || d.cause !== undefined
       || (gate === "review" && (!named(d.reviewer) || !d.reviewer.trim() || d.reviewerFloor !== inputs.floorWithoutCandidate()))
       || !Number.isSafeInteger(d.attempt) || Number(d.attempt) < 0 || !named(row.ts)) continue;
+    const copied = d.reused === true || d.replayedFromAttempt !== undefined;
+    const sourceHead = copied ? d.sourceHead : d.subjectHead;
+    const sourceAttempt = copied ? d.sourceAttempt : d.attempt;
+    const sourceTs = copied ? d.sourceTs : row.ts;
+    if (!named(sourceHead) || !Number.isSafeInteger(sourceAttempt) || Number(sourceAttempt) < 0 || !named(sourceTs)) continue;
     const result = restoreGateRow(d);
     if (!result.pass || isInfraResult(result)) continue;
     const { seatDurationMs: _duration, rotationSeat: _seat, ...verdict } = result.meta ?? {};
-    greens[gate] = { ...result, meta: { ...verdict, sourceAttempt: d.attempt, sourceTs: row.ts } };
+    greens[gate] = { ...result, meta: { ...verdict, sourceHead, sourceAttempt, sourceTs } };
   }
   return greens;
+}
+
+function rerunGates(task: Task, cfg: GateContext["cfg"]): GateName[] {
+  const byShape = cfg.gates.byShape?.[task.shape];
+  return task.gates.filter(gate => !isSemanticGate(gate) || byShape?.[gate] !== false);
+}
+
+/** Explain the miss after the existing replay/cache decision, without lending a verdict. */
+function gateRerunExplanation(events: JournalEvent[], taskId: string, subject: { commit: string; base: string },
+  ctx: GateContext, inputs?: ReturnType<typeof semanticInputs>): NonNullable<GateContext["rerunReason"]> {
+  const prior = new Map<GateName, Record<string, unknown>>();
+  for (const { event, taskId: owner, data } of events) {
+    if (owner !== taskId || !GATE_NAMES.includes(data.gate as GateName)) continue;
+    const gate = data.gate as GateName;
+    if (event === "gate-result") prior.set(gate, data);
+    else if (isSemanticGate(gate) && (event === "phase-start" || event === "review-no-verdict")) prior.delete(gate);
+  }
+  return (gate, identity, semanticTree) => {
+    if (gate === "evidence" || gate === "scope") return "no usable verdict";
+    if (gate === "build" && ctx.worktreeRebuilt) return "worktree rebuilt";
+    if (gate === "test" && (ctx.pendingFreshForce || ctx.singleExecution)) return "forced";
+    if (ctx.operatorRerun) return "operator rerun";
+    const row = prior.get(gate);
+    if (!row || typeof row.pass !== "boolean" || row.skipped === true || row.noVerdict === true
+      || row.notReusable === true || isInfraResult({ pass: row.pass, meta: row })) return "no usable verdict";
+    if (isSemanticGate(gate)) {
+      if (normalizeGateOutcome(row).kind !== "passed" || row.partial === true || row.unparseable === true
+        || row.noEligibleReviewer === true || row.cause !== undefined || !named(row.subjectHead)
+        || !named(row.tree) || !named(row.subjectBase) || !named(row.semanticInputs)
+        || (gate === "review" && (!named(row.reviewer) || !row.reviewer.trim()))) return "no usable verdict";
+      if (row.commit !== subject.commit || row.subjectBase !== subject.base || (semanticTree && row.tree !== semanticTree)) return "subject changed";
+      if (inputs && row.semanticInputs !== inputs[gate]) return "inputs changed";
+      if (gate === "review" && inputs && row.reviewerFloor !== inputs.floorWithoutCandidate()) return "inputs changed";
+    } else if (identity && named(row.verificationKey)) {
+      if (row.verificationTree !== identity.tree) return "subject changed";
+      if (row.verificationKey !== verificationIdentityKey(identity)) return "inputs changed";
+    } else if (named(row.commit) && row.commit !== subject.commit) {
+      return "subject changed";
+    }
+    return "no usable verdict";
+  };
 }
 
 const missingReviewClosure = { reason: "missing closure provenance for the funded repair" };
@@ -2312,13 +2324,6 @@ export async function verifyIntegrationTipCached(
   return cleanupCancelled ? { ...close, cancelled: "cleanup-permission", deferred: [] } : close;
 }
 
-/** OBS-953: a detected wall-over-monotonic discontinuity journals `host-suspend` (its offset was
- * subtracted from active test time); an overdue poll whose clocks advanced together journals
- * `host-poll-overdue` (recorded, never subtracted). */
-const journalInterruption = (journal: Journal, taskId: string | undefined) => (interruption: HostInterruption): void => {
-  journal.append(interruption.kind === "host-suspend" ? "host-suspend" : "host-poll-overdue", taskId, { ...interruption });
-};
-
 async function commitsAheadOfRef(base: string, head: string, cwd: string): Promise<string[]> {
   if (head === base) return [];
   const r = await shGit(`git log --reverse --format=%H ${shq(base)}..${shq(head)}`, cwd);
@@ -2807,11 +2812,11 @@ async function taskWithMaterializedContext(repoRoot: string, journal: Journal, w
 // OBS-1107: a refused pick is not lost work by that fact alone. A commit whose own change the
 // destination already holds (content-empty, or a patch represented there under another hash) is
 // accounted for and skipped; the carry stops only at a nonempty change the destination lacks.
-async function cherryPickCommits(wt: string, commits: string[], keepHead: boolean): Promise<{ carried: string[]; accounted: string[] }> {
+async function cherryPickCommits(wt: string, commits: string[], keepHead: boolean, keepEmpty = false): Promise<{ carried: string[]; accounted: string[] }> {
   const carried: string[] = [];
   const accounted: string[] = [];
   for (const hash of commits) {
-    const r = await shGit(`git cherry-pick ${keepHead ? "--ff " : ""}--no-gpg-sign ${shq(hash)}`, wt);
+    const r = await shGit(`git cherry-pick ${keepHead ? "--ff " : ""}${keepEmpty ? "--allow-empty " : ""}--no-gpg-sign ${shq(hash)}`, wt);
     if (r.code === 0) {
       carried.push(hash);
       continue;
@@ -3279,6 +3284,24 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     if (unresolved) throw new Error(`refusing to supersede ${prior.runId}: ${unresolved.trim()} Run \`tickmarkr resume ${prior.runId}\` before starting a successor.`);
   }
   graph = loadGraph(repoRoot);
+  let savedGraph = graph;
+  let pendingGrantTasks = new Set<string | undefined>();
+  let resumedPendingScopeGrants: string[] = [];
+  const saveProjection = (projection: RunGraph) => {
+    // Pending grants make their tasks schedulable in memory. A sibling's
+    // projection must leave those tasks parked on disk until admission.
+    const persisted = pendingGrantTasks.size === 0 ? projection : {
+      ...projection,
+      tasks: projection.tasks.map((task) => {
+        if (task.status !== "pending" || !pendingGrantTasks.has(task.id)) return task;
+        const status = savedGraph.tasks.find((candidate) => candidate.id === task.id)?.status;
+        return status === "human" || status === "failed" ? { ...task, status } : task;
+      }),
+    };
+    if (JSON.stringify(persisted) === JSON.stringify(savedGraph)) return;
+    saveGraph(repoRoot, persisted);
+    savedGraph = persisted;
+  };
   if (!opts.resume) assertFreshGraphHasNoRunningTasks(graph);
   const health = readDoctor(repoRoot) ?? (await probeAll(adapters));
   const originalGraphBytes = opts.resume ? undefined : readFileSync(join(repoRoot, stateDirName(repoRoot), "graph.json"));
@@ -3301,6 +3324,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const nextAudit = resumeGraphAudits(recovery).find((row) => row.event === "graph-rehash");
     if (!nextAudit || nextAudit.taskId !== audit.taskId
         || ["from", "to", "source", "approval", "replay", "loaded", "released"].some((key) => nextAudit.data[key] !== audit.data[key])
+        || JSON.stringify(nextAudit.data.lines) !== JSON.stringify(audit.data.lines)
         || (audit.data.releaseComplete === true
           && JSON.stringify(recovery.incorporated ?? []) !== JSON.stringify(audit.data.incorporatedScope ?? []))) {
       throw new Error(`refusing to resume ${runId}: staged graph audit no longer matches its validated predecessor`);
@@ -3696,6 +3720,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       : `refusing to resume ${runId}: graph changed since this run (recorded ${cmp.recorded} ≠ loaded ${loadedHash}) — pass --graph-changed to override`);
   }
   const replayEvents = resumeGraph ? [...launchEvents, ...resumeGraph.rows] : launchEvents;
+  pendingGrantTasks = new Set(pendingScopeGrants(replayEvents).map((row) => row.taskId));
   const startupActions = pendingDaemonApprovalActions(replayEvents);
   let baseRef!: string;
   const baselinePath = join(journal.dir, "baseline.json");
@@ -3798,12 +3823,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // Row 581: a removed task is in no bucket — the replay never sets its status (its worktree, branch and refs stay).
     const removedIds = removedTasks(replayEvents);
     const held = heldSplitParks(replayEvents);
-    // journal.replayStatuses predates typed releases and re-pends even inert rows. Keep that
-    // legacy reader intact; scheduling accepts only the fold's recognised authorities.
+    // Replay dispatch and settlement rows alongside effective approvals. The
+    // pending actions below also cover work still owed after a failed dispatch.
+    const { pending: stopped, reopened: retryStops } = replayStoppedFailures(replayEvents, opts.retryFailed);
     const statuses = new Map<string, Task["status"]>();
+    for (const row of retryStops) if (!removedIds.has(row.taskId!)) statuses.set(row.taskId!, "pending");
     const refusedSincePark = new Set<string>();
     for (const e of decisionEvents(replayEvents, "status")) {
-      if (!e.taskId || removedIds.has(e.taskId)) continue;
+      if (!e.taskId || removedIds.has(e.taskId) || retryStops.has(e)) continue;
       if (e.event === "task-dispatch") statuses.set(e.taskId, "pending");
       else if (e.event === "task-done") statuses.set(e.taskId, "done");
       else if (e.event === "task-failed") statuses.set(e.taskId, "failed");
@@ -3816,6 +3843,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       else if (validApproval(e)) statuses.set(e.taskId, "pending");
     }
     for (const [id, action] of startupActions) {
+      if (statuses.get(id) === "failed" && stopped.has(id)) continue;
       // Legacy gate-only approvals can finish and merge without a dispatch consuming funding.
       // An interrupted uphold still owes its brief, but a failed dispatch needs the
       // retry-failed reset below before it can run again at attempt zero.
@@ -3827,7 +3855,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         graph = setStatus(graph, id, "human");
         continue;
       }
-      if (opts.retryFailed && st === "failed" && recordedTaskFailureKind(replayEvents, id) === "dispatch") {
+      if (opts.retryFailed && st === "failed" && recordedTaskFailureKind(replayEvents, id, retryStops) === "dispatch") {
         graph = setStatus(graph, id, "pending");
         // OBS-254: clear ATTEMPT AND CHANNEL STATE ONLY. Deleting the whole entry also deleted
         // upheldFeedback — the operator's funded brief — and the next dispatch advertised an empty
@@ -3848,7 +3876,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         continue;
       }
       // operator release: a graph.json edit back to "pending" beats a replayed human/failed park (locked decision 12)
-      if ((st === "human" || st === "failed") && getTask(graph, id).status === "pending" && !refusedSincePark.has(id)) continue;
+      if ((st === "human" || st === "failed") && getTask(graph, id).status === "pending" && !refusedSincePark.has(id)
+          && (st !== "failed" || !stopped.has(id))) continue;
       graph = setStatus(graph, id, st);
     }
   }
@@ -3888,7 +3917,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     if ((status === "human" || status === "failed") && projected.tasks.some((task) => task.id === taskId)) {
       projected = setStatus(projected, taskId, status);
     }
-    if (!planned) saveGraph(repoRoot, projected);
+    if (!planned) saveProjection(projected);
     graph = projected;
   };
   const refuseStaleApprovals = (plannedEvents?: JournalEvent[]): boolean => {
@@ -4128,6 +4157,17 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   })());
   // Context carries attribution through gates and remote inference; only shell commands acquire.
   const commandLeases = new CommandLeases();
+  const gateLimit = (gate: GateName): GateLimit | undefined => {
+    if (gate === "review") return { limitMs: cfg.review.timeoutMs, limitSource: opts.resume ? "resume" : "run-start" };
+    if (gate === "acceptance") return { limitMs: JUDGE_TIMEOUT_MS, limitSource: "default" };
+    if (gate === "test") {
+      const entry = baseline.commands.test;
+      return { limitMs: effectiveCeilingMs(entry), limitSource: entry === undefined ? "default" : "baseline" };
+    }
+    return undefined;
+  };
+  const startGatePhase = (taskId: string, gate: GateName, data: Record<string, unknown>) =>
+    journal.phaseStart(taskId, phaseForGate(gate), { gate, ...gateLimit(gate), ...data });
   // Only an unambiguous, currently open phase can attribute a command wait. Parallel siblings
   // deliberately leave gate absent; neither the last phase nor the last red is a safe substitute.
   const activeGatePhases = new Map<string, Set<GateName>>();
@@ -4146,7 +4186,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           throw error;
         }
         if (waited && taskId) {
-          if (gate) journal.phaseStart(taskId, phaseForGate(gate), { gate, admitted: true });
+          if (gate) startGatePhase(taskId, gate, { admitted: true });
           else journal.append("suite-admitted", taskId, {});
         }
         if (count > 0) {
@@ -4254,11 +4294,13 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     }
     // The planned graph can include a sibling edit. Publish its hash before
     // replacing the only copy of the materialized grant needed for recovery.
-    if (startupRefused) saveGraph(repoRoot, graph);
+    if (startupRefused || graphDefinitionHash(savedGraph) !== loadedHash) saveProjection(graph);
     pendingSplit = pendingRemovalTransition(journal.read());
     replayedExclusions = journal.replayExcludedChannels(opts.readmit);
+    resumedPendingScopeGrants = pendingScopeGrantLines(journal.read());
     journal.append("run-resume", undefined, {
       ...sessionMetadata,
+      ...(resumedPendingScopeGrants.length ? { pendingScopeGrants: resumedPendingScopeGrants } : {}),
       ...(testProof && { testProof }),
       pid: process.pid, // v1.13 (VIS-11): record the live daemon pid for status liveness
       ...engagement, graphDefinitionHash: loadedHash, ...graphSpecIdentity(graph),
@@ -4562,7 +4604,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         // before any fallible projection or telemetry can strand it deferred for the run-end flush.
         noTrailerStreak.roundEnded(t.id, "merged");
         graph = setStatus(graph, t.id, "done");
-        saveGraph(repoRoot, graph);
+        saveProjection(graph);
         journal.append("task-done", t.id, done);
       };
       const merged = journal.read().filter((e) => e.taskId === t.id && e.event === "merge" && typeof e.data.commit === "string")
@@ -4638,26 +4680,30 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
 
   // All parks, including scheduler catches outside execTask, decide from the journal
   // immediately before publication. A reservation leaves the decision revocable and
-  // a matched refund reopens it. An enacted battery can only be withdrawn for its
-  // own repair, either at route admission or while that repair still owes a launch.
-  const refusePendingDecision = (taskId: string, reason: string, refusingRepair = false) => {
+  // a matched refund reopens it. An enacted battery can be withdrawn before its
+  // repair launches, or when its unsettled replay cannot recover the work.
+  const refusePendingDecision = (taskId: string, reason: string, refusingRepair = false, refusingReplay = false) => {
     const events = journal.read();
-    const own = workerRoutingEvents(effectiveEvents(events), taskId);
-    const at = own.map((e) => e.event).lastIndexOf("task-approved");
-    const decision = own[at];
-    if (decision?.data.release !== REVIEW_UPHELD_RELEASE && decision?.data.release !== RECHECK_RELEASE) return;
-    const since = own.slice(at + 1);
-    if (since.some((e) => e.event === "worker-launch" || e.event === "task-done" || e.event === "task-human")) return;
-    const rollbackBattery = since.some((e) => e.event === RECHECK_ENACTMENT);
-    if (rollbackBattery && (decision.data.release !== RECHECK_RELEASE ||
-      (!refusingRepair && !recheckFunds(events, decision, pendingRepairFunding(events, taskId)?.row)))) return;
+    const fold = foldDecisions(events);
+    const battery = fold.revocableBatteries.get(taskId);
+    const candidate = battery ?? fold.pending.get(taskId);
+    if (!candidate) {
+      const stale = staleApprovals(events).get(taskId);
+      if (stale) refuseApprovals(taskId, reason, stale.lines);
+      return;
+    }
+    if (candidate.action.release !== REVIEW_UPHELD_RELEASE && candidate.action.authority !== "battery"
+      && !(refusingReplay && candidate.action.authority === "waiver")) return;
+    const decision = candidate.row;
+    const rollbackBattery = battery !== undefined;
+    if (rollbackBattery && !refusingReplay && !refusingRepair && !recheckFunds(events, decision, fold.repairs.get(taskId)?.row)) return;
 
     const binding = recordedBinding(decision.data.park);
     const priorAt = binding ? events.findIndex((event, index) => event.taskId === taskId && event.event === "task-human"
       && event.ts === binding.ts && physicalLine(events, index) === binding.line) : -1;
     const prior = priorAt >= 0 ? newestPark(events.slice(0, priorAt + 1), taskId) : undefined;
     const hints = events[priorAt]?.data.repairHint;
-    refuseApprovals(taskId, reason, [physicalLine(events, events.indexOf(decision))], { rollbackBattery });
+    refuseApprovals(taskId, reason, [physicalLine(events, candidate.index)], { rollbackBattery });
     return {
       kind: prior?.kind as ParkKind | undefined,
       details: { ...(binding && { decisionRefusal: binding }),
@@ -4666,11 +4712,13 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     };
   };
 
-  const park = async (t: Task, reason: string, kind: ParkKind, assignment: Assignment | null, attempts: number, startMs: number, gateFails = 0, consults = 0, tokens?: TokenUsage, metered = 0, retryMode: RetryMode = "fresh", details: Record<string, unknown> & { reviewCapGuidance?: string; onRedDisposition?: OnRedDenial; repairHint?: string[]; refusingRepair?: true } = {}) => {
-    const { refusingRepair, ...diagnostics } = details;
-    const refused = refusePendingDecision(t.id, reason, refusingRepair);
+  const park = async (task: Task, reason: string, kind: ParkKind, assignment: Assignment | null, attempts: number, startMs: number, gateFails = 0, consults = 0, tokens?: TokenUsage, metered = 0, retryMode: RetryMode = "fresh", details: Record<string, unknown> & { reviewCapGuidance?: string; onRedDisposition?: OnRedDenial; repairHint?: string[]; refusingRepair?: true; refusingReplay?: true } = {}) => {
+    const { refusingRepair, refusingReplay, ...diagnostics } = details;
+    const refused = refusePendingDecision(task.id, reason, refusingRepair, refusingReplay);
+    // Routing and brief preparation can use a tentative widening. The park and its
+    // repair hint use the admitted graph, after any refused scope has been withdrawn.
+    const t = getTask(graph, task.id);
     if (refused) {
-      t = getTask(graph, t.id);
       kind = refused.kind ?? kind;
       details = { ...diagnostics, ...refused.details, ...(details.reapFailure ? { reapFailure: details.reapFailure } : {}) };
     } else details = diagnostics;
@@ -4683,17 +4731,17 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const paths = [...(repairHint ?? [])];
     const allowed = filesGlob(t.files);
     const worker = journal.read().reverse().find((e) => e.taskId === t.id && e.event === "worker-result");
-    if (!details.approveCommand && t.files.length > 0 && worker?.data.ok === false && typeof worker.data.summary === "string") {
+    if (!(refusingReplay && refused) && !details.approveCommand && t.files.length > 0 && worker?.data.ok === false && typeof worker.data.summary === "string") {
       // OBS-1072 residual: the same inventory as the main path — the task tree and its diff from the
       // task's PINNED base, never the main checkout and never the moving integration branch.
       const wt = worktreePath(repoRoot, `${branch}--${t.id}`);
       const inventory = existsSync(wt) ? await treeOrDiffPaths(taskBases.get(t.id) ?? "HEAD", wt) : new Set<string>();
       paths.push(...resolveScopeHints(namedPaths(worker.data.summary).filter((path) => !allowed(path)), inventory).resolved);
     }
-    const hint = [...new Set(paths)].filter((path) => !allowed(path) && grantableRepairPath(path)).sort();
+    const hint = refusingReplay && refused && repairHint ? repairHint : [...new Set(paths)].filter((path) => !allowed(path) && grantableRepairPath(path)).sort();
     if (hint.length) reason += ` — files[] repair hint: ${hint.join(", ")}`;
     graph = setStatus(graph, t.id, "human");
-    saveGraph(repoRoot, graph);
+    saveProjection(graph);
     // Queue row 372 (D-2186): the park definition record — the task as this daemon held it when it parked
     // (after approved scope amendments) — is what a later graph-changed resume compares to release it.
     // Row 418 (D-2187 add.84): an infra park records the task's enabled gates, so every surface's waive proof reads them.
@@ -4936,6 +4984,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       events = journal.read();
     }
     admissionPriority = batteryPriority(pendingDaemonApprovalActions(events).values());
+    pendingGrantTasks = new Set(pendingScopeGrants(events).map((row) => row.taskId));
     const approvals = events.slice(approvalSweepCursor)
       .filter((e) => e.event === "task-approved" && e.taskId);
     approvalSweepCursor = events.length;
@@ -4967,23 +5016,23 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         const task = getTask(graph, taskId);
         if (task.status === "human" || task.status === "failed") {
           graph = setStatus(graph, taskId, "pending");
-          changed = true;
+          changed ||= !pendingGrantTasks.has(taskId);
         }
       } catch {
         // Unknown task in a stale journal: approval replay is inert, like the other journal folds.
       }
     }
-    if (changed) saveGraph(repoRoot, graph);
+    if (changed) saveProjection(graph);
   };
 
   // Queue row 372 (D-2186): lifted out of execTask so a graph-changed resume reads a parked task's work by the same rules.
   // Queue row 240 (D-2138): absence of a directory says nothing about its recorded work.
-  type TaskWork = { head?: string; commits: string[]; snapshot?: string; rebuiltFrom?: "removal" | "branch"; preservedRef?: string; pinTip?: () => Promise<void>; error?: string };
+  type TaskWork = { head?: string; emptyTip?: string; commits: string[]; snapshot?: string; rebuiltFrom?: "removal" | "branch"; preservedRef?: string; pinTip?: () => Promise<void>; error?: string };
   // `strict` (row 372, D-2186 add.14): a graph-changed release reads the work it releases on from the repository's own
   // refs — the task branch, its removal row and its preserved ref, run against the main repository — never from the
   // checkout's HEAD or .git file. An unresolvable ref proves neither a committed head nor its absence — it returns
   // `error`, never zero commits — and a preserved ref holding the task's newest work is recovered as approve's recheck does.
-  const taskWorkReader = (taskId: string, strict = false) => async (taskBase: string, priorWt: string, events = journal.read(), deferPin = false): Promise<TaskWork> => {
+  const taskWorkReader = (taskId: string, strict = false) => async (taskBase: string, priorWt: string, events = journal.read(), deferPin = false, replay = false): Promise<TaskWork> => {
     const read = async (command: string, cwd = repoRoot): Promise<string> => {
       const result = await shGit(command, cwd);
       if (result.code !== 0) throw new Error(result.stderr || result.stdout || `git exited ${result.code}`);
@@ -4993,10 +5042,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const branchRef = `refs/heads/${taskBranch}`;
     const branchTip = async (): Promise<string | undefined> => {
       const exists = await shGit(`git show-ref --verify --quiet ${shq(branchRef)}`, repoRoot);
-      if (exists.code !== 0 && exists.code !== 1) throw new Error(exists.stderr || exists.stdout || `branch read exited ${exists.code}`);
+      if (exists.code !== 0 && (exists.code !== 1 || exists.stderr.trim())) throw new Error(exists.stderr || exists.stdout || `branch read exited ${exists.code}`);
       return exists.code === 0 ? await read(`git rev-parse --verify ${shq(`${branchRef}^{commit}`)}`) : undefined;
     };
-    const ahead = async (head: string) => (await read(`git log --reverse --format=%H ${shq(taskBase)}..${shq(head)}`)).split("\n").filter(Boolean);
+    const ahead = async (head: string, cwd = repoRoot) => (await read(`git log --reverse --format=%H ${shq(taskBase)}..${shq(head)}`, cwd)).split("\n").filter(Boolean);
     // Row 372 (D-2186): the newest worktree-preserved row, read only for a release; an unresolvable one fails the read.
     const preserved = strict ? [...events].reverse()
       .find((e) => e.event === "worktree-preserved" && e.taskId === taskId && typeof e.data.ref === "string" && e.data.ref !== "") : undefined;
@@ -5017,9 +5066,24 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       }
     }
     // Row 412 (D-2187 add.67, add.156): a stray at the path is no checkout to read; recreation quarantines it.
-    if (checkout && !strict && !await isRegisteredWorktree(priorWt, repoRoot)) checkout = false;
+    if (checkout && !strict) {
+      try { checkout = await isRegisteredWorktree(priorWt, repoRoot); }
+      catch (error) {
+        if (!replay) throw error;
+        return { commits: [], error: String(error) };
+      }
+    }
     if (checkout) {
-      if (!strict) return { head: await gitHead(priorWt), commits: await commitsAheadOf(taskBase, priorWt) };
+      if (!strict) {
+        if (!replay) return { head: await gitHead(priorWt), commits: await commitsAheadOf(taskBase, priorWt) };
+        try {
+          const head = await read("git rev-parse HEAD", priorWt);
+          if (!head) throw new Error("git returned no HEAD");
+          return { head, commits: await ahead(head, priorWt) };
+        } catch (error) {
+          return { commits: [], error: `cannot read the task checkout ${priorWt}: ${String(error).trim()}` };
+        }
+      }
       try {
         // Row 372 (D-2186 add.14): the work is the task branch tip, read from this repository's refs. The checkout never
         // proves work; it can only REFUSE a release, because the battery and the dispatch path act on it. So it must be
@@ -5059,7 +5123,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         && typeof removal.data.head === "string") {
         const resolved = await shGit(`git rev-parse --verify ${shq(`${removal.data.head}^{commit}`)}`, repoRoot);
         const head = resolved.stdout.trim();
-        if (strict && (resolved.code !== 0 || !head)) throw new Error(`the recorded removal head ${removal.data.head} does not resolve: ${resolved.stderr.trim()}`);
+        if ((strict || replay) && (resolved.code !== 0 || !head)) throw new Error(`the recorded removal head ${removal.data.head} does not resolve: ${resolved.stderr.trim()}`);
         if (resolved.code === 0 && head && (!tip || await ancestor(tip, head))) {
           const commits = await ahead(head);
           let snapshot: string | undefined;
@@ -5079,7 +5143,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       }
       if (!tip) return { commits: [] };
       const commits = await ahead(tip);
-      if (commits.length === 0) return { commits: [] };
+      if (commits.length === 0) return { commits: [], emptyTip: tip };
       const dispatch = lastRoutedDispatch(events, taskId);
       const base = dispatch?.data.base === undefined ? events.find((e) => e.event === "run-start")?.data.baseRef : dispatch.data.base;
       if (typeof base !== "string" || !await ancestor(base, tip)) throw new Error("tip does not descend from its recorded dispatch base");
@@ -5102,7 +5166,33 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const engagement = {};
     engagements.set(t.id, engagement);
     const liveEngagement = () => engagements.get(t.id) === engagement;
-    const approvalAction = pendingDaemonApprovalActions(journal.read()).get(t.id);
+    const decisionsAtStart = journal.read();
+    const approvalAction = pendingDaemonApprovalActions(decisionsAtStart).get(t.id);
+    let scopeGrant = pendingScopeGrants(decisionsAtStart).find((row) => row.taskId === t.id);
+    const admitGrant = async (running = false): Promise<boolean> => {
+      const grant = scopeGrant;
+      if (!grant) return true;
+      const serialization = await acquireApprovalSerialization(repoRoot, runId);
+      try {
+        fatalStop.signal.throwIfAborted();
+        // A sibling scope request may have published its audit while this task built its
+        // checkout or brief. Use the current projection under the approval lock.
+        journal.recoverPublications();
+        graph = applyScopeAmendments(graph, journal, false, releaseGraph);
+        const projected = admitScopeGrant(running ? setStatus(graph, t.id, "running") : graph, journal, grant);
+        if (!projected) return false;
+        pendingGrantTasks.delete(t.id);
+        saveProjection(projected);
+        graph = projected;
+        scopeGrant = undefined;
+        return true;
+      } catch (error) {
+        fatalStop.abort(error);
+        throw error;
+      } finally {
+        serialization.release();
+      }
+    };
     const fundedRerun = approvalAction?.authority === "worker";
     let seatsReprobed = false; // row 417: one retired-seat sweep per recheck enactment, never again on a regate
     const startMs = Date.now();
@@ -5117,6 +5207,16 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // on the resume path; a park-then-resume task is filtered out by readyTasks() and never gets here).
       await park(t, `humanGate: "${t.title}" requires approval before dispatch`, "human-gate", null, 0, startMs);
       return;
+    }
+
+    const staleGrantReason = "scope grant refused because the parked task definition or decision binding changed";
+    if (scopeGrant) {
+      const widened = projectScopeGrant(t, scopeGrant);
+      if (!widened) {
+        await park(t, staleGrantReason, "infra", null, 0, startMs);
+        return;
+      }
+      t = widened;
     }
 
     // The driver owns how a checkout is created, but runDaemon owns the destructive transition:
@@ -5167,9 +5267,13 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const repairRoutingState = (events: JournalEvent[]) => {
       const own = effectiveEvents(events).filter((e) => e.taskId === t.id);
       const approvalAt = own.map((e) => e.event).lastIndexOf("task-approved");
-      const funding = pendingRepairFunding(events, t.id);
+      const decisions = foldDecisions(events);
+      const funding = decisions.repairs.get(t.id);
       const funded = funding?.row;
-      const uphold = pendingReviewUphold(events, t.id);
+      const brief = decisions.upholdBriefs.get(t.id);
+      const decision = decisions.pending.get(t.id);
+      const cancelledUphold = decisions.cancelledUpholds.has(t.id);
+      const uphold = decision?.action.release === REVIEW_UPHELD_RELEASE && !cancelledUphold ? decision.row : undefined;
       const verdict = uphold && upheldVerdictIndex(events, uphold);
       const beforeDecision = verdict === undefined ? own.slice(0, uphold ? approvalAt : own.length) : events.slice(0, verdict);
       const recordedSource = uphold && funded?.data.uphold !== true ? undefined : funded?.data.sourceAuthor;
@@ -5178,7 +5282,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       const capGate = isRecord(funded?.data.capRepair) ? funded.data.capRepair.gate : undefined;
       const reviewRed = Array.isArray(funded?.data.gates) && funded.data.gates.includes("review");
       const recheckFunded = recheckFunds(events, own[approvalAt], funded);
-      return { uphold, source, capGate, reviewRed, funding, recheckFunded, pending: uphold !== undefined || funding !== undefined };
+      return { uphold, brief, source, capGate, reviewRed, funding, recheckFunded, cancelledUphold, pending: uphold !== undefined || funding !== undefined };
     };
     const initialEvents = journal.read();
     const restoringRepair = repairRoutingState(initialEvents);
@@ -5203,8 +5307,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       } catch (err) {
         // Queue row 397 (D-2187 add.23): a refusal only the in-run exclusion set caused parks, recoverably.
         const pooled = poolExclusionPark(err, runId, t, cfg, channels, profile, demotedChannels, journal.readSourced(), graph.tasks);
-        if (!pooled) throw err;
-        await park(t, pooled.reason, "infra", null, 0, startMs, 0, 0, undefined, 0, "fresh", pooled.details);
+        if (!pooled && !scopeGrant) throw err;
+        await park(t, pooled?.reason ?? String(err), "infra", null, 0, startMs, 0, 0, undefined, 0, "fresh", pooled?.details);
         return;
       }
     }
@@ -5429,9 +5533,15 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           };
           const inputs = subject.gates.some(isSemanticGate) ? semanticInputs(reviewSubject, roundCtx, events) : undefined;
           const reusedSemantics = inputs && gateSubject?.reuseSemantics
-            ? reusableSemanticGreens(events, task.id, gateSubject, inputs) : undefined;
-          const done = await withSeatHealth(health, () => runGates(reviewSubject, { ...roundCtx, reusedSemantics, reviewFallbackReason, ownsWorktree: true, journalTestTree: true, launchRetried: launchRetried(),
+            ? reusableSemanticGreens(events, task.id, { commit: gateSubject.commit, base: roundCtx.baseRef }, inputs) : undefined;
+          const rerunReason = gateSubject && (ctx.explainRerun || reviewFallbackReason)
+            ? gateRerunExplanation(events, task.id, { commit: gateSubject.commit, base: roundCtx.baseRef }, roundCtx, inputs)
+            : undefined;
+          const done = await withSeatHealth(health, () => runGates(reviewSubject, { ...roundCtx, rerunReason, reusedSemantics, reviewFallbackReason, ownsWorktree: true, journalTestTree: true, launchRetried: launchRetried(),
             semanticVerdictKey: inputs?.verdictKey,
+            onReviewCeiling: (reviewer, ceilingMs) => {
+              if (liveEngagement()) startGatePhase(task.id, "review", { reviewer, ceilingMs });
+            },
             onGate: async (e) => {
               const park = e.phase === "end" && e.gate === "review" ? retiredOnly(e.result) : undefined;
               if (park === undefined || e.phase !== "end") return ctx.onGate?.(e);
@@ -5497,7 +5607,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           if (parked) round.results = round.results.map((g) => g === review ? parked : g);
           break;
         }
-        journal.append("review-infra-retry", t.id, { reviewer: channelKey(next), cause: review.meta.cause });
+        journal.append("review-infra-retry", t.id, { reviewer: channelKey(next), cause: review.meta.cause, rerunGates: ["review"] });
         const retried = await gateRound({ ...task, gates: ["review"] }, `review recovery after ${review.meta.reviewer}: ${review.meta.cause}`);
         const replacement = retried.results.find((g) => g.gate === "review");
         // A dirty tree or another pre-dispatch refusal must still fail closed.
@@ -5535,9 +5645,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const retestInterrupted = (task: Task, ctx: GateContext) => async (): Promise<GateResult | undefined> => {
       if (gateSubject) gateSubject = { commit: gateSubject.commit, head: gateSubject.head, attempt: gateSubject.attempt };
       const batteryConfig = gateConfig;
-      journal.phaseStart(task.id, "gates");
+      journal.phaseStart(task.id, "gates", { rerunGates: ["test"] });
       const { results } = await withCommandContext(task.id, async () =>
-        runReviewRecovery({ ...task, gates: ["test"] }, { ...ctx, cfg: batteryConfig, selectTests: false, cachedRedBypass: undefined }, false, true));
+        runReviewRecovery({ ...task, gates: ["test"] }, { ...ctx, cfg: batteryConfig, selectTests: false, cachedRedBypass: undefined, explainRerun: true }, false, true));
       results.forEach(classifyInfraResult);
       return results.find((g) => g.gate === "test");
     };
@@ -5578,19 +5688,23 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       journal.append("gate-result", t.id, withTestProvenance(g, {
         ...(unconfigured ? { testProof: UNCONFIGURED_PROOF } : {}),
         gate: g.gate, ...(unverdicted ? {} : { pass: g.pass }), details: g.details,
+        ...(g.meta?.verificationKey === undefined ? {} : { verificationKey: g.meta.verificationKey, verificationTree: g.meta.verificationTree }),
+        ...(g.meta?.skipped !== true && g.meta?.reused !== true && gateSubject?.replayedFromAttempt === undefined
+          && g.meta?.rerunReason !== undefined ? { rerunReason: g.meta.rerunReason } : {}),
         ...gateInfraStamp(g.infraStructured),
         // R41: the protocol + effective lifecycle policy the gate MEASURED under, stamped by run-gates
         // for the worktree it ran in; absent only for a row that never went through the battery.
         ...(g.meta?.verification !== undefined ? { verification: g.meta.verification } : {}),
         ...(!unconfigured && g.gate === "test" && named(g.meta?.tree) ? { tree: g.meta.tree } : {}),
         ...(isSemanticGate(g.gate) && g.meta?.semanticInputs ? {
-          semanticInputs: g.meta.semanticInputs, subjectHead: g.meta.subjectHead, tree: g.meta.tree,
-          ...(g.meta.reused === true ? { sourceAttempt: g.meta.sourceAttempt, sourceTs: g.meta.sourceTs } : {}),
+          semanticInputs: g.meta.semanticInputs, subjectHead: g.meta.subjectHead, subjectBase: g.meta.subjectBase, tree: g.meta.tree,
+          ...(g.meta.sourceHead !== undefined ? { sourceHead: g.meta.sourceHead, sourceAttempt: g.meta.sourceAttempt, sourceTs: g.meta.sourceTs } : {}),
         } : {}),
         ...(gateSubject ? { commit: gateSubject.commit, attempt: gateSubject.attempt } : {}),
         ...(gateSubject?.replayMeasurement && (gateSubject.journaledGates?.includes(g.gate) ?? true) ? { replayMeasurement: true } : {}),
         ...(gateSubject?.replayedFromAttempt !== undefined ? { replayedFromAttempt: gateSubject.replayedFromAttempt } : {}),
         ...(g.meta?.skipped === true || noVerdictReview ? { skipped: true } : {}),
+        ...(g.meta?.unseated === true ? { unseated: true } : {}),
         // Queue row 626: the acceptance cause and each gate's debt are independent evidence.
         ...(g.gate === "acceptance" && g.meta?.cause === ADJUDICATOR_INDEPENDENCE_CAUSE ? { cause: g.meta.cause } : {}),
         ...(g.meta?.gateOwed === g.gate ? { gateOwed: g.gate } : {}),
@@ -5639,7 +5753,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           reviewer: g.meta.reviewer,
           ...(reviewedCommit !== undefined ? { reviewedCommit } : {}),
           ...(g.meta.reviewVerdictLine !== undefined ? { reviewVerdictLine: g.meta.reviewVerdictLine } : {}),
-          ...Object.fromEntries(["cause", "seatAuthoredBytes", "bytes", "rawPath", "briefPath", "timeoutMs", "seatDurationMs", "unparseable", "noVerdict", "resolved", "reraised", "settledAnchors", "reproducers", "reviewerFloor", "reviewerFloorCause", "reviewerTier"]
+          ...Object.fromEntries(["cause", "seatAuthoredBytes", "bytes", "rawPath", "briefPath", "timeoutMs", "ceilingMs", "seatDurationMs", "unparseable", "noVerdict", "resolved", "reraised", "settledAnchors", "reproducers", "reviewerFloor", "reviewerFloorCause", "reviewerTier"]
             .filter((key) => g.meta?.[key] !== undefined).map((key) => [key, g.meta![key]])),
           ...(typeof g.meta.vendor === "string" ? { vendor: g.meta.vendor } : {}),
           ...(typeof g.meta.provider === "string" ? { provider: g.meta.provider } : {}),
@@ -5754,7 +5868,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // OBS-254: RE-DERIVED from the journal here, at prompt-build time, rather than trusted to survive
     // in resume state. The journal already holds the upheld review's bytes; no reset of attempt or
     // channel state can take them away, on any path, including `resume --retry-failed`.
-    const upheldFeedback = upheldFeedbackByTask(effectiveEvents(journal.read())).get(t.id) ?? rs?.upheldFeedback; // OBS-1178: a refused uphold funds no brief
+    const upheldFeedback = restoringRepair.cancelledUphold ? undefined
+      : upheldFeedbackByTask(effectiveEvents(journal.read())).get(t.id) ?? rs?.upheldFeedback;
+    const upholdInstruction = "The operator UPHELD the reviewer's findings — address them without discarding landed work.";
     const carriedEvidence = priorRunEvidence.findings
       .filter((finding) => finding.taskId === t.id)
       .map(formatPriorFindingEvidence)
@@ -5764,7 +5880,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       return brief ? `${brief}\n\n${carriedEvidence}` : carriedEvidence;
     };
     let feedback = withCarriedEvidence(upheldFeedback
-      ? `The operator UPHELD the reviewer's findings — address them without discarding landed work.\nreview: ${upheldFeedback}`
+      ? `${upholdInstruction}\nreview: ${upheldFeedback}`
       : "");
     let ladderIdx = 0;
     const engagementRows = () => {
@@ -6364,13 +6480,24 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const recheckRepairOwed = capRepairOwed || restoringRepair.recheckFunded && restoringRepair.pending;
     // Row 413 (D-2187 add.151): while a recheck's park disposition is in force (the journal fold, never the
     // consumed approval), a resume is an UNSETTLED RECHECK: the gate path, never the worker path.
+    const replayDecisions = foldDecisions(resumeEvents);
+    const revocableBattery = replayDecisions.revocableBatteries.get(t.id);
+    const batteryAt = revocableBattery ? resumeEvents.findIndex((e, index) =>
+      index > revocableBattery.index && e.taskId === t.id && e.event === RECHECK_ENACTMENT) : -1;
+    // Legacy enactment markers without a measured commit still resume their worker path.
+    const unsettledBattery = batteryAt >= 0 && typeof resumeEvents[batteryAt]!.data.commit === "string"
+      && !resumeEvents.slice(batteryAt + 1).some((e) =>
+        e.taskId === t.id && (RECHECK_SETTLED.has(e.event) || e.event === "task-failed"))
+      ? revocableBattery : undefined;
     const unsettledRecheck = recheckParkInForce(resumeEvents, t.id);
+    const recheckNeedsWork = recheck || unsettledRecheck || unsettledBattery !== undefined;
     const decision = taskHistory[lastApproval]?.data;
     const recheckedPark = (recheck || unsettledRecheck) && decision?.release === RECHECK_RELEASE && !decision.failure
       ? newestPark(taskHistory.slice(0, lastApproval), t.id) : undefined;
     let capPark = recheck && recheckedPark?.kind === "diff-cap" ? recordedBinding(decision?.park) : undefined;
-    const recheckingTestPark = recheckedPark?.failedGate === "test"
-      && !(isRecord(decision?.engagement) && decision.engagement.cause === "graph-changed");
+    const graphRecheck = isRecord(decision?.engagement) && decision.engagement.cause === "graph-changed";
+    const recheckingTestPark = recheckedPark?.failedGate === "test" && !graphRecheck;
+    const recheckingReviewPark = recheckedPark?.failedGate === "review" && !graphRecheck;
     // A plain cherry-pick rewrites the committer date and can drop an empty commit. Keep an exact
     // test candidate when the integration base still permits it; a moved base takes the usual carry.
     const keepTestHead = (events: JournalEvent[], testRelease?: boolean) => {
@@ -6493,22 +6620,22 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     const harvestAuthor = rs && (recheckRepairOwed || (!satisfiedGate && !replayedGates && !recheck && !unsettledRecheck))
       ? await harvestInterruptedAttempt() : undefined;
     if (harvestAuthor === "parked") return;
+    const replayDecision = unsettledBattery ?? replayDecisions.pending.get(t.id);
     // OBS-1202: a recheck bound to a stall park that recorded a reapFailure re-verifies the parked
     // attempt's owned census through the same reapWorker a live harvest uses, BEFORE any gate reads
     // its tree. Only a complete, empty census releases the harvested commits to the battery; an
     // unreadable (null) or surviving census keeps the task parked on the same kind — a stall carrying
     // the fresh reapFailure, bound by its own new token — and no worker is funded either way. Plain
     // approve on that park keeps its dispatch semantics.
+    let reapFailure: string | undefined;
     if (recheck) {
-      const approvalRow = effectiveEvents(journal.read()).reverse()
-        .find((e) => e.taskId === t.id && e.event === "task-approved" && e.data.release === RECHECK_RELEASE);
+      const approvalRow = replayDecision?.row;
       if (typeof approvalRow?.data.reapFailure === "string") {
         const launch = workerRoutingEvents(journal.read(), t.id).reverse().find((e) => e.event === "worker-launch");
         const owned = launch?.data.slot as Slot | undefined;
-        let uncertain: string | undefined;
         if (typeof launch?.data.nonce !== "string" || typeof launch.data.dispatchScript !== "string"
           || typeof owned?.name !== "string" || typeof owned.cwd !== "string") {
-          uncertain = "the parked attempt recorded no launch ownership evidence";
+          reapFailure = "the parked attempt recorded no launch ownership evidence";
         } else {
           const key: Slot = { ...owned };
           workerOwners.set(key, { taskId: t.id, attempt: Number(launch.data.attempt ?? 0),
@@ -6520,22 +6647,17 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             // missing .pgid/.session with no descendants); recovery needs a RECORDED empty census.
             const census = reapReports.get(key)?.survivors;
             if (!Array.isArray(census) || census.length > 0) {
-              uncertain = `worker group ${reapReports.get(key)?.processGroup ?? "unknown"} census unrecorded`;
+              reapFailure = `worker group ${reapReports.get(key)?.processGroup ?? "unknown"} census unrecorded`;
             }
           } catch (error) {
-            uncertain = error instanceof Error ? error.message : String(error);
+            reapFailure = error instanceof Error ? error.message : String(error);
           }
-        }
-        if (uncertain !== undefined) {
-          const reason = `worker could not be reaped before recheck: ${uncertain}`;
-          await park(t, reason, "stall", null,
-            rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode, { reapFailure: uncertain });
-          return;
         }
       }
     }
     // Row 584: a funded cap repair whose dispatch is owed goes straight to that dispatch — no gate re-runs before it.
-    resumeGateReplay: if (!recheckRepairOwed && (satisfiedGate || replayedGates || recheck || unsettledRecheck || harvestAuthor)) {
+    const replayGates = satisfiedGate || replayedGates || recheck || unsettledRecheck || harvestAuthor;
+    resumeGateReplay: if (!recheckRepairOwed && (replayGates || unsettledBattery)) {
       const taskBase = published;
       taskBases.set(t.id, taskBase);
       const taskBranch = `${branch}--${t.id}`;
@@ -6543,47 +6665,44 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // OBS-1022: the ref `approve --recheck` validated (commits ahead of the base) is the tree the
       // battery gates — read from the pending approval row, never re-selected here, so the tree
       // approve counted and the tree the daemon gates are one and the same, checkout present or not.
-      const preservedRef = recheck
-        ? effectiveEvents(journal.read()).reverse().find((e) => e.taskId === t.id && e.event === "task-approved" && e.data.release === RECHECK_RELEASE)?.data.recheckedRef as string | undefined
-        : undefined;
-      const work = preservedRef ? undefined : await readTaskWork(taskBase, priorWt);
-      if (work?.error) {
-        await park(t, work.error, "infra", assignment, rs?.attempts ?? 0,
-          startMs, gateFails, consults, tokens, metered, retryMode);
+      const preservedRef = recheckNeedsWork && typeof replayDecision?.row.data.recheckedRef === "string"
+        ? replayDecision.row.data.recheckedRef : undefined;
+      const parkReplay = (reason: string) => park(t, reason, "infra", assignment, rs?.attempts ?? 0,
+        startMs, gateFails, consults, tokens, metered, retryMode,
+        replayDecision ? { refusingReplay: true } : undefined);
+      let work: TaskWork;
+      if (preservedRef) {
+        try {
+          const resolved = await shGit(`git rev-parse --verify ${shq(`${preservedRef}^{commit}`)}`, repoRoot);
+          const head = resolved.stdout.trim();
+          if (resolved.code !== 0 || !head) throw new Error(resolved.stderr.trim() || "ref does not resolve");
+          const range = await shGit(`git log --reverse --format=%H ${shq(taskBase)}..${shq(head)}`, repoRoot);
+          if (range.code !== 0) throw new Error(range.stderr.trim() || `git log exited ${range.code}`);
+          work = { head, commits: range.stdout.trim().split("\n").filter(Boolean) };
+        } catch (error) {
+          const reason = `cannot read checked ref ${preservedRef}: ${String(error).trim()}`;
+          if (replayDecision && recordedBinding(replayDecision.row.data.failure)) {
+            refuseApprovals(t.id, reason, [physicalLine(resumeEvents, replayDecision.index)], { rollbackBattery: !!unsettledBattery });
+          } else await parkReplay(reason);
+          return;
+        }
+      } else work = await readTaskWork(taskBase, priorWt, resumeEvents, false, true);
+      if (work.error) {
+        await parkReplay(work.error);
         return;
       }
-      if (!work?.head && !preservedRef) {
-        if (satisfiedGate || recheck || unsettledRecheck) throw new Error(`${recheck || unsettledRecheck ? "recheck" : `approved gate ${satisfiedGate}`} cannot resume: task worktree is missing`);
-        // Observed passes are an optimization, never authority: without the task worktree there is no
-        // commit to compare and no landed work to gate, so fall through to the ordinary worker path.
-        replayedGateResults.delete(t.id);
-        break resumeGateReplay;
-      }
-      const resumeReason = recheck || unsettledRecheck
-        ? "operator recheck"
-        : harvestAuthor
-          ? "harvested interrupted attempt"
-          : satisfiedGate
-            ? `approved gate ${satisfiedGate}`
-            : `recorded gates on ${replayedGates!.commit.slice(0, 10)}`;
-      const priorTaskTip = preservedRef ? (await shGit(`git rev-parse ${shq(preservedRef)}`, repoRoot)).stdout.trim() : work!.head!;
-      const priorTaskSubject = await gateCommitSubject(taskBase, priorTaskTip, preservedRef || work?.rebuiltFrom ? repoRoot : priorWt);
-      const commitsToCarry = preservedRef ? await commitsAheadOfRef(taskBase, priorTaskTip, repoRoot) : [...work!.commits];
-      // Queue row 240 (D-2138): rechecking a dirt refusal gates the committed work as a present checkout did.
-      // The refused bytes remain recoverable; an explicitly checked ref still selects its exact tree.
-      const dirtRecheck = recheck && [...journal.read()].reverse()
-        .find((e) => e.taskId === t.id && e.event === "gate-result")?.data.dirtyWorktree === true;
-      if (work?.snapshot && !dirtRecheck) commitsToCarry.push(work.snapshot);
       // 2.8.1 T2 (ANL-023 §7.2): a task with a recorded merge whose prior tip is PROVEN in E (`merge-base --is-ancestor`
       // exit 0 — an empty or failed history read is no proof) keeps that tip as its gated subject — recreated on E it
       // would be gated AT E, and a sibling's publication since its merge would hide the recorded merge. Nothing is gated
       // or published (ancestorOnly): the serializer's already-merged rule decides (done through its own recorded merge,
       // else an alreadyIntegrated park). A moved task tip, or any failed proof, regates below.
-      if (!preservedRef && journal.read().some((e) => e.taskId === t.id && e.event === "merge")
-        && (await shGit(`git merge-base --is-ancestor ${shq(priorTaskTip)} ${shq(taskBase)}`, repoRoot)).code === 0) {
+      if (replayGates && reapFailure === undefined && !preservedRef && work.head
+        && journal.read().some((e) => e.taskId === t.id && e.event === "merge")
+        && (await shGit(`git merge-base --is-ancestor ${shq(work.head)} ${shq(taskBase)}`, repoRoot)).code === 0) {
+        const subject = await gateCommitSubject(taskBase, work.head, work.rebuiltFrom ? repoRoot : priorWt);
         const author = routedAssignment(journal.read(), t.id) ?? assignment;
         const settled = await settleResults([], {
-          wt: priorWt, taskBase, taskBranch, gated: priorTaskTip, commit: priorTaskSubject, outsideScopeForced: false,
+          wt: priorWt, taskBase, taskBranch, gated: work.head, commit: subject, outsideScopeForced: false,
           author, attempts: rs?.attempts ?? 0, infraReason: (g) => `${g.gate}: ${g.details}`,
           reobserve: { attempt: rs?.attempts ?? 0, replayed: true }, firstAttemptOk: false, metering: {},
           disposition: () => ({ author, attempt: rs?.attempts ?? 0 }), ancestorOnly: true,
@@ -6594,11 +6713,49 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           return;
         }
       }
+      const emptyTip = work.emptyTip ?? (work.commits.length === 0 && !work.snapshot ? work.head : undefined);
+      if (recheckNeedsWork && emptyTip) {
+        const checkout = existsSync(priorWt) ? "" : `task worktree is missing at ${priorWt}; `;
+        await parkReplay(`recheck cannot resume: ${checkout}empty commit range ${taskBase}..${emptyTip} for ${taskBranch}. Restore the task branch from a backup containing its commits, then recheck.`);
+        return;
+      }
+      if (!work.head || (satisfiedGate && work.rebuiltFrom && emptyTip)) {
+        if (satisfiedGate || recheckNeedsWork) {
+          const release = recheckNeedsWork ? "recheck" : `approved gate ${satisfiedGate}`;
+          await parkReplay(`${release} cannot resume: task worktree is missing at ${priorWt}. Restore the task branch from a backup containing its commits, then recheck.`);
+          return;
+        }
+        // Observed passes are an optimization, never authority: without the task worktree there is no
+        // commit to compare and no landed work to gate, so fall through to the ordinary worker path.
+        replayedGateResults.delete(t.id);
+        break resumeGateReplay;
+      }
+      if (!replayGates) break resumeGateReplay;
+      if (reapFailure !== undefined) {
+        await park(t, `worker could not be reaped before recheck: ${reapFailure}`, "stall", null,
+          rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode, { reapFailure });
+        return;
+      }
+      const resumeReason = recheck || unsettledRecheck
+        ? "operator recheck"
+        : harvestAuthor
+          ? "harvested interrupted attempt"
+          : satisfiedGate
+            ? `approved gate ${satisfiedGate}`
+            : `recorded gates on ${replayedGates!.commit.slice(0, 10)}`;
+      const priorTaskTip = work.head;
+      const priorTaskSubject = await gateCommitSubject(taskBase, priorTaskTip, preservedRef || work.rebuiltFrom ? repoRoot : priorWt);
+      const commitsToCarry = [...work.commits];
+      // Queue row 240 (D-2138): rechecking a dirt refusal gates the committed work as a present checkout did.
+      // The refused bytes remain recoverable; an explicitly checked ref still selects its exact tree.
+      const dirtRecheck = recheck && [...journal.read()].reverse()
+        .find((e) => e.taskId === t.id && e.event === "gate-result")?.data.dirtyWorktree === true;
+      if (work.snapshot && !dirtRecheck) commitsToCarry.push(work.snapshot);
       // Only this replay is answering the approval. A later live repair has its own test history.
       const reuseOnApproval = recheck || unsettledRecheck ? recheckingTestPark
         : satisfiedGate === undefined ? undefined : satisfiedGate === "test";
       const wt = await recreateTaskWorktree(taskBranch, taskBase, priorWt);
-      const { carried: carriedCommits, accounted: accountedCommits } = await cherryPickCommits(wt, commitsToCarry, keepTestHead(taskHistory, reuseOnApproval));
+      const { carried: carriedCommits, accounted: accountedCommits } = await cherryPickCommits(wt, commitsToCarry, keepTestHead(taskHistory, reuseOnApproval), t.gates.some(isSemanticGate));
       // Reuse is about the tree the gates will actually inspect. The integration tip may have moved
       // while the daemon was down, so compare after recreating the task on today's taskBase rather
       // than against the stale worktree whose task-only history cannot see newly merged dependencies.
@@ -6612,7 +6769,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         // operator recheck keeps today's carry.
         const engagement = effectiveEvents(journal.read()).reverse()
           .find((e) => e.taskId === t.id && e.event === "task-approved")?.data.engagement as { cause?: unknown } | undefined;
-        if (engagement?.cause === "graph-changed" && (satisfiedGate === "acceptance" || satisfiedGate === "review")) satisfiedGate = undefined;
+        if ((engagement?.cause === "graph-changed" && isSemanticGate(satisfiedGate))
+          || (recheckingReviewPark && satisfiedGate === "review")) satisfiedGate = undefined;
       }
       journal.append("worktree-recreation", t.id, {
         ...(work?.rebuiltFrom ? { rebuiltFrom: work.rebuiltFrom } : {}),
@@ -6710,6 +6868,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         });
       } else {
         // T15: reuse only a contiguous green prefix from the current attempt on the exact task tip.
+        // Semantic gates enter the battery to validate their own inputs before reusing a verdict.
         // The first failed/missing gate and everything after it re-enters runGates, so neither an
         // inert resume nor a blanket skip can pass. A changed tip re-runs the complete declared set.
         // Raw object ids remain valid for hand-written/older rows; daemon-written rows use the
@@ -6747,7 +6906,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         // Row 337 (D-2181 D3): a replayed test green never answers a fresh force still owed on its subject.
         const forceOwed = freshForce(replayedGates!.commit).kind !== "none";
         for (const gate of declaredGates) {
-          if (!reusable || replayedGates!.results.get(gate) !== true
+          if (!reusable || isSemanticGate(gate) || replayedGates!.results.get(gate) !== true
               || (gate === "test" && (forceOwed || replayedRows.some(e => isUnconfiguredProof(e.data.testProof))
                 || (commands.test === undefined && (intentRefusesPublication || testProof !== undefined))))) reusable = false;
           else reused.push(gate);
@@ -6762,6 +6921,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       let provisionedRow: Record<string, unknown> | undefined;
       if (!remainingGates.includes("build") && commands.build !== undefined) {
         await waitForBaseline(t.id);
+        if (scopeGrant && !await admitGrant()) {
+          await park(t, staleGrantReason, "infra", assignment, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode);
+          return;
+        }
         const startedAt = Date.now();
         const provisioned = await withCommandContext(t.id, () => sh(commands.build, wt));
         provisionedRow = {
@@ -6798,8 +6961,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           satisfiedGate = undefined;
           resumedTask.gates = declaredGates;
         }
-        if (recheck && satisfiedGate && !resumedTask.gates.includes(satisfiedGate)) {
-          journal.append("gate-waiver-carried", t.id, { gate: satisfiedGate, commit: gateSubject.commit, carried: true, release: RECHECK_RELEASE });
+        if (satisfiedGate && !resumedTask.gates.includes(satisfiedGate)) {
+          journal.append("gate-waiver-carried", t.id, { gate: satisfiedGate, commit: gateSubject.commit, carried: true,
+            release: recheck ? RECHECK_RELEASE : "gate-satisfied" });
         }
         await trackedDriver.project?.(t.id, "in-review");
         await waitForBaseline(t.id);
@@ -6887,10 +7051,29 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           const testOnly = replayComparable && replayedGates?.commit === gateSubject.commit
             && others.every((gate) => replayedGates.results.get(gate) === true
               && !(gate === "build" && provisionedRow !== undefined && provisionedRow.exitCode !== 0));
-          if (owed.state.kind === "unreserved" && lastInterrupted && testOnly) {
+          const semanticOthers = others.filter(isSemanticGate);
+          let semanticSiblings: GateContext["reusedSemantics"];
+          let semanticSiblingsGreen = true;
+          if (owed.state.kind === "unreserved" && lastInterrupted && testOnly && semanticOthers.length) {
+            const carriedAuthors = await subjectAuthors(events, t.id, wt, taskBase, gated);
+            const inputs = semanticInputs(withRulings(t, events), {
+              author: gateAuthor, authorChannels, carriedAuthors, cfg: gateConfig, commands, channels: pools.review,
+              carriedFindings: outstandingReviewFindings(events, t.id), reviewClosure: activeReviewClosure(events, t.id),
+            }, events);
+            semanticSiblings = reusableSemanticGreens(events, t.id, { commit: gateSubject.commit, base: taskBase }, inputs);
+            const tree = subject.tree ?? await getWorktreeTree(wt);
+            semanticSiblingsGreen = !!tree && semanticOthers.every(gate => semanticSiblings?.[gate]?.meta?.tree === tree);
+          }
+          if (owed.state.kind === "unreserved" && lastInterrupted && testOnly && semanticSiblingsGreen) {
             journal.append(INTERRUPTED_RETRY_EVENT, t.id, { commit: gateSubject.commit,
               attempt: Number.isInteger(last.data.attempt) ? last.data.attempt : gateSubject.attempt });
-            for (const gate of others) journal.append("gate-reused", t.id, { gate, commit: gateSubject.commit });
+            for (const gate of others) {
+              const source = isSemanticGate(gate) ? semanticSiblings?.[gate]?.meta : undefined;
+              journal.append("gate-reused", t.id, { gate, commit: gateSubject.commit, ...(source && {
+                subjectHead: gated, subjectBase: taskBase, tree: source.tree,
+                sourceHead: source.sourceHead, sourceAttempt: source.sourceAttempt, sourceTs: source.sourceTs,
+              }) });
+            }
             resumedTask.gates = ["test"];
             reservedRetry = true;
             // A fresh execution, never this resume's replay measurement: its uninterrupted red is a
@@ -6957,8 +7140,11 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           (harvestAuthor !== undefined && owesOutsideScopeRefresh(t, lastRound, own, subject)) || forcedUnmeasured(true));
         const freshTimeout = !fundedRefresh && !persisted && !recheck && !satisfiedGate && !outsideScopeForced && (
           (harvestAuthor !== undefined && owesTimeoutRefresh(t, lastRound, gateSubject.commit)) || forcedUnmeasured(false));
-        gateSubject.reuseSemantics = declaredGates.includes("test") && force.kind !== "unprovable"
-          && (reuseOnApproval ?? (freshTimeout || outsideScopeForced || force.kind === "pending"));
+        gateSubject.reuseSemantics = force.kind !== "unprovable" && (
+          (recheckingReviewPark && force.kind === "none")
+          || (declaredGates.includes("test") && (reuseOnApproval ?? (freshTimeout || outsideScopeForced || force.kind === "pending")))
+          || (!recheck && !unsettledRecheck && !harvestAuthor && !satisfiedGate && replayedGates !== undefined && replayComparable)
+        );
         // C: a measurement this forced round EXECUTES fresh — its forced test above all — is independent
         // evidence, never a replay measurement; only a gate the interrupted round already journaled is.
         if (outsideScopeForced || fundedRefresh) {
@@ -6973,7 +7159,12 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           capPark = undefined; // a regate is another battery under the same decision
         }
         const batteryConfig = gateConfig;
-        if (!persisted) journal.phaseStart(t.id, "gates");
+        if (scopeGrant && (persisted || !await admitGrant())) {
+          await park(t, persisted ? "recheck cannot settle persisted gates before scope admission" : staleGrantReason,
+            "infra", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode);
+          return;
+        }
+        if (!persisted) journal.phaseStart(t.id, "gates", { rerunGates: rerunGates(resumedTask, batteryConfig) });
         if (freshTimeout) {
           journal.append("gate-fresh-forced", t.id, { gate: "test", attempt: gateSubject.attempt, commit: gateSubject.commit, reason: "no-commit-timeout-red", resumed: true });
         }
@@ -7026,6 +7217,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           // Leg-2 (OBS-1052): the run-scoped two-strike tally — without it retirement is inert and a
           // flaking seat is re-asked on every task.
           reviewNoVerdicts,
+          explainRerun: true, worktreeRebuilt: true,
           recheck: recheck || remeasure, // OBS-1055: a recheck discards cached reds — the battery re-measures what the operator questioned
           cachedRedBypass: freshTimeout ? "timeout-fresh" : outsideScopeForced ? "out-of-scope-fresh" : undefined,
           ...(force.kind !== "none" || freshTimeout || outsideScopeForced || recheckingTestPark ? { pendingFreshForce: true as const } : {}),
@@ -7035,7 +7227,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
               if (e.gate === "test") reserveAtTest?.();
               if (recheckingTestPark && e.gate === "review") await reprobeReviewSeats();
               notePhaseStart(e);
-              journal.phaseStart(t.id, phaseForGate(e.gate), { gate: e.gate, index: e.index, total: e.total, ...(e.parentAt === undefined ? {} : { parallel: true }) });
+              if (!e.awaitingSeat) startGatePhase(t.id, e.gate, {
+                index: e.index, total: e.total, ...(e.parentAt === undefined ? {} : { parallel: true }),
+                ...(e.rerunReason === undefined ? {} : { rerunReason: e.rerunReason }),
+              });
               return;
             }
             if (e.phase === "note") {
@@ -7090,7 +7285,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         const approvedCommits = await commitsAheadOf(taskBase, wt);
         const persistGateEvidence = () => {
           graph = addEvidence(graph, t.id, { commits: approvedCommits, gateResults: results });
-          saveGraph(repoRoot, graph);
+          saveProjection(graph);
         };
         const n = rs?.attempts ?? 0;
         const settled = await settleResults(results, {
@@ -7357,19 +7552,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // session-resume choice, and the mode is journaled so the ledger can price repairs against
       // fresh re-dispatches. Read from the JOURNAL, before this dispatch's own event lands: a run that
       // stopped between funding the repair and sending it resumes still carrying the findings.
-      const decided = workerRoutingEvents(effectiveEvents(journaledSoFar), t.id);
-      const approvalAt = decided.reduce((at, e, i) => e.event === "task-approved" ? i : at, -1);
-      const upheldRepair = decided[approvalAt]?.data.release === "review-upheld"
-        && !decided.slice(approvalAt + 1).some((e) => e.event === "worker-launch" || e.event === "repair-attempt")
-        && repairRouting.funding === undefined
-        ? upheldFeedbackByTask(decided).get(t.id) : undefined;
+      const upheldRepair = repairRouting.brief;
       const reproducerQuotes = journaledSoFar.flatMap((row) => row.taskId === t.id && row.event === "gate-result"
         && row.data.gate === "review" && Array.isArray(row.data.reproducers)
         ? row.data.reproducers.flatMap((entry) => entry && typeof entry.fingerprint === "string" && typeof entry.text === "string"
           ? [`Reproducer for \`${entry.fingerprint}\`:\n${entry.text}`] : []) : []);
       const operatorContext = approvalReviewContext(journaledSoFar, t.id);
       let repairFindings = repairRouting.funding?.findings
-        ?? (upheldRepair ? `review: ${upheldRepair}` : undefined);
+        ?? (upheldRepair ? `review: ${upheldRepair.details}` : undefined);
       // OBS-254, one layer below the upheld brief: the ordinary gate-fail brief was loop-local, so any
       // path that rebuilt this task's state (a resume, `--retry-failed`, a fresh daemon) dispatched a
       // retry that had forgotten why it was retrying. Re-derived from the journal here, at prompt-build
@@ -7526,8 +7716,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         });
         journal.phaseStart(t.id, "worker", { attempt, assignment });
         // Publish running only after the journal can account for it.
-        graph = setStatus(graph, t.id, "running");
-        saveGraph(repoRoot, graph);
+        if (!scopeGrant) {
+          graph = setStatus(graph, t.id, "running");
+          saveProjection(graph);
+        }
       };
       // Repairs record their dispatch after the carry and route have been verified.
       if (!repairRouting.pending) recordDispatch();
@@ -7596,8 +7788,16 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // missing would have the worker patch an incomplete tree and forbid it from rebuilding the
       // rest. The fresh ladder owns this dispatch instead. `retryMode` is corrected before
       // worker-launch records it, so the ledger's launch event names what the worker actually got.
+      let dispatchFeedback = feedback;
       if (repairFindings !== undefined && lostCommits.length > 0) {
         journal.append("repair-cancelled", t.id, { reason: "carry incomplete", attempted: commitsToCarry, lost: lostCommits });
+        // Capture the instruction for the dispatch that enacts the uphold before
+        // retiring it from the feedback carried into later dispatches.
+        if (repairRouting.uphold && !dispatchFeedback.includes(upholdInstruction)) {
+          dispatchFeedback = `${upholdInstruction}\n${dispatchFeedback}`;
+        }
+        feedback = feedback.replace(`${upholdInstruction}\n`, "");
+        if (!repairRouting.uphold) dispatchFeedback = feedback;
         repairFindings = undefined;
         retryMode = "fresh";
       }
@@ -7605,14 +7805,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         const landed = await commitsAheadOf(taskBase, wt);
         if (repairFindings !== undefined && landed.length > 0) {
           const events = journal.read();
-          const approval = decided[approvalAt]!;
+          const approval = upheldRepair.row;
           const verdict = upheldVerdictIndex(events, approval);
           journal.append("repair-attempt", t.id, {
             repair: repairReachSinceApproval(events, t.id).length + 1,
             charge: repairsSinceApproval(events, t.id) + 1, of: MAX_REPAIRS,
             gates: ["review"], commits: landed.length, contract: "class",
-            sourceAuthor: repairRouting.source, uphold: true, upholdApprovalLine: physicalLine(decided, approvalAt),
-            findings: `review: ${upheldRepair}`,
+            sourceAuthor: repairRouting.source, uphold: true, upholdApprovalLine: upheldRepair.line,
+            findings: `review: ${upheldRepair.details}`,
             reviewClosure: verdict === undefined ? missingReviewClosure : reviewClosureForVerdict(events, verdict),
           });
           retryMode = "repair";
@@ -7634,6 +7834,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // ~20m of onboarding to rediscover a diff and a finding the journal already held.
       // The diff is measured HERE, from the worktree the worker will actually open, after the carry —
       // never from the pre-recreation tree, so what the brief quotes is what the worker has.
+      // The repair contract belongs to this dispatch. A later retry rebuilds it
+      // from funding still in force, while ordinary gate feedback remains available.
       if (repairFindings) {
         const raw = await shGit(`git diff ${shq(taskBase)}..HEAD`, wt);
         const cap = gateConfig.gates.diffCap ?? DEFAULT_DIFF_CAP; // same cap the next battery would use
@@ -7667,11 +7869,11 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         const rest = withoutRulings(upheldQuote && brief.includes(upheldQuote)
           ? editFindingsProse(unquotedFeedback, reproducerQuotes, (prose) => prose.replace(upheldQuote, "").replace(/\n{3,}/g, "\n\n").trim())
           : unquotedFeedback);
-        feedback = rest && !brief.includes(rest) ? `${brief}\n\n${rest}` : brief;
+        dispatchFeedback = rest && !brief.includes(rest) ? `${brief}\n\n${rest}` : brief;
         journal.append("repair-dispatch", t.id, { workerDispatchOrdinal, diffBytes: Buffer.byteLength(diff, "utf8"), capped, ...(capped ? { droppedFiles } : {}) });
       }
-      if (feedback || priorNamed.length > 0) {
-        feedback = augmentRetryBrief(feedback, { attempted: commitsToCarry, carried: carriedCommits, present: presentCommits });
+      if (dispatchFeedback || priorNamed.length > 0) {
+        dispatchFeedback = augmentRetryBrief(dispatchFeedback, { attempted: commitsToCarry, carried: carriedCommits, present: presentCommits });
       }
       if (cfg.setup) {
         // v1.22 T3: setup runs inside the task worktree — seal herdr control vars so a setup script
@@ -7686,7 +7888,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         }
       }
       const promptTask = await taskWithMaterializedContext(repoRoot, journal, wt, t, attempt);
-      const promptFile = writePrompt(journal.dir, promptTask, attempt, feedback, nonce);
+      const promptFile = writePrompt(journal.dir, promptTask, attempt, dispatchFeedback, nonce);
       const adapter = getAdapter(assignment.adapter, adapters);
       const attemptStallMs = taskTimeoutMinutes * 60_000;
       let focused: FocusedVerifyBroker | undefined;
@@ -7820,6 +8022,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       Object.defineProperty(workerSlotOpts, "agent", { value: assignment.adapter });
       const owner = { taskId: t.id, attempt, groupFile, marker: dispatchScript,
         identities: new Map<number, string>(), descendants: new Map<number, string>() };
+      if (scopeGrant && (recheck || !await admitGrant(true))) {
+        await park(t, staleGrantReason, "infra", assignment, attempt, startMs, gateFails, consults, tokens, metered, retryMode);
+        return;
+      }
       const slot = await trackedDriver.slot(wt, `${t.id}-worker-${assignment.adapter}-a${attempt}-${runTag}`, workerSlotOpts);
       // Register immediately so the task's failure handler owns cleanup of every subsequent throw.
       workerOwners.set(slot, owner);
@@ -9407,7 +9613,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       await waitForBaseline(t.id);
       stallReaps = 0; stallSeat = undefined;
       graph = setStatus(graph, t.id, "gated");
-      saveGraph(repoRoot, graph);
+      saveProjection(graph);
       // OBS-47: re-assert the node_modules link BEFORE gates run on any attempt. A worker may have
       // deleted/replaced the symlink provisioned at worktree creation (run-20260717-004803 T5 lost two
       // attempts + a consult to this); restore it harness-side so a prior attempt's environment damage
@@ -9434,7 +9640,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         if (e.phase === "start") {
           if (e.gate === "test") reserveAtTest?.();
           notePhaseStart(e);
-          journal.phaseStart(t.id, phaseForGate(e.gate), { gate: e.gate, index: e.index, total: e.total, ...(e.parentAt === undefined ? {} : { parallel: true }) });
+          if (!e.awaitingSeat) startGatePhase(t.id, e.gate, {
+            index: e.index, total: e.total, ...(e.parentAt === undefined ? {} : { parallel: true }),
+            ...(e.rerunReason === undefined ? {} : { rerunReason: e.rerunReason }),
+          });
           return;
         }
         if (e.phase === "note") {
@@ -9497,7 +9706,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         outsideScopeForced = !fundedRefresh && !explicitlyFundedAttempt && owesOutsideScopeRefresh(t, lastRoundRows, taskEvents, subject);
         const freshTimeout = !fundedRefresh && !explicitlyFundedAttempt && !outsideScopeForced && owesTimeoutRefresh(t, lastRoundRows, gateSubject.commit);
         const batteryConfig = gateConfig;
-        journal.phaseStart(t.id, "gates");
+        const explainRerun = previousRound >= 0 || attempt > 0 || retryMode !== "fresh" || explicitlyFundedAttempt || opts.resume;
+        journal.phaseStart(t.id, "gates", explainRerun ? { rerunGates: rerunGates(t, batteryConfig) } : {});
         if (freshTimeout) {
           journal.append("gate-fresh-forced", t.id, { gate: "test", attempt, priorAttempt: attempt - 1, commit: gateSubject.commit, reason: "no-commit-timeout-red" });
         }
@@ -9526,6 +9736,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           results = previousRows.map((row) => {
             const g = restoreGateRow({ ...row.data, gate: String(row.data.gate), details: String(row.data.details) });
             return { ...g, meta: { ...g.meta,
+              ...(isSemanticGate(g.gate) && row.data.reused !== true && row.data.replayedFromAttempt === undefined
+                ? { sourceHead: row.data.subjectHead, sourceAttempt: row.data.attempt, sourceTs: row.ts } : {}),
               ...(g.gate === "review" && row.data.reviewedCommit !== undefined
                 ? { reviewVerdictLine: row.data.reviewVerdictLine ?? physicalLine(allEvents, allEvents.indexOf(row)) } : {}),
               // Row 337 (D-2181 D3, D-2184 add.46): the copy carries its lender's source unchanged (replaySource),
@@ -9555,6 +9767,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             commands, testProof, ...testIntentGate(force.kind !== "none"), baseline, channels: pools.review, modelAuthExclusions: modelAuthExclusions(cfg, adapters, health), judgeChannels: pools.judge, authorChannels, health, adapters, cfg: batteryConfig, artifactDir: journal.dir,
             collateral: collateral.get(t.id) ?? [],
             selectTests: !testGateFailed,
+            ...(explainRerun ? { explainRerun: true as const } : {}),
+            worktreeRebuilt: recreation !== undefined, operatorRerun,
             cachedRedBypass: operatorRerun ? "operator-rerun" : freshTimeout ? "timeout-fresh" : outsideScopeForced ? "out-of-scope-fresh" : undefined,
             ...(force.kind !== "none" ? { pendingFreshForce: true as const } : {}),
             via: cfg.visibility.llm === "pane"
@@ -9583,7 +9797,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         }
         results.forEach(classifyInfraResult);
         graph = addEvidence(graph, t.id, { commits, gateResults: results, artifacts: [promptFile] });
-        saveGraph(repoRoot, graph);
+        saveProjection(graph);
         if (results.some((g) => g.gate === "test" && !g.pass && !isInterruptedResult(g)
           && !(cfg.executionPolicy?.boundedInfrastructure && failureDisposition(g) === "infrastructure"))) testGateFailed = true;
 
@@ -9898,7 +10112,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       graph = { ...graph, tasks: graph.tasks.map((task) => ({
         ...task, files: files.get(task.id)!, ...(held.has(task.id) ? { status: "human" as const } : {}),
       })) };
-      saveGraph(repoRoot, graph);
+      saveProjection(graph);
       journal.appendSplitBookkeeping(REMOVAL_SPLIT_COMPLETE, undefined, { ...key, rehashLine: transition.line });
     } finally { serialization.release(); }
     settlingSplit = false;
@@ -9949,7 +10163,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
                 cleanupErrors.push({ slot: slot.name, attempt: owner.attempt, error: String(error) });
               }
             }
-            if (fatalStop.signal.aborted) return;
+            if (fatalStop.signal.aborted) throw fatalStop.signal.reason;
             const cleanupEvidence = cleanupErrors.length ? { cleanupErrors } : {};
             // Row 412 (D-2187 add.67, add.159): every park below prints the creation's recovery record
             const recordKey = worktreePath(repoRoot, `${branch}--${t.id}`);
@@ -10007,13 +10221,19 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
               await park(t, kept.message, "infra", null, 0, Date.now(), 0, 0, undefined, 0, "fresh", kept.data);
               return;
             }
-            const taskEvents = journal.read().filter((e) => e.taskId === t.id);
+            const events = journal.read();
+            const stopped = stoppedBeforeDispatch(events, { event: "task-failed", taskId: t.id });
+            if (!stopped && pendingScopeGrants(events).some((row) => row.taskId === t.id)) {
+              await park(t, String(err), "infra", null, 0, Date.now(), 0, 0, undefined, 0, "fresh", cleanupEvidence);
+              return;
+            }
+            const taskEvents = events.filter((e) => e.taskId === t.id);
             const dispatch = lastRoutedDispatch(taskEvents, t.id);
             // OBS-206: shared rule with `resume --retry-failed` — see classifyTaskFailure.
-            const kind: ParkKind = classifyTaskFailure(taskEvents);
+            const kind: ParkKind = stopped ? "dispatch" : classifyTaskFailure(taskEvents);
             const attempts = dispatch && Number.isInteger(dispatch.data.attempt) ? dispatch.data.attempt as number : 0;
             graph = setStatus(graph, t.id, "failed");
-            saveGraph(repoRoot, graph);
+            saveProjection(graph);
             // a trust refusal keeps its task-failed ending; the record rides in its error text (D-2187 add.159)
             journal.append("task-failed", t.id, { error: withKeptSafetyRefs(recordKey, String(err), {}).message, kind, attempts, ...cleanupEvidence });
             journal.telemetry({ taskId: t.id, shape: t.shape, adapter: "-", model: "-", channel: "-", attempts: 0, outcome: "failed", durationMs: 0 });
@@ -10074,7 +10294,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       for (const s of keptSlots) await closeSlot(s); // panes persist for the run's duration, then clean up
     }
 
-    saveGraph(repoRoot, graph);
+    saveProjection(graph);
     const byStatus = (s: string) => graph.tasks.filter((t) => t.status === s).map((t) => t.id);
     // buckets derived from the graph at summary time (D-01/D-02); the loop has exited with
     // inflight.size === 0, so the five buckets sum to graph.tasks.length by construction.
@@ -10086,7 +10306,12 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       human: byStatus("human"),
       blocked: blockedTasks(graph).map((t) => t.id),
       pending: pendingTasks(graph).map((t) => t.id),
+      ...(resumedPendingScopeGrants.length ? { resumedPendingScopeGrants } : {}),
     };
+
+    const stopped = replayStoppedFailures(journal.read()).pending;
+    const stoppedTasks = summary.failed.filter((id) => stopped.has(id));
+    if (stoppedTasks.length) summary.stoppedBeforeDispatch = stoppedTasks;
 
     fatalPhase = "baseline";
     await baselineCapture.catch(error => {
@@ -10173,7 +10398,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // new battery if dispatch actually moves the tip or changes its commands.
       continue closeLoop;
     }
-    const outstanding = outstandingApprovals(journal.read());
+    const closeEvents = journal.read();
+    const pendingGrants = pendingScopeGrantLines(closeEvents);
+    if (pendingGrants.length) summary.pendingScopeGrants = pendingGrants;
+    const outstanding = outstandingApprovals(closeEvents);
     summary.approvalDisposition = outstanding.length === 0 ? "complete" : "outstanding";
     if (outstanding.length > 0) summary.outstandingApprovals = outstanding;
     const forgiven = forgivenFingerprints(journal.read());

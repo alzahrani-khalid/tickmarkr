@@ -29,6 +29,8 @@ import {
   effectiveEvents,
   readJournalSnapshot,
   hasAdjacentScopeAudit,
+  pendingScopeGrantLines,
+  pendingScopeGrants,
   replayScopeAmendments,
   type JournalSnapshot,
   physicalLine,
@@ -41,6 +43,8 @@ import {
   recordedTaskFailureKind,
   runHasEnded,
   type TaskPhase,
+  type LimitSource,
+  gateRoundOutcomeLines,
   restoresUpheldFeedback,
   visibleControls,
   withPhysicalLine,
@@ -315,6 +319,8 @@ type LivePhase = {
   attempt: number;
   /** The gate the row names, read from the event's own `gate` field — never from the phase word. */
   gate?: GateName;
+  limitMs?: number;
+  limitSource?: LimitSource;
   /**
    * When the DAEMON last proved this worker alive, and by what evidence (`worker-contact`). A
    * headless channel prints nothing to its pane for its whole run, so pane silence is not worker
@@ -350,58 +356,71 @@ const phaseGate = (phase: TaskPhase): string | undefined => {
   return phase.startsWith("gate:") ? phase.slice("gate:".length) : undefined;
 };
 
-// A phase is live only between its append-only start marker and the matching real outcome. A newer
-// start for the same task supersedes the prior phase (gates → named gate, worker retry → worker).
-// No clock participates in this fold: time only decorates the derived live interval at render time.
-const livePhases = (events: JournalEvent[]): Map<string, LivePhase> => {
-  const live = new Map<string, LivePhase>();
-  for (let order = 0; order < events.length; order++) {
-    const event = events[order]!;
-    if (event.event === "run-start" || event.event === "run-resume" || event.event === "run-end" || event.event === "superseded") {
+// Semantic siblings have independent completion rows. A round or task boundary retires both.
+export const livePhases = (events: JournalEvent[]): Map<string, Map<string, LivePhase>> => {
+  const live = new Map<string, Map<string, LivePhase>>();
+  for (const [order, event] of events.entries()) {
+    if (["run-start", "run-resume", "run-end", "superseded"].includes(event.event)) {
       live.clear();
       continue;
     }
-    if (event.event === "phase-start" && event.taskId) {
-      const phase = taskPhase(event.data.phase);
+    const { taskId, data } = event;
+    if (!taskId) continue;
+    const own = live.get(taskId);
+    if (event.event === "phase-start") {
+      const phase = taskPhase(data.phase);
       const startedAt = Date.parse(event.ts);
-      const attempt = typeof event.data.attempt === "number" && Number.isInteger(event.data.attempt) && event.data.attempt >= 0
-        ? event.data.attempt
-        : 0;
-      const gate = recordedGate(event.data.gate);
-      if (phase && Number.isFinite(startedAt)) {
-        live.set(event.taskId, { taskId: event.taskId, phase, startedAt, order, attempt, ...(gate ? { gate } : {}) });
+      if (!phase || !Number.isFinite(startedAt)) continue;
+      const gate = recordedGate(data.gate);
+      const key = gate ?? phaseGate(phase) ?? phase;
+      const parallel = key === "acceptance" || key === "review";
+      const phases = own ?? new Map<string, LivePhase>();
+      for (const prior of phases.keys()) {
+        if (!parallel || (prior !== "acceptance" && prior !== "review")) phases.delete(prior);
       }
-      continue;
-    }
-    if (!event.taskId) continue;
-    const active = live.get(event.taskId);
-    if (!active) continue;
-    // The daemon proves a silent worker alive by hashing its worktree and journals that proof as
-    // `worker-contact`. It is evidence ABOUT the live phase, never its outcome, so it decorates the
-    // entry and is deliberately absent from the `matched` set below.
-    if (event.event === "worker-contact" && active.phase === "worker") {
-      const at = Date.parse(event.ts);
-      if (Number.isFinite(at)) {
-        active.lastContactAt = at;
-        if (typeof event.data.evidence === "string") active.contactEvidence = event.data.evidence;
+      const attempt = typeof data.attempt === "number" && Number.isInteger(data.attempt) && data.attempt >= 0
+        ? data.attempt : 0;
+      const limitMs = typeof data.limitMs === "number" && Number.isSafeInteger(data.limitMs) && data.limitMs > 0
+        ? data.limitMs : undefined;
+      const limitSource = data.limitSource === "run-start" || data.limitSource === "resume"
+        || data.limitSource === "baseline" || data.limitSource === "default" ? data.limitSource : undefined;
+      phases.set(key, { taskId, phase, startedAt, order, attempt, gate, limitMs, limitSource });
+      live.set(taskId, phases);
+    } else if (own) {
+      if (["task-done", "task-failed", "task-human", "task-approved", "task-dispatch", "merge"].includes(event.event)) {
+        live.delete(taskId);
+      } else if (event.event === "gate-result") {
+        own.delete("gates");
+        const gate = recordedGate(data.gate);
+        if (gate) own.delete(gate);
+      } else if (event.event === "worker-result") {
+        own.delete("worker");
+      } else if (event.event === "worker-contact") {
+        const worker = own.get("worker");
+        const at = Date.parse(event.ts);
+        if (worker && Number.isFinite(at)) {
+          worker.lastContactAt = at;
+          if (typeof data.evidence === "string") worker.contactEvidence = data.evidence;
+        }
       }
-      continue;
+      if (own.size === 0) live.delete(taskId);
     }
-    const gate = active.gate ?? phaseGate(active.phase);
-    const matched =
-      (active.phase === "worker" && event.event === "worker-result")
-      || (active.phase === "gates" && event.event === "gate-result")
-      || (gate !== undefined && event.event === "gate-result" && event.data.gate === gate)
-      || (active.phase === "merge" && event.event === "merge")
-      || event.event === "task-done"
-      || event.event === "task-failed"
-      || event.event === "task-human"
-      || event.event === "task-approved"
-      || event.event === "task-dispatch";
-    if (matched) live.delete(event.taskId);
   }
   return live;
 };
+
+const newestPhase = (phases?: ReadonlyMap<string, LivePhase>): LivePhase | undefined =>
+  [...(phases?.values() ?? [])].reduce<LivePhase | undefined>((latest, phase) =>
+    latest === undefined || phase.order > latest.order ? phase : latest, undefined);
+
+export function runningGateLimits(phases?: ReadonlyMap<string, LivePhase>) {
+  const limited = [];
+  for (const [gate, phase] of phases ?? []) {
+    if (gate !== "acceptance" && gate !== "review" && gate !== "test") continue;
+    limited.push({ gate, limitMs: phase.limitMs ?? null, limitSource: phase.limitSource ?? "unknown" });
+  }
+  return limited;
+}
 
 // A gate the journal named is rendered by that name. Only a phase the journal left ungated falls
 // back to the phase word — the word alone cannot tell an acceptance round from a review one, since
@@ -1138,8 +1157,8 @@ export function statusRecord(runId: string, graph: RunGraph,
 ): RunRecord {
   let engagement = statusEngagement(events, graphDefinitionHash(graph));
   let projectedGraph: RunGraph | undefined;
-  if (!engagement.comparable && effectiveEvents(events).some((row) =>
-    row.event === "task-approved" && hasAdjacentScopeAudit(events, row))) {
+  if (!engagement.comparable && (events.some((row) => row.event === "graph-rehash" && row.data.admissionLine !== undefined)
+    || effectiveEvents(events).some((row) => row.event === "task-approved" && hasAdjacentScopeAudit(events, row)))) {
     try {
       const projected = replayScopeAmendments(graph, events);
       const comparison = statusEngagement(events, graphDefinitionHash(projected));
@@ -1175,6 +1194,7 @@ export const recordProjection = (record: RunRecord | undefined, graph: RunGraph,
   // OBS-1178: a refused or unsound decision released nothing, so the activity fold never reads it.
   const activity = projectActivity(record?.runId ?? "", trackJournalRows(record?.runId ?? "",
     effectiveEvents(events).map((raw, sourceIndex) => ({ raw, sourceIndex }))), graph.tasks);
+  const pendingGrants = new Set(pendingScopeGrants(events).map((row) => row.taskId));
   const tasks = graph.tasks.map(task => {
     const row = rows.get(task.id);
     const evidence = events.filter(event => event.taskId === task.id);
@@ -1201,7 +1221,7 @@ export const recordProjection = (record: RunRecord | undefined, graph: RunGraph,
       typeof event.data.role === "string" || typeof event.data.agent === "string");
     return {
       id: task.id, deps: task.deps, status: row?.state ?? task.status,
-      phase, lastEvidenceAt: last?.ts,
+      phase: pendingGrants.has(task.id) ? "pending scope grant" : phase, lastEvidenceAt: last?.ts,
       responsible: responsibility ? {
         role: typeof responsibility.data.role === "string" ? responsibility.data.role : undefined,
         agent: typeof responsibility.data.agent === "string" ? responsibility.data.agent : undefined,
@@ -1232,7 +1252,7 @@ export function ownerlessRunningTasks(graph: RunGraph, record: RunRecord | undef
   const phases = livePhases(currentEvents);
   const dispatched = new Set(currentEvents.filter(event => event.event === "task-dispatch").map(event => event.taskId));
   return new Set(running.filter(task => {
-    const phase = phases.get(task.id);
+    const phase = newestPhase(phases.get(task.id));
     const current = activity.get(task.id);
     const state = current?.state;
     // The daemon owns the dispatch throughout worktree creation and setup, before a worker exists.
@@ -1416,9 +1436,11 @@ const renderFrame = (
   // stale phase markers; unknown identity deliberately does not, preserving pre-identity journals.
   const daemon = daemonLiveness(events);
   const reruns = testRerunLines(original?.events ?? [], daemon);
+  const gateOutcomes = gateRoundOutcomeLines(events);
   const rerunRows = (taskId: string): string[] => {
     const line = reruns.get(taskId);
-    return line === undefined ? [] : [line];
+    return [...(line === undefined ? [] : [line]),
+      ...(gateOutcomes.get(taskId) ?? []).map(outcome => `    ${sanitizeTaskText(outcome)}`)];
   };
   const comparable = record?.comparable ?? false;
   const rehashAt = record?.rehashAt;
@@ -1447,7 +1469,7 @@ const renderFrame = (
   }
   const projection = recordProjection(record, g, () => daemon.state !== "dead");
   const ownerless = ownerlessRunningTasks(g, record, daemon, projection.activity);
-  const anomalies = runningAnomaly(ownerless).map(sanitizeTaskText);
+  const anomalies = [...runningAnomaly(ownerless), ...(comparable ? pendingScopeGrantLines(events) : [])].map(sanitizeTaskText);
   const taskRows = projection.rows;
   // Preserve the plain table's compact status vocabulary using the same snapshot as its evidence.
   const replayed = new Map([...taskRows].flatMap(([id, row]) => row.state === undefined ? [] : [[id,
@@ -1493,9 +1515,10 @@ const renderFrame = (
     ? workerPaneLocators(events, runId, keepPanesSetting(cwd))
     : new Map<string, string>();
   const taskIds = new Set(g.tasks.map((task) => task.id));
-  const phases = comparable && daemon.state !== "dead" ? livePhases(events) : new Map<string, LivePhase>();
+  const phases = comparable && daemon.state !== "dead" ? livePhases(events) : new Map<string, Map<string, LivePhase>>();
   for (const taskId of phases.keys()) if (!taskIds.has(taskId) || ownerless.has(taskId)) phases.delete(taskId);
-  const hotPhase = [...phases.values()].sort((a, b) => a.order - b.order).at(-1);
+  const allPhases = [...phases.values()].flatMap(own => [...own.values()]);
+  const hotPhase = [...allPhases].sort((a, b) => a.order - b.order).at(-1);
   // CG1: the three lead lines — finished, wall, needs you from the CURRENT owed-check fold — open
   // every frame, plain and terminal; the header below keeps every comparability, supersession and verify fact.
   const owed = runId ? currentOwed(events, cwd) : undefined;
@@ -1561,7 +1584,7 @@ const renderFrame = (
       || (failureKind !== undefined && isQualityFailureParkKind(failureKind))
       || (st === "failed" && failureKind === undefined)
     );
-    const livePhase = phases.get(t.id);
+    const livePhase = newestPhase(phases.get(t.id));
     const isStarved = !livePhase && starved.has(t.id);
     const recordedSummary = projection.summaries.get(t.id)!;
     const anomaly = ownerless.has(t.id);
@@ -1599,6 +1622,9 @@ const renderFrame = (
     return { t, st, merged, failureKind, redTier, label, assignCol, isStarved, phrase, channel, ctx, authors, livePhase, pane, summary, anomaly, ...gates };
   });
 
+  const limitRows = (taskId: string) => runningGateLimits(phases.get(taskId)).map(({ gate, limitMs, limitSource }) =>
+    `    ${gate} running · limitMs ${limitMs ?? "unknown"} · limitSource ${limitSource}`);
+
   if (!unicode) {
     // Keep the machine task-title columns intact; projection details occupy their own line.
     // Phase-aware frames use ASCII spinners so pipes never receive terminal-only braille/ANSI.
@@ -1617,6 +1643,7 @@ const renderFrame = (
         `    ${summaryText(summary)}`,
         ...(states.includes(UNCONFIGURED_PROOF_TEXT) ? [`    test ${UNCONFIGURED_PROOF_TEXT}`] : []),
         ...rerunRows(t.id),
+        ...limitRows(t.id),
         ...recoveryLinesForTask(t.id).map((line) => `    ${line}`),
       ];
     });
@@ -1639,7 +1666,7 @@ const renderFrame = (
       ].join("\n"),
       ...(hotPhase ? { hotPhase } : {}),
       ...(runId ? { runId } : {}),
-      workerPhases: [...phases.values()].filter((phase) => phase.phase === "worker"),
+      workerPhases: allPhases.filter((phase) => phase.phase === "worker"),
       events,
     };
   }
@@ -1756,7 +1783,7 @@ const renderFrame = (
     && workerSilenceMs(cell.livePhase, now, workerLiveness.get(cell.t.id)) >= 60_000;
   const tableRows = (): string[] => {
     const rerunBoardRows = (taskId: string): string[] =>
-      rerunRows(taskId).flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "      " }));
+      [...rerunRows(taskId), ...limitRows(taskId)].flatMap((line) => wrapCells(line, boardColumns, { continuationPrefix: "      " }));
     const idWidth = Math.min(8, Math.max(5, ...cells.map((cell) => cellWidth(cell.t.id))));
     const areaWidth = 16;
     const depsWidth = 14;
@@ -1889,7 +1916,7 @@ const renderFrame = (
     ).join("\n"),
     ...(hotPhase ? { hotPhase } : {}),
     ...(runId ? { runId } : {}),
-    workerPhases: [...phases.values()].filter((phase) => phase.phase === "worker"),
+    workerPhases: allPhases.filter((phase) => phase.phase === "worker"),
     events,
   };
 };
@@ -1955,7 +1982,7 @@ const oneLine = (cwd: string, namedRunId?: string): string => {
   const crash = fatalRunEndCause(events);
   return sanitizeTaskText([
     record.runId, ...(crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd)),
-    ...removedLines(removed), ...statusNotes(events), ...anomalies,
+    ...removedLines(removed), ...statusNotes(events), ...anomalies, ...(record.comparable ? pendingScopeGrantLines(events) : []),
   ].join(" · "));
 };
 

@@ -2,6 +2,15 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.35.0 — pending-decision closure and recovery
+
+- Fixed the known defects from 2.34.0's accepted-risk T7 review. Approval and recheck readers now share the decision fold (T1). A scope grant takes effect when the daemon admits the decision (T2). A recheck without a recoverable worktree keeps the task parked (T4). Run 3948's owed review `5a6958abcbc69361` remains accepted risk pending a separate post-publish discharge (R426).
+- For review timeouts like Basair's, status shows the effective limit and its source to make clear when a changed limit will take effect on resume (T7). A late check accounts for proved host sleep and enforces the active-time bound (T8). Review retries reuse valid checks, and status explains which gates were reused or ran again and why (T9, T13).
+- `tickmarkr unlock --runner-lease` can recover a runner lease with a dead holder (T6). A stopped acceptance oracle is cleaned up with its process tree, including a bounded wait for surviving children (T5).
+- `tickmarkr verify --config-overlay` sets `gates.diffCap` and `review.timeoutMs` for one invocation (T10).
+- Baseline tests use explicit barriers for capture and budget timing. A deliberate halt during baseline capture before the first dispatch can be recovered with `resume --retry-failed` (T11).
+- The Linux export lane requires Git 2.56.1 or newer. `--allow-untested-git` explicitly permits an older version and records the override in the evidence (T12).
+
 ## v2.34.0 — focused verification, owed reviews, and board liveness
 
 - Workers can request focused verification of their own committed candidate. Fresh runs require a runnable test command or an explicit no-tests declaration. A declaration appears as unconfigured test proof, and changed test files use the existing hang ceiling.

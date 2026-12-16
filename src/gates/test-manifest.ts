@@ -1,10 +1,7 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { performance } from "node:perf_hooks";
 import { verificationPhase, withVerificationJob } from "../run/verification-job.js";
 import { type FailureWindow, interruptedReason, LISTING_INVOCATION_SUFFIX } from "../run/recovery.js";
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
@@ -13,6 +10,14 @@ import { shq } from "../adapters/types.js";
 import { beginGateEvidence, redactGateOutput, type GateEvidenceOptions, type BaselineFileDuration } from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
 import { FORK_CAP_ENV, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, verificationProtocol, withoutGitReplacements, type PhaseCapacityStamp } from "../run/git.js";
+
+import type { HostClock, HostInterruption, TimeoutObservation } from "../run/host-interruption.js";
+import { describeTimeout } from "../run/host-interruption.js";
+export {
+  CLOCK_JUMP_SLACK_MS, classifyPollGap, resetHangClocksForTests, resetSleepEvidenceForTests,
+  runWithInterruptionSink, setHangClocksForTests, setSleepEvidenceForTests,
+  type HangClocks, type HostInterruption, type SleepEvidence, type SleepSegment,
+} from "../run/host-interruption.js";
 
 // Outside the shared dependency symlink and ignored by the shipped repository.
 export const VITEST_CACHE_ENV = "TICKMARKR_VITEST_CACHE_DIR";
@@ -497,89 +502,6 @@ export function fileHangBudgetMs(file: string, baselineDurations?: readonly Base
   return Math.min(ceiling, Math.max(FILE_HANG_SLACK * known, longest));
 }
 
-/**
- * OBS-953 (+add): a per-file hang budget counted in raw wall time charged a lid-close to the file that
- * was running. Each poll compares how far the wall clock and the monotonic clock advanced since the
- * last one. Wall advancing more than monotonic by over CLOCK_JUMP_SLACK_MS is a DETECTED discontinuity
- * (`host-suspend`): its offset is subtracted from the active elapsed time of every file started before
- * it ended. A poll that arrives overdue while both clocks advanced together is recorded as `unknown`
- * and subtracts nothing — an ambiguous gap never excuses an active hang. Whether the host really slept
- * is not provable from these clocks (a manually set clock jumps the same way); only the offset is.
- */
-export const CLOCK_JUMP_SLACK_MS = 1_000;
-export interface HostInterruption {
-  kind: "host-suspend" | "unknown";
-  /** Wall time of the previous poll and of the poll that observed the gap. */
-  from: number;
-  to: number;
-  wallMs: number;
-  monoMs: number;
-  /** The wall-over-monotonic offset of a detected suspend; 0 for an unknown gap. */
-  subtractedMs: number;
-}
-export interface HangClocks { wall: () => number; mono: () => number }
-const systemClocks: HangClocks = { wall: () => Date.now(), mono: () => performance.now() };
-let hangClocks = systemClocks;
-export const setHangClocksForTests = (clocks: HangClocks): void => { hangClocks = clocks; };
-export const resetHangClocksForTests = (): void => { hangClocks = systemClocks; };
-
-/** A poll gap worth recording, or undefined for an on-time poll. */
-export function classifyPollGap(prev: { wall: number; mono: number }, now: { wall: number; mono: number }, pollMs: number): HostInterruption | undefined {
-  const wallMs = now.wall - prev.wall;
-  const monoMs = now.mono - prev.mono;
-  const gap = { from: prev.wall, to: now.wall, wallMs, monoMs };
-  if (wallMs - monoMs > CLOCK_JUMP_SLACK_MS) return { kind: "host-suspend", ...gap, subtractedMs: wallMs - monoMs };
-  if (monoMs > pollMs + CLOCK_JUMP_SLACK_MS) return { kind: "unknown", ...gap, subtractedMs: 0 };
-  return undefined;
-}
-/**
- * v2.6.8 P4: an overdue poll on Darwin asks the kernel when it last slept and woke (`sysctl -n kern.sleeptime
- * kern.waketime`), synchronously and bounded, before that poll's hang decision; the segment's overlap with the gap is
- * credited as `host-suspend`. Unreadable evidence is unknown and credits 0. NAMED RESIDUAL: the kernel keeps only the
- * MOST RECENT segment, so a gap holding several sleeps or maintenance DarkWakes credits only the last one — that
- * under-credit fails closed: the file can still be killed as a hang, as on 2.6.7.
- */
-export interface SleepSegment { sleep: number; wake: number }
-export interface SleepEvidence {
-  platform: () => NodeJS.Platform;
-  /** The synchronous OS-command boundary (spawnSync's shape). */
-  command: (file: string, args: string[], opts: { encoding: "utf8"; timeout: number; maxBuffer: number; killSignal: "SIGKILL" }) =>
-    { status: number | null; signal: NodeJS.Signals | null; stdout?: string; stderr?: string; error?: Error };
-  /** Replaces the default sysctl reader; production supplies none. */
-  reader?: () => SleepSegment | undefined;
-}
-const systemSleepEvidence: SleepEvidence = { platform: () => process.platform, command: (file, args, opts) => spawnSync(file, args, opts) };
-let sleepEvidence = systemSleepEvidence;
-export const setSleepEvidenceForTests = (evidence: Partial<SleepEvidence>): void => { sleepEvidence = { ...systemSleepEvidence, ...evidence }; };
-export const resetSleepEvidenceForTests = (): void => { sleepEvidence = systemSleepEvidence; };
-const SYSCTL_TIMEOUT_MS = 1_000, SYSCTL_MAX_BYTES = 4_096;
-const SYSCTL_STAMP = /^\{ sec = (\d{1,15}), usec = (\d{1,6}) \} [A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
-/** Lazy: runs only from an overdue poll, never at import. A timeout or overrun of 1000 ms, a signal, nonzero exit, more
- * than 4096 combined output bytes, or a truncated, unparseable or reversed pair is unknown. spawnSync SIGKILLs the child
- * at either bound and joins it: a child ignoring SIGTERM cannot hold the poll, so hang enforcement still runs. */
-function readDarwinSleepSegment(): SleepSegment | undefined {
-  const startedMs = hangClocks.mono();
-  const r = sleepEvidence.command("sysctl", ["-n", "kern.sleeptime", "kern.waketime"], { encoding: "utf8", timeout: SYSCTL_TIMEOUT_MS, maxBuffer: SYSCTL_MAX_BYTES, killSignal: "SIGKILL" });
-  const out = r.stdout ?? "", err = r.stderr ?? "";
-  if (hangClocks.mono() - startedMs >= SYSCTL_TIMEOUT_MS || r.error || r.signal || r.status !== 0
-    || Buffer.byteLength(out) + Buffer.byteLength(err) > SYSCTL_MAX_BYTES) return undefined;
-  const [sleep, wake, ...rest] = out.replace(/\n$/, "").split("\n").map((line) => SYSCTL_STAMP.exec(line))
-    .map((m) => m ? Number(m[1]) * 1000 + Number(m[2]) / 1000 : NaN);
-  return !rest.length && sleep! < wake! ? { sleep: sleep!, wake: wake! } : undefined;
-}
-/** One overdue gap's evidence: its wall-over-monotonic offset and its overlap [sleep, wake] with the kernel segment. */
-interface SuspendCredit { from: number; to: number; offsetMs: number; sleep: number; wake: number }
-/** Per gap, a file started at `startedAt` is credited the larger of the offset it sat through and its own overlap with
- * the kernel segment: the same suspend is never counted twice, and nothing before the file started is credited. */
-const suspendedSince = (credits: readonly SuspendCredit[], startedAt: number): number =>
-  credits.reduce((sum, c) => sum + Math.max(Math.min(c.offsetMs, Math.max(0, c.to - Math.max(c.from, startedAt))),
-    Math.max(0, c.wake - Math.max(c.sleep, startedAt))), 0);
-
-// The daemon journals each interruption where it ran (task gate, tip verify); no sink, no journal row.
-const interruptionSink = new AsyncLocalStorage<(interruption: HostInterruption) => void>();
-export const runWithInterruptionSink = <T>(sink: (interruption: HostInterruption) => void, run: () => Promise<T>): Promise<T> =>
-  interruptionSink.run(sink, run);
-
 export interface ManifestRunResult {
   capacityStamp?: PhaseCapacityStamp;
   evidenceReceipt: GateEvidenceReceipt;
@@ -594,6 +516,7 @@ export interface ManifestRunResult {
   hangActiveMs?: number;
   hangWallMs?: number;
   interruptions: HostInterruption[];
+  timeout?: TimeoutObservation;
   /** The child's own pid (its process GROUP id too, since it is spawned detached) — for a caller
    * that wants to prove the group is really gone after a hang kill (`process.kill(-pid, 0)` throws). */
   pid?: number;
@@ -632,30 +555,9 @@ export function runManifestedTest(
   let hangBudgetMs: number | undefined;
   let hangActiveMs: number | undefined;
   let hangWallMs: number | undefined;
-  let poll: ReturnType<typeof setInterval> | undefined;
+  let hangTimeout: TimeoutObservation | undefined;
   const interruptions: HostInterruption[] = [];
-  const credits: SuspendCredit[] = [];
-  let creditedUntil = -Infinity;
-  const sink = interruptionSink.getStore();
-  let last = { wall: hangClocks.wall(), mono: hangClocks.mono() };
-  const checkHang = (atCeiling = false) => {
-    const at = { wall: hangClocks.wall(), mono: hangClocks.mono() };
-    let gap = classifyPollGap(last, at, pollMs);
-    last = at;
-    if (gap) {
-      let os: SleepSegment | undefined;
-      if (sleepEvidence.platform() === "darwin") {
-        try { os = (sleepEvidence.reader ?? readDarwinSleepSegment)(); } catch { os = undefined; }
-        last = { wall: hangClocks.wall(), mono: hangClocks.mono() }; // the bounded read itself is no poll gap
-      }
-      // Clipped to this gap and past any segment already credited, so a repeated pair never credits twice.
-      const sleep = Math.max(os?.sleep ?? Infinity, gap.from, creditedUntil), wake = Math.min(os?.wake ?? -Infinity, gap.to);
-      const osMs = wake > sleep ? wake - sleep : 0;
-      if (osMs) creditedUntil = wake;
-      credits.push({ from: gap.from, to: gap.to, offsetMs: gap.subtractedMs, ...(osMs ? { sleep, wake } : { sleep: 0, wake: 0 }) });
-      if (osMs > gap.subtractedMs) gap = { ...gap, kind: "host-suspend", subtractedMs: osMs };
-      interruptions.push(gap); sink?.(gap);
-    }
+  const checkHang = (clock: HostClock, atCeiling: boolean) => {
     const report = readTestReport(opts.reportPath);
     if (!report || report.nonce !== opts.nonce) return;
     for (const file of opts.manifest) {
@@ -663,13 +565,14 @@ export function runManifestedTest(
       if (startedAt === undefined || file in report.completed) continue;
       const budget = opts.changedPaths?.has(file) ? overallCeilingMs
         : Math.min(overallCeilingMs, Math.max(hangBudgetFloorMs, fileHangBudgetMs(file, opts.baselineDurations, overallCeilingMs, opts.longestFile)));
-      const wallMs = at.wall - startedAt;
-      const activeMs = wallMs - suspendedSince(credits, startedAt);
+      const wallMs = clock.wallNow - startedAt;
+      const activeMs = wallMs - clock.suspendedSince(startedAt);
       if (activeMs >= budget || (atCeiling && budget === overallCeilingMs)) {
         killedFile = file;
         hangBudgetMs = budget;
         hangActiveMs = activeMs;
         hangWallMs = wallMs;
+        hangTimeout = clock.timeout(budget, budget, startedAt);
         if (!atCeiling) controller.abort();
         return;
       }
@@ -681,25 +584,21 @@ export function runManifestedTest(
       ? opts.continuationListing ? "continuation-discovery" : "discovery"
       : opts.phase ?? "first-pass", opts.configuredCommand),
     onReceipt: receipt => {
-      if (opts.evidence?.invocationHook && receipt.outcome !== "started") clearInterval(poll);
       evidence.observe(killedFile && receipt.outcome === "cancelled" ? { ...receipt, outcome: "timed-out" } : receipt);
     },
-    env, signal: controller.signal, onTimeout: () => checkHang(true),
-    onSpawn: (childPid) => {
-      pid = childPid;
-      // Neither the per-file clocks nor the command ceiling includes lease queue time.
-      clearInterval(poll);
-      last = { wall: hangClocks.wall(), mono: hangClocks.mono() };
-      poll = setInterval(checkHang, pollMs);
-    },
+    env, signal: controller.signal,
+    deadlineCheckMs: pollMs,
+    onDeadlineCheck: checkHang,
+    onHostInterruption: gap => interruptions.push(gap),
+    onSpawn: childPid => { pid = childPid; },
   }).then((result) => {
     const evidenceReceipt = evidence.finish(result.stdout, result.stderr);
     return {
       evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt],
       ...(opts.phase ? { capacityStamp: { phase: opts.phase, nonce: opts.nonce, capacity: pid === undefined ? undefined : result.capacity } } : {}),
-      exitCode: result.signalExit ? undefined : result.code,
+      exitCode: result.signalExit || result.timedOut ? undefined : result.code,
       stdout: result.stdout, stderr: result.stderr,
-      report: readTestReport(opts.reportPath), killedFile, hangBudgetMs, hangActiveMs, hangWallMs, interruptions, pid,
+      report: readTestReport(opts.reportPath), killedFile, hangBudgetMs, hangActiveMs, hangWallMs, interruptions, pid, timeout: hangTimeout ?? result.timeout,
     };
   }).catch((error: unknown) => {
     if (error instanceof Error && (!(error instanceof GateInvocationRefusal) || error.step === "closing")) {
@@ -707,7 +606,7 @@ export function runManifestedTest(
       Object.assign(error, { evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt] });
     }
     throw error;
-  }).finally(() => { clearInterval(poll); });
+  });
 }
 
 export interface ManifestGateOutcome {
@@ -763,7 +662,10 @@ export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir
     evidence: opts.evidence, manifest: [], nonce: `${opts.nonce}${LISTING_INVOCATION_SUFFIX}`, reportPath: join(opts.dir, `listing-${opts.nonce}.json`), env: opts.env,
     overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS,
   });
-  const discoveryError = (message: string) => Object.assign(new Error(message), { evidenceReceipt: listed.evidenceReceipt, evidenceReceipts: listed.evidenceReceipts });
+  const discoveryError = (message: string) => Object.assign(
+    new Error(message + (listed.timeout ? `\ntimeout: ${describeTimeout(listed.timeout)}` : "")),
+    { evidenceReceipt: listed.evidenceReceipt, evidenceReceipts: listed.evidenceReceipts, timeout: listed.timeout },
+  );
   if (listed.exitCode !== 0) throw discoveryError(`vitest cannot list files (exit ${listed.exitCode ?? "signal"}): ${listed.stderr || listed.stdout}`);
   let files: string[];
   try {
@@ -986,21 +888,24 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           ? `\nhost interruptions: ${interruptions.map(i => `${i.kind} ${Math.round(i.wallMs)}ms wall / ${Math.round(i.monoMs)}ms monotonic, ${Math.round(i.subtractedMs)}ms subtracted`).join("; ")}`
           : "";
         return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts, pass: verdict.pass, kind: verdict.kind,
-          details: verdict.details + interrupted + diagnostics,
+          details: verdict.details + (invoked.timeout ? `\ntimeout: ${describeTimeout(invoked.timeout)}` : "") + interrupted + diagnostics,
           classification: verdict.meta.classification as "infra" | "regression" | undefined,
           meta: { ...verdict.meta, nonce, manifest: files, manifestPath, listingCommand: invocation.listing, verification,
             ...(recovery ? { recovery, retryable: false } : {}), ...(interruptions.length ? { interruptions } : {}),
             ...(!verdict.pass && failureWindows.length ? { failureWindows } : {}),
+            ...(invoked.timeout ? { timeout: invoked.timeout } : {}),
             spawnedCommand, processExit: invoked.exitCode, pid: invoked.pid, stdoutPath, stderrPath },
           exitCode: invoked.exitCode ?? -1, reportPath });
       } catch (error) {
         const invocationRefused = error instanceof GateInvocationRefusal;
-        const evidenceReceipt = (error as { evidenceReceipt?: GateEvidenceReceipt })?.evidenceReceipt;
-        if (evidenceReceipt) evidenceReceipts.push(...((error as { evidenceReceipts?: GateEvidenceReceipt[] }).evidenceReceipts ?? [evidenceReceipt]));
+        const failed = error as { evidenceReceipt?: GateEvidenceReceipt; evidenceReceipts?: GateEvidenceReceipt[]; timeout?: TimeoutObservation } | undefined;
+        const evidenceReceipt = failed?.evidenceReceipt;
+        if (evidenceReceipt) evidenceReceipts.push(...(failed?.evidenceReceipts ?? [evidenceReceipt]));
         return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts, pass: false, kind: retainedFirstVerdict?.kind ?? "infra", classification: retainedFirstVerdict?.kind === "work" ? "regression" : "infra", exitCode: -1, reportPath,
           details: (retainedFirstVerdict ? `${retainedFirstVerdict.details}\n` : "") + (recovery ? `single fork retry ${recovery.retryNonce} after ${recovery.firstNonce}: ` : "") + (error instanceof Error ? error.message : String(error)),
           meta: { ...(retainedFirstVerdict?.meta ?? { classification: "infra", infra: true }), ...(retainedFirstVerdict ? { firstPass: retainedFirstVerdict.meta } : {}), ...(invocationRefused ? { invocationRefused: error.step, retryable: false } : { manifestDiscoveryFailed: true }), spawnedCommand, verification,
             ...(recovery ? { recovery, retryable: false } : {}), ...(manifestPath ? { manifestPath } : {}),
+            ...(failed?.timeout ? { timeout: failed.timeout } : {}),
             ...(interruptions.length ? { interruptions } : {}), ...(failureWindows.length ? { failureWindows } : {}) } });
       }
     });

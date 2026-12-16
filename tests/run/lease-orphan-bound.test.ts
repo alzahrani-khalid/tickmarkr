@@ -2,7 +2,7 @@ import * as childProcesses from "node:child_process";
 import { realpathSync, unlinkSync } from "node:fs";
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import {
-  LeaseOrphanTimeout, readHolder, REPOSITORY_LEASE_TOKEN_ENV, repositoryLeasePath, tryReserve, withRepositoryLease,
+  describeLeaseWait, LeaseOrphanTimeout, readHolder, REPOSITORY_LEASE_TOKEN_ENV, repositoryLeasePath, tryReserve, withRepositoryLease,
   type RepositoryLeaseHolder, type RepositoryLeaseOptions,
 } from "../../src/run/lease.js";
 import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
@@ -10,7 +10,7 @@ import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 // Row 573 (D-2187 add.670): control the process census and clock while using the real lease file and queue.
 vi.mock("node:child_process", async (importOriginal) => ({ ...await importOriginal<typeof import("node:child_process")>() }));
 beforeAll(async () => { await import("../../src/run/suite-census.js"); }); // warm the diagnostics' lazy import before advancing time
-beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] }); });
+beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] }); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 const deadPid = 2_000_000_000;
@@ -106,6 +106,9 @@ test("the wait line repeats at its interval while the blocker lives", async () =
   expect(onWait).toHaveBeenCalledExactlyOnceWith(holder, blockers);
   await vi.advanceTimersByTimeAsync(1);
   expect(onWait.mock.calls).toEqual([[holder, blockers], [holder, blockers]]);
+  for (const [owner, left] of onWait.mock.calls) {
+    expect(describeLeaseWait(owner, left)).toContain("tickmarkr unlock --runner-lease");
+  }
   await vi.advanceTimersByTimeAsync(24);
   expect(onWait).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(1);

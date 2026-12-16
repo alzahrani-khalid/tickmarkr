@@ -41,6 +41,91 @@ export function runStartTestEvidence(events: readonly JournalEvent[]): { intent:
   return { intent: start?.testIntent, commands: start?.commands };
 }
 
+export type LimitSource = "run-start" | "resume" | "default" | "baseline" | "unknown";
+export type GateLimit = { limitMs: number; limitSource: Exclude<LimitSource, "unknown"> };
+
+export function recordedReviewLimit(events: readonly JournalEvent[]): GateLimit | { limitSource: "unknown" } {
+  const session = [...events].reverse().find((row) => row.event === "run-start" || row.event === "run-resume");
+  const policy = session?.data.effectivePolicy as { config?: { review?: { timeoutMs?: unknown } } } | undefined;
+  const limitMs = policy?.config?.review?.timeoutMs;
+  if (typeof limitMs !== "number" || !Number.isInteger(limitMs) || limitMs <= 0) return { limitSource: "unknown" };
+  return { limitMs, limitSource: session?.event === "run-resume" ? "resume" : "run-start" };
+}
+
+export const GATE_RERUN_REASONS = [
+  "subject changed", "inputs changed", "no usable verdict", "forced", "operator rerun", "worktree rebuilt",
+] as const;
+export type GateRerunReason = typeof GATE_RERUN_REASONS[number];
+
+function gateRoundOutcome({ event, data }: JournalEvent): string | undefined {
+  const gate = data.gate as GateName;
+  if (!GATE_NAMES.includes(gate)) return;
+  if (event === "gate-reused-verdict" || event === "gate-reused" || event === "gate-replayed") {
+    return data.skipped === true ? `${gate} skipped` : `${gate} reused (identity)`;
+  }
+  if (event === "gate-waiver-carried") return `${gate} waived`;
+  if ((event === "phase-start" || event === "gate-result") && GATE_RERUN_REASONS.includes(data.rerunReason as GateRerunReason)) {
+    return `${gate} ran again (${data.rerunReason})`;
+  }
+}
+
+/** One reading per gate in a retry battery. A later selected/full result can replace a screen,
+ * and a closed battery leaves its declared but untouched gates unreached. */
+export function gateRoundOutcomeLines(events: readonly JournalEvent[]): Map<string, string[]> {
+  type Round = { planned: GateName[]; outcomes: Map<GateName, string>; closed: boolean };
+  const byTask = new Map<string, Round[]>();
+  const active = new Map<string, Round>();
+  const open = (task: string, planned: GateName[]) => {
+    const round: Round = { planned, outcomes: new Map(), closed: false };
+    const rounds = byTask.get(task) ?? [];
+    rounds.push(round);
+    byTask.set(task, rounds);
+    active.set(task, round);
+    return round;
+  };
+  const close = (task: string) => {
+    const round = active.get(task);
+    if (round) round.closed = true;
+    active.delete(task);
+  };
+
+  for (const row of events) {
+    const { taskId, data, event } = row;
+    if (["run-start", "run-end", "run-resume", "superseded"].includes(event)) {
+      for (const task of active.keys()) close(task);
+    }
+    if (!taskId) continue;
+    if (["task-human", "task-failed", "task-done", "task-dispatch", "merge"].includes(event)
+      || (event === "phase-start" && ["gates", "worker", "merge"].includes(String(data.phase)))
+      || (event === "review-infra-retry" && Array.isArray(data.rerunGates))) close(taskId);
+    if (Array.isArray(data.rerunGates)) {
+      open(taskId, data.rerunGates.filter((gate): gate is GateName => GATE_NAMES.includes(gate)));
+      continue;
+    }
+    const gate = data.gate as GateName;
+    if (!GATE_NAMES.includes(gate)) continue;
+    const outcome = gateRoundOutcome(row);
+    const round = active.get(taskId);
+    if (outcome) {
+      (round ?? open(taskId, [])).outcomes.set(gate, outcome);
+    } else if (round?.planned.includes(gate) && event === "gate-result") {
+      if (data.unseated === true || data.noEligibleReviewer === true || data.gateOwed === gate || data.judgeIndependent === false) {
+        round.outcomes.set(gate, `${gate} unseated`);
+      } else if (data.skipped === true && (data.noVerdict !== true || !round.outcomes.has(gate))) {
+        round.outcomes.set(gate, `${gate} skipped`);
+      }
+    }
+  }
+
+  return new Map([...byTask].map(([task, rounds]) => [task, rounds.flatMap(round => {
+    const outcomes = new Map(round.outcomes);
+    if (round.closed) for (const gate of round.planned) {
+      if (!outcomes.has(gate)) outcomes.set(gate, `${gate} unreached`);
+    }
+    return [...outcomes.values()].map(outcome => `${visibleControls(task)} ${outcome}`);
+  })]));
+}
+
 export type TaskPhase = "worker" | "gates" | `gate:${GateName}` | "judge" | "review" | "merge";
 
 export function phaseForGate(gate: GateName): TaskPhase {
@@ -150,7 +235,7 @@ export const RECHECK_RELEASE = "recheck" as const;
 export const APPROVAL_REFUSED = "approval-refused" as const;
 // A withdrawal can change the hash of a released graph without changing its spec.
 // Keep this compensation distinct from the graph-rehash that publishes a spec release.
-const SCOPE_REVERTED = "scope-reverted";
+export const SCOPE_REVERTED = "scope-reverted";
 
 /** OBS-1178: the journal row a decision answers — its physical 1-based line plus its timestamp. */
 export interface DecisionBinding { line: number; ts: string }
@@ -260,50 +345,58 @@ export const withPhysicalLine = <T extends JournalEvent>(row: T, line: number): 
 /** OBS-1178: an approval neither enacted nor refused yet, and — when it may not be enacted — why. */
 export interface OpenDecision { taskId: string; line: number; stale?: string }
 
-// Preparation starts a bound uphold or recheck but leaves it revocable until launch or battery.
-// A new park or failure alone never proves an approval started.
 const PREPARES_DECISIONS = new Set(["task-dispatch", "repair-dispatch", "resume-restore", "worktree-recreation"]);
-const ENACTS_DECISIONS = new Set([
-  ...PREPARES_DECISIONS, "worker-launch", "recheck-battery", "task-done",
-]);
+const PLAIN_ENACTMENT = new Set([...PREPARES_DECISIONS, "worker-launch", "recheck-battery", "task-done"]);
+
+
+type DecisionState = "pending" | "started" | "closed" | "stale" | "superseded" | "refused" | "removed";
+interface DecisionLine {
+  row: JournalEvent;
+  index: number;
+  action: PendingApprovalAction;
+  state: DecisionState;
+  stale?: string;
+  inertBound?: boolean;
+  previous?: { decision: DecisionLine; state: "pending" | "started" };
+}
+interface RepairFunding { row: JournalEvent; findings: string }
 
 /**
- * OBS-1178: THE decision fold. Every reader of task-approved rows — the replay folds, the daemon's
- * startup, sweep and pending-action folds, scope-amendment replay and its audits, status and both
- * cockpits — reads decisions through it, so no two surfaces can disagree on whether one happened.
- *
- * `effective` holds the PHYSICAL lines of the task-approved rows whose effects may apply: a row that
- * was sound when an enactment row consumed it (bound by line and timestamp to the task's newest park,
- * a waive also to that park's failed gate, or a recheck to the newest failure with no park after it;
- * a legacy row carrying no binding only when no park or failure landed between it and that
- * enactment), plus a row still open that is sound NOW. A refused row is never effective, and neither is an open row that no
- * longer binds — a newer park or failure landed, or it names none — whatever unrelated rows landed
- * around it. An enactment row also consumes the task's park and failure: a decision naming either
- * after the task moved on is stale, while the decisions that enactment already consumed stay effective.
- * `open` lists every unenacted, unrefused row with why it may not be enacted, and `refused` the lines
- * an approval-refused row answered. A removal cancels open decisions and permanently closes that task
- * to new decisions. Its already enacted decisions remain effective historical evidence.
+ * The decision ledger uses physical lines. Enacted history remains effective after the
+ * work it authorized closes. Only the latest pending decision can authorize more work.
+ * Stale lines remain available to the refusal audit until the daemon answers them.
  */
-export function foldDecisions(events: readonly JournalEvent[]): { effective: Set<number>; open: OpenDecision[]; refused: Set<number>; removed: Set<string> } {
+export function foldDecisions(events: readonly JournalEvent[]) {
   const { ignored: refunded } = workerLaunchRefunds(events);
+  const stoppedPreparations = new Set<JournalEvent>();
+  for (const [at, row] of events.entries()) {
+    if (!stoppedBeforeDispatch(events, row, at)) continue;
+    // A restore can enact an approval on a gate-only path. When the engagement
+    // stopped before dispatch, its preparation leaves the earlier binding open.
+    for (let i = at - 1; i >= 0; i--) {
+      const prior = events[i]!;
+      if (startsEngagement(prior)) break;
+      if (prior.taskId === row.taskId && PREPARES_DECISIONS.has(prior.event)) stoppedPreparations.add(prior);
+    }
+  }
   const lineOf = (i: number): number => physicalLine(events, i);
   const token = (i: number | undefined): string => i === undefined ? "none" : bindingToken({ line: lineOf(i), ts: String(events[i]!.ts) });
   const names = (binding: DecisionBinding, i: number | undefined): boolean => i !== undefined && lineOf(i) === binding.line && events[i]!.ts === binding.ts;
   const parks = new Map<string, number>();
   const failures = new Map<string, number>();
-  const pending = new Map<string, number[]>();
+  const latest = new Map<string, DecisionLine>();
+  const unanswered = new Map<string, Set<DecisionLine>>();
   const removed = new Set<string>();
   const effective = new Set<number>();
   const refused = new Set<number>();
-  const approvalsByLine = new Map<number, { row: JournalEvent; index: number }>();
+  const lines = new Map<number, DecisionLine>();
   const lastWorkerTurn = new Map<string, number>();
-  // Preparation establishes that the release bound when work started. It does not spend
-  // the worker or battery. A dispatch failure can still be retried under that release.
-  const started = new Set<number>();
-  // Why the decision at `index` may not be enacted against the rows read so far; `open` refuses an unbound row outright.
-  const judge = (taskId: string, index: number, open: boolean): string | undefined => {
-    if (started.has(index)) return undefined;
-    const row = events[index]!;
+  const revocableBatteries = new Map<string, DecisionLine>();
+  const refusalTasks = new Set<string>();
+
+  const judge = (taskId: string, decision: DecisionLine, allowLegacy: boolean): string | undefined => {
+    const { row, index, state } = decision;
+    if (state === "started" || decision.inertBound) return undefined;
     const park = parks.get(taskId);
     const failure = failures.get(taskId);
     const parkBinding = recordedBinding(row.data.park);
@@ -320,88 +413,195 @@ export function foldDecisions(events: readonly JournalEvent[]): { effective: Set
         ? undefined
         : `bound to failure ${bindingToken(failureBinding)} but the newest failure is ${token(failure)} and the newest park ${token(park)}`;
     }
-    // Enacted history written before decisions carried bindings stays readable unless a park or failure
-    // superseded it before its enactment. An open unbound row is refused whatever order it landed in.
-    if (!open && Math.max(park ?? -1, failure ?? -1) < index) return undefined;
+    if (allowLegacy && Math.max(park ?? -1, failure ?? -1) < index) return undefined;
     return `an unbound decision names no park token (the newest park is ${token(park)}) — refusing an unbound release`;
   };
-  events.forEach((e, i) => {
-    const taskId = e.taskId;
-    if (!taskId || removed.has(taskId)) return;
-    if (!refunded.has(e) && (e.event === "worker-launch" || e.event === "task-done")) lastWorkerTurn.set(taskId, i);
-    if (e.event === TASK_REMOVED_EVENT) {
-      // Row 581 (D-2187 add.669): cancel every open line without granting it enactment.
-      pending.delete(taskId);
-      parks.delete(taskId);
-      failures.delete(taskId);
-      removed.add(taskId);
-    } else if (e.event === "task-approved") {
-      approvalsByLine.set(lineOf(i), { row: e, index: i });
-      pending.set(taskId, [...(pending.get(taskId) ?? []), i]);
-    } else if (e.event === APPROVAL_REFUSED) {
-      // A refusal voids the rows its `lines` name (every open row of its task when it names none).
-      const named = Array.isArray(e.data.lines) ? new Set<unknown>(e.data.lines) : undefined;
-      const kept = (pending.get(taskId) ?? []).filter((at) => {
-        if (named !== undefined && !named.has(lineOf(at))) return true;
-        refused.add(lineOf(at));
-        return false;
-      });
-      if (kept.length) pending.set(taskId, kept); else pending.delete(taskId);
-      // A battery can measure a candidate and still refuse to fund a repair. Its observations
-      // stay in the journal while its approval's authority is withdrawn.
-      if (e.data.rollbackBattery === true) {
-        for (const line of named ?? []) {
-          if (typeof line !== "number") continue;
-          const approval = approvalsByLine.get(line);
-          if (approval?.row.taskId !== taskId || approval.row.data.release !== RECHECK_RELEASE
-              || (lastWorkerTurn.get(taskId) ?? -1) > approval.index) continue;
-          if (effective.delete(line)) refused.add(line);
-        }
-      }
-    } else if (ENACTS_DECISIONS.has(e.event) && !refunded.has(e)) {
-      const kept: number[] = [];
-      for (const at of pending.get(taskId) ?? []) {
-        const { release, park, failure } = events[at]!.data;
-        if (PREPARES_DECISIONS.has(e.event) && (release === REVIEW_UPHELD_RELEASE || release === RECHECK_RELEASE)) {
-          // Older journals also established an uphold at restore. The brief is active
-          // from that point, but the worker turn is still owed and can be refused.
-          const legacyRestore = e.event === "resume-restore" && release === REVIEW_UPHELD_RELEASE
-            && park === undefined && failure === undefined;
-          if (judge(taskId, at, e.event !== "task-dispatch" && !legacyRestore) === undefined) started.add(at);
-          kept.push(at);
-        } else if (judge(taskId, at, false) === undefined) effective.add(lineOf(at));
-      }
-      if (kept.length) {
-        pending.set(taskId, kept);
+
+  const close = (taskId: string, decision: DecisionLine, state: DecisionState) => {
+    decision.state = state;
+    unanswered.get(taskId)?.delete(decision);
+  };
+
+  events.forEach((row, index) => {
+    const taskId = row.taskId;
+    if (!taskId || stoppedPreparations.has(row)) return;
+    const event = row.event;
+    const decision = latest.get(taskId);
+    if (event === "task-approved") {
+      if (row.data.amendment !== undefined && (row.data.deferred === true
+        ? !deferredScopeAmendment(row)
+        : (row.data.release === REVIEW_UPHELD_RELEASE || row.data.release === RECHECK_RELEASE) && !hasAdjacentScopeAudit(events, row))) return;
+      const next: DecisionLine = { row, index, action: approvalAction(taskId, row), state: "pending" };
+      lines.set(lineOf(index), next);
+      if (removed.has(taskId)) {
+        next.state = "removed";
         return;
       }
-      pending.delete(taskId);
-      // The task moved on: its park and failure are consumed, so a later decision naming either is stale.
+      const bound = recordedBinding(row.data.park) || row.data.release === RECHECK_RELEASE && recordedBinding(row.data.failure);
+      const priorOwed = decision?.state === "started" ||
+        decision?.state === "pending" && judge(taskId, decision, false) === undefined;
+      // An unsound decision remains visible for the refusal audit. A legacy
+      // unbound row can still enact when there is no sound decision to displace.
+      if (bound || priorOwed) {
+        const stale = judge(taskId, next, false);
+        if (stale !== undefined) {
+          next.stale = stale;
+          next.state = "stale";
+        } else if (next.action.authority === "inert") next.inertBound = true;
+      }
+      const own = unanswered.get(taskId) ?? new Set<DecisionLine>();
+      own.add(next);
+      unanswered.set(taskId, own);
+      if (next.state === "stale" && priorOwed) return;
+
+      revocableBatteries.delete(taskId);
+      if (decision?.state === "pending" || decision?.state === "started") {
+        decision.stale = judge(taskId, decision, false);
+        if (decision.stale === undefined) {
+          next.previous = { decision, state: decision.state };
+          if (decision.state === "started") effective.add(lineOf(decision.index));
+          close(taskId, decision, "superseded");
+        } else {
+          decision.state = "stale";
+        }
+      }
+      latest.set(taskId, next);
+      return;
+    }
+    if (removed.has(taskId)) return;
+    if (event === TASK_REMOVED_EVENT) {
+      for (const open of unanswered.get(taskId) ?? []) close(taskId, open, "removed");
+      revocableBatteries.delete(taskId);
+      removed.add(taskId);
+      return;
+    }
+    if (event === APPROVAL_REFUSED) {
+      refusalTasks.add(taskId);
+      const named = Array.isArray(row.data.lines) ? new Set<unknown>(row.data.lines) : undefined;
+      for (const open of unanswered.get(taskId) ?? []) {
+        const line = lineOf(open.index);
+        if (named !== undefined && !named.has(line)) continue;
+        refused.add(line);
+        close(taskId, open, "refused");
+      }
+      for (const line of named ?? []) {
+        if (typeof line !== "number") continue;
+        const approval = lines.get(line);
+        if (approval?.row.taskId !== taskId) continue;
+        const superseded = approval.state === "superseded";
+        // A battery can measure a candidate and still refuse to fund a repair.
+        const rollback = row.data.rollbackBattery === true && approval.row.data.release === RECHECK_RELEASE
+          && (lastWorkerTurn.get(taskId) ?? -1) <= approval.index && effective.delete(line);
+        if (superseded || rollback) {
+          if (revocableBatteries.get(taskId) === approval) revocableBatteries.delete(taskId);
+          effective.delete(line);
+          refused.add(line);
+          close(taskId, approval, "refused");
+        }
+      }
+      if (decision?.state === "refused") {
+        let previous = decision.previous;
+        while (previous && (named === undefined || previous.decision.state === "refused")) {
+          if (named === undefined) {
+            const line = lineOf(previous.decision.index);
+            refused.add(line);
+            effective.delete(line);
+            close(taskId, previous.decision, "refused");
+          }
+          previous = previous.decision.previous;
+        }
+        if (previous) {
+          const restored = previous.decision;
+          restored.state = previous.state;
+          unanswered.get(taskId)?.add(restored);
+          latest.set(taskId, restored);
+        } else {
+          latest.delete(taskId);
+        }
+      }
+      return;
+    }
+
+    const prepares = PREPARES_DECISIONS.has(event);
+    const isLaunch = event === "worker-launch";
+    const launch = isLaunch && !refunded.has(row);
+    const done = event === "task-done";
+    const battery = event === "recheck-battery";
+    if (launch || done) lastWorkerTurn.set(taskId, index);
+    if (launch || done || event === "task-human") revocableBatteries.delete(taskId);
+    // Settlement ends the engagement. A later refusal cannot reopen a
+    // decision that was displaced while this engagement was still active.
+    if (decision && (launch || done || event === "task-human" || battery)) decision.previous = undefined;
+
+    let retainBinding = false;
+    if (decision?.state === "pending" || decision?.state === "started") {
+      const { action } = decision;
+      const uphold = action.release === REVIEW_UPHELD_RELEASE;
+      const recheck = action.authority === "battery";
+      const waiver = decision.row.data.release === GATE_SATISFIED_RELEASE;
+      if (done || event === "task-human" && decision.state === "started" && action.authority !== "inert") {
+        if (action.authority !== "inert" && judge(taskId, decision, done) === undefined) effective.add(lineOf(decision.index));
+        close(taskId, decision, "closed");
+      } else if ((uphold || recheck) && (prepares || isLaunch && !launch)) {
+        // Even a refunded reservation proves that work started. Only its spending
+        // is rewound. Legacy upholds could first establish their binding at restore.
+        const legacy = event === "task-dispatch" || isLaunch || event === "resume-restore" && uphold
+          && decision.row.data.park === undefined && decision.row.data.failure === undefined;
+        if (judge(taskId, decision, legacy) === undefined) decision.state = "started";
+        retainBinding = true;
+      } else if (!refunded.has(row)) {
+        // Pre-binding journals could record a waiver followed by an ordinary
+        // dispatch. Preserve that enacted risk in the historical ledger.
+        const legacyWaiver = waiver && decision.row.data.park === undefined && PLAIN_ENACTMENT.has(event);
+        const enacts = uphold ? launch
+          : recheck ? launch || battery
+          : waiver ? event === "worktree-recreation" || legacyWaiver
+          : action.authority === "worker" && PLAIN_ENACTMENT.has(event);
+        if (enacts) {
+          const stale = judge(taskId, decision, true);
+          if (stale === undefined) {
+            effective.add(lineOf(decision.index));
+            close(taskId, decision, "closed");
+            if (recheck && battery) revocableBatteries.set(taskId, decision);
+          } else {
+            decision.state = "stale";
+            decision.stale = stale;
+          }
+        } else if (waiver && (prepares || launch || battery)) {
+          retainBinding = true;
+        }
+      }
+    }
+    if (done) {
+      for (const open of unanswered.get(taskId) ?? []) close(taskId, open, "closed");
+    }
+    if (event === "task-human") parks.set(taskId, index);
+    else if (event === "task-failed" && !stoppedBeforeDispatch(events, row, index)) failures.set(taskId, index);
+    else if (done || !retainBinding && !refunded.has(row) && (prepares || launch || battery)) {
       parks.delete(taskId);
       failures.delete(taskId);
-    } else if (e.event === "task-human" || e.event === "task-failed") {
-      if (e.event === "task-human" && pending.has(taskId)) {
-        // A new park closes a started engagement. Preserve its history through removal,
-        // leaving decisions that never started subject to the usual stale-binding check.
-        const kept = pending.get(taskId)!.filter((at) => {
-          if (!started.has(at)) return true;
-          effective.add(lineOf(at));
-          return false;
-        });
-        if (kept.length) pending.set(taskId, kept); else pending.delete(taskId);
-      }
-      (e.event === "task-human" ? parks : failures).set(taskId, i);
     }
   });
+
   const open: OpenDecision[] = [];
-  for (const [taskId, rows] of pending) {
-    for (const at of rows) {
-      const stale = judge(taskId, at, true);
-      if (stale === undefined) effective.add(lineOf(at));
-      open.push({ taskId, line: lineOf(at), ...(stale === undefined ? {} : { stale }) });
+  const pending = new Map<string, DecisionLine>();
+  const outstanding = new Set<string>();
+  for (const [taskId, decisions] of unanswered) {
+    for (const decision of decisions) {
+      const stale = decision.stale ?? judge(taskId, decision, false);
+      if (stale !== undefined) {
+        decision.state = "stale";
+        decision.stale = stale;
+      } else {
+        if (decision.action.authority !== "inert") effective.add(lineOf(decision.index));
+        pending.set(taskId, decision);
+      }
+      if (latest.get(taskId) === decision || decision.index > (latest.get(taskId)?.index ?? -1)) outstanding.add(taskId);
+      open.push({ taskId, line: lineOf(decision.index), ...(stale === undefined ? {} : { stale }) });
     }
   }
-  return { effective, open, refused, removed };
+  const { repairs, upholdBriefs, cancelledUpholds } = replayRepairFunding(events, effective, refused, refusalTasks, pending, refunded);
+  return { lines, effective, open, refused, removed, pending, outstanding, revocableBatteries, repairs, upholdBriefs, cancelledUpholds };
 }
 
 /** The physical lines of the task-approved rows whose effects may apply (see foldDecisions). */
@@ -426,7 +626,7 @@ export function repairApprovalLine(events: readonly JournalEvent[], index: numbe
       if (red || e.data.pass !== false) return undefined;
       red = true;
     }
-    if (e.event === "task-human" || e.event === "task-failed" || e.event === "task-done" || e.event === APPROVAL_REFUSED
+    if (e.event === "task-human" || e.event === "task-failed" && !stoppedBeforeDispatch(events, e, i) || e.event === "task-done" || e.event === APPROVAL_REFUSED
       || e.event === "worker-launch" || e.event === "repair-attempt") return undefined;
   }
   return undefined;
@@ -464,7 +664,8 @@ export function decisionEvents(events: readonly JournalEvent[], view: "history" 
     // crash window after the refusal is durable but before the next task-human.
     if (e.taskId && revoked.has(e.taskId)) {
       if (e.event === "task-dispatch") return false;
-      if (e.event === APPROVAL_REFUSED || e.event === "task-human" || e.event === "task-failed") revoked.delete(e.taskId);
+      if (e.event === APPROVAL_REFUSED || e.event === "task-human"
+          || e.event === "task-failed" && !stoppedBeforeDispatch(events, e, i)) revoked.delete(e.taskId);
     }
     if (e.event === "repair-attempt" && refused.size) {
       const line = repairApprovalLine(events, i);
@@ -577,15 +778,13 @@ export function upheldFeedbackByTask(events: JournalEvent[]): Map<string, string
   return upheld;
 }
 
-/**
- * Queue row 225 (D-2111): a restore names upheld feedback only when it is FUNDED — the task carries an
- * active uphold brief AND an effective task-approved row newer than its newest task-human. A restore
- * that only re-parks at the same cap announces nothing, so a spent uphold is never re-announced.
- * `decided` is already read through the decision fold (effectiveEvents).
- */
+/** A restore announces upheld feedback while its decision still owes a repair brief. */
 export function restoresUpheldFeedback(decided: JournalEvent[], taskId: string): boolean {
-  const newest = (event: string): number => decided.reduce((at, e, i) => e.taskId === taskId && e.event === event ? i : at, -1);
-  return newest("task-approved") > newest("task-human") && upheldFeedbackByTask(decided).has(taskId);
+  // The caller supplies the effective prefix immediately before the restore.
+  // Include the restore boundary so older upholds can establish their binding there.
+  const fold = foldDecisions([...decided, { event: "resume-restore", taskId, ts: "", data: {} }]);
+  return fold.pending.get(taskId)?.action.release === REVIEW_UPHELD_RELEASE
+    && !fold.cancelledUpholds.has(taskId) && upheldFeedbackByTask(decided).has(taskId);
 }
 
 // v1.85 T3 (ruling R4 identity): one blocking finding, identified by CLASS + canonical PATH + stable
@@ -1173,13 +1372,8 @@ export function repairsSinceApproval(events: JournalEvent[], taskId: string): nu
 
 /** Recheck releases not yet enacted by a battery (or by a legacy worker launch). */
 export function pendingRechecks(events: JournalEvent[]): Set<string> {
-  const pending = new Set<string>();
-  for (const e of workerRoutingEvents(decisionEvents(events, "current"))) {
-    if (!e.taskId) continue;
-    if (e.event === "task-approved" && e.data.release === RECHECK_RELEASE) pending.add(e.taskId);
-    else if (e.event === "recheck-battery" || e.event === "worker-launch") pending.delete(e.taskId);
-  }
-  return pending;
+  return new Set([...foldDecisions(events).pending]
+    .filter(([, decision]) => decision.action.authority === "battery").map(([id]) => id));
 }
 
 /**
@@ -1193,35 +1387,9 @@ export type PendingApprovalAction =
   | { taskId: string; ts: string; authority: "waiver"; release: typeof GATE_SATISFIED_RELEASE; gate: GateName }
   | { taskId: string; ts: string; authority: "inert"; release: unknown };
 
-// OBS-1178: only effective decisions (effectiveEvents) are pending actions; a refused or unsound row never is.
-const ENACTED_BY: Record<Exclude<PendingApprovalAction["authority"], "inert">, readonly string[]> = {
-  worker: ["task-dispatch", "worker-launch"],
-  battery: ["recheck-battery"],
-  waiver: ["worktree-recreation"],
-};
-
-/**
- * Per task, the newest task-approved row no later enactment has consumed. Pure: events in, typed
- * actions out. Acceptance is not enactment and a run boundary is not enactment — only the row the
- * release causes consumes it (ENACTED_BY), so an approval accepted just before an abnormal exit
- * survives every restart until it is enacted. A later approval supersedes an earlier one. An unknown
- * release, or a waiver without a known gate, is inert: it supersedes, authorises nothing, and no row
- * enacts it.
- */
+/** The typed authority still owed to each task. */
 export function pendingApprovalActions(events: JournalEvent[]): Map<string, PendingApprovalAction> {
-  const pending = new Map<string, PendingApprovalAction>();
-  for (const e of workerRoutingEvents(decisionEvents(events, "current"))) {
-    if (!e.taskId) continue;
-    if (e.event === "task-approved") {
-      pending.set(e.taskId, approvalAction(e.taskId, e));
-      continue;
-    }
-    const action = pending.get(e.taskId);
-    if (!action || action.authority === "inert") continue;
-    if (action.release === REVIEW_UPHELD_RELEASE && e.event === "task-dispatch") continue;
-    if (ENACTED_BY[action.authority].includes(e.event)) pending.delete(e.taskId);
-  }
-  return pending;
+  return new Map([...foldDecisions(events).pending].map(([id, decision]) => [id, decision.action]));
 }
 
 export function approvalAction(taskId: string, e: JournalEvent): PendingApprovalAction {
@@ -1351,19 +1519,10 @@ export function routedAssignment(events: readonly JournalEvent[], taskId: string
   return DispatchAssignmentSchema.safeParse(lastRoutedDispatch(events, taskId)?.data.assignment).data;
 }
 
-function decisionForNextDispatch(events: JournalEvent[], taskId: string, event: string): JournalEvent | undefined {
-  let pending: JournalEvent | undefined;
-  for (const e of workerRoutingEvents(events, taskId)) {
-    if (e.event === event) pending = e;
-    else if (e.event === "worker-launch") pending = undefined;
-  }
-  return pending;
-}
-
 /** The effective approval still owed a worker turn, including after a refunded launch. */
 export function pendingReviewUphold(events: JournalEvent[], taskId: string): JournalEvent | undefined {
-  const approval = decisionForNextDispatch(effectiveEvents(events), taskId, "task-approved");
-  return approval?.data.release === REVIEW_UPHELD_RELEASE ? approval : undefined;
+  const decision = foldDecisions(events).pending.get(taskId);
+  return decision?.action.release === REVIEW_UPHELD_RELEASE ? decision.row : undefined;
 }
 
 // Only effective releases reach this predicate. Plain and scope approvals keep the
@@ -1402,7 +1561,8 @@ export function journaledFailureBrief(events: JournalEvent[], taskId: string): s
              && typeof e.data.details === "string") rows.push(`${e.data.gate}: ${readableExcerpt(e.data.details)}`);
     else if (e.event === "delivery-readiness-failed" && typeof e.data.transcript === "string") {
       rows.push(`dispatch: delivery readiness failed after ${e.data.waitedMs}ms; pane transcript:\n${e.data.transcript}`);
-    } else if (e.event === "task-failed" && e.data.kind === "dispatch" && typeof e.data.error === "string") {
+    } else if (e.event === "task-failed" && e.data.kind === "dispatch" && typeof e.data.error === "string"
+        && !stoppedBeforeDispatch(events, e, events.indexOf(e))) {
       rows.push(`dispatch: ${e.data.error}`);
     }
   }
@@ -1730,35 +1890,111 @@ export function reraisedReviewChains(events: JournalEvent[], taskId: string): Ar
     }));
 }
 
-/** Keep the brief and its provenance together. A reservation spends neither. Only
- * cap funding waits for the worker result instead of the surviving launch. */
-export function pendingRepairFunding(events: JournalEvent[], taskId: string): { row: JournalEvent; findings: string } | undefined {
-  const own = effectiveEvents(events).filter((e) => e.taskId === taskId);
-  const { ignored } = workerLaunchRefunds(own, taskId);
-  let pending: { row: JournalEvent; findings: string } | undefined;
-  let capLaunched = false;
-  for (const e of own) {
-    if (e.event === "repair-attempt") {
-      pending = typeof e.data.findings === "string" ? { row: e, findings: e.data.findings } : undefined;
-      capLaunched = false;
-    } else if (resetsRepair(e)) {
-      // A review-cap uphold of the identical, unlaunched review needs no duplicate
-      // repair-attempt. The approval itself now owns the brief. Never carry the old
-      // source, contract, closure or approval line across the release.
-      const gates = pending?.row.data.gates;
-      const verdict = e.data.release === REVIEW_UPHELD_RELEASE && Array.isArray(gates)
-        && gates.length === 1 && gates[0] === "review" ? upheldVerdictIndex(events, e) : undefined;
-      const details = verdict === undefined ? undefined : events[verdict]!.data.details;
-      pending = typeof details === "string" && pending?.findings === `review: ${details}`
-        ? { row: e, findings: `review: ${details}` } : undefined;
-      capLaunched = false;
-    } else if (pending?.row.data.capRepair) {
-      if (e.event === "task-approved" || (capLaunched && e.event === "worker-result")) pending = undefined;
-      if (e.event === "task-dispatch") capLaunched = false;
-      if (e.event === "worker-launch") capLaunched = !ignored.has(e);
-    } else if (e.event === "worker-launch" && !ignored.has(e)) pending = undefined;
+/**
+ * Project the repair ledger after binding/refusal adjudication. A refused
+ * release and the repair row it funded are withdrawn together, so an independent
+ * repair that preceded them retains its own history. Refunds remove spending
+ * rows from this replay; cancellation and completion still apply.
+ */
+function replayRepairFunding(
+  events: readonly JournalEvent[],
+  effective: ReadonlySet<number>,
+  refused: ReadonlySet<number>,
+  refusalTasks: ReadonlySet<string>,
+  pending: ReadonlyMap<string, DecisionLine>,
+  refunded: ReadonlySet<JournalEvent>,
+) {
+  const repairs = new Map<string, RepairFunding>();
+  const repairOwners = new Map<string, number>();
+  const capLaunches = new Map<string, JournalEvent>();
+  const upholdBriefs = new Map<string, { row: JournalEvent; line: number; details: string }>();
+  const cancelledUpholds = new Set<string>();
+  const lastApproval = new Map<string, number>();
+  const lastEffectiveUphold = new Set<string>();
+  const lastReviewFail = new Map<string, string>();
+  const removed = new Set<string>();
+  const clearRepair = (taskId: string) => {
+    repairs.delete(taskId);
+    repairOwners.delete(taskId);
+    capLaunches.delete(taskId);
+    upholdBriefs.delete(taskId);
+  };
+
+  for (const [index, row] of events.entries()) {
+    const taskId = row.taskId;
+    if (!taskId || removed.has(taskId)) continue;
+    const event = row.event;
+    if (event === TASK_REMOVED_EVENT || event === "task-done" || event === "repair-cancelled") {
+      clearRepair(taskId);
+      if (event === TASK_REMOVED_EVENT) removed.add(taskId);
+      if (event === "repair-cancelled" && lastEffectiveUphold.has(taskId)) cancelledUpholds.add(taskId);
+    } else if (event === APPROVAL_REFUSED) {
+      const owner = repairOwners.get(taskId);
+      if (owner !== undefined && Array.isArray(row.data.lines) && row.data.lines.includes(owner)) clearRepair(taskId);
+    } else if (event === "repair-attempt") {
+      const owner = refusalTasks.has(taskId)
+        ? repairApprovalLine(events, index) ?? (row.data.uphold === true ? lastApproval.get(taskId) : undefined)
+        : undefined;
+      if (owner !== undefined && refused.has(owner)) continue;
+      clearRepair(taskId);
+      if (typeof row.data.findings === "string") {
+        repairs.set(taskId, { row, findings: row.data.findings });
+        if (owner !== undefined) repairOwners.set(taskId, owner);
+      }
+    } else if (event === "task-approved") {
+      const line = physicalLine(events, index);
+      if (effective.has(line) || refused.has(line)) {
+        if (row.data.release === REVIEW_UPHELD_RELEASE) lastApproval.set(taskId, line);
+        else lastApproval.delete(taskId);
+      }
+      if (!effective.has(line)) continue;
+      const action = approvalAction(taskId, row);
+      if (action.authority === "inert") continue;
+      if (action.release === REVIEW_UPHELD_RELEASE) lastEffectiveUphold.add(taskId);
+      else lastEffectiveUphold.delete(taskId);
+      cancelledUpholds.delete(taskId);
+      const repair = repairs.get(taskId);
+      upholdBriefs.delete(taskId);
+      if (resetsRepair(row)) {
+        const launched = capLaunches.has(taskId);
+        clearRepair(taskId);
+        if (action.release !== REVIEW_UPHELD_RELEASE) continue;
+        const gates = repair?.row.data.gates;
+        const sameGate = !launched && Array.isArray(gates) && gates.length === 1 && gates[0] === "review";
+        const stillOwed = pending.get(taskId)?.row === row;
+        if (!sameGate && !stillOwed) continue;
+        const verdict = upheldVerdictIndex(events, row);
+        const boundDetails = verdict === undefined ? undefined : events[verdict]!.data.details;
+        if (sameGate && typeof boundDetails === "string" && repair?.findings === `review: ${boundDetails}`) {
+          repairs.set(taskId, { row, findings: repair.findings });
+          repairOwners.set(taskId, line);
+        } else if (stillOwed) {
+          const details = verdict === undefined ? lastReviewFail.get(taskId) : boundDetails;
+          if (typeof details === "string" && details) upholdBriefs.set(taskId, { row, line, details });
+        }
+      } else if (repair?.row.data.capRepair) {
+        clearRepair(taskId);
+      }
+    } else if (event === "gate-result" && row.data.gate === "review") {
+      if (row.data.pass === false && typeof row.data.details === "string") lastReviewFail.set(taskId, row.data.details);
+      else if (row.data.pass === true && row.data.skipped !== true) {
+        lastReviewFail.delete(taskId);
+        upholdBriefs.delete(taskId);
+      }
+    } else if (event === "worker-launch" && !refunded.has(row)) {
+      if (repairs.get(taskId)?.row.data.capRepair) capLaunches.set(taskId, row);
+      else clearRepair(taskId);
+    } else if (event === "worker-result") {
+      const launch = capLaunches.get(taskId);
+      if (launch && ["attempt", "workerDispatchOrdinal", "nonce"].every((key) =>
+        row.data[key] === undefined || launch.data[key] === undefined || row.data[key] === launch.data[key])) clearRepair(taskId);
+    }
   }
-  return pending;
+  return { repairs, upholdBriefs, cancelledUpholds };
+}
+
+export function pendingRepairFunding(events: JournalEvent[], taskId: string): RepairFunding | undefined {
+  return foldDecisions(events).repairs.get(taskId);
 }
 
 /** The findings a funded repair must carry into the next dispatch, or undefined if none is pending. */
@@ -1881,6 +2117,50 @@ export function isQualityFailureParkKind(kind: ParkKind): boolean {
   }) === 0;
 }
 
+const startsEngagement = (row: JournalEvent) => row.event === "run-start" || row.event === "run-resume";
+
+/** A stop before dispatch leaves no new attempt. The order of the durable rows is
+ * the evidence, including for journals whose failure still carries an infra label. */
+export function stoppedBeforeDispatch(
+  events: readonly JournalEvent[], failure: Pick<JournalEvent, "event" | "taskId">, at = events.length,
+): boolean {
+  if (failure.event !== "task-failed" || !failure.taskId) return false;
+  let cause: unknown;
+  for (let i = at - 1; i >= 0; i--) {
+    const row = events[i];
+    if (!row) continue;
+    if (startsEngagement(row)) return cause === "deliberate";
+    if (row.event === "run-end") return false;
+    if (row.event === "task-dispatch" && row.taskId === failure.taskId) return false;
+    if (row.event === "exit-cause") cause ??= row.data?.cause;
+  }
+  return false;
+}
+
+/** A retry releases the stop's failure row. Keep the earlier status rows so
+ * replay can recover the state that was in force before the stopped dispatch. */
+export function replayStoppedFailures(events: readonly JournalEvent[], retryFailed = false) {
+  const pending = new Map<string, JournalEvent[]>();
+  const reopened = new Set<JournalEvent>();
+  const retry = () => {
+    for (const stops of pending.values()) for (const row of stops) reopened.add(row);
+    pending.clear();
+  };
+  for (const [index, row] of events.entries()) {
+    if (row.event === "run-resume" && row.data.retryFailed === true) retry();
+    if (!row.taskId) continue;
+    if (stoppedBeforeDispatch(events, row, index)) {
+      const prior = pending.get(row.taskId);
+      if (prior) prior.push(row);
+      else pending.set(row.taskId, [row]);
+    } else if (["task-dispatch", "task-done", "task-human", "task-failed", TASK_REMOVED_EVENT].includes(row.event)) {
+      pending.delete(row.taskId);
+    }
+  }
+  if (retryFailed) retry();
+  return { pending, reopened };
+}
+
 // OBS-206: ONE classification rule, called at write time by the daemon's failure handler and at read
 // time by `resume --retry-failed`, so the two can never drift and a label written by an older binary
 // can never outvote the evidence sitting in the same journal. `taskEvents` is this task's events up to
@@ -1900,15 +2180,18 @@ export function classifyTaskFailure(taskEvents: JournalEvent[]): ParkKind {
 
 // The newest terminal event owns the cause. Unknown/malformed kinds fail toward undefined so a
 // task-failed row keeps the legacy red treatment instead of being mistaken for recoverable noise.
-export function recordedTaskFailureKind(events: JournalEvent[], taskId: string): ParkKind | undefined {
+export function recordedTaskFailureKind(
+  events: JournalEvent[], taskId: string, reopened?: ReadonlySet<JournalEvent>,
+): ParkKind | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]!;
-    if (e.taskId !== taskId || (e.event !== "task-human" && e.event !== "task-failed")) continue;
+    if (e.taskId !== taskId || (e.event !== "task-human" && e.event !== "task-failed") || reopened?.has(e)) continue;
     // A park kind is a daemon DECISION and is read exactly as recorded. A failure kind is a
     // CLASSIFICATION over evidence that is still in this journal, so it is re-derived (OBS-206) —
     // recomputation agrees with every correctly-written label and repairs the wrong ones in place.
     if (e.event === "task-failed") {
-      return classifyTaskFailure(events.slice(0, i).filter((x) => x.taskId === taskId));
+      return stoppedBeforeDispatch(events, e, i) ? "dispatch"
+        : classifyTaskFailure(events.slice(0, i).filter((x) => x.taskId === taskId));
     }
     return typeof e.data.kind === "string" && (PARK_KINDS as readonly string[]).includes(e.data.kind)
       ? e.data.kind as ParkKind
@@ -2172,15 +2455,31 @@ export function recordedGraphDefinitionHash(events: JournalEvent[]): string | un
   const origin = typeof start.data.graphDefinitionHash === "string" ? start.data.graphDefinitionHash : null;
   let recorded = origin;
   const removalRehashes = removalTransitions(events).published;
-  // OBS-1178: an approval's own rehash moves the identity only while that approval is effective.
+  // Legacy audits can disappear with their approvals. A daemon admission
+  // keeps its exact predecessor until a withdrawal publishes the new hash.
   const decisions = foldDecisions(events);
   const granted = new Set<string>();
   const withdrawn = new Set<number>();
+  const legacyWithdrawals = new Map<number, string>();
+  const admitted = new Map<unknown, string | undefined>();
+  const compensated = new Set<unknown>();
   for (const [index, e] of events.entries()) {
     if (e.event !== "task-approved" || e.data.amendment === undefined) continue;
     const line = physicalLine(events, index);
     if (decisions.effective.has(line)) granted.add(`${e.taskId}\0${e.ts}`);
-    else if (decisions.refused.has(line) || decisions.open.some((row) => row.line === line && row.stale !== undefined)) withdrawn.add(line);
+    else if (decisions.refused.has(line) || decisions.open.some((row) => row.line === line && row.stale !== undefined)) {
+      withdrawn.add(line);
+      if (hasAdjacentScopeAudit(events, e)) legacyWithdrawals.set(line, `${e.taskId}\0${e.ts}`);
+    }
+  }
+  // An older grant can be part of a later admission's predecessor. Removing
+  // its audit retroactively would break that exact backlink.
+  if (legacyWithdrawals.size) for (const [index, audit] of events.entries()) {
+    if (!scopeAdmissionApproval(events, audit, index)) continue;
+    const effective = effectiveDecisions(events.slice(0, index));
+    for (const [line, key] of legacyWithdrawals) {
+      if (effective.has(line)) granted.add(key);
+    }
   }
   for (const [index, e] of events.entries()) {
     if (e.event === SCOPE_REVERTED) {
@@ -2190,6 +2489,25 @@ export function recordedGraphDefinitionHash(events: JournalEvent[]): string | un
       continue;
     }
     if (e.event !== "graph-rehash") continue;
+    if (admissionAudit(e)) {
+      const approval = scopeAdmissionApproval(events, e, index);
+      const line = e.data.admissionLine;
+      if (approval && !admitted.has(line) && e.data.from === recorded && typeof e.data.to === "string") {
+        admitted.set(line, e.taskId);
+        recorded = e.data.to;
+      } else recorded = null;
+      continue;
+    }
+    if (e.data.source === "scope-refusal") {
+      const { lines, from, to } = e.data;
+      const line = Array.isArray(lines) && lines.length === 1 ? lines[0] : undefined;
+      if (from === recorded && typeof to === "string" && e.taskId && admitted.get(line) === e.taskId
+          && withdrawn.has(line) && !compensated.has(line)) {
+        recorded = to;
+        compensated.add(line);
+      } else recorded = null;
+      continue;
+    }
     if (e.data.source === "approval" && !granted.has(`${e.taskId}\0${String(e.data.approval)}`)) continue;
     const audited = e.data.from === recorded || e.data.from === origin || removalRehashes.has(index);
     recorded = audited && typeof e.data.to === "string" ? e.data.to : null;
@@ -2232,6 +2550,64 @@ export const ScopeAmendmentSchema = z.object({
   definition: z.string().optional(),
 });
 
+function deferredScopeAmendment(row: JournalEvent) {
+  if (row.event !== "task-approved" || row.data.via !== "cli" || row.data.deferred !== true
+      || (row.data.release !== REVIEW_UPHELD_RELEASE && row.data.release !== RECHECK_RELEASE)) return;
+  const parsed = ScopeAmendmentSchema.safeParse(row.data.amendment);
+  if (parsed.success && parsed.data.definition && parsed.data.taskHashes
+      && recordedBinding(row.data.park)?.line === parsed.data.parkLine) return parsed.data;
+}
+
+const admissionAudit = (row: JournalEvent) =>
+  row.event === "graph-rehash" && row.data.source === "approval" && Number.isSafeInteger(row.data.admissionLine);
+
+/** Resolve the audit to its physical approval, even when another approval shares its timestamp. */
+export function scopeAdmissionApproval(events: readonly JournalEvent[], audit: JournalEvent, before = events.length): JournalEvent | undefined {
+  if (!admissionAudit(audit)) return;
+  const approval = events.find((row, index) => index < before && physicalLine(events, index) === audit.data.admissionLine);
+  if (approval && approval.taskId === audit.taskId && approval.ts === audit.data.approval
+      && approval.data.by === audit.data.by && deferredScopeAmendment(approval)) return approval;
+}
+
+export function pendingScopeGrants(events: JournalEvent[]): JournalEvent[] {
+  if (!events.some(deferredScopeAmendment)) return [];
+  const admitted = new Set(events.map((row) => scopeAdmissionApproval(events, row)));
+  return [...foldDecisions(events).pending.values()].map(({ row }) => row)
+    .filter((row) => deferredScopeAmendment(row) && !admitted.has(row));
+}
+
+export function pendingScopeGrantLines(events: JournalEvent[]): string[] {
+  return pendingScopeGrants(events).map((row) => {
+    const { files, beforeFiles } = deferredScopeAmendment(row)!;
+    return `${row.taskId}: pending scope grant — ${files.filter((file) => !beforeFiles.includes(file)).join(", ")}`;
+  });
+}
+
+/** The per-task binding survives intervening admissions on other tasks. */
+export function projectScopeGrant(task: Task, approval: JournalEvent, reverse = false): Task | undefined {
+  const grant = deferredScopeAmendment(approval);
+  if (!grant || task.id !== approval.taskId || taskDefinitionFingerprint(task) !== grant.definition
+      || scopeDefinitionHash(task) !== (reverse ? grant.taskHashes?.to : grant.taskHashes?.from)) return;
+  const projected = { ...task, files: reverse ? grant.beforeFiles : grant.files };
+  if (scopeDefinitionHash(projected) === (reverse ? grant.taskHashes?.from : grant.taskHashes?.to)) return projected;
+}
+
+export function admitScopeGrant(graph: RunGraph, journal: Journal, approval: JournalEvent): RunGraph | undefined {
+  const events = journal.read();
+  const decision = approval.taskId === undefined ? undefined : foldDecisions(events).pending.get(approval.taskId);
+  if (!decision || physicalLine(events, decision.index) !== physicalLine([approval], 0) || decision.row.ts !== approval.ts) return;
+  const task = graph.tasks.find((candidate) => candidate.id === decision.row.taskId);
+  const projected = task && projectScopeGrant(task, decision.row);
+  const from = graphDefinitionHash(graph);
+  if (!projected || recordedGraphDefinitionHash(events) !== from) return;
+  const result = { ...graph, tasks: graph.tasks.map((candidate) => candidate === task ? projected : candidate) };
+  journal.append("graph-rehash", task.id, {
+    from, to: graphDefinitionHash(result), source: "approval", approval: decision.row.ts,
+    admissionLine: physicalLine(events, decision.index), by: decision.row.data.by,
+  });
+  return result;
+}
+
 /**
  * `release` is the operator's audited `--graph-changed`. `approvedDefinitions` supplies, per amended task,
  * the definition fingerprint the amendment was granted against when the row itself carries none (rows
@@ -2257,8 +2633,21 @@ function scopeGrants(events: JournalEvent[]) {
     const parsed = IncorporatedScopeSchema.safeParse(row.data.incorporatedScope);
     if (parsed.success) for (const { taskId, park } of parsed.data) incorporated.add(lapseKey(taskId, park));
   }
-  return decisionEvents(events, "current").filter((e) => e.event === "task-approved" && e.data.amendment !== undefined)
-    .map((event) => ({ event, amendment: ScopeAmendmentSchema.parse(event.data.amendment) }))
+  const admissions = new Map(events.flatMap((audit, index) => {
+    const approval = scopeAdmissionApproval(events, audit, index);
+    return approval ? [[approval, { audit, index }] as const] : [];
+  }));
+  return decisionEvents(events, "current").filter((event) => event.event === "task-approved" && event.data.amendment !== undefined
+      && (event.data.deferred !== true || admissions.has(event)))
+    .map((event) => {
+      const amendment = ScopeAmendmentSchema.parse(event.data.amendment);
+      const admission = admissions.get(event);
+      return {
+        event, index: admission?.index ?? events.indexOf(event),
+        amendment: admission ? ScopeAmendmentSchema.parse({ ...amendment, from: admission.audit.data.from, to: admission.audit.data.to }) : amendment,
+      };
+    })
+    .sort((a, b) => a.index - b.index)
     .filter(({ event, amendment }) => !lapsed.has(lapseKey(event.taskId, amendment.parkLine)))
     .map((grant) => ({ ...grant, incorporated: incorporated.has(lapseKey(grant.event.taskId, grant.amendment.parkLine)) }));
 }
@@ -2325,10 +2714,75 @@ function rewindRefusedScope(graph: RunGraph, events: JournalEvent[]) {
     if (current === grant.to) {
       if (graphDefinitionHash(prior) !== grant.from) continue;
     } else if (!grant.taskHashes && !grant.definition) continue;
-    if (current !== grant.to || current !== recorded) reverted.push(line);
+    if (current !== grant.to || current !== recorded || current === recordedGraphDefinitionHash(events)) reverted.push(line);
     result = prior;
   }
   return { graph: result, reverted };
+}
+
+/** Finish journal-first writes and compensate admitted grants whose authority was withdrawn.
+ * The recorded hash is the authority to rewind. A recompiled graph goes through release instead. */
+function projectDeferredScope(graph: RunGraph, events: JournalEvent[]) {
+  let result = graph;
+  const rows: JournalEvent[] = [];
+  if (!events.some(admissionAudit)) return { graph, rows };
+  const recorded = recordedGraphDefinitionHash(events);
+  let current = graphDefinitionHash(graph);
+  const decisions = foldDecisions(events);
+  const withdrawn = new Set([...decisions.refused, ...decisions.open.filter((row) => row.stale !== undefined).map((row) => row.line)]);
+  const admissions = new Map<number, JournalEvent>();
+  const compensated = new Set<number>();
+  const writes: { audit: JournalEvent; change: JournalEvent; reverse: boolean }[] = [];
+  for (const [index, audit] of events.entries()) {
+    const approval = scopeAdmissionApproval(events, audit, index);
+    if (approval) admissions.set(Number(audit.data.admissionLine), approval);
+    const line = audit.event === "graph-rehash" && audit.data.source === "scope-refusal" && Array.isArray(audit.data.lines)
+      ? Number(audit.data.lines[0]) : undefined;
+    const compensation = line === undefined ? undefined : admissions.get(line);
+    const validCompensation = compensation && compensation.taskId === audit.taskId && line !== undefined && withdrawn.has(line);
+    if (validCompensation) compensated.add(line);
+    // A later park or lifecycle proves the withdrawal's file write finished.
+    // Matching its old input after that point can be a new operator revision.
+    const finished = validCompensation && events.slice(index + 1).some((row) =>
+      row.event === "task-human" && row.taskId === audit.taskId
+      || row.event === "run-resume" || row.event === "run-end" && row.data.fatal !== true);
+    const change = approval ?? (validCompensation && !finished ? compensation : undefined);
+    if (change) writes.push({ audit, change, reverse: compensation !== undefined });
+  }
+  // A withdrawal can return to a hash used earlier in the run. Start at its
+  // latest matching backlink so an already withdrawn grant is never replayed.
+  const start = lastIndexWhere(writes, ({ audit }) => audit.data.from === current);
+  if (start >= 0) for (const { audit, change, reverse } of writes.slice(start)) {
+    if (current === recorded || current !== audit.data.from) break;
+    const projected = apply(result, change, reverse);
+    const to = projected && graphDefinitionHash(projected);
+    if (!projected || to === undefined || to !== audit.data.to) break;
+    result = projected;
+    current = to;
+  }
+  // An approval can be refused after its audit but before its graph write.
+  // Finish that transition in memory, then publish just the compensating projection.
+  if (current === recorded) {
+    for (const [line, approval] of [...admissions].reverse()) {
+      if (!withdrawn.has(line) || compensated.has(line)) continue;
+      const refusal = events.find((row) => row.event === APPROVAL_REFUSED && row.taskId === approval.taskId
+        && Array.isArray(row.data.lines) && row.data.lines.includes(line));
+      if (refusal?.data.graphChanged === true) continue;
+      const projected = apply(result, approval, true);
+      if (!projected) continue;
+      rows.push({ ts: "", event: "graph-rehash", taskId: approval.taskId, data: {
+        source: "scope-refusal", lines: [line], from: graphDefinitionHash(result), to: graphDefinitionHash(projected),
+      } });
+      result = projected;
+    }
+  }
+  return { graph: result, rows };
+
+  function apply(input: RunGraph, approval: JournalEvent, reverse: boolean): RunGraph | undefined {
+    const task = input.tasks.find((candidate) => candidate.id === approval.taskId);
+    const projected = task && projectScopeGrant(task, approval, reverse);
+    return projected && { ...input, tasks: input.tasks.map((candidate) => candidate === task ? projected : candidate) };
+  }
 }
 
 // Only launch supplies a new spec. A live sweep or refusal in that same released
@@ -2336,7 +2790,9 @@ function rewindRefusedScope(graph: RunGraph, events: JournalEvent[]) {
 type ScopeMode = "replay" | "recompile" | "released";
 function projectScopeAmendments(graph: RunGraph, events: JournalEvent[], mode: ScopeMode, approvedDefinitions: ReadonlyMap<string, string>) {
   const release = mode !== "replay";
-  const { graph: restored, reverted } = mode === "recompile" ? { graph, reverted: [] } : rewindRefusedScope(graph, events);
+  const deferred = mode === "recompile" ? { graph, rows: [] } : projectDeferredScope(graph, events);
+  events = [...events, ...deferred.rows];
+  const { graph: restored, reverted } = mode === "recompile" ? { graph, reverted: [] } : rewindRefusedScope(deferred.graph, events);
   graph = restored;
   const grants = scopeGrants(events);
   const active = grants.filter((grant) => !grant.incorporated);
@@ -2359,7 +2815,7 @@ function projectScopeAmendments(graph: RunGraph, events: JournalEvent[], mode: S
       proveCoverage(graph.tasks.find((t) => t.id === event.taskId), event, amendment.files);
     }
   }
-  if (!amendments.length) return { graph, incorporated, survived: false, reverted };
+  if (!amendments.length) return { graph, incorporated, survived: false, reverted, deferred };
   let result = graph;
   // Accept any materialized revision, including a fresh compilation of the original definition.
   // Undo only recognized files[] values. Everything else must still hash to the approved definition.
@@ -2386,8 +2842,8 @@ function projectScopeAmendments(graph: RunGraph, events: JournalEvent[], mode: S
   const transition = lastIndexWhere(events, (e) => e.event === SCOPE_REVERTED
     || e.event === "graph-rehash" && (e.data.source !== "approval" || e.data.released === true || e.data.releaseComplete === true));
   let survived = false;
-  for (const { event, amendment } of amendments) {
-    if (!release && (events.indexOf(event) < transition || reverted.length)) {
+  for (const { event, amendment, index } of amendments) {
+    if (!release && (index < transition || reverted.length)) {
       result = { ...result, tasks: result.tasks.map((t) => t.id === event.taskId ? { ...t, files: amendment.files } : t) };
       survived = true;
       continue;
@@ -2405,7 +2861,7 @@ function projectScopeAmendments(graph: RunGraph, events: JournalEvent[], mode: S
       proveCoverage(result.tasks.find((t) => t.id === event.taskId), event, amendment.files);
     }
   }
-  return { graph: result, incorporated, survived, reverted };
+  return { graph: result, incorporated, survived, reverted, deferred };
 }
 
 function proveCoverage(task: Task | undefined, approval: JournalEvent, files: string[], unrecorded = false): void {
@@ -2419,7 +2875,7 @@ function proveCoverage(task: Task | undefined, approval: JournalEvent, files: st
   }
 }
 
-export function hasAdjacentScopeAudit(events: JournalEvent[], approval: JournalEvent): boolean {
+export function hasAdjacentScopeAudit(events: readonly JournalEvent[], approval: JournalEvent): boolean {
   const index = events.indexOf(approval);
   const audit = index >= 0 ? events[index + 1] : undefined;
   const amendment = ScopeAmendmentSchema.safeParse(approval.data.amendment);
@@ -2432,16 +2888,16 @@ export function hasAdjacentScopeAudit(events: JournalEvent[], approval: JournalE
 /** Plan the audit against one snapshot, so resume can validate its projected identity before any append. */
 function planScopeAmendments(graph: RunGraph, events: JournalEvent[], definitions: ReadonlyMap<string, string>,
   auditReplay: boolean, mode: ScopeMode): { graph: RunGraph; rows: JournalEvent[]; incorporated: IncorporatedScope } {
-  const { graph: result, incorporated, survived, reverted } = projectScopeAmendments(graph, events, mode, definitions);
-  const rows: JournalEvent[] = [];
+  const { graph: result, incorporated, survived, reverted, deferred } = projectScopeAmendments(graph, events, mode, definitions);
+  const rows: JournalEvent[] = [...deferred.rows];
   const folded = new Set(incorporated.map(({ taskId, park }) => lapseKey(taskId, park)));
   const approvals = scopeGrants(events).filter(({ event, amendment, incorporated: prior }) =>
     !prior && !folded.has(lapseKey(event.taskId, amendment.parkLine)));
+  // Scope requests have no admission step. Preserve recovery of their
+  // immediate publication when only the approval row reached disk.
   const lastRemovalRehash = [...removalTransitions(events).published].at(-1);
-  for (const { event: approval, amendment } of approvals) {
-    // The published removal audited the projected graph, including surviving grants. Their old
-    // hash pairs no longer describe that graph, even if one of their approval audits is missing.
-    if (lastRemovalRehash !== undefined && events.indexOf(approval) < lastRemovalRehash) continue;
+  for (const { event: approval, amendment, index } of approvals) {
+    if (approval.data.release !== "scope-request" || (lastRemovalRehash !== undefined && index < lastRemovalRehash)) continue;
     if (!events.some((e) => e.event === "graph-rehash" && e.data.approval === approval.ts && e.taskId === approval.taskId
         && e.data.from === amendment.from && e.data.to === amendment.to)) {
       rows.push({ ts: "", event: "graph-rehash", taskId: approval.taskId, data: {
@@ -2456,8 +2912,8 @@ function planScopeAmendments(graph: RunGraph, events: JournalEvent[], definition
     const from = recordedGraphDefinitionHash([...events, ...rows]);
     const to = graphDefinitionHash(result);
     if (from !== to) rows.push({ ts: "", event: SCOPE_REVERTED, data: { from: from ?? null, to, lines: reverted } });
-  } else if (auditReplay && latest) {
-    const loaded = graphDefinitionHash(graph);
+  } else if (auditReplay && latest?.data.release === "scope-request" && !deferred.rows.length) {
+    const loaded = graphDefinitionHash(deferred.graph);
     const to = graphDefinitionHash(result);
     const recorded = recordedGraphDefinitionHash([...events, ...rows]);
     if (loaded !== to && (!survived || to === recorded)) {
@@ -2506,9 +2962,7 @@ function classifyRemovals(events: JournalEvent[], snapshot: ReadonlyMap<string, 
     .flatMap((e) => BUCKETS.flatMap((k) => Array.isArray(e.data[k]) ? e.data[k] as unknown[] : []));
   const candidates = [...new Set([...events.map((e) => e.taskId), ...snapshot.keys(), ...bucketed])]
     .filter((id): id is string => typeof id === "string" && id !== "" && !loadedIds.has(id) && !removed.has(id)).sort();
-  // the daemon's own startup fold: typed approval authority, battery approvals only with a recheck owed
   const actions = pendingApprovalActions(events);
-  const rechecks = pendingRechecks(events);
   const history = effectiveEvents(events);
   const lastEnd = history.reduce((at, e, i) => e.event === "run-end" ? i : at, -1);
   const blocked = history[lastEnd]?.data.blocked;
@@ -2532,7 +2986,7 @@ function classifyRemovals(events: JournalEvent[], snapshot: ReadonlyMap<string, 
         lastTransition = index;
       }
       const action = actions.get(id);
-      if (action && action.authority !== "inert" && (action.authority !== "battery" || rechecks.has(id))) prior = "pending";
+      if (action && action.authority !== "inert") prior = "pending";
       // Cleanup after run-end preserves its blocked evidence until the task transitions again.
       if (prior === "pending" && lastEnd > lastTransition && Array.isArray(blocked) && blocked.includes(id)) prior = "blocked";
     }
@@ -2602,7 +3056,7 @@ export function heldSplitParks(events: readonly JournalEvent[]): Map<string, num
     if (row.event === "task-human") {
       open.set(id, line);
       held.delete(id);
-    } else if (ENACTS_DECISIONS.has(row.event) || row.event === "task-failed" || row.event === TASK_REMOVED_EVENT
+    } else if (PLAIN_ENACTMENT.has(row.event) || row.event === "task-failed" && !stoppedBeforeDispatch(events, row, index) || row.event === TASK_REMOVED_EVENT
       || row.event === "task-approved" && effective.has(line) && approvalAction(id, row).authority !== "inert") {
       open.delete(id);
       held.delete(id);
@@ -2622,7 +3076,7 @@ function replayScopeSuccessors(graph: RunGraph, events: JournalEvent[], publicat
   for (let index = publication + 1; index < events.length; index++) {
     const row = events[index]!;
     if (row.event === "graph-rehash" || row.event === SCOPE_REVERTED || row.event === TASK_REMOVED_EVENT || row.event === SCOPE_LAPSE_EVENT) return;
-    if (row.event !== "task-approved" || row.data.amendment === undefined) continue;
+    if (row.event !== "task-approved" || row.data.amendment === undefined || deferredScopeAmendment(row)) continue;
     const parsed = ScopeAmendmentSchema.safeParse(row.data.amendment);
     if (!parsed.success || !row.taskId || row.data.via !== "cli" || typeof row.data.by !== "string" || !row.data.by.trim()
       || approvalAction(row.taskId, row).authority === "inert" || !effective.has(physicalLine(events, index))
@@ -2669,7 +3123,7 @@ export function planResumeGraph(graph: RunGraph, journal: Pick<Journal, "dir" | 
   const pending = pendingRemovalTransition(events);
   if (pending?.published && events.some((row, index) => physicalLine(events, index) > pending.published!.line
     && (row.event === "graph-rehash" || row.event === SCOPE_REVERTED || row.event === TASK_REMOVED_EVENT || row.event === SCOPE_LAPSE_EVENT
-      || row.event === "task-approved" && row.data.amendment !== undefined))) {
+      || row.event === "task-approved" && row.data.amendment !== undefined && !deferredScopeAmendment(row)))) {
     const publication = events.findIndex((_, index) => physicalLine(events, index) === pending.published!.line);
     const projected = replayScopeSuccessors(graph, events, publication, pending.target);
     const loadedHash = graphDefinitionHash(projected ?? graph);
@@ -3114,7 +3568,7 @@ export function readJournalSnapshot(path: string, allowMissing = false): Journal
         // Growth behind a complete ordinary prefix does not invalidate that sample.
         // A stage could have appeared and retired around the read of a split pair.
         const last = snapshot.events.at(-1);
-        if (bytes.at(-1) === 10 && !(last?.event === "task-approved" && last.data?.amendment !== undefined)) return snapshot;
+        if (bytes.at(-1) === 10 && !(last?.event === "task-approved" && last.data?.amendment !== undefined && last.data.deferred !== true)) return snapshot;
       }
     } catch (error) {
       if ((allowMissing || before !== undefined) && missing(error)) {
@@ -3498,9 +3952,12 @@ function publicationFamily(path: string, prefix: JournalEvent[], rows: JournalEv
         || park.line >= Number(data.rehashLine)) return;
     }
     if (typeof data.by !== "string" || !data.by.trim() || approvalAction(taskId, row).authority === "inert"
-      || !effectiveDecisions([...prefix, row]).has(rowLine)) return;
+      || !effectiveDecisions([...prefix, ...rows]).has(rowLine)) return;
     if (data.amendment === undefined) return rows.length === 1 ? "approval" : undefined;
     const amendment = ScopeAmendmentSchema.safeParse(data.amendment);
+    if (data.deferred === true) {
+      return rows.length === 1 && deferredScopeAmendment(row)?.from === recordedGraphDefinitionHash(prefix) ? "approval" : undefined;
+    }
     const audit = rows[1];
     if (amendment.success && audit?.event === "graph-rehash" && audit.ts === row.ts && audit.taskId === taskId
       && audit.data.approval === row.ts && audit.data.by === data.by && audit.data.source === "approval"
@@ -3538,8 +3995,13 @@ function publicationFamily(path: string, prefix: JournalEvent[], rows: JournalEv
       && regularRefAt(path, start.data.branch, expected))) return "lifecycle";
   }
 
+  if (admissionAudit(row)) {
+    const approval = scopeAdmissionApproval(prefix, row);
+    if (!approval || !taskId || foldDecisions(prefix).pending.get(taskId)?.row !== approval
+        || prefix.some((audit) => scopeAdmissionApproval(prefix, audit) === approval)) return;
+  }
   if ((event === "graph-rehash" || event === SCOPE_REVERTED) && engagement && typeof data.to === "string" && /^[a-f0-9]{16}$/.test(data.to)
-    && (data.source !== "approval" || data.replay === true || data.resumeAudit === true)
+    && (data.source !== "approval" || data.admissionLine !== undefined || data.replay === true || data.resumeAudit === true)
     && (data.resumeAudit !== true || typeof data.auditTarget === "string" && /^[a-f0-9]{16}$/.test(data.auditTarget)
       && (data.releaseKey === undefined || data.releaseTarget === data.auditTarget
         && (data.releaseComplete !== true || data.to === data.releaseTarget)))
@@ -3827,8 +4289,10 @@ function finishPublication(path: string, frameTail: boolean, validateAudit?: Val
         throw new Error(`journal cannot revalidate the staged publication at ${path}:${stage.line}`);
       }
     }
+    // An incomplete scope admission has no durable decision yet. The daemon
+    // must recheck the route or battery before publishing it on resume.
     if (!fenced && (written.equals(expected)
-      || stage.family === "graph" || stage.repeat
+      || stage.family === "graph" && (!audit || !admissionAudit(audit)) || stage.repeat
       || completeApproval
       || (stage.rows.length === 1 && written.length === expected.length - 1
         && (!["lifecycle", "beat", "admission"].includes(stage.family)
@@ -4047,6 +4511,7 @@ export class Journal {
       const approvals = new Map(snapshot.events.map((row, index) => [physicalLine(snapshot.events, index), row]));
       const decisionsView = snapshot.events.filter((row, index) => {
         if (row.event !== "task-approved" || row.data?.via !== "cli" || row.data.amendment === undefined) return true;
+        if (deferredScopeAmendment(row)) return true;
         const audit = approvals.get(physicalLine(snapshot.events, index) + 1);
         return audit?.event === "graph-rehash" && audit.taskId === row.taskId && audit.data?.approval === row.ts;
       });
@@ -4193,7 +4658,7 @@ export class Journal {
       // T3 secret redaction: only the persisted bytes are masked — the caller's data stays untouched in
       // memory. The narrator receives the persisted (masked) row so a pane sink never shows a credential.
       const rows = [row];
-      if (event === "task-approved" && row.data.amendment !== undefined) {
+      if (event === "task-approved" && row.data.amendment !== undefined && row.data.deferred !== true) {
         const amendment = ScopeAmendmentSchema.parse(row.data.amendment);
         // Publish permission and its graph audit in one append. Otherwise a live sweep can read
         // permission between the two writes, race the CLI's rehash, and audit the revision twice.
@@ -4231,7 +4696,7 @@ export class Journal {
           staged = true;
         } else if (tryBeat) return;
         else if (row.data.engagementId !== undefined && (event === "run-start" || event === "run-resume")
-          || row.data.resumeAudit === true || requiresApproval || (row.event === "task-approved" && row.data.via === "cli" && ownsApprovalSerialization(approvalCheckout(this.journalPath), this.runId))
+          || row.data.resumeAudit === true || admissionAudit(row) || row.data.source === "scope-refusal" && row.event === "graph-rehash" || requiresApproval || (row.event === "task-approved" && row.data.via === "cli" && ownsApprovalSerialization(approvalCheckout(this.journalPath), this.runId))
           || ["stack-intent", "stack-publish", "stack-join", "stack-close", "stack-job-start", "stack-invocation",
             "stack-job-complete", "stack-leave", "tip-identity-close", "run-beat", "daemon-beat"].includes(row.event)
           || (row.event === "merge" && row.data.transactionKey !== undefined)
@@ -4418,9 +4883,12 @@ export class Journal {
   }
 
   replayStatuses(): Map<string, TaskStatus> {
+    const events = this.read();
+    const { reopened } = replayStoppedFailures(events);
     const s = new Map<string, TaskStatus>();
-    for (const e of decisionEvents(this.read(), "status")) {
-      if (!e.taskId) continue;
+    for (const row of reopened) s.set(row.taskId!, "pending");
+    for (const e of decisionEvents(events, "status")) {
+      if (!e.taskId || reopened.has(e)) continue;
       if (e.event === "task-dispatch") s.set(e.taskId, "running");
       else if (e.event === "task-done") s.set(e.taskId, "done");
       else if (e.event === "task-failed") s.set(e.taskId, "failed");
@@ -4622,7 +5090,17 @@ export class Journal {
     // One standing waiver per task is the ceiling: a newer waive replaces the older gate.
     const waivers = new Map<string, { gate: GateName; subject: string }>();
     const carryable = new Set<GateName>(["review", "scope", "evidence", "acceptance"]);
-    for (const e of workerRoutingEvents(effectiveEvents(this.read()))) { // OBS-1178: a refused or unsound waive satisfies nothing
+    const events = this.read();
+    const { effective, lines } = foldDecisions(events);
+    const history = events.filter((row, index) => {
+      if (row.event !== "task-approved") return true;
+      const line = physicalLine(events, index);
+      const decision = lines.get(line);
+      // A sound intervening decision can end waiver carry even when a later
+      // recheck has superseded its pending action.
+      return effective.has(line) || (decision?.state === "superseded" && decision.action.authority !== "inert");
+    });
+    for (const e of workerRoutingEvents(history)) {
       if (!e.taskId) continue;
       if (e.event === "task-dispatch") {
         failedSubjects.delete(e.taskId);

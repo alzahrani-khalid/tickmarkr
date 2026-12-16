@@ -485,6 +485,48 @@
                     "type": "null"
                   }
                 ]
+              },
+              "runningGates": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "gate": {
+                      "type": "string",
+                      "enum": [
+                        "acceptance",
+                        "review",
+                        "test"
+                      ]
+                    },
+                    "limitMs": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "limitSource": {
+                      "type": "string",
+                      "enum": [
+                        "run-start",
+                        "resume",
+                        "default",
+                        "baseline",
+                        "unknown"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "gate"
+                  ],
+                  "additionalProperties": false
+                }
               }
             },
             "required": [

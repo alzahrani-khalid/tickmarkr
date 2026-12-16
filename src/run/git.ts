@@ -1,11 +1,15 @@
+import { HOST_DEADLINE_CHECK_MS, HostClock, pollHostDeadline, type HostInterruption, type TimeoutObservation } from "./host-interruption.js";
 import type { CommandReceiptAttribution, ShellReceipt } from "./protocol.js";
 import { observeVerificationReceipt, observeVerificationSpawn, verificationInvocationContext, verificationJobEnvironment } from "./verification-job.js";
 import { executionSignal, withoutExecutionBudget } from "./execution-budget.js";
-import { commandLeaseEnvironment, repositoryLeaseEnvironment, registerRepositoryChild, withCommandLease } from "./lease.js";
+import {
+  commandLeaseEnvironment, describeLeaseBlockers, finishOracleLease, ORACLE_TOKEN_ENV, repositoryLeaseEnvironment,
+  registerRepositoryChild, withCommandLease, type LeaseBlocker,
+} from "./lease.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { availableParallelism, homedir, tmpdir } from "node:os";
+import { availableParallelism, constants as osConstants, homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
@@ -343,6 +347,11 @@ export interface ShResult {
   stdout: string;
   stderr: string;
   timedOut?: boolean;
+  timeout?: TimeoutObservation;
+  /** Child service through exit or timeout when suspend time was credited. */
+  activeDurationMs?: number;
+  cancelled?: boolean;
+  oracleCleanup?: { blockers: LeaseBlocker[]; error?: string };
   /** The shell exited, but descendants still held its process group and pipes past the grace. */
   reapedGroup?: boolean;
   /** The grace reap's group kill failed with something other than ESRCH (for example EPERM). */
@@ -386,6 +395,203 @@ interface SpawnRefusal { refused: NodeJS.ErrnoException }
 // RULING-P99-28: SHIP — every gate user can hit the inherited-pipe hang at this product seam.
 /** Give a normally-exited shell's descendants this long to close their inherited pipes themselves. */
 const SHELL_REAP_GRACE_MS = 2000;
+
+const ORACLE_TRACK_MS = 100;
+const ORACLE_REAP_MS = 1_500;
+let signalNames: Map<number, string> | undefined;
+export function signalExitName(code: number): string | undefined {
+  const number = code - 128;
+  if (number < 1 || number > 64) return undefined;
+  signalNames ??= new Map(Object.entries(osConstants.signals).map(([name, value]) => [value, name]));
+  const named = signalNames.get(number);
+  if (named) return named;
+  // Linux also encodes real-time signals in shell exit statuses; Node's named constants omit them.
+  if (process.platform === "linux" && number >= 34 && number <= 64) return `signal ${number}`;
+}
+
+interface OracleProcess {
+  pid: number;
+  parent: number;
+  group: number;
+  state: string;
+  birth: string;
+}
+
+function oracleProcesses(pid?: number): OracleProcess[] {
+  if (process.platform === "linux") {
+    const pids = pid === undefined ? readdirSync("/proc").filter(name => /^[1-9]\d*$/.test(name)).map(Number) : [pid];
+    return pids.flatMap(id => {
+      try {
+        const stat = readFileSync(`/proc/${id}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
+        return [{ pid: id, parent: Number(fields[1]), group: Number(fields[2]), state: fields[0]!, birth: fields[19]! }];
+      } catch (error) {
+        if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return [];
+        throw error;
+      }
+    });
+  }
+  const args = ["-o", "pid=,ppid=,pgid=,stat=,lstart=", ...(pid === undefined ? ["-A"] : ["-p", String(pid)])];
+  const result = spawnSync("/bin/ps", args, { encoding: "utf8", timeout: 1_000, maxBuffer: 8 * 1024 * 1024,
+    env: { ...process.env, LC_ALL: "C" } });
+  if (pid !== undefined && result.status === 1 && !result.stdout?.trim() && !result.stderr?.trim()) return [];
+  if (result.status !== 0) throw result.error ?? new Error(`process census exited ${result.status}`);
+  return result.stdout.trim().split("\n").filter(Boolean).map(line => {
+    const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+    if (!row) throw new Error("unreadable process census row");
+    return { pid: Number(row[1]), parent: Number(row[2]), group: Number(row[3]), state: row[4]!, birth: row[5]!.trim() };
+  });
+}
+
+const sameOracleProcess = (previous: OracleProcess | undefined, current: OracleProcess) =>
+  !!previous?.birth && previous.birth === current.birth;
+
+/** A private ledger per shell. A surviving group member can anchor a recorded leaderless group.
+ * Neither the token nor a numeric pid/pgid surviving on its own confers signal authority. */
+class OracleTree {
+  private readonly owned = new Map<number, OracleProcess>();
+  private readonly groups = new Map<number, OracleProcess>();
+  private unreadable = new Set<number>();
+  private unprovedGroupMembers: OracleProcess[] = [];
+  private censusError?: string;
+  private readonly signalErrors = new Map<number, string>();
+
+  constructor(private readonly root: number) {
+    try {
+      const [child] = oracleProcesses(root);
+      if (child?.parent === process.pid && this.record(child) && child.group === root) this.groups.set(root, child);
+    } catch (error) { this.censusError = String(error); this.unreadable.add(root); }
+  }
+
+  private record(row: OracleProcess): boolean {
+    if (!row.birth) { this.unreadable.add(row.pid); return false; }
+    this.unreadable.delete(row.pid);
+    this.owned.set(row.pid, row);
+    return true;
+  }
+
+  census(ancestry = true): OracleProcess[] {
+    try {
+      const rows = oracleProcesses().filter(row => !row.state.startsWith("Z"));
+      const current = new Map(rows.map(row => [row.pid, row]));
+      this.unreadable = new Set([...this.unreadable].filter(pid => current.has(pid)));
+      for (const [pid, previous] of this.owned) {
+        const row = current.get(pid);
+        if (!row || (row.birth && !sameOracleProcess(previous, row))) this.owned.delete(pid);
+      }
+      const admitted = new Map<number, OracleProcess>();
+      const anchoredGroups = new Set<number>();
+      const unprovedGroups = new Set<number>();
+      for (const [group, recorded] of this.groups) {
+        const leader = current.get(group);
+        const members = rows.filter(row => row.group === group);
+        if (leader?.birth && !sameOracleProcess(recorded, leader)) {
+          this.groups.delete(group); // a different group now owns this address
+        } else if ((leader && sameOracleProcess(recorded, leader) && leader.group === group)
+          || members.some(row => this.owned.get(row.pid)?.group === group && sameOracleProcess(this.owned.get(row.pid), row))) {
+          anchoredGroups.add(group);
+        } else if (members.length) {
+          unprovedGroups.add(group);
+        } else {
+          this.groups.delete(group);
+        }
+      }
+      this.unprovedGroupMembers = rows.filter(row => unprovedGroups.has(row.group));
+      const children = new Map<number, OracleProcess[]>();
+      const queue: OracleProcess[] = [];
+      for (const row of rows) {
+        const previous = this.owned.get(row.pid);
+        if (previous && !row.birth) this.unreadable.add(row.pid);
+        if (sameOracleProcess(previous, row) || anchoredGroups.has(row.group)) queue.push(row);
+        if (ancestry) {
+          const siblings = children.get(row.parent) ?? [];
+          siblings.push(row);
+          children.set(row.parent, siblings);
+        }
+      }
+      for (const row of queue) {
+        if (admitted.has(row.pid)) continue;
+        admitted.set(row.pid, row);
+        if (!this.record(row)) continue;
+        if (row.pid === row.group) this.groups.set(row.group, row);
+        if (ancestry) queue.push(...(children.get(row.pid) ?? []));
+      }
+      return [...admitted.values()].filter(row => row.birth);
+    } catch (error) {
+      this.censusError = String(error);
+      return [...this.owned.values()];
+    }
+  }
+
+  private current(row: OracleProcess): OracleProcess | undefined {
+    try {
+      const [live] = oracleProcesses(row.pid);
+      if (live && !live.birth) { this.unreadable.add(row.pid); return undefined; }
+      this.unreadable.delete(row.pid);
+      if (!live || live.state.startsWith("Z")) return undefined;
+      return sameOracleProcess(row, live) ? live : undefined;
+    } catch (error) {
+      this.censusError = String(error);
+      this.unreadable.add(row.pid);
+      return undefined;
+    }
+  }
+
+  private signal(row: OracleProcess, signal: NodeJS.Signals, group?: number): boolean {
+    const live = this.current(row);
+    if (!live || (group !== undefined && live.group !== group)) return false;
+    try { process.kill(row.pid, signal); return true; }
+    catch (error) {
+      if (signal === "SIGKILL" && (error as NodeJS.ErrnoException).code !== "ESRCH") {
+        this.signalErrors.set(row.pid, String(error));
+      }
+      return false;
+    }
+  }
+
+  /** Preserve the ordinary pipe grace: only members of the shell's own group are reaped here. */
+  drainGroup(): boolean {
+    let reaped = false;
+    for (const row of this.census().filter(row => row.group === this.root)) {
+      reaped = this.signal(row, "SIGKILL", this.root) || reaped;
+    }
+    return reaped;
+  }
+
+  async stop(): Promise<{ survivors: { pid: number; birth?: string }[]; error?: string }> {
+    // Census while the root still lives, before the first signal. Subsequent passes may add
+    // members of recorded groups, but do not use parentage to enlarge the kill set.
+    const frozen = new Map<number, string>();
+    const failed = new Set<number>();
+    let targets = this.census();
+    const deadline = performance.now() + ORACLE_REAP_MS;
+    for (;;) {
+      const fresh = targets.filter(row => frozen.get(row.pid) !== row.birth && !failed.has(row.pid));
+      if (!fresh.length || performance.now() >= deadline) break;
+      for (const row of fresh) {
+        if (this.signal(row, "SIGSTOP")) frozen.set(row.pid, row.birth);
+        else failed.add(row.pid);
+      }
+      targets = this.census(false);
+    }
+    // Include anything frozen before a failed or incomplete census.
+    for (const row of this.owned.values()) {
+      const killed = this.signal(row, "SIGKILL");
+      // A denied kill can leave a stopped process. Resume it so it can finish in its own time.
+      if (!killed && frozen.get(row.pid) === row.birth) this.signal(row, "SIGCONT");
+    }
+    let left: number[];
+    for (;;) {
+      left = this.census(false).filter(row => this.current(row)).map(row => row.pid);
+      if (!left.length || performance.now() >= deadline) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const survivors = new Map(this.unprovedGroupMembers.map(row => [row.pid, { pid: row.pid, birth: row.birth || undefined }]));
+    for (const pid of [...left, ...this.unreadable]) survivors.set(pid, { pid, birth: this.owned.get(pid)?.birth });
+    const errors = new Set([this.censusError, ...[...survivors.keys()].map(pid => this.signalErrors.get(pid))]);
+    return { survivors: [...survivors.values()], error: [...errors].filter(Boolean).join("\n") || undefined };
+  }
+}
 
 // stdin "ignore": same class as HARD-05 / SubprocessDriver — never leave an open pipe a child can block on
 // (pi -p / codex exec wait for stdin EOF). timedOut distinguishes SIGKILL-timeout from a real nonzero exit.
@@ -481,6 +687,7 @@ export interface ShellOptions {
     configuredCommand: string;
   };
   env?: NodeJS.ProcessEnv;
+  oracleToken?: string;
   /** Manifest discovery lists files without executing tests, so it needs no command lease. */
   unleased?: boolean;
   signal?: AbortSignal;
@@ -488,6 +695,11 @@ export interface ShellOptions {
   /** Row 364; D-2185 add.3: a consult's silence clock observes bytes on either pipe. */
   onOutput?: () => void;
   onTimeout?: () => void;
+  /** Check a runner's own deadline before the command ceiling sends its signal. */
+  deadlineCheckMs?: number;
+  onDeadlineCheck?: (clock: HostClock, atCeiling: boolean, gap?: HostInterruption) => number | void;
+  onHostInterruption?: (gap: HostInterruption) => void;
+  onExit?: () => void;
   /** Independent of the legacy pid callback; started means the child emitted spawn. */
   onReceipt?: (receipt: ShellReceipt) => void;
   /** Called once per invocation (1-based), including each pre-spawn retry. */
@@ -612,6 +824,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
   // Artificial Analysis key, neither from this environment nor from a startup file its shell sources; payloads keep it.
   const agentChild = Boolean(options.seat || options.agent) || isAgentEnv(options.env);
   const env = agentChild ? agentEnv(sealed) : sealed;
+  if (options.oracleToken) env[ORACLE_TOKEN_ENV] = options.oracleToken;
   const requireQuiescence = options.gateInvocation?.hook.requireQuiescence === true;
   if (rawGit.getStore() || requireQuiescence) {
     env.GIT_NO_REPLACE_OBJECTS = "1";
@@ -717,6 +930,26 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       if (gitLookupFailed(e?.code)) { resolve({ refused: e }); return; }
       throw error;
     }
+    const oracle = options.oracleToken && p.pid !== undefined ? new OracleTree(p.pid) : undefined;
+    const tracker = oracle && setInterval(() => oracle.census(), ORACLE_TRACK_MS);
+    let cleanup: Promise<NonNullable<ShResult["oracleCleanup"]> | undefined> | undefined;
+    const stopOracle = () => {
+      if (!oracle || cleanup) return;
+      clearInterval(tracker);
+      cleanup = (async () => {
+        const { survivors, error: censusError } = await oracle.stop();
+        let remaining = survivors.map(row => row.pid);
+        let error = censusError;
+        try { remaining = await finishOracleLease(cwd, options.oracleToken!, survivors, !!error); }
+        catch (cause) { error = [error, String(cause)].filter(Boolean).join("\n"); }
+        if (remaining.length || error) return { blockers: await describeLeaseBlockers(remaining), error };
+        return undefined;
+      })();
+      void cleanup.then(() => {
+        if (p.exitCode === null && p.signalCode === null) p.unref();
+        boundDrain();
+      }, reject);
+    };
     let stdout = "", stderr = "";
     const stdoutChunks: Buffer[] = [];
     const stdoutDecoder = new StringDecoder("utf8");
@@ -727,6 +960,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       try { outputEncoding[stream]?.decode(bytes, { stream: bytes !== undefined }); }
       catch { outputError = true; }
     };
+    let timeout: TimeoutObservation | undefined;
     let timedOut = false, reapedGroup = false, done = false, started = false, outputSeen = false;
     let reapError: string | undefined, exitedCode: number | undefined;
     let signalExit = false;
@@ -743,7 +977,9 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     const finish = (code: number, err?: string) => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      deadline.sample();
+      deadline.stop();
+      clearInterval(tracker);
       clearTimeout(reapTimer);
       clearTimeout(drainTimer);
       options.signal?.removeEventListener("abort", abort);
@@ -765,12 +1001,19 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
         stdout,
         stderr: err ?? stderr,
         timedOut,
-        durationMs: Date.now() - startedAt,
+        ...(oracle && options.signal?.aborted ? { cancelled: true } : {}),
+        durationMs: timeout?.wallMs ?? clock.wallMs,
+        ...(clock.suspendedMs > 0 ? { activeDurationMs: clock.activeMs } : {}),
+        ...(timeout ? { timeout } : {}),
         capacity,
         ...(options.bytes ? { stdoutBytes: Buffer.concat(stdoutChunks) } : {}),
         ...(reapedGroup ? { reapedGroup: true } : {}),
         ...(reapError ? { reapError } : {}),
       };
+      if (cleanup) {
+        void cleanup.then(report => resolve(report ? { ...result, oracleCleanup: report } : result), reject);
+        return;
+      }
       if (!requireQuiescence) { resolve(result); return; }
       beginGroupReap();
       void (group ?? Promise.resolve()).then(() => {
@@ -799,9 +1042,19 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       if (!options.ownsLeader) { send(); then?.(); return; }
       void options.ownsLeader(p.pid!).then((own) => { if (own) send(); }, () => {}).then(then);
     };
-    const timer = setTimeout(() => {
+    // A consult with its own watchdog journals from that watchdog. Other shells own their samples.
+    const clock = new HostClock(options.onHostInterruption, !options.ownsLeader || !!options.onDeadlineCheck);
+    const checkMs = options.deadlineCheckMs ?? HOST_DEADLINE_CHECK_MS;
+    const deadline = pollHostDeadline(clock, Math.min(timeoutMs, checkMs), gap => {
+      const remaining = timeoutMs - clock.activeMs;
+      const nextCheck = options.onDeadlineCheck?.(clock, remaining <= 0, gap);
+      if (options.signal?.aborted || done || exitedCode !== undefined) return;
+      if (remaining > 0) return Math.min(remaining, checkMs, nextCheck ?? Infinity);
+      timeout = clock.timeout(timeoutMs);
       timedOut = true;
       options.onTimeout?.();
+      deadline.stop();
+      if (oracle) { stopOracle(); return; }
       guarded(() => {
         try {
           process.kill(-p.pid!, "SIGKILL");
@@ -815,15 +1068,18 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
           if (code !== "ESRCH") finish(exitedCode ?? 1);
         }
       }, boundDrain);
-    }, timeoutMs);
+    });
     const abort = () => {
+      deadline.stop();
+      if (oracle) { stopOracle(); return; }
       guarded(() => { try { process.kill(-p.pid!, "SIGKILL"); } catch { guarded(() => p.kill("SIGKILL")); } }, boundDrain);
     };
     options.signal?.addEventListener("abort", abort, { once: true });
     try { registerRepositoryChild(p.pid); }
     catch (error) {
       // Unguarded even for a seat: this runs in the spawn's own tick, before the child can be reaped and its pid reused.
-      try { process.kill(-p.pid!, "SIGKILL"); } catch { p.kill("SIGKILL"); }
+      if (oracle) stopOracle();
+      else try { process.kill(-p.pid!, "SIGKILL"); } catch { p.kill("SIGKILL"); }
       spawnError = String(error);
     }
     observeVerificationSpawn(p.pid);
@@ -852,7 +1108,8 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       spawnError = String(e);
       if (!done && !started && !outputSeen && (e.code === RETRYABLE_SPAWN_CODE || gitLookupFailed(e.code))) {
         done = true;
-        clearTimeout(timer);
+        deadline.stop();
+        clearInterval(tracker);
         options.signal?.removeEventListener("abort", abort);
         observation.emit({ outcome: "spawn-failed", exitCode: null, signal: null, error: String(e), durationMs: Date.now() - startedAt });
         resolve({ refused: e });
@@ -869,6 +1126,13 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       exitSignal = signal;
       signalExit = code === null;
       exitedCode = code ?? 1;
+      deadline.sample();
+      deadline.stop();
+      options.onExit?.();
+      if (oracle && (signal !== null || (code !== null && signalExitName(code)))) {
+        stopOracle();
+        return;
+      }
       if (requireQuiescence) {
         beginGroupReap();
         if (group) void group.then(boundDrain, boundDrain);
@@ -878,6 +1142,11 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       if (timedOut) return;
       reapTimer = setTimeout(() => {
         if (done) return;
+        if (oracle) {
+          reapedGroup = oracle.drainGroup();
+          boundDrain();
+          return;
+        }
         // A seat's leader has exited by now, so its group cannot be proven the seat's: the reap is refused and the
         // seat's pipes are drained rather than held to the backstop by a survivor (D-2174).
         guarded(() => {
@@ -886,12 +1155,11 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
             process.kill(-p.pid!, "SIGKILL");
             reapedGroup = true;
           } catch (error) {
-            // ESRCH means the group closed in the grace race; every other error must survive to the
-            // result while the command timeout remains the explicit backstop.
+            // ESRCH means the group closed in the grace race. Keep other errors in the result.
             const code = (error as NodeJS.ErrnoException | undefined)?.code;
             if (code !== "ESRCH") reapError = `${code ?? "kill"}: ${error instanceof Error ? error.message : String(error)}`;
           }
-        }, options.ownsLeader ? boundDrain : undefined);
+        }, boundDrain);
       }, SHELL_REAP_GRACE_MS);
     });
   });

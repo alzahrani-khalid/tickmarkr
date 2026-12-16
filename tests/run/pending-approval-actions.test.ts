@@ -44,8 +44,9 @@ describe("pendingApprovalActions", () => {
     const park = [ev("task-human", "T1")];
     const events = [...park, approval(park, "T1", { release: RECHECK_RELEASE })];
     expect(pendingApprovalActions(events).get("T1")).toMatchObject({ authority: "battery", release: RECHECK_RELEASE });
-    // worker-funding rows are not its enactment
-    expect(pendingApprovalActions([...events, ev("task-dispatch", "T1"), ev("worker-launch", "T1")]).get("T1")?.authority).toBe("battery");
+    // A reservation leaves the battery owed. Legacy engines went straight to launch.
+    expect(pendingApprovalActions([...events, ev("task-dispatch", "T1")]).get("T1")?.authority).toBe("battery");
+    expect(pendingApprovalActions([...events, ev("task-dispatch", "T1"), ev("worker-launch", "T1")]).has("T1")).toBe(false);
     expect(pendingApprovalActions([...events, ev("recheck-battery", "T1")]).has("T1")).toBe(false);
   });
 

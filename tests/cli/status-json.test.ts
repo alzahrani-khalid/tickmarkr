@@ -8,6 +8,7 @@ import { z } from "zod";
 import { newestPark, parkToken } from "../../src/cli/commands/approve.js";
 import { currentOwed } from "../../src/cli/commands/report.js";
 import { daemonLiveness, readRunRecord, recordProjection, status } from "../../src/cli/commands/status.js";
+import { wait } from "../../src/cli/commands/wait.js";
 import * as snapshots from "../../src/cli/commands/status-snapshot.js";
 import { graphDefinitionHash, saveGraph, stateDirName } from "../../src/graph/graph.js";
 import { validateGraph, type RunGraph } from "../../src/graph/schema.js";
@@ -310,4 +311,35 @@ test("test: status JSON agrees with watch on decision visibility across the F10 
   });
   const decisions = watched.trim().split("\n").map((line) => JSON.parse(line));
   expect(decisions.map((decision) => [decision.taskId, decision.sequence])).toEqual([["T1", 3], ["T2", 6]]);
+});
+
+test("test: the status JSON carries the limit fields as optional keys, the generated schema equals the snapshot schema, and wait still accepts a snapshot without them", async () => {
+  const cwd = makeRepo();
+  const g = graph();
+  saveGraph(cwd, g);
+  const runId = "run-gate-limits";
+  const rows = [
+    start(g),
+    event("task-dispatch", 1, "T1", { attempt: 0 }),
+    event("phase-start", 2, "T1", { gate: "acceptance", phase: "judge", parallel: true, limitMs: 90000, limitSource: "default" }),
+    event("phase-start", 3, "T1", { gate: "review", phase: "review", parallel: true }),
+  ];
+  seed(cwd, runId, rows);
+  const snapshot = await read(cwd, runId);
+  expect(snapshot.tasks[0]?.now.runningGates).toEqual([
+    { gate: "acceptance", limitMs: 90000, limitSource: "default" },
+    { gate: "review", limitMs: null, limitSource: "unknown" },
+  ]);
+  snapshot.tasks[0]!.now.runningGates = [{ gate: "review" }];
+  expect(StatusSnapshotSchema.safeParse(snapshot).success).toBe(true);
+
+  const shipped = JSON.parse(readFileSync(join(root, "schema/status.schema.json"), "utf8"));
+  const generated = z.toJSONSchema(StatusSnapshotSchema, { io: "input", unrepresentable: "any" });
+  expect(shipped).toEqual({ ...generated, $comment: "Version 1 status snapshot; verdict and lifecycle use the shared operator fold with current owed checks." });
+
+  seed(cwd, runId, [...rows, end()]);
+  const legacy = await wait([runId, "--json"], cwd);
+  expect(legacy.code).toBe(0);
+  const waited = StatusSnapshotSchema.parse(JSON.parse(legacy.out).snapshot);
+  expect(waited.tasks[0]?.now).not.toHaveProperty("runningGates");
 });

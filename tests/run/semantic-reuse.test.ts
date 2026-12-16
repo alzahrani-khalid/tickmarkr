@@ -89,13 +89,13 @@ async function testPark(runId: string) {
   return { ...f, branch, source, journal };
 }
 
-function expectReuse(events: JournalEvent[], gate: Gate, source: JournalEvent) {
+function expectReuse(events: JournalEvent[], gate: Gate, source: JournalEvent, head = source.data.subjectHead) {
   const notes = events.filter(e => e.taskId === "T1" && e.event === "gate-reused-verdict" && e.data.gate === gate);
   expect(notes.map(e => e.data)).toMatchObject([{ pass: true, subject: source.data.commit, sourceTs: source.ts, sourceAttempt: source.data.attempt }]);
   const rows = results(events, gate);
   expect(rows.map(e => e.data)).toMatchObject([{ reused: true, pass: true, commit: source.data.commit,
-    tree: source.data.tree, subjectHead: source.data.subjectHead, details: source.data.details,
-    sourceAttempt: source.data.attempt, sourceTs: source.ts }]);
+    tree: source.data.tree, subjectHead: head, details: source.data.details,
+    sourceHead: source.data.subjectHead, sourceAttempt: source.data.attempt, sourceTs: source.ts }]);
   expect(rows[0]!.data.durationMs).toBeUndefined();
   expect(rows[0]!.data.invocations).toBeUndefined();
   expect(rows[0]!.data.seatDurationMs).toBeUndefined();
@@ -232,7 +232,7 @@ test("a forced test round after a lint recheck funds a repair keeps the repaired
   for (const gate of semantics) expectReuse(round, gate, results(before, gate).at(-1)!);
 }, 90_000);
 
-test("test: the semantic reuse closed table reuses each semantic gate only in its own hit cells and re-runs it in every bait cell", async () => {
+test("test: the semantic reuse closed table reuses a new head with the same identity and runs again for a changed tree subject base author or input", async () => {
   const f = await testPark("run-semantic-table");
   const file = join(f.journal.dir, "journal.jsonl");
   const history = readFileSync(file, "utf8");
@@ -248,7 +248,11 @@ test("test: the semantic reuse closed table reuses each semantic gate only in it
     { label: "newer seatless review", review: { reviewer: undefined }, hits: ["acceptance"] },
     { label: "different measured floor", review: { reviewerFloor: "cheap" }, hits: ["acceptance"] },
     { label: "different trees", acceptance: { tree: "other" }, review: { tree: "other" }, hits: [] },
-    { label: "different head on same tree", review: { subjectHead: "other" }, hits: ["acceptance"] },
+    { label: "different head on same tree", review: { subjectHead: "other" }, hits: [...semantics] },
+    { label: "different base", acceptance: { subjectBase: "other" }, hits: ["review"] },
+    { label: "missing base", review: { subjectBase: undefined }, hits: ["acceptance"] },
+    { label: "partial and missing verdict", acceptance: { partial: true }, review: { pass: undefined }, hits: [] },
+    { label: "changed judge rules", hits: ["review"] },
     { label: "different subject on same tree", acceptance: { commit: "other" }, hits: ["review"] },
     { label: "legacy unstamped greens", acceptance: { semanticInputs: undefined }, review: { tree: undefined }, hits: [] },
     { label: "infra and no verdict", acceptance: { infra: true }, review: { noVerdict: true }, hits: [] },
@@ -281,6 +285,7 @@ test("test: the semantic reuse closed table reuses each semantic gate only in it
       saveGraph(f.repo, changed);
       f.journal.append("graph-rehash", undefined, { from: graphDefinitionHash(graph), to: graphDefinitionHash(changed) });
     }
+    if (cell.label === "changed judge rules") writeFileSync(config, policy + "\nrouting: { deny: { judge: { models: [never-present] } } }\n");
     if (cell.label === "changed policy") writeFileSync(config, policy + "\nreview: { policy: full }\n");
     if (cell.label === "rerouted author") {
       // A second seat attests the same patch. The author fold now excludes both vendors.
@@ -307,7 +312,7 @@ test("test: the semantic reuse closed table reuses each semantic gate only in it
     expect(hits.map(e => e.data.gate), cell.label).toEqual(cell.hits);
     for (const gate of semantics) {
       if (cell.hits.includes(gate)) {
-        expectReuse(round, gate, results(prior, gate).at(-1)!);
+        expectReuse(round, gate, results(prior, gate).at(-1)!, git(f.repo, "rev-parse", `${f.branch}--T1`));
         expect(f.calls[gate], cell.label).toBe(calls[gate]);
       } else {
         expect(results(round, gate).map(e => e.data.reused), cell.label).toEqual([undefined]);

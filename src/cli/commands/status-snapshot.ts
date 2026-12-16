@@ -9,7 +9,7 @@ import { effectiveEvents, fatalRunEndCause, Journal, type JournalEvent } from ".
 import { UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, readRunRecord, recordProjection, statusRunInputs } from "./status.js";
+import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, livePhases, readRunRecord, recordProjection, runningGateLimits, statusRunInputs } from "./status.js";
 
 const instant = z.iso.datetime({ offset: true });
 const gate = z.enum(["unknown", "not-run", "disabled", "queued", "running", "passed", "failed"]);
@@ -45,7 +45,14 @@ export const StatusSnapshotSchema = z.strictObject({
     }),
     seats: z.strictObject({ worker: z.string().nullable(), judge: z.string().nullable(), reviewer: z.string().nullable() }),
     startedAt: instant.nullable(), endedAt: instant.nullable(),
-    now: z.strictObject({ phase: z.string().nullable(), since: instant.nullable(), blocker: z.string().nullable(), nextAction: z.string().nullable() }),
+    now: z.strictObject({
+      phase: z.string().nullable(), since: instant.nullable(), blocker: z.string().nullable(), nextAction: z.string().nullable(),
+      runningGates: z.array(z.strictObject({
+        gate: z.enum(["acceptance", "review", "test"]),
+        limitMs: z.number().int().positive().nullable().optional(),
+        limitSource: z.enum(["run-start", "resume", "default", "baseline", "unknown"]).optional(),
+      })).optional(),
+    }),
   })),
   parks: z.array(z.strictObject({
     taskId: z.string(), kind: z.string().nullable(), reason: z.string().nullable(), token: z.string().nullable(),
@@ -107,6 +114,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   });
   const projection = recordProjection(record, graph, () => daemon !== "dead");
   const ownerless = ownerlessRunningTasks(graph, record, liveness, projection.activity);
+  const phases = record.comparable && daemon !== "dead" ? livePhases(events) : undefined;
   const tasksById = new Map(state.tasks.map(task => [task.id, task]));
   const parks: StatusSnapshot["parks"] = [];
   const tasks = graph.tasks.map(task => {
@@ -119,6 +127,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
     const judge = Array.isArray(invocations) ? text(object(invocations.at(-1)).channel) : null;
     const reviewer = text(last(own, "gate-result", "review")?.data.reviewer);
     const state = tasksById.get(task.id);
+    const runningGates = runningGateLimits(phases?.get(task.id));
     const summary = projection.summaries.get(task.id)!;
     if (state?.state === "human") {
       const park = newestPark(events, task.id);
@@ -149,7 +158,8 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
       endedAt: last(own, "merge")?.ts ?? null,
       now: anomaly
         ? { phase: OWNERLESS_RUNNING, since: null, blocker: "ownerless-running", nextAction: STALE_RUNNING_RECOVERY }
-        : { phase, since: summary.lastEvidenceAt, blocker: summary.blocker?.kind ?? null, nextAction: summary.blocker?.nextAction ?? null },
+        : { phase, since: summary.lastEvidenceAt, blocker: summary.blocker?.kind ?? null, nextAction: summary.blocker?.nextAction ?? null,
+          ...(runningGates.length ? { runningGates } : {}) },
     };
   });
   const degraded = newestDegradedCapture(events);

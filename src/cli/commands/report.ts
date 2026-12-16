@@ -21,7 +21,7 @@ import {
 } from "../../report/operator-record.js";
 import { cellsOf, cellSummary } from "../../route/profile.js";
 import {
-  effectiveEvents, fatalRunEndCause, foldOwedChecks, Journal, loadRoutingProfile, OWED_DISCHARGE_EVENT, removedTasks, TASK_REMOVED_EVENT,
+  effectiveEvents, gateRoundOutcomeLines, fatalRunEndCause, foldOwedChecks, Journal, loadRoutingProfile, OWED_DISCHARGE_EVENT, removedTasks, TASK_REMOVED_EVENT,
   type JournalEvent, type OwedFold, type TelemetryRow,
 } from "../../run/journal.js";
 import {
@@ -591,6 +591,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
   const cycle = lastCompletedCycle(events);
   const verification = verificationReading(cycle, integration);
   const test = isUnconfiguredProof(currentRunEnd(events)?.data.testProof) ? `test ${UNCONFIGURED_PROOF_TEXT}` : undefined;
+  const gateOutcomes = [...gateRoundOutcomeLines(effectiveEvents(events)).values()].flat();
   const gateFailures = new Map<string, number>();
   for (const event of events) {
     if (event.event !== "gate-result" || event.data.pass !== false || typeof event.data.gate !== "string") continue;
@@ -740,6 +741,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
     lines.push("");
   }
 
+  if (gateOutcomes.length) lines.push("", "## Gate outcomes", "", ...gateOutcomes.map(line => `- ${line}`));
   return lines.join("\n").trimEnd() + "\n";
 }
 
@@ -788,6 +790,7 @@ function textReport(runId: string, events: JournalEvent[], rows: TelemetryRow[],
         return `  ${shape.padEnd(10)} ${chKey.padEnd(28)} ${channel.padEnd(4)} raw=${s.nRaw} n_eff=${s.nEff} disp=${s.dispatches} q=${s.quality === undefined ? "-" : s.quality.toFixed(2)} quota=${s.quotaHits} explore-left=${s.exploreRemaining}${s.cold ? "  cold (neutral)" : ""}`;
       });
 
+  const gateOutcomes = [...gateRoundOutcomeLines(effectiveEvents(events)).values()].flat();
   const gateResults = events.filter((e) => e.event === "gate-result");
   // T11: gates that declined never ran — out of both the pass count and the rate base.
   const declinedCount = gateResults.filter((e) => gateDeclined(e.data)).length;
@@ -822,6 +825,7 @@ function textReport(runId: string, events: JournalEvent[], rows: TelemetryRow[],
     "",
     `tickmark rate: ${gateRan ? Math.round((100 * gatePass) / gateRan) : 0}% (${gatePass}/${gateRan})${declinedCount ? ` · declined: ${declinedCount}` : ""}`,
     `escalations: ${escalations} · National Office consults: ${consults} · quota failovers: ${failovers}`,
+    ...(gateOutcomes.length ? ["", "Gate outcomes", ...gateOutcomes.map(line => `  ${line}`)] : []),
     "",
     "wall budget — exposed wall, disjoint:",
     ...wallFacts(events).map(([label, fact]) => `  ${label.padEnd(14)} ${fact}`),

@@ -8,7 +8,8 @@ import { compileNative } from "../compile/native.js";
 import { DEFAULT_DIFF_CAP } from "../config/config.js";
 import { HcReadUnavailableError } from "../drivers/hc-client.js";
 import { type Effort, renderAcceptanceItem, type AcceptanceItem, type Task } from "../graph/schema.js";
-import { DEFAULT_SHELL_TIMEOUT_MS, sh, type ShResult, shell } from "../run/git.js";
+import { DEFAULT_SHELL_TIMEOUT_MS, sh, signalExitName, type ShResult, shell } from "../run/git.js";
+import { formatLeaseBlockers, type LeaseBlocker } from "../run/lease.js";
 import { checkTaskDiffCaps, fetchTaskDiff, isProtectedEvidence, pinTaskDiffSubject, readReviewedDiffCommit, setAsideReceiptPath } from "./review.js";
 import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, extractVerdictJson, generateVerdictNonce, type LlmVia, runLlm, SeatLaunchError, verdictNonceLine } from "./llm.js";
 import type { GateResult } from "./types.js";
@@ -22,7 +23,7 @@ import { isVitestTestCommand, manifestChildEnv, readTestReport, singleForkRetryC
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
 
 // Fable F4: acceptance judge shares review's 900s timeout — 300s default killed frontier judges on cap-sized diffs.
-const JUDGE_TIMEOUT_MS = 900_000;
+export const JUDGE_TIMEOUT_MS = 900_000;
 
 // Queue row 23 (ANL-021 S23): only a structured {path, line} citation inside the changed map validates — a line of a
 // changed hunk, or line 0 of a recorded operation fact (a set-aside receipt, a removed protected file, a typed fact).
@@ -111,7 +112,13 @@ export interface OracleFailure {
   failure: "absent" | "elsewhere" | "untitled" | "red" | "unverified" | "no-runner";
   output: string;
 }
-interface OracleRun { result: GateResult; failure?: OracleFailure["failure"]; output: string }
+interface OracleRun {
+  result: GateResult;
+  failure?: OracleFailure["failure"];
+  output: string;
+  cancelled?: boolean;
+  blockers?: LeaseBlocker[];
+}
 const isCommand = (a: AcceptanceItem): a is CommandOracle => typeof a === "object" && a.oracle === "command";
 const isTest = (a: AcceptanceItem): a is TestOracle => typeof a === "object" && a.oracle === "test";
 const isJudge = (a: AcceptanceItem) => typeof a === "string" || (typeof a === "object" && a.oracle === "judge");
@@ -304,6 +311,14 @@ function testsRan(output: string): number | null {
   return null;
 }
 
+function oracleShell(command: string, cwd: string, opts: AcceptanceGateOpts, login = true, env?: NodeJS.ProcessEnv): Promise<ShResult> {
+  return shell(command, cwd, opts.oracleTimeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS, login, {
+    env, signal: opts.signal, oracleToken: randomBytes(16).toString("hex"),
+  });
+}
+
+const oracleInterrupted = (r: ShResult) => !!(r.timedOut || r.cancelled || r.signalExit || signalExitName(r.code));
+
 // last few non-empty output lines, for context on a failing oracle (capped so details stay readable)
 function tail(out: string, n = 8): string {
   const t = out.trim();
@@ -320,19 +335,24 @@ function tail(out: string, n = 8): string {
  * prose says. As in baseline classification, a named regression remains a verdict even if teardown
  * later exits through a signal.
  */
-function oracleExecutionFailure(label: string, { code, signalExit, stdout, stderr }: ShResult, reportedFailure = false): OracleRun {
+function oracleExecutionFailure(label: string, r: ShResult, reportedFailure = false): OracleRun {
+  const { code, signalExit, stdout, stderr, oracleCleanup } = r;
   const output = [stderr, stdout].filter((part) => part.length > 0).join("\n");
   const classification = reportedFailure ? "regression" : classifyFailureOutput(output);
-  const signalName = code === 143 ? "SIGTERM" : code === 137 ? "SIGKILL" : undefined;
-  const signalKilled = (signalExit || signalName !== undefined) && classification !== "regression";
-  const signalEvidence = signalExit ? "terminated by signal; " : signalKilled ? `signal-shaped exit ${code} (${signalName}); ` : "";
+  const signalKilled = oracleInterrupted(r) && classification !== "regression";
+  const signalEvidence = r.timedOut ? "time limit reached; " : r.cancelled ? "cancelled; " : signalExit ? "terminated by signal; "
+    : signalKilled ? `signal-shaped exit ${code} (${signalExitName(code)}); ` : "";
+  const cleanupEvidence = oracleCleanup ? [
+    oracleCleanup.blockers.length ? `oracle processes still running: ${formatLeaseBlockers(oracleCleanup.blockers)}` : "",
+    oracleCleanup.error ? `oracle cleanup could not prove exit: ${oracleCleanup.error}` : "",
+  ].filter(Boolean).join("\n") : "";
   const zeroRun = testsRan(output) === 0 && classification !== "regression";
   const zeroRunEvidence = zeroRun ? "the runner reported zero tests run and no failure identity; " : "";
-  if (classification === "infra" || signalKilled || zeroRun) {
-    return { failure: "unverified", output, result: {
+  if (classification === "infra" || signalKilled || zeroRun || oracleCleanup || r.timedOut || r.cancelled) {
+    return { failure: "unverified", output, cancelled: r.cancelled, blockers: oracleCleanup?.blockers, result: {
       gate: "acceptance",
       pass: false,
-      details: `oracle failed: ${label} (exit ${code}) — ${signalEvidence || zeroRunEvidence}infrastructure blocked execution before a verdict; this oracle verified nothing${tail(output)}`,
+      details: `oracle failed: ${label} (exit ${code}) — ${signalEvidence || zeroRunEvidence}infrastructure blocked execution before a verdict; this oracle verified nothing${tail(output)}${cleanupEvidence ? "\n" + cleanupEvidence : ""}`,
       meta: { cause: "oracle-execution", classification: "infra", infra: true, retryable: false },
     } };
   }
@@ -345,7 +365,7 @@ function oracleExecutionFailure(label: string, { code, signalExit, stdout, stder
 
 // today's rule for a test oracle's run: exit 0 AND a positive printed run count (OBS-55: a zero-match run is vacuous).
 function countedTestRun(label: string, filter: string, r: ShResult): OracleRun | undefined {
-  if (r.code !== 0) return oracleExecutionFailure(label, r);
+  if (r.code !== 0 || oracleInterrupted(r)) return oracleExecutionFailure(label, r);
   const out = (r.stderr || "") + "\n" + (r.stdout || "");
   const ran = testsRan(out);
   if (ran === null || ran < 1) {
@@ -369,7 +389,7 @@ function countedTestRun(label: string, filter: string, r: ShResult): OracleRun |
  * Other runner: L as its file argument before the title filter, today's run-count rule. Declared residual: such a
  *    runner gives no per-file evidence, so a test of the title in a path containing L can still satisfy it there.
  */
-async function landedTestOracle(testCmd: string, title: string, landing: string, worktree: string): Promise<OracleRun> {
+async function landedTestOracle(testCmd: string, title: string, landing: string, worktree: string, opts: AcceptanceGateOpts): Promise<OracleRun> {
   const label = `test "${title}" in ${landing}`;
   const passed: OracleRun = { output: "", result: { gate: "acceptance", pass: true, details: `✓ test: ${title} (exit 0) in ${landing}` } };
   const work = (failure: OracleFailure["failure"], why: string, output = ""): OracleRun =>
@@ -384,7 +404,7 @@ async function landedTestOracle(testCmd: string, title: string, landing: string,
   catch { /* absent */ }
   if (!regular) return work("absent", `suite file ${landing} is absent from the worktree or is not a regular file; the test command never started`);
   if (!isVitestTestCommand(testCmd, worktree)) {
-    return countedTestRun(label, title, await sh(fileFiltered(npmForwarded(testCmd), landing, title), worktree)) ?? passed;
+    return countedTestRun(label, title, await oracleShell(fileFiltered(npmForwarded(testCmd), landing, title), worktree, opts)) ?? passed;
   }
   // V5: the test gate's own parser, through its one pure export, throws on a compound or non-direct script body,
   // where an appended --reporter would reach some other command. Only its refusal is read: its separator reads the
@@ -398,12 +418,12 @@ async function landedTestOracle(testCmd: string, title: string, landing: string,
     const reporterPath = join(dir, `test-reporter-${nonce}.mjs`);
     const reportPath = join(dir, `test-report-${nonce}.json`);
     writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
-    const r = await shell(`${cmd} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`, worktree, DEFAULT_SHELL_TIMEOUT_MS, false,
-      { env: { ...manifestChildEnv(worktree), TICKMARKR_TEST_REPORT: reportPath, TICKMARKR_TEST_NONCE: nonce } });
+    const r = await oracleShell(`${cmd} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`, worktree, opts, false,
+      { ...manifestChildEnv(worktree), TICKMARKR_TEST_REPORT: reportPath, TICKMARKR_TEST_NONCE: nonce });
     const raw = readTestReport(reportPath);
     const report = raw?.nonce === nonce ? raw : undefined;
     const output = [r.stderr, r.stdout].filter(Boolean).join("\n");
-    if (r.code !== 0) {
+    if (r.code !== 0 || oracleInterrupted(r)) {
       // the reporter replaces the runner's own output: its failure identities are the evidence of a red.
       const named = report ? [...Object.values(report.completed).flatMap((c) => c.failures ?? []), ...(report.certificate?.diagnostics ?? [])] : [];
       const reportedFailure = !!report && Object.values(report.completed).some(c => c.status === "failed");
@@ -523,6 +543,8 @@ export interface AcceptanceGateOpts {
   // the repo's test command (detectGateCommands); named-test oracles filter through it via -t.
   // Absent ⇒ a test oracle fails closed (cannot run a named test deterministically without a runner).
   testCmd?: string;
+  oracleTimeoutMs?: number;
+  signal?: AbortSignal;
   diffCap?: number;
   /** Queue row 575: the run-start gates.dataFixtures globs, measured exactly as review measures them. */
   dataFixtures?: readonly string[];
@@ -553,7 +575,9 @@ async function acceptanceGateFresh(
   // Queue row 234(b) (D-2134): measure every deterministic oracle in declaration order before judging.
   const passedDet: string[] = [];
   const failures: Array<{ run: OracleRun; oracle: OracleFailure }> = [];
+  let cancelled = false;
   const record = (index: number, a: CommandOracle | TestOracle, run: OracleRun) => {
+    cancelled ||= run.cancelled === true;
     if (run.result.pass) passedDet.push(run.result.details);
     else failures.push({ run, oracle: {
       index, kind: a.oracle, criterion: isCommand(a) ? a.command : a.test,
@@ -562,9 +586,10 @@ async function acceptanceGateFresh(
     } });
   };
   for (const [index, a] of task.acceptance.entries()) {
+    if (cancelled) break;
     if (isCommand(a)) {
-      const r = await sh(a.command, worktree);
-      if (r.code !== 0) {
+      const r = await oracleShell(a.command, worktree, opts);
+      if (r.code !== 0 || oracleInterrupted(r)) {
         record(index, a, oracleExecutionFailure(`$ ${a.command}`, r));
       } else passedDet.push(`✓ $ ${a.command} (exit 0)`);
     } else if (isTest(a)) {
@@ -575,11 +600,11 @@ async function acceptanceGateFresh(
       }
       // queue row 179: a declared suite file is the only file that can satisfy its criterion.
       if (a.landing !== undefined) {
-        record(index, a, await landedTestOracle(opts.testCmd, a.test, a.landing, worktree));
+        record(index, a, await landedTestOracle(opts.testCmd, a.test, a.landing, worktree, opts));
         continue;
       }
       // OBS-55: exit 0 alone is vacuous when the name filter matched zero tests — fail closed.
-      const red = countedTestRun(`test "${a.test}"`, a.test, await sh(testFiltered(opts.testCmd, a.test), worktree));
+      const red = countedTestRun(`test "${a.test}"`, a.test, await oracleShell(testFiltered(opts.testCmd, a.test), worktree, opts));
       if (red) record(index, a, red);
       else passedDet.push(`✓ test: ${a.test} (exit 0)`);
     }
@@ -587,8 +612,9 @@ async function acceptanceGateFresh(
   if (failures.length) {
     const first = failures[0]!.run.result;
     const infra = failures.find(({ run }) => run.result.meta?.infra === true)?.run.result.meta;
+    const blockers = failures.flatMap(({ run }) => run.blockers ?? []);
     return { ...first, details: failures.map(({ run }) => run.result.details).join("\n"),
-      meta: { ...first.meta, ...infra, oracles: failures.map(({ oracle }) => oracle) } };
+      meta: { ...first.meta, ...infra, ...(blockers.length ? { blockers } : {}), oracles: failures.map(({ oracle }) => oracle) } };
   }
 
   // Queue row 234(b) (D-2134): only an entirely green deterministic round reaches the judge.

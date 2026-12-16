@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseDocument, stringify } from "yaml";
 import { afterEach, expect, test, vi } from "vitest";
+import { SubprocessDriver } from "../../../src/drivers/subprocess.js";
 import * as baselines from "../../../src/gates/baseline.js";
 import { runDaemon } from "../../../src/run/daemon.js";
 import { Journal } from "../../../src/run/journal.js";
@@ -81,38 +82,73 @@ test("runDaemon interrupted inside baseline capture after run-start recaptures t
   const { repo, fake } = fixture("pending");
   const runId = "run-baseline-recapture";
   const baseRef = await gitHead(repo);
-  let cuts = 2;
+  let cut: { reached: Promise<void>; release: () => void } | undefined;
   const seen: { cwd: string; head: string }[] = [];
   const original = baselines.captureBaseline;
   vi.spyOn(baselines, "captureBaseline").mockImplementation(async (cwd, cmds, opts = {}) => {
     seen.push({ cwd, head: await gitHead(cwd) });
-    const cut = cuts > 0;
-    let interrupted = false;
-    const captured = await original(cwd, cmds, { ...opts, onReceipt: (receipt) => {
-      opts.onReceipt?.(receipt);
-      if (!cut || interrupted) return;
-      interrupted = true; cuts--;
-      const journal = Journal.open(repo, runId);
-      expect(journal.read().some((e) => e.event === "run-start")).toBe(true);
-      expect(existsSync(join(journal.dir, "baseline.json"))).toBe(false);
-      process.emit("SIGTERM", "SIGTERM");
-    } });
-    // The capture really returned; the daemon dies before its publisher receives it.
-    if (interrupted) throw new Error("owned capture-return interruption before publication");
-    return captured;
+    const held = cut;
+    if (!held) return original(cwd, cmds, opts);
+    // The capture and scheduler run beside each other. Keep the dispatch at
+    // projection until a real capture receipt supplies the interruption point.
+    await held.reached;
+    let stopped = false;
+    try {
+      const captured = await original(cwd, cmds, { ...opts, onReceipt: (receipt) => {
+        opts.onReceipt?.(receipt);
+        if (stopped) return;
+        stopped = true;
+        const journal = Journal.open(repo, runId);
+        expect(journal.read().some((e) => e.event === "run-start")).toBe(true);
+        expect(existsSync(join(journal.dir, "baseline.json"))).toBe(false);
+        process.emit("SIGTERM", "SIGTERM");
+        held.release();
+      } });
+      // The capture returned before its publisher could receive it.
+      if (stopped) throw new Error("owned capture-return interruption before publication");
+      return captured;
+    } finally { held.release(); }
   });
-  expect(await interrupted((exit) => runDaemon(repo, { adapters: [fake], runId, exit }))).toBe(143);
+  const cutCapture = async (resume: boolean) => {
+    let reached!: () => void;
+    let release!: () => void;
+    let failed!: () => void;
+    const recorded = new Promise<void>((resolve) => { failed = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    cut = { reached: new Promise<void>((resolve) => { reached = resolve; }), release };
+    const driver = Object.assign(new SubprocessDriver(), {
+      async project(id: string, state: string) {
+        if (id !== "T1" || state !== "in-progress") return;
+        reached();
+        await held;
+      },
+    });
+    try {
+      expect(await interrupted((exit) => runDaemon(repo, {
+        adapters: [fake], driver, runId, exit, resume, retryFailed: resume,
+        narrate: (row) => { if (row.event === "task-failed" && row.taskId === "T1") failed(); },
+      }))).toBe(143);
+      await recorded;
+    } finally {
+      release();
+      cut = undefined;
+    }
+  };
+  await cutCapture(false);
   const journal = Journal.open(repo, runId);
   expect(existsSync(join(journal.dir, "baseline.json"))).toBe(false);
   expect(journal.read().some((e) => e.event === "baseline-start" && e.data.baseRef === baseRef)).toBe(true);
   releaseRunLock(repo);
 
   await moveHead(repo, baseRef);
-  expect(await interrupted((exit) => runDaemon(repo, { adapters: [fake], runId, resume: true, exit }))).toBe(143);
+  await cutCapture(true);
+  const stopped = journal.read();
+  expect(stopped.filter((e) => e.event === "task-failed" && e.taskId === "T1")).toHaveLength(2);
+  expect(stopped.some((e) => e.event === "task-dispatch")).toBe(false);
   expect(existsSync(join(journal.dir, "baseline.json"))).toBe(false);
   releaseRunLock(repo);
 
-  // Termination can reap the in-flight worker's slot (a dispatch failure); --retry-failed is its release.
+  // The interrupted projections spent no dispatches. Retry after both cuts.
   const completed = await runDaemon(repo, { adapters: [fake], runId, resume: true, retryFailed: true });
   expect(completed.done).toEqual(["T1"]);
   const baseline = JSON.parse(readFileSync(join(journal.dir, "baseline.json"), "utf8"));

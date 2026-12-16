@@ -1,15 +1,17 @@
 import { graphDefinitionHash, loadGraph, saveGraph, taskDefinitionFingerprint } from "../../graph/graph.js";
+import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
+import { join } from "node:path";
 import { allAdapters } from "../../adapters/registry.js";
 import { channelKey } from "../../adapters/types.js";
-import { loadConfig } from "../../config/config.js";
+import { globalConfigDir, loadConfig, loadConfigWithMode, repoOverlayPath } from "../../config/config.js";
 import { integrationBranch } from "../../run/merge.js";
 import { gitSync } from "../../run/git.js";
 import { integrationAnchor } from "../../run/daemon.js";
 import { grantableRepairPath } from "../../run/repair-disposition.js";
 import { separabilityConflicts, surfaceErrors, taskBudgetErrors } from "../../compile/collateral.js";
 import { GATE_NAMES, type GateName, type Task } from "../../graph/schema.js";
-import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, foldDecisions, parseBindingToken, physicalLine, removedTasks, replayScopeAmendments, scopeDefinitionHash, snapshotDefinitions, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
+import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, failedGateRowBeforePark, foldDecisions, parseBindingToken, pendingScopeGrants, projectScopeGrant, recordedReviewLimit, physicalLine, removedTasks, replayScopeAmendments, scopeDefinitionHash, snapshotDefinitions, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
 
 export const APPROVAL_DISPOSITIONS = ["dispatch", "waive-gate", "re-dispatch", "fund-fixed-attempt", "fresh-budget"] as const;
 export type ApprovalDisposition = (typeof APPROVAL_DISPOSITIONS)[number];
@@ -48,7 +50,7 @@ export { DECISION_VERBS, permittedDecisionVerbs, type DecisionVerb } from "../..
 const parkGates = (v: unknown): readonly string[] =>
   Array.isArray(v) && v.length > 0 && v.every((g) => typeof g === "string") ? v as string[] : GATE_NAMES;
 
-/** A refused recheck can reprint a park without running anything. Re-read its original
+/** A refused recheck or waiver can reprint a park without running anything. Re-read its original
  * proof only across withdrawn decisions, never across new work or measurements. */
 function reviewProofAtPark(events: readonly JournalEvent[], taskId: string, park: number, proofPark: number) {
   if (proofPark < park) {
@@ -59,7 +61,8 @@ function reviewProofAtPark(events: readonly JournalEvent[], taskId: string, park
       const row = events[i]!;
       if (row.taskId !== taskId) continue;
       if (row.event === "task-approved") {
-        if (row.data.release !== RECHECK_RELEASE || !refused.has(physicalLine(events, i))) return changed;
+        if ((row.data.release !== RECHECK_RELEASE && row.data.release !== GATE_SATISFIED_RELEASE)
+          || !refused.has(physicalLine(events, i))) return changed;
         withdrawn = true;
       } else if (row.event === "task-human") {
         if (!withdrawn || !row.data.decisionRefusal) return changed;
@@ -322,7 +325,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
   // a ruling only when it says why. The cockpit menu still offers neither (it has no reason entry).
   const scopeRefusal = park?.kind === "scope-request" && !decisions && files === undefined && Boolean(reason?.trim());
   let amendment: Record<string, unknown> | undefined;
-  let materializeAmendment: (() => void) | undefined;
+  const deferredFiles = "; files will be added when the daemon admits the decision";
   if ((park?.kind === "scope-request" && !decisions && !scopeRefusal) || files !== undefined) {
     const scopeRequest = park?.kind === "scope-request";
     // Row 411 (D-2187 add.148): a scope-request value is read by the two agreeing readers; a hint grant keeps the comma split.
@@ -358,7 +361,8 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     };
     const rootGraph = loadGraph(cwd);
     const released = engagementReleased(events);
-    const graph = applyScopeAmendments(rootGraph, journal, false, released);
+    const graph = scopeRequest ? applyScopeAmendments(rootGraph, journal, false, released)
+      : replayScopeAmendments(rootGraph, events, released, released ? snapshotDefinitions(journal.dir) : undefined);
     const from = graphDefinitionHash(graph);
     if (!engagementComparable(journal.read(), from).comparable
         || (lastHuman?.data.graphDefinitionHash !== undefined && lastHuman.data.graphDefinitionHash !== from)) {
@@ -370,7 +374,12 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     if (amendedFiles.length === task.files.length) refuseGrant("--files must extend the parked files[] revision");
     const widened = { ...task, files: amendedFiles };
     const amended = { ...graph, tasks: graph.tasks.map((t) => t.id === taskId ? widened : t) };
-    const conflicts = scopeGrantConflicts(cwd, journal, runId, taskId, amended.tasks, events);
+    const pending = new Map(pendingScopeGrants(journal.read()).map((row) => [row.taskId, row]));
+    const conflictTasks = amended.tasks.map((sibling) => {
+      const approval = pending.get(sibling.id);
+      return approval ? projectScopeGrant(sibling, approval) ?? sibling : sibling;
+    });
+    const conflicts = scopeGrantConflicts(cwd, journal, runId, taskId, conflictTasks, events);
     if (conflicts.length) refuseGrant(`refusing scope-request approval for ${taskId}: ${conflicts.join("\n")}`);
     // C4: a live grant may not take a task past the bounds that fail every compile. The exception
     // list is EMPTY on purpose — a recorded historical compile exception confers no live authority.
@@ -386,7 +395,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       from, to, beforeFiles: task.files, files: amendedFiles, parkLine: park!.line, definition: taskDefinitionFingerprint(task),
       taskHashes: { from: scopeDefinitionHash(task), to: scopeDefinitionHash(widened) },
     };
-    materializeAmendment = () => {
+    const materializeAmendment = () => {
       const releaseGraph = tryAcquireGraphProjection(cwd);
       if (!releaseGraph) return;
       try {
@@ -430,10 +439,9 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       gate: "review",
       park: parkBinding,
       ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
-      ...(amendment === undefined ? {} : { amendment }),
+      ...(amendment === undefined ? {} : { amendment, deferred: true }),
     });
-    materializeAmendment?.();
-    return disposition(cwd, journal, "fund-fixed-attempt", `upheld the reviewer for ${taskId} in ${runId} — by ${by}`, serialization.contended);
+    return disposition(cwd, journal, "fund-fixed-attempt", `upheld the reviewer for ${taskId} in ${runId} — by ${by}${amendment ? deferredFiles : ""}`, serialization.contended);
   }
   if (recheck) {
     if (park?.kind === "stall" && !reapFailurePark) {
@@ -456,10 +464,9 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       // OBS-1202: the daemon re-verifies the parked attempt's owned census before any gate runs.
       ...(reapFailurePark ? { reapFailure: park!.reapFailure } : {}),
       ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
-      ...(amendment === undefined ? {} : { amendment }),
+      ...(amendment === undefined ? {} : { amendment, deferred: true }),
     });
-    materializeAmendment?.();
-    return disposition(cwd, journal, "re-dispatch", `re-checking ${taskId} in ${runId} — by ${by}; ${failedGate ? `failed gate ${failedGate}` : reapFailurePark ? "reapFailure stall park; the owned census is re-verified before the gates" : `${park!.kind} park`}; no gate marked satisfied`, serialization.contended, RECHECK_ENACTS[onRed]);
+    return disposition(cwd, journal, "re-dispatch", `re-checking ${taskId} in ${runId} — by ${by}; ${failedGate ? `failed gate ${failedGate}` : reapFailurePark ? "reapFailure stall park; the owned census is re-verified before the gates" : `${park!.kind} park`}; no gate marked satisfied${amendment ? deferredFiles : ""}`, serialization.contended, RECHECK_ENACTS[onRed]);
   }
   if (waive) {
     if (!permittedDecisionVerbs(park).includes("waive")) {
@@ -665,7 +672,9 @@ function disposition(cwd: string, journal: Journal, token: ApprovalDisposition, 
   const owner = runLockOwner(cwd);
   const run = ownedByLiveDaemon(owner, runId);
   const funding = token === "re-dispatch" ? "\nThe daemon decides whether to fund a requested repair after the battery finishes." : "";
-  const out = `approval disposition ${token}: ${message}; ${approvalEnactment(token, run, enacts)}${funding}`;
+  const limit = token === "re-dispatch" || token === "fund-fixed-attempt"
+    ? reviewLimitNotice(cwd, journal, run, owner?.pid) : "";
+  const out = `approval disposition ${token}: ${message}; ${approvalEnactment(token, run, enacts)}${funding}${limit}`;
   if (!owner && !contended) return out;
   const status: ApprovalStatus = run.live ? "deferred-live" : "recorded-no-owner";
   const record = {
@@ -677,6 +686,36 @@ function disposition(cwd: string, journal: Journal, token: ApprovalDisposition, 
     ...(owner?.runId === undefined ? {} : { ownerRunId: owner.runId }),
   };
   return `${out}\nTICKMARKR_APPROVAL ${JSON.stringify(record)}`;
+}
+
+function reviewLimitNotice(cwd: string, journal: Journal, run: ApprovalRunOwner, pid?: number): string {
+  const recorded = recordedReviewLimit(journal.read());
+  const unknown = "\nreview.timeoutMs comparison unknown.";
+  if (recorded.limitSource === "unknown") return unknown;
+  // Distinguish an absent overlay from a read failure before resolving the config.
+  const readLayer = (path: string) => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw error;
+    }
+  };
+  let current: number;
+  try {
+    const { cfg } = loadConfigWithMode(cwd, {
+      userOverlayText: readLayer(join(globalConfigDir(), "config.yaml")),
+      repoOverlayText: readLayer(repoOverlayPath(cwd)),
+    });
+    current = cfg.review.timeoutMs;
+  } catch {
+    return unknown;
+  }
+  if (recorded.limitMs === current) return "";
+  const values = `\nreview.timeoutMs in force: ${recorded.limitMs} ms. Current config: ${current} ms.`;
+  if (!run.live) return `${values} The next resume uses the new value.`;
+  const stop = pid === undefined ? "Ctrl+C" : `Ctrl+C or \`kill -TERM ${pid}\``;
+  return `${values} The new value takes effect on resume. Stop the run with ${stop}, then run \`tickmarkr resume ${run.runId}\`.`;
 }
 
 interface ParsedArgs {

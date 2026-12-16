@@ -62,9 +62,9 @@ describe("sh", () => {
       else await vi.advanceTimersByTimeAsync(1000);
       expect(settled).toBe(false);
       child.stdout.write("last buffered bytes");
-      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(mode === "already-exited" ? 1100 : 100);
       expect(settled).toBe(true);
-      expect(await result).toMatchObject({ stdout: "last buffered bytes", timedOut: mode !== "abort" });
+      expect(await result).toMatchObject({ stdout: "last buffered bytes", timedOut: mode === "timeout" });
       expect(kill).toHaveBeenCalledWith(-child.pid, "SIGKILL");
       expect(child.stdout.destroyed).toBe(true);
       expect(child.stderr.destroyed).toBe(true);
@@ -142,8 +142,8 @@ describe("sh", () => {
       expect((await closing).reapedGroup).toBeUndefined();
       expect(lingeringFlag.settled).toBe(false);
       expect(kill).not.toHaveBeenCalled();
-      // Only the lingering shell still owns timers (its reap grace and command ceiling); the closed one left none.
-      expect(vi.getTimerCount()).toBe(2);
+      // Exit disarms both ceilings. Only the lingering shell still has a pipe grace timer.
+      expect(vi.getTimerCount()).toBe(1);
       // The stand-in settles only once the 2000 ms grace reaps its group and the 100 ms drain bound fires.
       await vi.advanceTimersByTimeAsync(1999);
       expect(lingeringFlag.settled).toBe(false);
@@ -757,10 +757,9 @@ describe("reap error visibility (§B T6)", () => {
       return realKill(pid, sig as never);
     }) as typeof process.kill);
     try {
-      const timed = await sh(`printf '%s' "$$" > ${JSON.stringify(group)}; sleep 30 & exit 0`, dir, 2_500);
+      const timed = await sh(`printf '%s' "$$" > ${JSON.stringify(group)}; sleep 30 & wait`, dir, 2_500);
       groupId = Number(readFileSync(group, "utf8"));
-      // ANL-022 §3 T1 #12 (EV, T-F1): surviving pipe sleeps 30 s > T = 20 s;
-      // retain both the timeout and EPERM witnesses.
+      // The leader still waits for the sleeper when its execution ceiling and group kill fire.
       expect(timed).toMatchObject({ timedOut: true, reapError: expect.stringMatching(/EPERM/) });
       realKill(-groupId, "SIGKILL");
       groupId = undefined;

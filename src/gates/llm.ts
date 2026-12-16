@@ -1,3 +1,4 @@
+import { HOST_DEADLINE_CHECK_MS, HostClock, type TimeoutObservation } from "../run/host-interruption.js";
 import { resolveSeatPermission, withSeatPermission, seatExchangeEnvironment, seatReadEnvironment, SeatPermissionLaunchError, type SeatLaunchMode } from "../adapters/seat-permissions.js";
 import { stripVTControlCharacters } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -209,6 +210,7 @@ export interface LlmRunResult {
   streamRaw?: string;
   exitCode?: number;
   timedOut: boolean;
+  timeout?: TimeoutObservation;
   activityTimeout?: ReviewActivityTimeout;
   launchNeverStarted?: boolean;
   /** OBS-1039: seat-authored bytes stayed under REVIEW_SILENT_BYTE_FLOOR at the first liveness beat. */
@@ -459,32 +461,56 @@ export function withSeatHealth<T>(health: Readonly<Record<string, AuthHealth>>, 
 class ReviewActivity {
   private readonly hardDeadline: number;
   private lastProgress?: number;
+  readonly pollMs: number;
 
-  constructor(private readonly idleMs: number, private readonly readProgress?: () => boolean | undefined,
-    private readonly startedAt = performance.now()) {
+  constructor(private readonly idleMs: number, private readonly readProgress?: () => boolean | undefined) {
     const outer = remainingExecutionMs() ?? Infinity;
-    this.hardDeadline = startedAt + Math.min(readProgress ? 3 * idleMs : idleMs, outer);
+    this.hardDeadline = Math.min(readProgress ? 3 * idleMs : idleMs, outer);
+    this.pollMs = readProgress ? Math.min(Math.ceil(idleMs / 4), HOST_DEADLINE_CHECK_MS) : HOST_DEADLINE_CHECK_MS;
   }
 
-  get deadline(): number {
-    return Math.min(this.hardDeadline, (this.lastProgress ?? this.startedAt) + this.idleMs);
+  private deadline() {
+    const idleDeadline = (this.lastProgress ?? 0) + this.idleMs;
+    return idleDeadline <= this.hardDeadline
+      ? { limitMs: this.idleMs, deadlineMs: idleDeadline }
+      : { limitMs: this.hardDeadline, deadlineMs: this.hardDeadline };
   }
 
-  waitMs(): number {
-    const remaining = this.deadline - performance.now();
-    return Math.max(0, this.readProgress ? Math.min(remaining, Math.ceil(this.idleMs / 4), 1000) : remaining);
-  }
-
-  poll(): ReviewActivityTimeout | undefined {
-    const now = performance.now();
-    const deadline = this.deadline;
+  observe(activeMs: number) {
     const progress = this.readProgress?.();
     if (progress === undefined) this.lastProgress = undefined;
-    else if (progress && now < deadline) this.lastProgress = now;
-    if (performance.now() < this.deadline) return undefined;
-    if (this.lastProgress === undefined) return "unknown-timeout";
-    return now - this.lastProgress >= this.idleMs ? "silent" : "progressing-timeout";
+    else if (progress && activeMs < this.deadline().deadlineMs) this.lastProgress = activeMs;
+    const binding = this.deadline();
+    const cause: ReviewActivityTimeout | undefined = activeMs < binding.deadlineMs ? undefined
+      : this.lastProgress === undefined ? "unknown-timeout"
+      : activeMs - this.lastProgress >= this.idleMs ? "silent" : "progressing-timeout";
+    return { ...binding, cause };
   }
+}
+
+export function reviewResponseExample(nonce: string): string {
+  return JSON.stringify({
+    nonce, approve: false, resolved: [], reraised: [],
+    findings: [{ note: "path/to/file.ts:42 — the defect, in one line", severity: "material", defer: false, rationale: "" }],
+    comments: [],
+  });
+}
+
+// The example parses by design, so an echo of the brief (a CLI printing its prompt, a pane showing it)
+// would otherwise read as the seat's own verdict — or as its participation when it wrote only prose.
+// Removed verbatim or hard-wrapped (renderer whitespace and chrome between any two characters) before
+// the verdict is extracted or its absence classified; the saved raw bytes keep it as evidence.
+export function withoutReviewExampleEcho(raw: string, nonce: string): string {
+  const chars = [...reviewResponseExample(nonce).replace(/\s+/g, "")];
+  return raw.replace(new RegExp(chars.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s│|]*"), "g"), "");
+}
+
+function completedReview(raw: string, nonce: string, wrapped = false): boolean {
+  if (!nonce) return false;
+  const text = withoutReviewExampleEcho(raw, nonce);
+  const reply = extractVerdictJson<{ findings?: unknown; approve?: unknown; issues?: unknown }>(
+    wrapped ? dewrapPaneVerdict(text, nonce) : text, nonce);
+  return !!reply && (Array.isArray(reply.findings) || (typeof reply.approve === "boolean" && Array.isArray(reply.issues)));
 }
 
 const MAX_ACTIVITY_LOG_BYTES = 4 * 1024 * 1024;
@@ -595,23 +621,32 @@ async function runHeadlessDetailed(
     const { command, bufferedReview, readProgress } = seatLaunchCommand(
       adapter, prompt.startsWith("TICKMARKR-CONSULT") ? "consult" : role, cwd, pf, model, effort, decode, "headless", timeoutMs);
     const hardMs = readProgress ? 3 * timeoutMs : timeoutMs;
-    const ceiling = seatShellCeiling(hardMs);
     let activity: ReviewActivity | undefined;
     let activityTimeout: ReviewActivityTimeout | undefined;
-    let activityTimer: ReturnType<typeof setTimeout> | undefined;
     const nonce = extractPromptNonce(prompt) ?? "";
     // Row 417; D-2187 add.77: a judge/review seat's pipes are teed to a log the fail-fast check reads while it runs.
     const watch = role === "judge" || role === "review" ? new TransportWatch(prompt, adapter.harnessBannerRows) : undefined;
     const log = join(dir, "seat.log");
     if (watch) writeFileSync(log, "");
     const kill = new AbortController();
-    const activityKill = new AbortController();
-    const sampleActivity = () => {
-      if (!activity) return;
-      activityTimeout = activity.poll();
-      if (activityTimeout) activityKill.abort();
-      else activityTimer = setTimeout(sampleActivity, activity.waitMs());
-    };
+    let completedLog: string | undefined;
+    const ceiling = seatShellCeiling(hardMs, {
+      externalClock: true,
+      deadline: clock => {
+        const binding = activity?.observe(clock.activeMs);
+        activityTimeout = binding?.cause;
+        return binding ?? { limitMs: hardMs, deadlineMs: hardMs };
+      },
+      completedInGap: () => {
+        if (role !== "review") return false;
+        let raw: string;
+        try { raw = readFileSync(log, "utf8"); } catch { return false; }
+        if (!completedReview(decode ? decode(raw).output : raw, nonce)) return false;
+        completedLog = raw;
+        return true;
+      },
+      onReply: () => kill.abort(),
+    });
     // The buffered print path can drain its tee in the dispatch pipeline before reporting exit.
     const dispatch = watch ? (bufferedReview ? teePaneSeatCommand : teeSeatCommand)(command, log) : command;
     const r = await (async () => {
@@ -622,20 +657,19 @@ async function runHeadlessDetailed(
       // Queue row 340 (D-2180): every agent this launches is sealed from the caller's host addressing, including a
       // role-less caller the prompt cannot name a seat for; only a seat role (judge, review, scope) sets its marker.
       try { return await sh(dispatch, cwd, hardMs + 30_000, {
-        onSpawn: (pid) => {
+        onSpawn: pid => {
+          if (bufferedReview) activity = new ReviewActivity(timeoutMs, readProgress);
           ceiling.onSpawn(pid);
-          if (bufferedReview) {
-            activity = new ReviewActivity(timeoutMs, readProgress);
-            activityTimer = setTimeout(sampleActivity, activity.waitMs());
-          }
         },
+        onExit: ceiling.onExit,
+        deadlineCheckMs: Math.min(HOST_DEADLINE_CHECK_MS, readProgress ? Math.ceil(timeoutMs / 4) : timeoutMs),
+        onDeadlineCheck: (clock, _atCeiling, gap) => ceiling.check(clock, gap),
         ownsLeader: ceiling.ownsLeader, agent: true,
-        signal: bufferedReview ? AbortSignal.any([kill.signal, activityKill.signal]) : kill.signal,
+        signal: kill.signal,
         env: seatReadEnvironment(),
         ...(role ? { seat: role } : {}),
       }); }
       finally {
-        clearTimeout(activityTimer);
         stopWatch?.();
         await ceiling.stop();
       }
@@ -645,17 +679,19 @@ async function runHeadlessDetailed(
     let transport = {};
     if (watch) {
       try { watch.observe(readFileSync(log, "utf8"), true); } catch { /* an unreadable log proves nothing */ }
-      transport = { transport: kill.signal.aborted || watch.reconnectOnly };
+      transport = { transport: completedLog === undefined && (kill.signal.aborted || watch.reconnectOnly) };
     }
+    const timeout = ceiling.timeout ?? r.timeout;
+    const timedOut = ceiling.timedOut || r.timedOut === true;
+    const termination = completedLog === undefined ? { exitCode: r.code } : {};
     if (decode) {
-      const turn = decode(r.stdout);
+      const turn = decode(completedLog ?? r.stdout);
       return { output: turn.output, streamRaw: turn.raw, seatAuthoredBytes: turn.seatAuthoredBytes,
-        exitCode: r.code, timedOut: ceiling.timedOut || r.timedOut === true, ...transport };
+        ...termination, timedOut, ...(timeout ? { timeout } : {}), ...transport };
     }
-    const output = r.stdout + "\n" + r.stderr;
-    const timedOut = activityTimeout !== undefined || ceiling.timedOut || r.timedOut === true;
-    if (bufferedReview && timedOut) activityTimeout ??= activity?.poll() ?? "unknown-timeout";
-    return { output, exitCode: r.code, timedOut, ...(activityTimeout ? { activityTimeout } : {}),
+    const output = completedLog ?? (r.stdout + "\n" + r.stderr);
+    if (bufferedReview && timedOut) activityTimeout ??= "unknown-timeout";
+    return { output, ...termination, timedOut, ...(timeout ? { timeout } : {}), ...(activityTimeout ? { activityTimeout } : {}),
       seatAuthoredBytes: Buffer.byteLength(reviewSeatOutput(output, nonce, adapter.harnessBannerRows).trim()), ...transport };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -712,6 +748,7 @@ async function runViaDriverDetailed(
     const gateSeat = prompt.startsWith("TICKMARKR-JUDGE") || prompt.startsWith("TICKMARKR-REVIEW");
     const { command: launch, bufferedReview, readProgress } = seatLaunchCommand(
       adapter, prompt.startsWith("TICKMARKR-CONSULT") ? "consult" : role, cwd, pf, model, effort, decode, "pane", timeoutMs);
+    let clock: HostClock | undefined;
     let activity: ReviewActivity | undefined;
     let activityTimeout: ReviewActivityTimeout | undefined;
     const seatCommand = decode ? `( ${launch} ) | tee ${shq(streamPath)}` : launch;
@@ -736,6 +773,7 @@ async function runViaDriverDetailed(
       if (bufferedReview) {
         executionSignal()?.throwIfAborted();
         activity = new ReviewActivity(timeoutMs, readProgress);
+        clock = new HostClock();
       }
       await via.driver.run(slot, paneDispatchCommand(scriptPath));
     } catch (error) {
@@ -772,7 +810,7 @@ async function runViaDriverDetailed(
     // false-complete — same guard the worker path uses (daemon.ts:330-331).
     const exitPattern = `TICKMARKR_EXIT_${nonce}:\\d`;
     let out: string;
-    let timedOut = false;
+    let timeout: TimeoutObservation | undefined;
     let launchNeverStarted = false;
     let silentAtBeat = false;
     let seatAuthoredBytes = 0;
@@ -786,7 +824,7 @@ async function runViaDriverDetailed(
       // descendants with the same semantics as daemon workers; llm.ts depends only on stall.ts.
       accountant = gateCpuAccountantFactory(scriptPath, cwd);
       await accountant.start();
-      const startedAt = Date.now();
+      clock ??= new HostClock();
       out = await via.driver.read(slot, 400);
       const reviewing = prompt.startsWith("TICKMARKR-REVIEW");
       // Row 417; D-2187 add.77: the per-dispatch accumulated reading is the seat log; the pane's snapshot forgets.
@@ -802,25 +840,40 @@ async function runViaDriverDetailed(
       let priorCpuMs = initialCpu.cpu?.ms;
       let priorGaps = initialCpu.gaps;
       let cpuFlatSince = initialCpu.cpu === undefined ? undefined : anchoredAt;
-      while (activity || Date.now() - startedAt < timeoutMs) {
-        if (activity) {
-          activityTimeout = activity.poll();
-          if (activityTimeout) break;
+      let gap = clock.check(0);
+      const exitMarker = new RegExp(exitPattern);
+      while (true) {
+        // An exit already visible after an overdue initial read takes precedence over the deadline.
+        if (gap && exitMarker.test(out)) break;
+        if (gap && reviewing) {
+          turn = readTurn();
+          const transcript = turn?.output ?? readSeatLog();
+          if (completedReview(transcript, nonce)) {
+            if (!turn) out = transcript;
+            break;
+          }
+          if (!turn && completedReview(out, nonce, true)) break;
         }
-        const remaining = activity ? activity.waitMs() : timeoutMs - (Date.now() - startedAt);
-        const sliceMs = gateWaitSliceMs(remaining);
+        if (gap) clock.check(0); // Include the time spent reading the sleep record before enforcing the limit.
+        const activeMs = clock.activeMs;
+        const binding = activity?.observe(activeMs) ?? { limitMs: timeoutMs, deadlineMs: timeoutMs, cause: undefined };
+        const remaining = binding.deadlineMs - activeMs;
+        if (remaining <= 0) {
+          timeout = clock.timeout(binding.limitMs, binding.deadlineMs);
+          activityTimeout = binding.cause;
+          if (reviewing || decode) forceClose = true;
+          break;
+        }
+        const pollMs = activity?.pollMs ?? (reviewing && !decode ? HOST_DEADLINE_CHECK_MS : GATE_WAIT_SLICE_MS);
+        const sliceMs = gateWaitSliceMs(Math.min(remaining, pollMs));
         const matched = await via.driver.waitOutput(slot, exitPattern, sliceMs, { regex: true });
         const raw = await via.driver.read(slot, 400);
         out = raw;
         turn = readTurn();
+        gap = clock.check(sliceMs, { completedWait: true });
         seatAuthoredBytes = Math.max(seatAuthoredBytes, turn?.seatAuthoredBytes ?? Buffer.byteLength(reviewSeatOutput(raw, nonce, adapter.harnessBannerRows)));
-        // waitOutput is the driver's authoritative marker match. The raw check covers drivers whose
-        // wait timed out at the same boundary the marker landed; either way a trailer completes
-        // normally and is never mistaken for inactivity.
-        if (matched || new RegExp(exitPattern).test(raw)) {
-          if (activity && performance.now() > activity.deadline) activityTimeout = activity.poll();
-          break;
-        }
+        if (matched || exitMarker.test(out)) break;
+        if (gap) continue;
         watch.observe(readSeatLog());
         if (watch.dead) {
           forceClose = true;
@@ -828,13 +881,11 @@ async function runViaDriverDetailed(
         }
 
         const now = Date.now();
-        // The ceiling wins if it coincides with the first beat (or the read crosses it).
-        // That seat was killed by its configured timeout, not an early launch reroute.
-        if (activity) continue;
-        if (now - startedAt >= timeoutMs) break;
+        // A binding review deadline takes precedence over the first liveness beat.
+        if (activity || clock.activeMs >= timeoutMs) continue;
         // Stream judge/review seats prove launch with init, not a byte floor: a thinking seat can
         // legitimately emit nothing after init until its verdict. Other adapters retain their beat.
-        if ((reviewing || decode) && via.driver.interactive && adapter.paneReviewBuffersOutput !== true && !firstLivenessObserved && now - startedAt >= REVIEW_FIRST_LIVENESS_MS) {
+        if ((reviewing || decode) && via.driver.interactive && adapter.paneReviewBuffersOutput !== true && !firstLivenessObserved && clock.activeMs >= REVIEW_FIRST_LIVENESS_MS) {
           firstLivenessObserved = true;
           if (turn ? !turn.started : seatAuthoredBytes === 0) {
             launchNeverStarted = true;
@@ -882,9 +933,6 @@ async function runViaDriverDetailed(
           break;
         }
       }
-      timedOut = activity ? activityTimeout !== undefined
-        : Date.now() - startedAt >= timeoutMs && !new RegExp(exitPattern).test(out);
-      if (timedOut && (reviewing || decode)) forceClose = true;
       watch.observe(readSeatLog(), true);
       transport = watch.reconnectOnly;
     }
@@ -898,7 +946,8 @@ async function runViaDriverDetailed(
       output: turn ? turn.output : dewrapPaneVerdict(out, nonce),
       ...(turn ? { streamRaw: turn.raw } : {}),
       ...(Number.isFinite(exitCode) ? { exitCode } : {}),
-      timedOut,
+      timedOut: timeout !== undefined,
+      ...(timeout ? { timeout } : {}),
       ...(activityTimeout ? { activityTimeout } : {}),
       launchNeverStarted,
       silentAtBeat,

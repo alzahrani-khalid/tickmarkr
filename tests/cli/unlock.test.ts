@@ -1,6 +1,7 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -13,6 +14,9 @@ const { mockCreateInterface, mockQuestion } = vi.hoisted(() => {
 vi.mock("node:readline/promises", () => ({ createInterface: mockCreateInterface }));
 
 import { unlock } from "../../src/cli/commands/unlock.js";
+import { processIdentity } from "../../src/run/git.js";
+import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_TOKEN_ENV, repositoryLeasePath, type RepositoryLeaseHolder } from "../../src/run/lease.js";
+import { makeRepo } from "../helpers/tmprepo.js";
 
 // zero-token: real foreign pids only (spawnSync("true") = reaped-dead), no CLIs, no staleness wait —
 // unlock is a liveness-checked delete, not a heartbeat-expiry reclaim.
@@ -304,5 +308,178 @@ describe("tickmarkr unlock --garbage — malformed-snapshot recovery (LOCK-03, R
     plantLock(dir, "not json {{{");
     await expect(unlock(["--garbage"], dir)).rejects.toThrow(/not confirmed/);
     expect(existsSync(lockOf(dir))).toBe(true);
+  });
+});
+
+const runnerUnlock = ["--runner-lease"];
+const recoveryCommand = "tickmarkr unlock --runner-lease";
+const runnerFixture = async () => {
+  const repo = realpathSync(makeRepo({ "a.txt": "a\n" }));
+  const path = await repositoryLeasePath(repo);
+  const holder: RepositoryLeaseHolder = { pid: deadPidA(), cwd: repo, at: 1, token: "unlock-" + createHash("sha256").update(repo).digest("hex") };
+  const plant = (fields: Partial<RepositoryLeaseHolder> = {}) => {
+    const bytes = Buffer.from(JSON.stringify({ ...holder, ...fields }, null, 2) + "\n");
+    writeFileSync(path, bytes);
+    return bytes;
+  };
+  return { repo, path, holder, plant };
+};
+
+describe("tickmarkr unlock --runner-lease", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  test("unlock runner lease moves the lease of a dead holder aside after confirmation and keeps its bytes", async () => {
+    const { repo, path, plant, holder } = await runnerFixture();
+    const raw = plant();
+    const ino = statSync(path).ino;
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    mockQuestion.mockImplementationOnce(async () => {
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(`dead holder pid ${holder.pid}`));
+      expect(readFileSync(path)).toEqual(raw);
+      return "yes";
+    });
+    await withTTY(async () => {
+      const receipt = await unlock(runnerUnlock, repo);
+      const tombstone = receipt.replace(/^moved runner lease to /, "");
+      expect(tombstone).toMatch(/tickmarkr-runner\.lease\.dead-/);
+      expect(readFileSync(tombstone)).toEqual(raw);
+      expect(statSync(tombstone).ino).toBe(ino);
+    });
+    expect(existsSync(path)).toBe(false);
+    expect(await unlock(runnerUnlock, repo)).toMatch(/no runner lease/);
+  });
+
+  test("unlock runner lease previews the left processes and ends only the proved ones after confirmation", async () => {
+    const { repo, path, plant, holder } = await runnerFixture();
+    const children = [true, false].map(ignoreTerm => {
+      const child = spawn(process.execPath, ["-e", `
+        if (${ignoreTerm}) process.on("SIGTERM", () => {});
+        process.stdout.write("ready");
+        setInterval(() => {}, 1000);
+      `, "--", "private-argument"], {
+        cwd: repo, detached: true, stdio: ["ignore", "pipe", "ignore"],
+        env: { ...process.env, [REPOSITORY_LEASE_TOKEN_ENV]: holder.token },
+      });
+      return { child, ready: once(child.stdout!, "data"), closed: once(child, "close") };
+    });
+    const [owned, copied] = children.map(({ child }) => child.pid!);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const kill = vi.spyOn(process, "kill");
+    const signals = () => kill.mock.calls.filter(([, signal]) => signal !== 0);
+    try {
+      await Promise.all(children.map(({ ready }) => ready));
+      const identity = await processIdentity(owned);
+      expect(identity).toBeTruthy();
+      const raw = plant({ protectOrphans: true, roots: [owned], rootBirths: { [owned]: identity!.split(":").slice(1).join(":") } });
+      mockQuestion.mockImplementationOnce(async () => {
+        expect(signals()).toEqual([]);
+        expect(readFileSync(path)).toEqual(raw);
+        const preview = log.mock.lastCall![0] as string;
+        expect(preview).toContain(`pid ${owned} `);
+        expect(preview).toContain(`pid ${copied} `);
+        expect(preview).toContain(`cwd ${repo}`);
+        expect(preview.split("\n").find(line => line.includes(`pid ${owned} `))).toMatch(/node.* — proved$/);
+        expect(preview.split("\n").find(line => line.includes(`pid ${copied} `))).toMatch(/node.* — unproved$/);
+        expect(preview).not.toContain("private-argument");
+        return "n";
+      });
+      await withTTY(async () => {
+        await expect(unlock(runnerUnlock, repo)).rejects.toThrow(/not confirmed/);
+        expect(signals()).toEqual([]);
+        mockQuestion.mockResolvedValueOnce("y");
+        await expect(unlock(runnerUnlock, repo)).rejects.toThrow(`pid ${copied} is unproved`);
+      });
+      expect(signals()).toEqual([[owned, "SIGTERM"], [owned, "SIGKILL"]]);
+      await children[0]!.closed;
+      expect(readFileSync(path)).toEqual(raw);
+      expect(process.kill(copied, 0)).toBe(true);
+      children[1]!.child.kill("SIGTERM");
+      await children[1]!.closed;
+      expect(await unlock([...runnerUnlock, "--yes"], repo)).toMatch(/moved runner lease/);
+    } finally {
+      for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await Promise.allSettled(children.map(({ closed }) => closed));
+    }
+  }, 20_000);
+
+  test("unlock runner lease refuses a live or unreadable holder and leaves the lease untouched", async () => {
+    const { repo, path, plant, holder } = await runnerFixture();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const probe = process.kill;
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid === holder.pid) throw Object.assign(new Error("denied"), { code: "EPERM" });
+      return probe(pid, signal);
+    });
+    for (const pid of [process.pid, holder.pid]) {
+      const raw = plant({ pid });
+      const ino = statSync(path).ino;
+      await expect(unlock([...runnerUnlock, "--yes"], repo)).rejects.toThrow(`live or unreadable holder pid ${pid}`);
+      expect(readFileSync(path)).toEqual(raw);
+      expect(statSync(path).ino).toBe(ino);
+    }
+    expect(log).not.toHaveBeenCalled();
+    kill.mockClear();
+    plant({ pid: holder.pid, ownerReleased: true });
+    expect(await unlock([...runnerUnlock, "--yes"], repo)).toMatch(/moved runner lease/);
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  test("unlock runner lease refuses a malformed lease or one that changed after the preview", async () => {
+    const { repo, path, plant } = await runnerFixture();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    for (const bytes of ["{truncated", JSON.stringify({ pid: -1, cwd: repo, at: 1, token: "invalid" })]) {
+      writeFileSync(path, bytes);
+      await expect(unlock([...runnerUnlock, "--yes"], repo)).rejects.toThrow(`malformed runner lease at ${path}`);
+      expect(readFileSync(path, "utf8")).toBe(bytes);
+    }
+    unlinkSync(path);
+    symlinkSync("missing-fixture-target", path);
+    await expect(unlock([...runnerUnlock, "--yes"], repo)).rejects.toThrow(`runner lease at ${path} could not be read`);
+    unlinkSync(path);
+
+    for (const change of ["bytes", "inode"]) {
+      const raw = plant();
+      const ino = statSync(path).ino;
+      mockQuestion.mockImplementationOnce(async () => {
+        if (change === "bytes") writeFileSync(path, Buffer.concat([raw, Buffer.from(" ")]));
+        else {
+          writeFileSync(`${path}.replacement`, raw);
+          renameSync(`${path}.replacement`, path);
+        }
+        return "y";
+      });
+      await withTTY(async () => {
+        await expect(unlock(runnerUnlock, repo)).rejects.toThrow(/changed since preview/);
+      });
+      if (change === "bytes") {
+        expect(statSync(path).ino).toBe(ino);
+        expect(readFileSync(path)).toEqual(Buffer.concat([raw, Buffer.from(" ")]));
+      } else {
+        expect(statSync(path).ino).not.toBe(ino);
+        expect(readFileSync(path)).toEqual(raw);
+      }
+    }
+  });
+
+  test("unlock runner lease without a terminal needs yes and refuses a run id or garbage beside it", async () => {
+    const { repo, path, plant } = await runnerFixture();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const raw = plant();
+    await expect(unlock(runnerUnlock, repo)).rejects.toThrow(/not confirmed.*--yes/);
+    expect(mockCreateInterface).not.toHaveBeenCalled();
+    for (const extra of ["run-example", "--garbage"]) {
+      await expect(unlock([...runnerUnlock, "--yes", extra], repo)).rejects.toThrow(/usage/);
+      expect(readFileSync(path)).toEqual(raw);
+    }
+    expect(await unlock([...runnerUnlock, "--yes"], repo)).toMatch(/moved runner lease/);
+  });
+
+  test("the orphan timeout names the runner lease recovery command", async () => {
+    const { repo, holder } = await runnerFixture();
+    const blockers = [{ pid: process.pid, executable: process.execPath, cwd: repo }];
+    const error = new LeaseOrphanTimeout(holder, blockers, 60_000);
+    expect(error.message).toContain(recoveryCommand);
+    expect(error.message).toContain(`pid ${process.pid}`);
+    expect(describeLeaseWait(holder, blockers)).toContain(recoveryCommand);
   });
 });

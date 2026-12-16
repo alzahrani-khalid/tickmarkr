@@ -276,3 +276,37 @@ describe("status live phases require a daemon that is not proved dead", () => {
     expect(source.match(/liveness\(events, daemon, now\)/gu)).toHaveLength(2);
   });
 });
+
+test("test: status prints the limit and source of each running gate or unknown for a row that lacks them also when a judge and a review run together and one ends first", async () => {
+  const repo = mkRepo();
+  const graph = seedGraph(repo);
+  const rows = phaseJournal(graphDefinitionHash(graph), process.pid).slice(0, 2);
+  const row = (event: string, data: JournalEvent["data"]): JournalEvent =>
+    ({ event, data, taskId: "T1", ts: new Date(PHASE_STARTED).toISOString() });
+  rows.push(
+    row("phase-start", { phase: "judge", gate: "acceptance", parallel: true, limitMs: 90000, limitSource: "default" }),
+    row("phase-start", { phase: "review", gate: "review", parallel: true, limitMs: 4000, limitSource: "resume" }),
+  );
+  const frame = async () => {
+    writeJournal(repo, rows);
+    return flattened(await status([RUN_ID], repo, { now: () => NOW }));
+  };
+  const both = await frame();
+  expect(both).toContain("acceptance running · limitMs 90000 · limitSource default");
+  expect(both).toContain("review running · limitMs 4000 · limitSource resume");
+
+  rows.push(row("gate-result", { gate: "review", pass: true }));
+  const onlyJudge = await frame();
+  expect(onlyJudge).toContain("acceptance running · limitMs 90000 · limitSource default");
+  expect(onlyJudge).not.toContain("review running · limitMs");
+
+  rows.push(
+    row("gate-result", { gate: "acceptance", pass: true }),
+    row("phase-start", { phase: "gate:test", gate: "test" }),
+  );
+  const legacy = await frame();
+  expect(legacy).toContain("test running · limitMs unknown · limitSource unknown");
+  expect(legacy).not.toContain("acceptance running · limitMs");
+  rows.push(row("phase-start", { phase: "gate:test", gate: "test", admitted: true, limitMs: 3250, limitSource: "baseline" }));
+  expect(await frame()).toContain("test running · limitMs 3250 · limitSource baseline");
+});

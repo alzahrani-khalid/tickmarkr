@@ -21,7 +21,7 @@ import { auditNamedTestOracles, listVitestTests, type VitestListResult } from ".
 import { deadPreferences, effectiveReviewPool, isIndependentJudge, resolveSeats, reviewEntryMatcher, reviewPreferenceFallback, type SeatSkip } from "../../route/seat-resolver.js";
 import { deadPreferenceLine } from "./doctor.js";
 import { carriedAuthorVendors, gateReviewerFloor, modelId, modelProvider } from "../../gates/review.js";
-import { Journal, loadRoutingProfile, readProfileCursor, readReviewDurationHistory, recordedGraphDefinitionHash, RUNS_WINDOW, type JournalEvent } from "../../run/journal.js";
+import { Journal, pendingScopeGrantLines, loadRoutingProfile, readProfileCursor, readReviewDurationHistory, recordedGraphDefinitionHash, replayScopeAmendments, scopeAdmissionApproval, RUNS_WINDOW, type JournalEvent } from "../../run/journal.js";
 import { harnessLine, resolveHarness } from "../harness.js";
 import { codexCommitHeadline, codexEscapeRoleLine } from "../../adapters/codex-commit-check.js";
 import { codex } from "../../adapters/codex.js";
@@ -229,7 +229,7 @@ export async function plan(
   if (values.mode !== undefined && !(ROUTING_MODES as readonly string[]).includes(values.mode)) {
     throw new Error(`--mode must be one of ${ROUTING_MODES.join(" | ")} (got ${values.mode})`);
   }
-  const g = loadGraph(cwd);
+  let g = loadGraph(cwd);
   const gHash = graphDefinitionHash(g);
   const runsRoot = join(cwd, stateDirName(cwd), "runs");
   let matchingEvents: JournalEvent[] | undefined;
@@ -245,7 +245,11 @@ export async function plan(
     for (const runId of ordered) {
       try {
         const events = Journal.open(cwd, runId).read();
-        if (recordedGraphDefinitionHash(events) === gHash) {
+        const recorded = recordedGraphDefinitionHash(events);
+        const candidate = recorded !== gHash && events.some((row, index) => scopeAdmissionApproval(events, row, index))
+          ? replayScopeAmendments(g, events) : g;
+        if (recorded === graphDefinitionHash(candidate)) {
+          g = candidate;
           matchingEvents = events;
           matchingRunId = runId;
           break;
@@ -321,6 +325,7 @@ export async function plan(
     `driver: ${driverEvidence(cfg, selectedDriver, values.driver)}`,
     harnessLine(resolveHarness(harnessFrom)),
     ...(runLine ? [runLine] : []),
+    ...pendingScopeGrantLines(matchingEvents ?? []),
     "",
   ];
   // Queue row 624(b): use the runtime's J1–J4 decision with doctor's cached identity.

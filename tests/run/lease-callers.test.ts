@@ -21,7 +21,7 @@ vi.mock("../../src/run/lease.js", async (original) => {
 vi.mock("node:child_process", async (original) => ({ ...await original<typeof import("node:child_process")>() }));
 beforeAll(async () => { await import("../../src/run/suite-census.js"); });
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
   vi.stubEnv(REPOSITORY_LEASE_TOKEN_ENV, undefined);
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });

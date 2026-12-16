@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { shq } from "../../src/adapters/types.js";
@@ -11,9 +11,12 @@ import { graphDefinitionHash, loadGraph, tickmarkrDir } from "../../src/graph/gr
 import { runDaemon, setApprovalWindowForTests, resetApprovalWindowForTests, setLiveSuiteCountForTests, resetLiveSuiteCountForTests } from "../../src/run/daemon.js";
 import { gitHead, shGitOk, worktreePath } from "../../src/run/git.js";
 import { COMMAND_LEASE_TOKEN_ENV } from "../../src/run/lease.js";
+import { executionSignal, withExecutionBudgetClockForTests } from "../../src/run/execution-budget.js";
 import { Journal } from "../../src/run/journal.js";
 import { failureDisposition, reserveInfrastructureRetry } from "../../src/run/recovery.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
+
+import { workerBarrier } from "../helpers/worker-barrier.js";
 
 const policy = "executionPolicy: { boundedInfrastructure: true, taskExecutionLimitMs: 700 }\n";
 afterEach(() => { resetApprovalWindowForTests(); resetLiveSuiteCountForTests(); vi.unstubAllEnvs(); });
@@ -104,19 +107,40 @@ test("budget interrupts a task's shared-baseline wait without killing the run-ow
   const dir = makeTestTempDir("tkr-budget-baseline-");
   const completed = join(dir, "completed");
   const runner = join(dir, "baseline.sh");
-  writeFileSync(runner, `sleep 1.4\necho complete > '${completed}'\nexit 0\n`);
+  const barrier = workerBarrier("shared-baseline", 5000);
+  writeFileSync(runner, `${barrier.hold} && echo complete > ${shq(completed)}\n`);
   const { repo, fake } = setupRepo([T("T1", { gates: ["build", "test", "lint", "evidence", "scope"] })], {
     tasks: { T1: [{ shell: `echo done > done.txt && ${COMMIT} done`, result: { ok: true, summary: "done" } }] },
-  }, policy + `gates: { test: "bash ${runner}" }\n`);
-  const summary = await runDaemon(repo, { runId: "run-budget-baseline", adapters: [fake], driver: new SubprocessDriver() });
+  }, policy + `gates: { test: ${JSON.stringify(`bash ${shq(runner)}`)} }\n`);
+  const runId = "run-budget-baseline";
+  let now = 0;
+  let readWait = false;
+  let capturedBeforeRelease: boolean | undefined;
+  const summary = await withExecutionBudgetClockForTests(() => now, () => runDaemon(repo, {
+    runId, adapters: [fake], driver: new SubprocessDriver(),
+    narrate: (row) => {
+      if (row.taskId !== "T1" || !["baseline-wait", "task-human"].includes(row.event)) return;
+      const rows = Journal.open(repo, runId).read();
+      readWait = rows.some((e) => e.event === "baseline-wait" && e.taskId === "T1");
+      if (row.event === "baseline-wait" && readWait) {
+        // Let the wait register its abort listener before expiring the task budget.
+        queueMicrotask(() => { now = 700; executionSignal(); });
+      }
+      if (row.event === "task-human" && readWait && rows.some((e) => e.event === "task-human" && e.taskId === "T1")) {
+        capturedBeforeRelease = existsSync(completed);
+        barrier.release(row);
+      }
+    },
+  })).finally(() => barrier.release());
   expect(summary.human).toEqual(["T1"]);
-  const rows = Journal.open(repo, "run-budget-baseline").read();
-  expect(rows.some((e) => e.event === "baseline-wait" && e.taskId === "T1")).toBe(true);
-  const parked = rows.find((e) => e.event === "task-human")!;
-  expect(parked.data.disposition).toBe("execution-budget-exhausted");
+  const journal = Journal.open(repo, runId);
+  const rows = journal.read();
+  expect(readWait).toBe(true);
+  expect(rows.find((e) => e.event === "task-human")?.data.disposition).toBe("execution-budget-exhausted");
+  expect(barrier.releasedOn?.event).toBe("task-human");
+  expect(capturedBeforeRelease).toBe(false);
   expect(existsSync(completed)).toBe(true);
-  expect(Date.parse(parked.ts)).toBeLessThan(statSync(completed).mtimeMs);
-  const captured = JSON.parse(readFileSync(join(Journal.open(repo, "run-budget-baseline").dir, "baseline.json"), "utf8"));
+  const captured = JSON.parse(readFileSync(join(journal.dir, "baseline.json"), "utf8"));
   expect(captured.commands.test.exitCode).toBe(0);
   expect(rows.some((e) => e.event === "merge")).toBe(false);
 }, 5000);

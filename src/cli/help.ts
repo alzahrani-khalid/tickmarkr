@@ -179,11 +179,12 @@ export const COMMAND_HELP = {
     }, examples: ["ui", "ui run-example --view run", "ui run-example --view evidence", "ui --setup run-example"],
   },
   unlock: {
-    usage: "unlock <run-id> [--yes] | tickmarkr unlock --garbage [--yes]", description: "Remove only a matching, provably dead run lock after confirmation. Live, inaccessible or changed holders refuse; commit rechecks the preview.",
+    usage: "unlock <run-id> [--yes] | tickmarkr unlock --garbage [--yes] | tickmarkr unlock --runner-lease [--yes]", description: "Recover a run lock or a dead holder’s runner lease after confirmation. Recovery rereads the preview before acting.",
     options: {
       "--garbage": "Recover an unparseable lock identified by its bytes/inode; no run ID is invented.",
+      "--runner-lease": "Preview a dead holder’s runner lease and its protected processes. End proved processes and move the lease aside once they are all gone.",
       "--yes": "Confirm removal without a TTY prompt; all holder and race checks still apply.",
-    }, examples: ["unlock run-example --yes", "unlock --garbage --yes"],
+    }, examples: ["unlock run-example --yes", "unlock --garbage --yes", "unlock --runner-lease"],
   },
   approve: {
     usage: "approve <run-id> <task-id> [options]", description: "Append a validated park decision. A running owner may enact it; a closed run requires a separate resume. Decisions cannot be undone.",
@@ -247,6 +248,7 @@ export const COMMAND_HELP = {
       "--author <adapter:model|human>": "Identify the author channel for independent reviewer selection; with --supersede it is required and names who wrote the fix.",
       "--reviewer <adapter:model>": "Nominate an independent reviewer for one exact owed review or a supersede. Requires --record, --task and review enabled. Global review denies apply. On a supersede, the reviewer must also be independent of --author.",
       "--baseline <path>": "Read an existing baseline JSON file instead of capturing one.",
+      "--config-overlay <file>": "Override gates.diffCap and review.timeoutMs for this verification using positive whole numbers in an ignored or external YAML file.",
       "--record <run-id>": "Append verification results to the named run journal.",
       "--supersede <check-id>": "Close one owed check of the --record run and --task with a verified fix whose range contains the owed range. Requires --author; the task's recorded criteria and scope still gate it, and a refusal appends nothing.",
       "--json": "Print a machine-readable verdict on stdout.",

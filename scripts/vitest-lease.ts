@@ -12,7 +12,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { parseCLI, type TestProject } from "vitest/node";
 import {
-  describeLeaseWait, LeaseOrphanTimeout, LeaseWriteDenied, readHolder, REPOSITORY_LEASE_ORPHAN_BOUND_MS,
+  describeLeaseWait, LeaseOrphanTimeout, LeaseWriteDenied, ORACLE_TOKEN_ENV, readHolder, REPOSITORY_LEASE_ORPHAN_BOUND_MS,
   REPOSITORY_LEASE_TOKEN_ENV, REPOSITORY_LEASE_WAIT_REPEAT_MS, repositoryLeasePath, withRepositoryLease,
 } from "../src/run/lease.js";
 
@@ -130,11 +130,13 @@ export default async function vitestLease(project: TestProject): Promise<(() => 
         expire();
       };
     }
+    const oracleToken = process.env[ORACLE_TOKEN_ENV];
     const done = withRepositoryLease(cwd, () => {
       acquired();
       return new Promise<void>((resolve) => { release = resolve; });
     }, {
       ...(seatWait ? { signal: seatWait.signal } : {}),
+      oracleToken,
       orphanBoundMs: REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: REPOSITORY_LEASE_WAIT_REPEAT_MS,
       onWait: (holder, blockers) => {
         console.error(`tickmarkr: vitest waits for this repository's runner lease ${describeLeaseWait(holder, blockers)}`);
@@ -162,6 +164,9 @@ export default async function vitestLease(project: TestProject): Promise<(() => 
     // (otherwise the dead-pid rule reclaims it after this process, and its killed tree, are gone).
     const token = process.env[REPOSITORY_LEASE_TOKEN_ENV];
     const onExit = () => {
+      // The acceptance shell has the pre-signal tree and will close the lease after its census.
+      // This process can no longer tell which of its earlier forks escaped into another group.
+      if (oracleToken) return;
       let gone = false;
       try { gone = stopOwnedRunners(); } catch { /* ps unreadable: leave the record to the dead-pid rule */ }
       const holder = readHolder(path);

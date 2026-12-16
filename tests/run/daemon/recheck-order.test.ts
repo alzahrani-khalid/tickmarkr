@@ -97,8 +97,8 @@ describe("OBS-1158 — approved rechecks share one bounded priority across plan 
     let g = loadGraph(repo);
     for (const t of g.tasks) g = setStatus(g, t.id, t.id === "D" ? "human" : "pending");
     saveGraph(repo, g);
-    // the naive fold still carries T1's battery row; the shared consumption-aware seam drops it
-    expect(batteryPriority(pendingApprovalActions(journal.read()).values())).toEqual(new Set(["DC", "T1"]));
+    // Both readers use the shared fold, which records T1's legacy launch as enactment.
+    expect(batteryPriority(pendingApprovalActions(journal.read()).values())).toEqual(new Set(["DC"]));
     const priority = batteryPriority(pendingDaemonApprovalActions(journal.read()).values());
     expect(priority).toEqual(new Set(["DC"]));
     expect(readyTasks(g, priority).map((t) => t.id)).toEqual(["F0", "F1", "T1"]);

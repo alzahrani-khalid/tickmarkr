@@ -1,5 +1,5 @@
 import type { RunGraph } from "../graph/schema.js";
-import { effectiveEvents, recordedGraphDefinitionHash, type JournalEvent } from "./journal.js";
+import { effectiveEvents, recordedGraphDefinitionHash, scopeAdmissionApproval, SCOPE_REVERTED, type JournalEvent } from "./journal.js";
 
 export type SpecVersion = readonly [major: number, minor: number, patch: number];
 
@@ -48,19 +48,21 @@ export function foldEngagementSpec(events: readonly JournalEvent[]): EngagementS
     a.specPath === b.specPath && JSON.stringify(a.specVersion) === JSON.stringify(b.specVersion);
 
   for (const [index, row] of events.entries()) {
-    if (row.event !== "run-start" && row.event !== "run-resume" && row.event !== "graph-rehash") continue;
+    if (row.event !== "run-start" && row.event !== "run-resume" && row.event !== "graph-rehash" && row.event !== SCOPE_REVERTED) continue;
     const before = events.slice(0, index);
     const previousHash = recordedGraphDefinitionHash(before);
     const audited = [...before, row];
     const auditedHash = recordedGraphDefinitionHash(audited);
-    if (row.event === "graph-rehash") {
+    if (row.event === "graph-rehash" || row.event === SCOPE_REVERTED) {
       if (!started) continue;
+      const admitted = scopeAdmissionApproval(before, row);
+      const rollback = row.event === SCOPE_REVERTED || row.data.source === "scope-refusal";
       const scope = row.data.source === "approval" && row.data.released !== true;
       const approval = scope ? effectiveEvents(audited).find((grant) => grant.event === "task-approved"
         && grant.taskId === row.taskId && grant.ts === row.data.approval && grant.data.amendment !== undefined) : undefined;
-      if (scope && row.data.replay !== true && !approval) continue; // the same inert approvals the comparator ignores
+      if (scope && row.data.replay !== true && !approval && !admitted) continue; // the same inert approvals the comparator ignores
       const grant = approval?.data.amendment as { from?: unknown; to?: unknown } | undefined;
-      const unboundScope = scope && (!grant || (row.data.replay === true
+      const unboundScope = scope && !admitted && (!grant || (row.data.replay === true
         ? row.data.releaseKey === undefined && row.data.to !== previousHash
         : grant.from !== row.data.from || grant.to !== row.data.to));
       const backlink = row.data.from === (previousHash ?? null);
@@ -81,7 +83,7 @@ export function foldEngagementSpec(events: readonly JournalEvent[]): EngagementS
         incompleteRelease = false;
         releaseSpec = stagedSpec;
         current = undefined;
-      } else if (scope && row.data.releaseKey === undefined) {
+      } else if ((scope || rollback) && row.data.releaseKey === undefined) {
         if (current) current = { ...current, graphDefinitionHash: auditedHash };
       } else if (legacyOrigin && row.data.releaseKey === undefined && backlink) {
         // Legacy releases audit the hash without attesting a new spec. A later lifecycle

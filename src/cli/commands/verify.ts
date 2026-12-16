@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { allAdapters, discoverChannelIdentities, discoverChannels, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
-import { globalConfigDir, loadConfig, loadConfigWithMode, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig } from "../../config/config.js";
+import { globalConfigDir, loadConfigWithMode, parseVerifyOverlay, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig, type VerifyOverlay, type VerifyOverlayRecord } from "../../config/config.js";
 import { captureBaseline, staleFileCountCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
 import { getVerdictStore, lockfileKeyBytes, runnerInputsHash, type StoredVerdictRecord } from "../../gates/cache.js";
 import { gateReviewerFloor, modelProvider } from "../../gates/review.js";
@@ -17,10 +17,10 @@ import { GATE_NAMES, validateGraph, type AcceptanceItem, type GateName, type Run
 import { exclusionCollector } from "../../route/preference.js";
 import { effectiveReviewPool } from "../../route/seat-resolver.js";
 import { executionSignal } from "../../run/execution-budget.js";
-import { addDetachedWorktree, linkNodeModules, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
+import { addDetachedWorktree, gitSync, linkNodeModules, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
 import {
   effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
-  supersedeContainment, type OwedCheck, type OwedFold, type OwedSupersede,
+  supersedeContainment, type JournalEvent, type OwedCheck, type OwedFold, type OwedSupersede,
 } from "../../run/journal.js";
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
 import { isPidLive, withApprovalRecoveryLock } from "../../run/lock.js";
@@ -102,6 +102,81 @@ async function headWitness(cwd: string, noLazy: boolean): Promise<{ code: number
   if (!noLazy) return reflogWitness(cwd, "HEAD");
   const r = await ownGit("git reflog show --no-abbrev --format=%H HEAD", cwd, true);
   return { code: r.code, lines: r.stdout.split("\n").map((line) => line.trim()).filter(Boolean), stderr: r.stderr };
+}
+
+function readVerifyOverlay(file: string, cwd: string, noLazy: boolean): VerifyOverlay {
+  const fault = (why: string) => new Error(`--config-overlay ${JSON.stringify(file)}: ${why}`);
+  if (!file) throw fault("missing file path");
+  // Resolve parents in filesystem order, including a '..' following a symlink.
+  const input = isAbsolute(file) ? file : `${cwd}${sep}${file}`;
+  let bytes: Buffer;
+  let path: string;
+  try {
+    const stat = lstatSync(input);
+    if (stat.isSymbolicLink()) throw fault("symbolic link");
+    if (stat.isDirectory()) throw fault("directory");
+    if (!stat.isFile()) throw fault("expected a regular file");
+    path = realpathSync.native(input);
+    const fd = openSync(input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) throw fault("expected a regular file");
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw fault("file changed while opening");
+      bytes = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    const cause = error as NodeJS.ErrnoException;
+    if (!cause.code) throw error;
+    if (cause.code === "ENOENT" || cause.code === "ENOTDIR") throw fault(`missing file (${cause.code})`);
+    if (cause.code === "ELOOP") throw fault("symbolic link");
+    throw fault(`unreadable file (${cause.code})`);
+  }
+  const gitOptions = noLazy ? { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } } : undefined;
+  const top = gitSync(cwd, ["rev-parse", "--show-toplevel"], gitOptions);
+  if (top.status !== 0) throw fault("cannot locate the checkout");
+  const root = realpathSync.native(top.stdout.replace(/\n$/, ""));
+  const rel = relative(root, path);
+  if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+    const tracked = gitSync(root, ["--literal-pathspecs", "ls-files", "-z", "--", rel], gitOptions);
+    if (tracked.status !== 0) throw fault("cannot check whether the file is tracked");
+    if (tracked.stdout) throw fault("tracked file inside the checkout");
+    const ignored = gitSync(root, ["check-ignore", "-q", "--", `./${rel}`], gitOptions);
+    if (ignored.status === 1) throw fault("untracked file inside the checkout is not ignored");
+    if (ignored.status !== 0) throw fault("cannot check whether the file is ignored");
+  }
+  let yaml: string;
+  try { yaml = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  catch { throw fault("malformed YAML (invalid UTF-8)"); }
+  return { values: parseVerifyOverlay(yaml, file), sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+function overlayLine(configOverlay: VerifyOverlayRecord): string {
+  const { sha256, "gates.diffCap": cap, "review.timeoutMs": timeout } = configOverlay;
+  return `config overlay sha256 ${sha256} — gates.diffCap ${cap.value} (${cap.source}), review.timeoutMs ${timeout.value} ms (${timeout.source})`;
+}
+
+function originalClosure(events: JournalEvent[], cwd: string, id: string, superseded?: OwedSupersede): JournalEvent | undefined {
+  if (superseded) {
+    return events.find((row) => row.event === OWED_SUPERSEDE_EVENT
+      && Array.isArray(row.data.ids) && row.data.ids[0] === id
+      && row.data.artifactPath === superseded.artifactPath && row.data.artifactSha256 === superseded.artifactSha256);
+  }
+  // The fold exposes discharge IDs. Find the first row that actually closed this ID, even if
+  // an earlier attempted discharge named it but failed the fold's proof checks.
+  return events.find((row, index) => row.event === OWED_DISCHARGE_EVENT
+    && Array.isArray(row.data.ids) && row.data.ids.includes(id)
+    && foldOwedChecks(events.slice(0, index + 1), cwd).discharged.includes(id));
+}
+
+const isScopedClosure = (row: JournalEvent) => Boolean(row.data.configOverlay)
+  && (row.event === OWED_SUPERSEDE_EVENT || row.event === OWED_DISCHARGE_EVENT);
+
+function closureEvidence(row: JournalEvent | undefined): { artifactPath?: unknown; artifactSha256?: unknown; configOverlay?: VerifyOverlayRecord } {
+  if (!row) return {};
+  const { artifactPath, artifactSha256, configOverlay } = row.data;
+  return { artifactPath, artifactSha256, ...(configOverlay ? { configOverlay: configOverlay as VerifyOverlayRecord } : {}) };
 }
 
 /** Linked worktrees share operational state with the repository that owns the common git dir. */
@@ -296,17 +371,19 @@ const supersedeRecipe = (o: OwedCheck, author: string): string[] => [
   `recover: git switch -c <branch> ${shq(o.head)}; commit the in-scope fix there; run tickmarkr verify --record ${shq(o.runId)} --task ${shq(o.taskId)} --base ${shq(o.base)} --supersede ${shq(o.id)} --author ${shq(author)} on that branch; then merge that branch into the integration branch`,
 ];
 
-export const VERIFY_HELP = `usage: tickmarkr verify [--base <ref>] [--criteria <file> | --task <id>] [--json]
+export const VERIFY_HELP = `usage: tickmarkr verify [--base <ref>] [--criteria <file> | --task <id>] [--config-overlay <file>] [--json]
        tickmarkr verify --record <runId> --task <taskId> --base <ref> --supersede <checkId> --author <adapter:model|human> [--reviewer <adapter:model>]
        tickmarkr verify --record <runId> --task <taskId> --base <owed-base> --reviewer <adapter:model>
 --reviewer selects an independent seat for one exact owed review or a supersede. For a supersede it must also be independent of --author.
 --supersede closes one owed check of the run with a verified fix on a range containing it; --author names who wrote the fix.
+--config-overlay reads one ignored or external YAML file for this verification. It overrides only gates.diffCap and review.timeoutMs (positive whole numbers).
 The final verdict and JSON result are written to stdout; progress and diagnostics are written to stderr.
 Do not merge stdout and stderr (for example with 2>&1): doing so corrupts the verdict stream.`;
 
 type SupersedeOwed = { debt?: OwedFold["debt"]; discharged?: string[]; superseded?: OwedSupersede[]; refused?: string; recover?: string[] };
 /** Row 339 (D-2181 D5): the JSON document of a --supersede --json exit no battery result carries. */
-const supersedeDoc = (owed: SupersedeOwed): string => JSON.stringify({ owed: { debt: owed.debt, discharged: [], superseded: [], ...owed } }, null, 2);
+const supersedeDoc = (owed: SupersedeOwed, evidence: object = {}): string =>
+  JSON.stringify({ ...evidence, owed: { debt: owed.debt, discharged: [], superseded: [], ...owed } }, null, 2);
 const isJsonDocument = (text: string): boolean => {
   try { const doc: unknown = JSON.parse(text); return typeof doc === "object" && doc !== null; } catch { return false; }
 };
@@ -361,6 +438,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       author: { type: "string" },
       reviewer: { type: "string" },
       baseline: { type: "string" },
+      "config-overlay": { type: "string" },
       record: { type: "string" },
       supersede: { type: "string" },
       json: { type: "boolean", default: false },
@@ -376,13 +454,16 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   }
   // Row 339 (D-2181 D5): a supersede names one owed check of one run's task and REQUIRES who wrote the fix.
   const noLazy = values.supersede !== undefined;
-  const supersedeExit = (code: number, lines: string[], owed: SupersedeOwed) => ({ code, out: values.json ? supersedeDoc(owed) : lines.join("\n") });
+  const supersedeExit = (code: number, lines: string[], owed: SupersedeOwed, evidence?: object) =>
+    ({ code, out: values.json ? supersedeDoc(owed, evidence) : lines.join("\n") });
   if (values.supersede !== undefined) {
     const missing = ([["--record <runId>", values.record], ["--task <taskId>", values.task], ["--supersede <checkId>", values.supersede],
       ["--author <adapter:model|human>", values.author]] as const).filter(([, value]) => !value).map(([flag]) => flag);
     if (missing.length) return supersedeExit(1, [`verify --supersede refused: it requires ${missing.join(", ")}`], { refused: `it requires ${missing.join(", ")}` });
   }
 
+  const overlayPath = values["config-overlay"];
+  const verifyOverlay = overlayPath === undefined ? undefined : readVerifyOverlay(overlayPath, cwd, noLazy);
   const portProbe = await probeLaunchServicesPorts({ requireTop: true });
   const ports = portProbe.ports;
   if (ports.status === "read" || ports.status === "unknown") {
@@ -415,12 +496,20 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     ].join("; ");
     console.error(`verify: linked worktree — state files resolve from ${join(stateRoot, ".tickmarkr")} (reads: ${reads}; writes: ${writes})`);
   }
-  const cfg = !exactReviewNomination ? loadConfig(fileRoot("config.yaml")) : loadConfigWithMode(cwd, {
-    repoOverlayText: existsSync(configPath) ? readFileSync(configPath, "utf8") : "",
-  }).cfg;
+  const { cfg, configOverlay } = loadConfigWithMode(exactReviewNomination ? cwd : fileRoot("config.yaml"), {
+    ...(exactReviewNomination ? { repoOverlayText: existsSync(configPath) ? readFileSync(configPath, "utf8") : "" } : {}),
+    verifyOverlay,
+  });
+  const overlayEvidence = configOverlay ? { configOverlay } : {};
   const debtLine = (fold: OwedFold) => `owed checks for ${values.record}: debt ${fold.debt}`
     + (fold.outstanding.length ? ` — outstanding ${fold.outstanding.map((o) => `${o.taskId}/${o.gate} ${o.id}`).join(", ")}` : "")
     + (fold.unknown.length ? ` — unknown: ${fold.unknown.map((u) => `${u.taskId ?? "?"}${u.gate ? `/${u.gate}` : ""} ${u.reason}`).join("; ")}` : "");
+  const closed = (fold: OwedFold, id: string, events: JournalEvent[], line: string, closure?: OwedSupersede) => {
+    const original = verifyOverlay || events.some(isScopedClosure) ? originalClosure(events, cwd, id, closure) : undefined;
+    const evidence = verifyOverlay || (original && isScopedClosure(original)) ? closureEvidence(original) : {};
+    return supersedeExit(0, [line, ...(evidence.configOverlay ? [overlayLine(evidence.configOverlay)] : []), debtLine(fold)],
+      closure ? { debt: fold.debt, superseded: [closure] } : { debt: fold.debt, discharged: [id] }, evidence);
+  };
   // Row 339 (D-2181 D5): bind the one owed check before any seat or capture is spent. A closed check answers with its
   // own closure; anything else that cannot bind refuses with the run journal untouched.
   let sup: { journal: Journal; fold: OwedFold; o: OwedCheck; task: Task } | undefined;
@@ -428,7 +517,8 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     { debt: fold.debt, refused: why, ...(recover.length ? { recover } : {}) });
   if (values.supersede !== undefined) {
     const journal = Journal.open(stateRoot, values.record!);
-    const fold = foldOwedChecks(journal.read(), cwd);
+    const events = journal.read();
+    const fold = foldOwedChecks(events, cwd);
     const refuse = (why: string) => supRefuse(fold, why);
     const o = fold.acceptedRisk.find((c) => c.id === values.supersede);
     if (!o) return refuse(`run ${values.record} records no owed check ${values.supersede}`);
@@ -436,11 +526,10 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     const closure = fold.superseded?.find((c) => c.id === o.id);
     // An already-closed check answers with its ORIGINAL provenance — superseded or discharged, never conflated.
     if (closure) {
-      return supersedeExit(0, [`verify --supersede: check ${o.id} is already closed — superseded from fixing head ${closure.head} (verify record ${closure.artifactPath} sha256 ${closure.artifactSha256}); nothing appended`, debtLine(fold)],
-        { debt: fold.debt, superseded: [closure] });
+      return closed(fold, o.id, events, `verify --supersede: check ${o.id} is already closed — superseded from fixing head ${closure.head} (verify record ${closure.artifactPath} sha256 ${closure.artifactSha256}); nothing appended`, closure);
     }
     if (fold.discharged.includes(o.id)) {
-      return supersedeExit(0, [`verify --supersede: check ${o.id} is already closed — discharged; nothing appended`, debtLine(fold)], { debt: fold.debt, discharged: [o.id] });
+      return closed(fold, o.id, events, `verify --supersede: check ${o.id} is already closed — discharged; nothing appended`);
     }
     if (!fold.known) return refuse("the run's owed-check debt is unknown (legacy, missing or malformed evidence)");
     if (values.files?.length) return refuse(`a supersede gates the recorded scope of ${o.taskId}; --files cannot replace it`);
@@ -575,6 +664,19 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     : { out: `verify --record refused: ${why}\n${debtLine(owedBefore!)}`, code: 2 };
   const exactReviews = (fold: OwedFold) => fold.outstanding.filter((o) =>
     o.runId === values.record && o.taskId === values.task && o.gate === "review" && o.base === mergeBase && o.head === head);
+  if (!sup && owedBefore?.known && (verifyOverlay || recordEvents?.some(isScopedClosure))) {
+    const matches = (o: OwedCheck) => o.runId === values.record && o.taskId === values.task && (reviewerKey === undefined
+      ? (o.base === mergeBase && o.head === head) || integrationMapped(cwd, recordEvents!, o, mergeBase, head)
+      : o.gate === "review" && o.base === mergeBase && o.head === head);
+    if (!owedBefore.outstanding.some(matches)) {
+      const paid = owedBefore.acceptedRisk.find(matches);
+      const closure = paid && owedBefore.superseded?.find((c) => c.id === paid.id);
+      if (paid && (closure || owedBefore.discharged.includes(paid.id))
+        && (verifyOverlay || originalClosure(recordEvents!, cwd, paid.id, closure)?.data.configOverlay)) {
+        return closed(owedBefore, paid.id, recordEvents!, `verify --record: check ${paid.id} is already closed — ${closure ? "superseded" : "discharged"}; nothing appended`, closure);
+      }
+    }
+  }
   let owed: OwedCheck[] = [];
   let mapping: "exact" | "integration" | "supersede" = "exact";
   if (sup) {
@@ -944,9 +1046,9 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       orphanBoundMs: REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: REPOSITORY_LEASE_WAIT_REPEAT_MS,
       onWait: (holder, blockers) => {
         console.error(`verify: waiting for the repository's runner lease ${describeLeaseWait(holder, blockers)}`);
-        const wait = { holderPid: holder.pid, holderCwd: holder.cwd, ...(blockers ? { blockers } : {}) };
+        const wait = { holderPid: holder.pid, holderCwd: holder.cwd, ...(blockers ? { blockers } : {}), ...overlayEvidence };
         // Row 339 (D-2181 D5): a supersede's audit rows wait for its closure; a refusal leaves the journal byte-identical.
-        if (sup || reviewerKey !== undefined) deferred.push(["suite-wait", wait]);
+        if (sup || reviewerKey !== undefined || (verifyOverlay && owed.length)) deferred.push(["suite-wait", wait]);
         else recordJournal?.append("suite-wait", values.task ?? "VERIFY", wait);
       },
     }).catch((error: unknown): GateResult[] => {
@@ -992,7 +1094,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     ...(gateRows.some(r => isUnconfiguredProof(r.meta?.testProof)) ? { testProof } : {}),
   };
   const artifactBytes = Buffer.from(JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, green, files, criteria: owedCriteria(acceptance), gateRows, reviewFindings,
-    ...(fixAuthors ? { fixAuthors } : {}) }, null, 2) + "\n");
+    ...(fixAuthors ? { fixAuthors } : {}), ...overlayEvidence }, null, 2) + "\n");
   let artifactSha256: string | null = null;
   let artifactAvailability: "available" | "capture-failed" = "capture-failed";
   try {
@@ -1025,6 +1127,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       ...(reviewer ? { reviewer: { key: channelKey(reviewer), vendor: reviewer.vendor } } : {}),
       authorChannels: authorChannels.map((c) => ({ key: channelKey(c), vendor: c.vendor })),
       ...(fixAuthors ? { fixAuthors } : {}),
+      ...overlayEvidence,
     };
     const event = sup ? OWED_SUPERSEDE_EVENT : OWED_DISCHARGE_EVENT;
     const closes = (fold: OwedFold) => owed.every((o) => sup ? fold.superseded?.some((c) => c.id === o.id) : fold.discharged.includes(o.id));
@@ -1051,34 +1154,40 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
         dischargeRefusal = "durable results artifact unavailable or has different bytes";
       }
       if (!dischargeRefusal && sup) {
-        // Row 339 (D-2181 D5): re-read the current fold before publishing. A prior invocation's closure is returned,
-        // never duplicated; a stale obligation or a durable proof the fold refuses publishes nothing.
-        const current = recordJournal.read();
-        const now = foldOwedChecks(current, cwd);
-        const row = { ts: new Date().toISOString(), event, taskId: values.task, data: { ...data, artifactPath: relativePath } };
-        if (now.superseded?.some((c) => c.id === sup.o.id) || now.discharged.includes(sup.o.id)) priorClosure = true;
-        else if (!now.known || !now.outstanding.some((o) => o.id === sup.o.id)) dischargeRefusal = "stale final reread: the check is no longer known outstanding";
-        else if (!closes(foldOwedChecks([...current, row], cwd))) dischargeRefusal = "the durable proof does not supersede the check";
-        // An interrupted earlier append left an incomplete last line: this closure would join it and read as torn, so
-        // the re-run the publication boundary promises refuses here instead of publishing into it.
-        else if (readFileSync(join(recordJournal.dir, "journal.jsonl")).at(-1) !== 0x0a) {
-          dischargeRefusal = "the run journal ends in an incomplete line left by an interrupted append (readers ignore it); remove that line, then re-run";
-        }
-        else {
-          recordedArtifactPath = relativePath;
-          // The publication boundary: every refusal was decided above; from this append on, verify() answers a throw.
-          onPublish(sup.o.id);
-          published = true;
-          recordJournal.append(OWED_SUPERSEDE_EVENT, values.task, row.data);
-        }
-      } else if (!dischargeRefusal && reviewerKey !== undefined) {
+        const publish = () => {
+          // Row 339 (D-2181 D5): re-read the current fold before publishing. A prior invocation's closure is returned,
+          // never duplicated; a stale obligation or a durable proof the fold refuses publishes nothing.
+          const current = recordJournal.read();
+          const now = foldOwedChecks(current, cwd);
+          const row = { ts: new Date().toISOString(), event, taskId: values.task, data: { ...data, artifactPath: relativePath } };
+          if (now.superseded?.some((c) => c.id === sup.o.id) || now.discharged.includes(sup.o.id)) priorClosure = true;
+          else if (!now.known || !now.outstanding.some((o) => o.id === sup.o.id)) dischargeRefusal = "stale final reread: the check is no longer known outstanding";
+          else if (!closes(foldOwedChecks([...current, row], cwd))) dischargeRefusal = "the durable proof does not supersede the check";
+          // An interrupted earlier append left an incomplete last line: this closure would join it and read as torn, so
+          // the re-run the publication boundary promises refuses here instead of publishing into it.
+          else if (readFileSync(join(recordJournal.dir, "journal.jsonl")).at(-1) !== 0x0a) {
+            dischargeRefusal = "the run journal ends in an incomplete line left by an interrupted append (readers ignore it); remove that line, then re-run";
+          }
+          else {
+            recordedArtifactPath = relativePath;
+            // The publication boundary: every refusal was decided above; from this append on, verify() answers a throw.
+            onPublish(sup.o.id);
+            published = true;
+            recordJournal.append(OWED_SUPERSEDE_EVENT, values.task, row.data);
+          }
+        };
+        if (verifyOverlay) withApprovalRecoveryLock(stateRoot, recordJournal.runId, publish);
+        else publish();
+      } else if (!dischargeRefusal && (reviewerKey !== undefined || verifyOverlay)) {
         withApprovalRecoveryLock(stateRoot, recordJournal.runId, () => {
           const current = recordJournal.read();
           const now = foldOwedChecks(current, cwd);
           const row = { ts: new Date().toISOString(), event, taskId: values.task, data: { ...data, artifactPath: relativePath } };
-          const currentReviews = exactReviews(now);
-          if (now.known && closes(now)) priorClosure = true;
-          else if (!now.known || currentReviews.length !== 1 || JSON.stringify(currentReviews[0]) !== JSON.stringify(owed[0])) dischargeRefusal = "the owed review changed before publication";
+          const currentChecks = reviewerKey !== undefined ? exactReviews(now) : now.outstanding;
+          const unchanged = owed.every((o) => currentChecks.some((c) => JSON.stringify(c) === JSON.stringify(o)));
+          if (now.known && (closes(now) || (verifyOverlay && owed.every((o) => now.discharged.includes(o.id) || now.superseded?.some((c) => c.id === o.id))))) priorClosure = true;
+          else if (!now.known || !unchanged || (reviewerKey !== undefined && currentChecks.length !== 1)) dischargeRefusal =
+            reviewerKey !== undefined ? "the owed review changed before publication" : "the owed check changed before publication";
           else if (!closes(foldOwedChecks([...current, row], cwd))) dischargeRefusal = "the durable proof does not discharge the owed review";
           else if (readFileSync(join(recordJournal.dir, "journal.jsonl")).at(-1) !== 0x0a) dischargeRefusal = "the run journal ends in an incomplete line";
           else {
@@ -1093,7 +1202,13 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       }
     }
   }
-  const owedAfter = recordJournal ? foldOwedChecks(recordJournal.read(), cwd) : undefined;
+  const finalEvents = recordJournal?.read();
+  const owedAfter = finalEvents ? foldOwedChecks(finalEvents, cwd) : undefined;
+  if (verifyOverlay && priorClosure && owedAfter && owed.length) {
+    const id = owed[0]!.id;
+    const original = owedAfter.superseded?.find((c) => c.id === id);
+    return closed(owedAfter, id, finalEvents!, `verify --record: check ${id} was closed by an earlier invocation — ${original ? "superseded" : "discharged"}; nothing appended`, original);
+  }
   const code = green && !dischargeRefusal ? 0 : 2;
   // Row 339 (D-2181 D5): a scope-red supersede names the owed endpoints and the owed-head-branch recipe.
   const scopeRed = results.some((r) => r.gate === "scope" && !r.pass);
@@ -1114,10 +1229,14 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     throw new Error("journal reread did not confirm the discharge");
   }
   if (explicitClosure) for (const [name, wait] of deferred) recordJournal!.append(name, values.task!, wait);
+  if (verifyOverlay && !sup && reviewerKey === undefined && owed.length && !dischargeRefusal) {
+    for (const [name, wait] of deferred) recordJournal!.append(name, values.task ?? "VERIFY", wait);
+  }
   if (recordJournal && review && (sup ? closure && !priorClosure : reviewerKey === undefined || explicitClosure)) {
     recordJournal.append("review-leg2", values.task ?? "VERIFY", {
       base: baseTip, head, mergeBase, author: channelKey(author), artifactPath: recordedArtifactPath, artifactSha256, artifactAvailability,
       ...review,
+      ...overlayEvidence,
     });
   }
   // A1 (D-787/D-789): one bounded launchservicesd identity read AFTER the verdict is final, so a suite
@@ -1140,7 +1259,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   }
   if (launchServices?.line) console.error(`verify: ${launchServices.line}`);
   if (values.json) {
-    return { out: JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, green, artifactPath, artifactSha256, artifactAvailability, results: gateRows,
+    return { out: JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, green, artifactPath, artifactSha256, artifactAvailability, results: gateRows, ...overlayEvidence,
       ...(owedAfter && owedLines.length ? { owed: sup
         ? { debt: owedAfter.debt, discharged: priorClosure && !closure ? [sup.o.id] : [], superseded: closure ? [closure] : [], ...(dischargeRefusal ? { refused: dischargeRefusal } : {}), ...(supLines.length && dischargeRefusal ? { recover: supLines } : {}) }
         : { debt: owedAfter.debt, discharged: dischargeRefusal ? [] : owed.map((o) => o.id), ...(dischargeRefusal ? { refused: dischargeRefusal } : {}) } } : {}),
@@ -1152,5 +1271,5 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   const verdict = green
     ? `verify GREEN — ${results.filter(r => r.gate !== "test" || r.meta?.skipped !== true).length} gate(s) passed on ${mergeBase.slice(0, 12)}..${head.slice(0, 12)} (merge is a human decision; artifacts: ${artifactPath})`
     : `verify RED — first failure decides; artifacts: ${artifactPath}`;
-  return { out: [...lines, "", verdict, ...owedLines].join("\n"), code };
+  return { out: [...lines, "", verdict, ...(configOverlay ? [overlayLine(configOverlay)] : []), ...owedLines].join("\n"), code };
 }

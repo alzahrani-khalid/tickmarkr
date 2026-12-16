@@ -46,6 +46,7 @@ const graphOf = (files: string[], acceptance: unknown[] = ["done"], extra: unkno
 
 afterEach(() => {
   delete process.env.TICKMARKR_FAKE_SCRIPT;
+  vi.unstubAllEnvs();
   fsHook.durable = undefined;
   fsHook.append = undefined;
   vi.restoreAllMocks();
@@ -611,6 +612,10 @@ test("supersede resolves criteria and scope from the owed run definition and its
   expect((await refused(journal, argv, repo)).out).toContain(`the owed head ${obligation.head} is not an ancestor of`);
   // Ancestry overlays (D-2184 add.51): a replace ref or the legacy graft file grafting the owed head under a sibling fix
   // makes git's overlaid ancestry answer yes. Containment reads the commit objects alone, so each refuses with the recipe.
+  // Verification runners can disable replace objects in their child environment. Let the fixture's
+  // control see both overlays, and run verify in that same environment to test its own containment.
+  vi.stubEnv("GIT_NO_REPLACE_OBJECTS", undefined);
+  vi.stubEnv("GIT_GRAFT_FILE", undefined);
   const sib = commitOn(repo, obligation.base, { "src/board/summarize.ts": "export const summarize = 3;\n" }, "sibling fix (overlaid)");
   const graftFile = join(repo, ".git", "info", "grafts");
   const overlays: Array<[string, () => void, () => void]> = [

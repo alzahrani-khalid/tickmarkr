@@ -10,7 +10,7 @@ import { SubprocessDriver } from "../../../src/drivers/subprocess.js";
 import { extractPromptNonce } from "../../../src/gates/llm.js";
 import { graphDefinitionHash, loadGraph, saveGraph, tickmarkrDir } from "../../../src/graph/graph.js";
 import { runDaemon } from "../../../src/run/daemon.js";
-import { Journal, repairsSinceApproval, type JournalEvent } from "../../../src/run/journal.js";
+import { Journal, pendingRepairFunding, repairsSinceApproval, type JournalEvent } from "../../../src/run/journal.js";
 import { authedModels, COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
 
 const git = (repo: string, ...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
@@ -218,7 +218,7 @@ test("test and lint repairs keep the instance contract when review is excluded f
   }
 }, 90_000);
 
-async function upheldFixture(lost = false) {
+async function upheldFixture(lost = false, pendingRepair = false) {
   const runId = `run-uphold-${lost}`;
   const f = setupRepo([T("T1", { files: ["work.txt"], complexity: 8, acceptance: [{ oracle: "command", command: "true" }] })], {
     consult: { action: "human", notes: "stop after budget" },
@@ -255,20 +255,28 @@ async function upheldFixture(lost = false) {
     j.append("merge", "T0", { from: baseRef, commit: head, branch: `${branch}--T0` });
     git(f.repo, "worktree", "remove", "--force", sibling);
   }
+  if (pendingRepair) {
+    j.append("repair-attempt", "T1", { gates: ["review"], findings: `review: ${UPHELD}` });
+  }
   await approve([runId, "T1", "--uphold", "--review-rounds", "10"], f.repo);
   const reviewer = new Reviewer(f.scriptPath);
   return { ...f, runId, j, reviewer, before: j.read().length };
 }
 
 test("the production daemon dispatches an uphold released after the repair budget was spent as a repair carrying the upheld sentence once and the diff, while the same uphold over a worktree that lost a landed commit dispatches fresh, so an upheld attempt without the diff fails", async () => {
-  for (const lost of [false, true]) {
-    const f = await upheldFixture(lost);
+  for (const { lost, pendingRepair } of [
+    { lost: false, pendingRepair: false },
+    { lost: true, pendingRepair: false },
+    { lost: true, pendingRepair: true },
+  ]) {
+    const f = await upheldFixture(lost, pendingRepair);
+    expect(pendingRepairFunding(f.j.read(), "T1")?.row.event).toBe(pendingRepair ? "task-approved" : undefined);
     expect((await runDaemon(f.repo, { adapters: [f.fake, f.reviewer], runId: f.runId, resume: true })).done).toEqual(["T1"]);
     const rows = f.j.read().slice(f.before);
     const dispatch = dispatches(rows)[0]!;
     const brief = prompt(f.repo, f.runId, Number(dispatch.data.attempt));
     expect(brief.split(UPHELD)).toHaveLength(2);
-    expect(brief.match(/The operator UPHELD/g)).toHaveLength(1);
+    expect.soft(brief.match(/The operator UPHELD/g), `lost=${lost}, pendingRepair=${pendingRepair}`).toHaveLength(1);
     expect(dispatch.data.retryMode).toBe(lost ? "fresh" : "repair");
     expect(rows.find((e) => e.event === "worker-launch")!.data.retryMode).toBe(lost ? "fresh" : "repair");
     if (lost) {

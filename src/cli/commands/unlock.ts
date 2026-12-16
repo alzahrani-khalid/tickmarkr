@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import { formatLeaseBlockers, recoverRunnerLease } from "../../run/lease.js";
 import { commitGarbageUnlock, commitUnlock, previewGarbageUnlock, previewUnlock } from "../../run/lock.js";
 
 // LOCK-03/R16-17: thin formatter over lock.ts's preview/commit pair. `tickmarkr unlock <run-id>`
@@ -10,9 +11,10 @@ import { commitGarbageUnlock, commitUnlock, previewGarbageUnlock, previewUnlock 
 // confirmation or --yes, and both re-check fresh at commit time — this command never trusts the
 // preview it showed the operator for the removal itself.
 export async function unlock(argv: string[], cwd = process.cwd()): Promise<string> {
+  const usage = "usage: tickmarkr unlock <run-id> [--yes] | tickmarkr unlock --garbage [--yes] | tickmarkr unlock --runner-lease [--yes]";
   const { values, positionals } = parseArgs({
     args: argv,
-    options: { garbage: { type: "boolean" }, yes: { type: "boolean" } },
+    options: { garbage: { type: "boolean" }, "runner-lease": { type: "boolean" }, yes: { type: "boolean" } },
     allowPositionals: true,
   });
 
@@ -26,6 +28,19 @@ export async function unlock(argv: string[], cwd = process.cwd()): Promise<strin
       rl.close();
     }
   };
+
+  if (values["runner-lease"]) {
+    if (values.garbage || positionals.length) throw new Error(usage);
+    const tombstone = await recoverRunnerLease(cwd, ({ holder, path, blockers }) => {
+      const state = holder.ownerReleased ? "released" : "dead";
+      console.log([
+        `Runner lease at ${path} — ${state} holder pid ${holder.pid}`,
+        ...blockers.map(blocker => `  ${formatLeaseBlockers([blocker])} — ${blocker.proved ? "proved" : "unproved"}`),
+      ].join("\n"));
+      return confirm("Move the runner lease aside after ending any proved processes?");
+    });
+    return tombstone ? `moved runner lease to ${tombstone}` : "no runner lease held";
+  }
 
   if (values.garbage) {
     const preview = previewGarbageUnlock(cwd);
@@ -42,7 +57,7 @@ export async function unlock(argv: string[], cwd = process.cwd()): Promise<strin
   }
 
   const runId = positionals[0];
-  if (!runId) throw new Error("usage: tickmarkr unlock <run-id> [--yes] | tickmarkr unlock --garbage [--yes]");
+  if (!runId) throw new Error(usage);
 
   const preview = previewUnlock(cwd, runId);
   if (!preview.held) return "no lock held — nothing to remove";

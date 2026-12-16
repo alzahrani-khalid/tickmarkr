@@ -3,12 +3,13 @@ import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { stringify } from "yaml";
 import { type Assignment, shq } from "../../src/adapters/types.js";
+import { approve, newestPark, permittedDecisionVerbs } from "../../src/cli/commands/approve.js";
 import { loadConfig } from "../../src/config/config.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
-import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
+import { graphDefinitionHash, loadGraph, saveGraph } from "../../src/graph/graph.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import * as git from "../../src/run/git.js";
-import { Journal, type JournalEvent } from "../../src/run/journal.js";
+import { admitScopeGrant, foldDecisions, foldOwedChecks, Journal, pendingScopeGrants, physicalLine, recordedGraphDefinitionHash, type JournalEvent } from "../../src/run/journal.js";
 import { ensureIntegration, integrationBranch } from "../../src/run/merge.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -16,10 +17,10 @@ const assignment: Assignment = { adapter: "fake", model: "fake-1", channel: "sub
 const realShGit = git.shGit;
 afterEach(() => vi.restoreAllMocks());
 
-async function seed(name: string, ids = ["T1"]) {
-  const { repo, fake } = setupRepo(ids.map((id) => T(id, { files: ["*.txt"], gates: ["build", "test", "lint", "evidence", "scope"] })), {
+async function seed(name: string, ids = ["T1"], siblingFile?: string) {
+  const { repo, fake } = setupRepo(ids.map((id) => T(id, { files: [id !== "T1" && siblingFile ? siblingFile : "*.txt"], gates: ["build", "test", "lint", "evidence", "scope"] })), {
     tasks: Object.fromEntries(ids.map((id) => [id, [{
-      shell: `echo worker > worker.txt && ${COMMIT} worker`, result: { ok: true, summary: "landed" },
+      shell: `echo worker > ${shq(id !== "T1" && siblingFile ? siblingFile : "worker.txt")} && ${COMMIT} worker`, result: { ok: true, summary: "landed" },
     }]])),
     consult: { action: "human", notes: "Queue row 240 (D-2138) fixture stops on failure" },
   }, stringify({ concurrency: 1, gates: { build: "true", lint: "true" } }));
@@ -202,8 +203,8 @@ test("test: a resume releasing a waived gate over a removed checkout with a reco
     const events = afterResume(s);
     expect(events.some((e) => e.event === "worker-launch")).toBe(false);
     if (variant === "nothing") {
-      expect(result.failed).toEqual(["T1"]);
-      expect(events.find((e) => e.event === "task-failed")?.data.error).toContain("approved gate build cannot resume: task worktree is missing");
+      expect(result.human).toEqual(["T1"]);
+      expect(events.find((e) => e.event === "task-human")?.data.reason).toContain("approved gate build cannot resume: task worktree is missing");
       expect(events.some((e) => e.event === "merge")).toBe(false);
     } else {
       expect(result.done, JSON.stringify(events.filter((e) => e.event === "task-human" || e.event === "task-failed"))).toEqual(["T1"]);
@@ -245,8 +246,8 @@ test("test: a resume finishing an interrupted attempt whose result was recorded 
     const result = await run(s);
     const events = afterResume(s);
     if (variant === "empty-recheck") {
-      expect(result.failed).toEqual(["T1"]);
-      expect(events.find((e) => e.event === "task-failed")?.data.error).toContain("recheck cannot resume: task worktree is missing");
+      expect(result.human).toEqual(["T1"]);
+      expect(events.find((e) => e.event === "task-human")?.data.reason).toContain("empty commit range");
       continue;
     }
     expect(result.done, JSON.stringify(events.filter((e) => e.event === "task-human" || e.event === "task-failed"))).toEqual(["T1"]);
@@ -263,5 +264,171 @@ test("test: a resume finishing an interrupted attempt whose result was recorded 
       if (checked) expect(await tree(s, "checked.txt")).toBe("approval subject\n");
     }
     if (variant !== "failed-recheck") expect(recreation(s).data.rebuiltFrom).toBe("removal");
+  }
+}, 120_000);
+
+const taskBranch = (s: Seed) => `${s.branch}--T1`;
+const dropBranch = (s: Seed) => git.shGitOk(`git branch -D ${shq(taskBranch(s))}`, s.repo);
+const ownRows = (s: Seed, event: string) => rows(s).filter((e) => e.taskId === "T1" && e.event === event);
+
+function expectRefusedReplay(s: Seed, reason: string) {
+  const events = rows(s);
+  const prior = ownRows(s, "task-human")[0]!;
+  const approval = ownRows(s, "task-approved")[0]!;
+  const approvalIndex = events.findIndex((e) => e.event === approval.event && e.taskId === "T1");
+  const line = physicalLine(events, approvalIndex);
+  const priorIndex = events.findIndex((e) => e.event === prior.event && e.taskId === "T1");
+  const parked = newestPark(events, "T1")!;
+  expect(ownRows(s, "approval-refused")).toEqual([expect.objectContaining({
+    data: expect.objectContaining({ lines: [line], reason: expect.stringContaining(reason) }),
+  })]);
+  expect(ownRows(s, "task-human")).toHaveLength(2);
+  expect(events[parked.index]!.data).toMatchObject({
+    kind: prior.data.kind, reason: expect.stringContaining(reason),
+    decisionRefusal: { line: physicalLine(events, priorIndex), ts: prior.ts },
+  });
+  expect(permittedDecisionVerbs(parked)).toEqual(permittedDecisionVerbs(newestPark(events.slice(0, priorIndex + 1), "T1")));
+  expect(foldDecisions(events).effective.has(line)).toBe(false);
+  expect(events.slice(approvalIndex + 1).filter((e) => e.taskId === "T1"
+    && ["worker-launch", "task-dispatch", "task-failed", "merge", "worktree-recreation"].includes(e.event))).toEqual([]);
+  return parked;
+}
+
+test("test: a recheck whose missing worktree cannot be rebuilt refuses its approval and parks again with the same verbs", async () => {
+  const s = await seed("missing-recheck", ["T1", "T2"], "sibling.md");
+  await remove(s, false);
+  await dropBranch(s);
+  s.journal.append("gate-result", "T1", { gate: "review", pass: false });
+  s.journal.append("task-human", "T1", { kind: "gate-fail", reason: "review failed", repairHint: ["repair.md"] });
+  await approve([s.runId, "T1", "--recheck", "--files", "repair.md"], s.repo);
+  const result = await run(s);
+  expect(result.human).toEqual(["T1"]);
+  expect(result.done).toEqual(["T2"]);
+  const parked = expectRefusedReplay(s, "task worktree is missing");
+  expect(parked.reason).toContain(wt(s));
+  expect(parked.reason).toContain("Restore the task branch");
+  expect(parked.failedGate).toBe("review");
+  expect(permittedDecisionVerbs(parked)).toEqual(["waive", "uphold", "recheck"]);
+  expect(ownRows(s, "task-human").at(-1)!.data.repairHint).toEqual(["repair.md"]);
+  expect(ownRows(s, "recheck-battery")).toEqual([]);
+  expect(ownRows(s, "graph-rehash")).toEqual([]);
+  expect(loadGraph(s.repo).tasks.find((task) => task.id === "T1")!.files).toEqual(["*.txt"]);
+  expect(graphDefinitionHash(loadGraph(s.repo))).toBe(rows(s)[0]!.data.graphDefinitionHash);
+}, 120_000);
+
+test("test: a waiver whose missing worktree cannot be rebuilt refuses its approval, leaves no owed check and keeps the waive verb of its park", async () => {
+  const s = await seed("missing-waiver");
+  const commitHead = await commit(s);
+  const subject = { commit: commitHead, attempt: 0 };
+  s.journal.append("gate-result", "T1", {
+    ...subject, gate: "test", pass: true,
+    evidenceReceipt: { invocationId: "proved-test", subject: { gate: "test" }, termination: { kind: "exit" } },
+  });
+  s.journal.append("gate-result", "T1", { ...subject, gate: "review", noVerdict: true });
+  s.journal.append("task-human", "T1", { kind: "infra", reason: "review returned no verdict", enabledGates: ["test", "review"] });
+  await approve([s.runId, "T1", "--waive", "--gate", "review"], s.repo);
+  expect(ownRows(s, "task-approved")[0]!.data.obligation).toBeDefined();
+  await remove(s, false);
+  await dropBranch(s);
+  expect((await run(s)).human).toEqual(["T1"]);
+  const parked = expectRefusedReplay(s, "task worktree is missing");
+  expect(parked.reviewWaiveProof).toEqual({ ok: true, subject: commitHead, attempt: 0 });
+  expect(permittedDecisionVerbs(parked)).toEqual(["approve", "waive", "recheck"]);
+  expect(foldOwedChecks(rows(s), s.repo)).toMatchObject({ known: true, outstanding: [], acceptedRisk: [] });
+}, 120_000);
+
+test("test: a recheck whose branch carries no work with the checkout present or missing parks again and names the empty range", async () => {
+  for (const present of [true, false]) {
+    const s = await seed(`empty-range-${present}`);
+    release(s, "T1", { release: "recheck" });
+    if (!present) await remove(s, false);
+    expect((await run(s)).human).toEqual(["T1"]);
+    expectRefusedReplay(s, `empty commit range ${s.base}..${s.base} for ${taskBranch(s)}`);
+    expect(ownRows(s, "recheck-battery")).toEqual([]);
+  }
+}, 120_000);
+
+test("test: a recheck whose checked ref no longer resolves is refused naming the ref, while a preserved ref still rebuilds a missing worktree and runs the recheck", async () => {
+  for (const preserved of [false, true]) {
+    const s = await seed(`checked-ref-${preserved}`);
+    const head = await commit(s);
+    const ref = "refs/tickmarkr/preserved/approval-subject";
+    await git.shGitOk(`git update-ref ${shq(ref)} ${shq(head)}`, s.repo);
+    s.journal.append("task-failed", "T1", { error: "fixture failure" });
+    s.journal.append("task-approved", "T1", {
+      release: "recheck", recheckedRef: ref, failure: s.journal.newestBinding("T1", "task-failed"),
+    });
+    await remove(s, false);
+    await dropBranch(s);
+    if (!preserved) await git.shGitOk(`git update-ref -d ${shq(ref)}`, s.repo);
+    const result = await run(s);
+    if (preserved) {
+      expect(result.done).toEqual(["T1"]);
+      expect(await tree(s, "work.txt")).toBe("committed\n");
+      expect(ownRows(s, "recheck-battery")).toHaveLength(1);
+      expect(ownRows(s, "approval-refused")).toEqual([]);
+    } else {
+      expect(result.failed).toEqual(["T1"]);
+      expect(ownRows(s, "approval-refused")).toEqual([expect.objectContaining({
+        data: expect.objectContaining({ reason: expect.stringContaining(ref) }),
+      })]);
+      expect(ownRows(s, "task-failed")).toHaveLength(1);
+      expect(ownRows(s, "task-human")).toEqual([]);
+      expect(ownRows(s, "recheck-battery")).toEqual([]);
+    }
+    expect(ownRows(s, "worker-launch")).toEqual([]);
+  }
+}, 120_000);
+
+test("test: an unsettled recheck that has nothing to rebuild is withdrawn once and after a first and a second resume there is exactly one refusal and one new park", async () => {
+  const s = await seed("unsettled-missing");
+  const head = await commit(s);
+  s.journal.append("task-human", "T1", { kind: "infra", reason: "original park", repairHint: ["repair.md"] });
+  await approve([s.runId, "T1", "--recheck", "--files", "repair.md"], s.repo);
+  const originalHash = graphDefinitionHash(loadGraph(s.repo));
+  const grant = pendingScopeGrants(rows(s))[0]!;
+  const admitted = admitScopeGrant(loadGraph(s.repo), s.journal, grant)!;
+  saveGraph(s.repo, admitted);
+  expect(recordedGraphDefinitionHash(rows(s))).toBe(graphDefinitionHash(admitted));
+  expect(recordedGraphDefinitionHash(rows(s))).not.toBe(originalHash);
+  s.journal.append("gate-result", "T1", { gate: "build", pass: false, commit: head, attempt: 0 });
+  s.journal.append("recheck-battery", "T1", { commit: head, pass: false, gates: ["build"] });
+  await remove(s, false);
+  await dropBranch(s);
+  const measurements = ownRows(s, "gate-result");
+  const batteries = ownRows(s, "recheck-battery");
+  for (const _ of [1, 2]) {
+    expect((await run(s)).human).toEqual(["T1"]);
+    expectRefusedReplay(s, "task worktree is missing");
+    expect(ownRows(s, "approval-refused")[0]!.data.rollbackBattery).toBe(true);
+    expect(ownRows(s, "gate-result")).toEqual(measurements);
+    expect(ownRows(s, "recheck-battery")).toEqual(batteries);
+    expect(ownRows(s, "graph-rehash").map((e) => e.data.source)).toEqual(["approval", "scope-refusal"]);
+    expect(graphDefinitionHash(loadGraph(s.repo))).toBe(originalHash);
+    expect(recordedGraphDefinitionHash(rows(s))).toBe(originalHash);
+  }
+}, 120_000);
+
+test("test: an unreadable git answer on a present or a missing checkout parks with the read error and is never read as a missing worktree", async () => {
+  for (const present of [true, false]) {
+    const s = await seed(`unreadable-${present}`);
+    await commit(s);
+    if (!present) await remove(s, false);
+    release(s, "T1", { release: "recheck" });
+    const reason = "fixture git history is unreadable";
+    vi.spyOn(git, "shGit").mockImplementation(async (...args) => {
+      if (args[1] === (present ? wt(s) : s.repo) && args[0].startsWith("git log --reverse")) {
+        return { code: 128, stdout: "", stderr: reason };
+      }
+      return realShGit(...args);
+    });
+    try {
+      expect((await run(s)).human).toEqual(["T1"]);
+      const parked = expectRefusedReplay(s, reason);
+      expect(parked.reason).not.toMatch(/task worktree is missing|empty commit range/);
+      expect(ownRows(s, "recheck-battery")).toEqual([]);
+    } finally {
+      vi.restoreAllMocks();
+    }
   }
 }, 120_000);

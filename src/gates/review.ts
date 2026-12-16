@@ -1,6 +1,7 @@
+import { describeTimeout } from "../run/host-interruption.js";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type Assignment, type AuthHealth, type BillingChannel, channelKey, modelAuthed, shq, type WorkerAdapter } from "../adapters/types.js";
+import { type Assignment, type AuthHealth, type BillingChannel, channelKey, modelAuthed, seatCommandContext, shq, type WorkerAdapter } from "../adapters/types.js";
 import {
   criticalPathHits, DEFAULT_DIFF_CAP, DEFAULT_REVIEW_CRITICAL_PATHS, declaredReviewPolicy,
   isReviewLeafPath, raiseReviewPolicy, type ReviewPolicy, REVIEW_VERSION_MIRRORS,
@@ -19,7 +20,7 @@ import { redactSecrets } from "../run/redact.js";
 import { exclusionCollector, modelProvider, observedSeat } from "../route/preference.js";
 import { carriedAuthorVendors, effectiveReviewPool, modelId, resolveSeats, reviewPreferenceFallback, unresolvedAuthorKeys } from "../route/seat-resolver.js";
 import { resolveStateDir, stampStructuredInfra } from "./cache.js";
-import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, dewrapPaneVerdict, extractVerdictJson, generateVerdictNonce, type GateVia, parseAnchoredComments, runLlmDetailed, SeatLaunchError, verdictNonceLine } from "./llm.js";
+import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, dewrapPaneVerdict, extractVerdictJson, generateVerdictNonce, type GateVia, parseAnchoredComments, reviewResponseExample, runLlmDetailed, SeatLaunchError, verdictNonceLine, withoutReviewExampleEcho } from "./llm.js";
 import type { GateResult } from "./types.js";
 import { reviewCostSection } from "./test-cost.js";
 import { classifyVerdictCause, type ReviewActivityTimeout, type VerdictUnparseableCause } from "./verdict-cause.js";
@@ -516,6 +517,7 @@ interface ReviewGateOptions {
   head?: string;
   retired?: () => readonly string[];
   onPick?: (decision: ReviewClosurePick, pick?: ReviewPick) => void | Promise<void>;
+  onCeiling?: (reviewer: string, ceilingMs: number) => void;
 }
 
 // The resolver already refused this seat. Explain the refusal without giving diagnostics
@@ -714,28 +716,13 @@ ${priorMaterials.map((finding, i) => `${i + 1}. ${finding.note}`).join("\n\n")}`
  * valid example, is both the first and the last instruction of the brief. It is best-effort wording:
  * the parser stays the authority, and nothing here reads approval out of prose.
  */
-export function reviewResponseExample(nonce: string): string {
-  return JSON.stringify({
-    nonce, approve: false, resolved: [], reraised: [],
-    findings: [{ note: "path/to/file.ts:42 — the defect, in one line", severity: "material", defer: false, rationale: "" }],
-    comments: [],
-  });
-}
+export { reviewResponseExample } from "./llm.js";
 
 export function reviewResponseRequirement(nonce: string): string {
   return `## Response requirement
 Your reply must end with exactly ONE JSON object whose "nonce" is "${nonce}" — this brief's nonce, never one from an earlier brief. A valid example (a rejection; replace every value with your own verdict):
 ${reviewResponseExample(nonce)}
 This holds even if you already filed or posted a review of this task elsewhere (an earlier session or brief, a PR comment): that review is not on record here, so restate it now as this JSON with nonce "${nonce}". Prose saying a review was filed or approved is recorded as no verdict; approval is never inferred from it.`;
-}
-
-// The example parses by design, so an echo of the brief (a CLI printing its prompt, a pane showing it)
-// would otherwise read as the seat's own verdict — or as its participation when it wrote only prose.
-// Removed verbatim or hard-wrapped (renderer whitespace and chrome between any two characters) before
-// the verdict is extracted or its absence classified; the saved raw bytes keep it as evidence.
-function withoutExampleEcho(raw: string, nonce: string): string {
-  const chars = [...reviewResponseExample(nonce).replace(/\s+/g, "")];
-  return raw.replace(new RegExp(chars.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s│|]*"), "g"), "");
 }
 
 /**
@@ -1180,12 +1167,42 @@ ${responseRequirement}
     ...policyMeta, ...rotationMeta, ...floorMeta, reviewer: channelKey(reviewer), reviewerTier: reviewer.tier,
     vendor: reviewer.vendor, provider,
   };
+  const adapter = getAdapter(reviewer.adapter, adapters);
+  let ceilingMs: number | undefined;
+  let observeCeiling: Promise<void> | undefined;
+  // The command builder runs inside the seat permission context. At the next microtask
+  // the dispatcher has had its synchronous chance to create the private progress log.
+  const observedAdapter = adapter.id === "agy" ? new Proxy(adapter, {
+    get(target, property) {
+      if (property === "headlessCommand") {
+        return (...args: Parameters<WorkerAdapter["headlessCommand"]>) => {
+          const command = target.headlessCommand(...args);
+          const seat = seatCommandContext.getStore()?.context;
+          const profile = seat?.profile;
+          const logFlag = profile?.state === "confined" ? profile.argv.indexOf("--log-file") : -1;
+          const log = profile?.state === "confined" && logFlag >= 0
+            ? profile.argv[logFlag + 1] : seat?.invocation.activityLog;
+          if (log && dirname(log) === dirname(args[0]) && command.includes(`--log-file ${shq(log)}`)) {
+            observeCeiling = Promise.resolve().then(() => {
+              if (!existsSync(log)) return;
+              ceilingMs = 3 * cfg.review.timeoutMs;
+              options?.onCeiling?.(channelKey(reviewer), ceilingMs);
+            });
+            void observeCeiling.catch(() => {}); // joined after the seat settles, including on failure
+          }
+          return command;
+        };
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) : adapter;
   let llm: Awaited<ReturnType<typeof runLlmDetailed>>;
   const seatStartedAt = performance.now();
-  const measuredSeat = () => ({ ...reviewerMeta, seatDurationMs: Math.round(performance.now() - seatStartedAt) });
+  const measuredSeat = () => ({ ...reviewerMeta, ...(ceilingMs === undefined ? {} : { ceilingMs }), seatDurationMs: Math.round(performance.now() - seatStartedAt) });
   try {
     llm = await runLlmDetailed(
-    getAdapter(reviewer.adapter, adapters),
+    observedAdapter,
     reviewer.model,
     prompt,
     worktree,
@@ -1221,6 +1238,8 @@ ${responseRequirement}
       meta: { ...reviewerMeta, noVerdict: true, classification: "infra", infra: true,
         cause: "seat-launch-failed" satisfies ReviewUnparseableCause, ...(error.launchCause ? { launchCause: error.launchCause } : {}),
         ...(savedBrief ? { briefPath: savedBrief } : {}) } };
+  } finally {
+    if (observeCeiling) await observeCeiling;
   }
   const seatMeta = measuredSeat();
   const raw = llm.output;
@@ -1235,7 +1254,7 @@ ${responseRequirement}
   }
   // A pane's own dewrap stops at the first parseable nonce-bound object; once the example's echo is gone
   // a genuinely wrapped verdict behind it is reconstructed here, exactly as llm.ts would have.
-  const echoFree = withoutExampleEcho(raw, nonce);
+  const echoFree = withoutReviewExampleEcho(raw, nonce);
   const seat = via && llm.streamRaw === undefined ? dewrapPaneVerdict(echoFree, nonce) : echoFree;
   const parsed = llm.activityTimeout ? null : extractVerdictJson<ReviewVerdict>(seat, nonce);
   // v2.6.8 T7: with zero carried ids nothing was asked to close, so volunteered closure ids are ignored —
@@ -1261,11 +1280,16 @@ ${responseRequirement}
       : cause === "closure-mismatch"
         ? "review verdict closes no carried fingerprint — closure ids match none of the carried materials"
         : "review dispatch failed — no structurally valid nonce-bound response";
-    const limit = llm.activityTimeout ? `; review timed out after ${seatMeta.seatDurationMs} ms (idle allowance ${cfg.review.timeoutMs} ms)`
-      : llm.timedOut ? `; killed at review.timeoutMs ${cfg.review.timeoutMs} ms` : "";
-    const timeoutDetails = cause === "timeout"
-      ? `${limit} after ${seatMeta.seatDurationMs} ms of a live seat. Increase review.timeoutMs to give the seat more time when the run is resumed`
-      : limit;
+    const configuredLimit = `review.timeoutMs ${cfg.review.timeoutMs} ms`;
+    const hardLimit = llm.timeout?.limitMs ?? ceilingMs;
+    const fired = llm.activityTimeout === "progressing-timeout" && hardLimit !== undefined
+      ? `hard ceiling of ${hardLimit} ms fired (${configuredLimit})`
+      : llm.activityTimeout
+        ? `idle limit fired (${configuredLimit})`
+        : `killed at ${configuredLimit}`;
+    const timeoutDetails = llm.timedOut
+      ? `; ${fired} after ${seatMeta.seatDurationMs} ms of a live seat${llm.timeout ? ` (${describeTimeout(llm.timeout)})` : ""}. Increase review.timeoutMs to give the seat more time. A changed value takes effect on resume`
+      : "";
     return {
       gate: "review",
       pass: false,
@@ -1280,7 +1304,7 @@ ${responseRequirement}
         bytes, seatAuthoredBytes: bytes,
         ...(saved ? { rawPath: saved } : {}),
         ...(savedBrief ? { briefPath: savedBrief } : {}),
-        ...(llm.timedOut ? { timeoutMs: cfg.review.timeoutMs } : {}),
+        ...(llm.timedOut ? { timeoutMs: cfg.review.timeoutMs, ...(llm.timeout ? { timeout: llm.timeout } : {}) } : {}),
       },
     };
   }

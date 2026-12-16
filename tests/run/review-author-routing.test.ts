@@ -23,7 +23,7 @@ import { graphDefinitionHash, loadGraph, saveGraph } from "../../src/graph/graph
 import { knownProducer, outstandingApprovals, resetBootstrapBackoffMsForTests, resetCapacityBackoffMsForTests, runDaemon, setBootstrapBackoffMsForTests, setCapacityBackoffMsForTests } from "../../src/run/daemon.js";
 import { permittedDecisionVerbs } from "../../src/run/decision-verbs.js";
 import { preserveWorktree, worktreePath } from "../../src/run/git.js";
-import { activeRetryBan, classifyTaskFailure, failedGateBeforePark, foldDecisions, Journal, journaledFailureBrief, lastRoutedDispatch, owedAuthors, pendingApprovalActions, pendingRechecks, pendingRepairFindings, pendingReviewUphold, planResumeGraph, recordedGraphDefinitionHash, replayScopeAmendments, type JournalEvent } from "../../src/run/journal.js";
+import { admitScopeGrant, pendingScopeGrants, activeRetryBan, classifyTaskFailure, failedGateBeforePark, foldDecisions, Journal, journaledFailureBrief, lastRoutedDispatch, owedAuthors, pendingApprovalActions, pendingRechecks, pendingRepairFindings, pendingReviewUphold, planResumeGraph, recordedGraphDefinitionHash, replayScopeAmendments, type JournalEvent } from "../../src/run/journal.js";
 import { authedModels, COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
 const AUTHOR = "fake:fake-1";
@@ -37,6 +37,23 @@ const carry = { shell: "test -f first.txt", result: { ok: true, summary: "carrie
 const fix = { shell: `echo fixed > fixed.txt && ${COMMIT} fix`, result: { ok: true, summary: "fixed" } };
 const rowsOf = (rows: JournalEvent[], event: string) => rows.filter((row) => row.event === event && row.taskId === "T1");
 const workerModel = (row: JournalEvent) => (row.data.assignment as BillingChannel).model;
+
+/** Reproduce the adjacent rows and immediate projection written by 2.34.0. */
+async function legacyScopeApproval(repo: string, journal: Journal, taskId: string, args: string[]) {
+  await approve([journal.runId, taskId, ...args], repo);
+  const path = join(journal.dir, "journal.jsonl");
+  const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+  const row = JSON.parse(lines.pop()!) as JournalEvent;
+  expect(row).toMatchObject({ taskId, event: "task-approved", data: { deferred: true } });
+  delete row.data.deferred;
+  writeFileSync(path, lines.join("\n") + "\n");
+  journal.append("task-approved", taskId, row.data);
+  saveGraph(repo, replayScopeAmendments(loadGraph(repo), journal.read()));
+}
+function admitPendingGrant(repo: string, journal: Journal, taskId: string) {
+  const grant = pendingScopeGrants(journal.read()).find((row) => row.taskId === taskId)!;
+  saveGraph(repo, admitScopeGrant(loadGraph(repo), journal, grant)!);
+}
 
 function fixture(vendors: string[], tasks: object[], options: {
   lintGate?: boolean;
@@ -1199,7 +1216,7 @@ test.each([true, false])("a refunded dispatch keeps the previous subject and wai
   expect.soft(journal.replaySatisfiedGates().get("T1")).toBe(refund ? "review" : undefined);
 });
 
-test("recovering a refused projection preserves a sibling scope grant", async () => {
+test("recovering a refused legacy projection preserves a sibling admitted scope grant", async () => {
   const { repo } = setupRepo([T("T1", { files: ["first.txt"] }), T("T2", { files: ["second.txt"] })], { tasks: {} });
   const runId = "run-refused-with-sibling-grant";
   const journal = Journal.create(repo, runId);
@@ -1209,7 +1226,12 @@ test("recovering a refused projection preserves a sibling scope grant", async ()
   for (const [index, id] of ["T1", "T2"].entries()) {
     journal.append("gate-result", id, { gate: "review", pass: false, details: "review red" });
     journal.append("task-human", id, { kind: "gate-fail", repairHint: [hints[index]] });
-    await approve([runId, id, "--uphold", "--files", hints[index]!], repo);
+    if (id === "T1") {
+      await legacyScopeApproval(repo, journal, id, ["--uphold", "--files", hints[index]!]);
+    } else {
+      await approve([runId, id, "--uphold", "--files", hints[index]!], repo);
+      admitPendingGrant(repo, journal, id);
+    }
   }
   const { events, lines } = journal.readSourced();
   journal.append("approval-refused", "T1", { reason: "author withdrawn",
@@ -1447,6 +1469,7 @@ describe("repair admission across refunds and refusals", () => {
       journal.append("gate-result", id, { gate: "review", pass: false, details: "review red" });
       journal.append("task-human", id, { kind: "gate-fail", repairHint: [path] });
       await approve([journal.runId, id, "--uphold", "--files", path], repo);
+      admitPendingGrant(repo, journal, id);
     }
     for (const id of [first, second]) {
       const { events, lines } = journal.readSourced();
@@ -1553,11 +1576,12 @@ describe("decision windows", () => {
       "--files", hints[0]!], repo);
     const { events, lines } = journal.readSourced();
     const line = lines[events.findIndex((e) => e.event === "task-approved")]!;
-    expect(loadGraph(repo).tasks[0]!.files).toContain(hints[0]);
+    expect(loadGraph(repo).tasks[0]!.files).toEqual(graph.tasks[0]!.files);
     const branch = "tickmarkr/" + runId + "--T1";
     const wt = worktreePath(repo, branch);
     const head = git(wt, "rev-parse", "HEAD");
     if (verb === "funded") {
+      admitPendingGrant(repo, journal, "T1");
       journal.append("recheck-battery", "T1", { commit: head, pass: false });
       journal.append("repair-attempt", "T1", { repair: 1, gates: ["lint"], findings: "lint: fresh red",
         sourceAuthor: source, recheckApprovalLine: line });
@@ -1887,6 +1911,7 @@ describe("decision windows", () => {
     const f = await scoped("recheck");
     const { journal, source } = f;
     const approval = rowsOf(journal.read(), "task-approved")[0]!;
+    admitPendingGrant(f.repo, journal, "T1");
     journal.append("recheck-battery", "T1", { commit: f.head, pass: false });
     journal.append("repair-attempt", "T1", { repair: 1, gates: ["review"], findings: "reduce the diff", sourceAuthor: source,
       capRepair: { approval: approval.ts, approvalLine: f.line, gate: "review" } });
@@ -1914,6 +1939,7 @@ describe("decision windows", () => {
 
   test("a measured battery without a funded repair keeps its grant on an infra park", async () => {
     const f = await scoped("recheck");
+    admitPendingGrant(f.repo, f.journal, "T1");
     f.journal.append("recheck-battery", "T1", { pass: false });
     f.journal.append("test-interrupted-retry-reserved", "T1", { commit: f.head });
     await f.resume();
@@ -2012,8 +2038,8 @@ describe("refused scope identity", () => {
     journal.append("task-human", "T2", { kind: "infra" });
     journal.append("gate-result", "T1", { gate: "review", pass: false, details: "review red" });
     journal.append("task-human", "T1", { kind: "gate-fail", repairHint: [hint] });
-    await approve([journal.runId, "T1", ...(verb === "uphold" ? ["--uphold"] : ["--recheck", "--on-red", "repair"]),
-      "--files", hint], repo);
+    await legacyScopeApproval(repo, journal, "T1", [...(verb === "uphold" ? ["--uphold"] : ["--recheck", "--on-red", "repair"]),
+      "--files", hint]);
     const materialized = loadGraph(repo);
     expect(materialized.tasks[0]!.files).toEqual(["one.txt", hint]);
     const { events, lines } = journal.readSourced();
@@ -2130,7 +2156,7 @@ describe("refused scope identity", () => {
     const sibling = "tests/two.test.ts";
     journal.append("gate-result", "T2", { gate: "review", pass: false, details: "review red" });
     journal.append("task-human", "T2", { kind: "gate-fail", repairHint: [sibling] });
-    await approve([journal.runId, "T2", "--uphold", "--files", sibling], repo);
+    await legacyScopeApproval(repo, journal, "T2", ["--uphold", "--files", sibling]);
     const both = loadGraph(repo);
     expect(both.tasks[1]!.files).toContain(sibling);
     return { ...first, both };
@@ -2163,7 +2189,7 @@ describe("refused scope identity", () => {
   test("a later grant can use the very same files as the refused one", async () => {
     const { journal, repo, materialized, resume, plan } = await granted();
     await resume();
-    await approve([journal.runId, "T1", "--uphold", "--files", hint], repo);
+    await legacyScopeApproval(repo, journal, "T1", ["--uphold", "--files", hint]);
     expect(loadGraph(repo)).toEqual(materialized);
     expect(plan()).toMatchObject({ graph: materialized, comparison: { comparable: true } });
     await resume();

@@ -140,6 +140,15 @@ function normJournal(events: JournalEvent[], repo: string, runId: string, baseRe
       }
       row = { ...row, data: maskMeasured(row.data) };
     }
+    // Keep the provenance check while normalizing the measured round's clock and Git identity.
+    if (row.data.sourceHead !== undefined || row.data.sourceTs !== undefined) {
+      const source = events.slice(0, i).find((event) => event.event === "gate-result" && event.taskId === row.taskId
+        && event.data.gate === row.data.gate && event.data.sourceHead === undefined
+        && event.ts === row.data.sourceTs && event.data.attempt === row.data.sourceAttempt
+        && event.data.subjectHead === row.data.sourceHead);
+      expect(source).toBeDefined();
+      row = { ...row, data: { ...row.data, sourceHead: "<COMMIT>", sourceTs: "<MEASURED-AT>" } };
+    }
     // Queue row 240 (D-2138): cleanup hashes and paths vary by fixture, while every recovery row remains compared.
     if (row.event === "worktree-preserved" || row.event === "worktree-removed") {
       expect(row.data.ref).toMatch(/^refs\/tickmarkr\/preserved\/[a-f0-9]{40}$/);

@@ -3,6 +3,8 @@ import { execFile } from "node:child_process";
 import { isAbsolute, relative, sep } from "node:path";
 import { activeShellIdentities, processIdentity, resolveActiveShellIdentities, shell, SUITE_PARENT_ENV } from "./git.js";
 
+import { HOST_DEADLINE_CHECK_MS, HostClock, pollHostDeadline, type HostInterruption, type TimeoutObservation } from "./host-interruption.js";
+
 // OBS-82: normalize known presentation tokens before measuring transcript extent or filtering an
 // LLM-bound transcript. This remains a closed allowlist — ANSI/VT escapes, braille-range spinner
 // glyphs, and elapsed-time tokens bound to time-unit suffixes. Every other byte passes through
@@ -292,33 +294,60 @@ export async function reapSeatTree({ root, marker, recorded }: SeatReapOwnership
 }
 
 /** Seat callers own the first ceiling; the shell's pipe-drain backstop runs 30 seconds later. */
-export function seatShellCeiling(timeoutMs: number): {
-  onSpawn: (pid: number | undefined) => void;
-  ownsLeader: (pid: number) => Promise<boolean>;
-  stop: () => Promise<void>;
-  timedOut: boolean;
-} {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+export function seatShellCeiling(timeoutMs: number, options: {
+  /** Headless reviews share the shell's clock and check completion before its drain backstop. */
+  externalClock?: boolean;
+  deadline?: (clock: HostClock) => { limitMs: number; deadlineMs: number };
+  completedInGap?: () => boolean;
+  onReply?: () => void;
+} = {}) {
+  let timer: ReturnType<typeof pollHostDeadline> | undefined;
   let reaping: Promise<unknown> | undefined;
   let birth: Promise<string | null | undefined> = Promise.resolve(undefined);
+  let pid: number | undefined;
+  let retired = false;
   const ceiling = {
     timedOut: false,
-    onSpawn(pid: number | undefined) {
-      if (timer) clearTimeout(timer);
-      const born = pid === undefined ? Promise.resolve(undefined) : workerReapHost.identity(pid);
-      birth = born;
-      timer = setTimeout(() => {
-        ceiling.timedOut = true;
-        reaping = born.then((identity) => reapSeatTree({ root: pid !== undefined && identity ? { pid, identity } : undefined }));
-      }, timeoutMs);
+    timeout: undefined as TimeoutObservation | undefined,
+    onSpawn(childPid: number | undefined) {
+      timer?.stop();
+      pid = childPid;
+      retired = false;
+      birth = pid === undefined ? Promise.resolve(undefined) : workerReapHost.identity(pid);
+      if (!options.externalClock) {
+        const clock = new HostClock();
+        timer = pollHostDeadline(clock, Math.min(HOST_DEADLINE_CHECK_MS, timeoutMs), gap => check(clock, gap));
+      }
     },
+    onExit() { timer?.sample(); retire(); },
+    check,
     /** D-2174: the shell's own signals reach the seat's leader or group only while it bears its spawn identity. */
     async ownsLeader(pid: number): Promise<boolean> {
       const recorded = await birth;
       return !!recorded && await workerReapHost.identity(pid) === recorded;
     },
-    async stop() { clearTimeout(timer); await reaping; },
+    async stop() { retire(); await reaping; },
   };
+  function retire() {
+    retired = true;
+    timer?.stop();
+  }
+  function check(clock: HostClock, gap?: HostInterruption): number | undefined {
+    if (retired) return undefined;
+    const completed = gap !== undefined && options.completedInGap?.();
+    if (!completed) {
+      const { limitMs, deadlineMs } = options.deadline?.(clock) ?? { limitMs: timeoutMs, deadlineMs: timeoutMs };
+      const remaining = deadlineMs - clock.activeMs;
+      if (remaining > 0) return Math.min(remaining, HOST_DEADLINE_CHECK_MS);
+      ceiling.timedOut = true;
+      ceiling.timeout = clock.timeout(limitMs, deadlineMs);
+    }
+    retire();
+    const rootPid = pid;
+    reaping = birth.then(identity => reapSeatTree({ root: rootPid !== undefined && identity ? { pid: rootPid, identity } : undefined }));
+    if (completed) options.onReply?.();
+    return undefined;
+  }
   return ceiling;
 }
 
