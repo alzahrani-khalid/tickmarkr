@@ -24,7 +24,7 @@ function recordingChild() {
   return { child, kill };
 }
 
-test("test: the production daemon on darwin starts one keep-awake child for its own pid with the idle and wait flags, journals it and ends it when the run returns, while on another platform it starts none, so a run leaving its machine to sleep or leaking the child fails", async () => {
+test("on a Mac host the keep-awake child asks for no idle sleep and no system sleep for the daemon pid", async () => {
   for (const platform of ["darwin", "linux"] as const) {
     const { repo, fake } = fixture();
     const { child, kill } = recordingChild();
@@ -43,7 +43,7 @@ test("test: the production daemon on darwin starts one keep-awake child for its 
     const rows = events.filter(row => row.event.startsWith("keep-awake"));
     if (platform === "darwin") {
       expect(events.findIndex(row => row.event === "keep-awake")).toBeGreaterThan(events.findIndex(row => row.event === "run-start"));
-      expect(spawn).toHaveBeenCalledExactlyOnceWith("caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" });
+      expect(spawn).toHaveBeenCalledExactlyOnceWith("caffeinate", ["-i", "-s", "-w", String(process.pid)], { stdio: "ignore" });
       expect(rows.map(row => ({ event: row.event, data: row.data }))).toEqual([{ event: "keep-awake", data: { pid: child.pid } }]);
       expect(kill).toHaveBeenCalledTimes(1);
     } else {

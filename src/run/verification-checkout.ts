@@ -1,3 +1,4 @@
+import { checkNodeRuntimes, childCouldNotStart, monitorsNodeRuntimes, readNodeRuntimes, RuntimeChangedError } from "./node-runtime.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
@@ -41,6 +42,7 @@ export async function cancellableTipBattery(
   candidate?: CandidateBattery,
 ): Promise<Awaited<ReturnType<typeof verifyIntegrationTip>>> {
   signal.throwIfAborted();
+  checkNodeRuntimes();
   const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
   const script = `
     import childProcess from 'node:child_process';
@@ -94,7 +96,7 @@ export async function cancellableTipBattery(
     const grants = new Map();
     const commandCapacities = new Map();
     process.on('message', (message) => {
-      if (message.type === 'lease-grant' || message.type === 'witness-response') {
+      if (message.type === 'lease-grant' || message.type === 'witness-response' || message.type === 'runtime-response') {
         grants.get(message.id)?.(message); grants.delete(message.id);
       }
     });
@@ -109,7 +111,7 @@ export async function cancellableTipBattery(
       finally { process.send({ type: 'lease-release', id }); }
     };
     let input = ''; for await (const chunk of process.stdin) input += chunk;
-    const { intWt, commands, runDir, baseline, capacity, evidence, deferVerdicts, candidate } = JSON.parse(input);
+    const { intWt, commands, runDir, baseline, capacity, evidence, deferVerdicts, candidate, runtimes } = JSON.parse(input);
     const request = async (type, fields) => {
       const id = ++sequence;
       const grant = new Promise(resolve => grants.set(id, resolve));
@@ -118,6 +120,7 @@ export async function cancellableTipBattery(
       if (response.error) throw new Error(response.error);
       return response;
     };
+    const checkRuntime = runtimes ? async launchFailed => { await request('runtime-check', { launchFailed }); } : undefined;
     const inputs = invocation => {
       const { GIT_NO_REPLACE_OBJECTS, TICKMARKR_TEST_REPORT, TICKMARKR_TEST_NONCE } = invocation.env;
       return { ...invocation, env: { GIT_NO_REPLACE_OBJECTS, TICKMARKR_TEST_REPORT, TICKMARKR_TEST_NONCE } };
@@ -141,7 +144,10 @@ export async function cancellableTipBattery(
         };
       }
       const proceed = candidate ? async row => (await request('witness-proceed', { row })).proceed : undefined;
-      const result = await runWithVerificationBudget(capacity, () => runWithCommandLease(lease, () => verifyIntegrationTip(intWt, commands, runDir, baseline, evidence, { deferVerdicts, candidate: Boolean(candidate), proceed })));
+      const { withNodeRuntimeObservations } = await import(${JSON.stringify(new URL(`./node-runtime.${extension}`, import.meta.url).href)});
+      const verify = () => runWithVerificationBudget(capacity, () => runWithCommandLease(lease, () =>
+        verifyIntegrationTip(intWt, commands, runDir, baseline, evidence, { deferVerdicts, candidate: Boolean(candidate), proceed, checkRuntime })));
+      const result = await (runtimes ? withNodeRuntimeObservations(verify, { seed: { cwd: intWt, runtimes } }) : verify());
       if (!cancelled) process.stdout.write(JSON.stringify(candidate ? result : result.map(row => ({ ...row, capacity: [...commandCapacities].reverse().find(([command]) => command === row.cmd || command.startsWith(row.cmd + " "))?.[1] ?? capacity }))));
     } catch (error) { if (!cancelled) throw error; }
     finally {
@@ -161,6 +167,7 @@ export async function cancellableTipBattery(
     && env[COMMAND_LEASE_TOKEN_ENV] === inheritedToken;
   const reserveCommand = inheritedCommandLease ? withFreshCommandLease : withCommandLease;
   if (inheritedCommandLease) delete env[COMMAND_LEASE_TOKEN_ENV];
+  const runtimes = monitorsNodeRuntimes() ? readNodeRuntimes(intWt) : undefined;
   const child = spawn(process.execPath, [
     ...(extension === "ts" ? ["--import", createRequire(import.meta.url).resolve("tsx")] : []),
     "--input-type=module", "-e", script,
@@ -169,7 +176,16 @@ export async function cancellableTipBattery(
   const leases = new Set<Promise<unknown>>();
   let closed = false;
   const reply = (message: object) => { if (!closed && child.connected) child.send(message, () => {}); };
-  child.on("message", (message: { type: string; id: number; command: string; invocation: CandidateInvocation; witness: string; measured?: GateInvocationClose; row: TipVerifyResult }) => {
+  child.on("message", (message: { type: string; id: number; command: string; invocation: CandidateInvocation; witness: string; measured?: GateInvocationClose; row: TipVerifyResult; launchFailed?: boolean }) => {
+    if (message.type === "runtime-check") {
+      try {
+        checkNodeRuntimes(message.launchFailed === true);
+        reply({ type: "runtime-response", id: message.id });
+      } catch (error) {
+        reply({ type: "runtime-response", id: message.id, error: String(error) });
+      }
+      return;
+    }
     if (candidate && ["witness-open", "witness-close", "witness-proceed"].includes(message.type)) {
       const exchange = async () => {
         try {
@@ -197,7 +213,7 @@ export async function cancellableTipBattery(
     });
     leases.add(held);
     void held.catch(error => {
-      if (candidate) reply({ type: "lease-grant", id: message.id, error: String(error) });
+      if (candidate || error instanceof RuntimeChangedError) reply({ type: "lease-grant", id: message.id, error: String(error) });
     }).finally(() => leases.delete(held));
   });
   let output = "";
@@ -205,25 +221,31 @@ export async function cancellableTipBattery(
   child.stdout!.on("data", (chunk) => { output += chunk; });
   child.stderr!.on("data", (chunk) => { errors += chunk; });
   const cancel = () => { child.kill("SIGTERM"); };
+  let launchError: Error | undefined;
   const finished = new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
+    child.once("error", error => { launchError = error; });
     child.once("close", (code) => {
       closed = true;
       for (const release of releases.values()) release();
       releases.clear();
-      if (signal.aborted && (code === 143 || code === null)) reject(signal.reason);
+      if (launchError) reject(launchError);
+      else if (signal.aborted && (code === 143 || code === null)) reject(signal.reason);
       else if (code !== 0) reject(new Error(`tip verifier exited ${code}: ${errors}`));
       else resolve();
     });
   });
   signal.addEventListener("abort", cancel, { once: true });
   child.stdin!.on("error", () => { /* exit/abort is reported by finished */ });
-  child.stdin!.end(JSON.stringify({ intWt, commands, runDir, baseline, capacity: resolvedCapacity(), evidence, deferVerdicts, candidate: candidate?.input }));
+  child.stdin!.end(JSON.stringify({ intWt, commands, runDir, baseline, capacity: resolvedCapacity(), evidence, deferVerdicts, candidate: candidate?.input, runtimes }));
   try {
     if (signal.aborted) cancel();
     await finished;
     if (candidate) signal.throwIfAborted();
+    checkNodeRuntimes();
     return JSON.parse(output);
+  } catch (error) {
+    checkNodeRuntimes(childCouldNotStart(error));
+    throw error;
   } finally {
     signal.removeEventListener("abort", cancel);
     await Promise.allSettled(leases);

@@ -17,6 +17,7 @@ import * as gateRunner from "../../../src/gates/run-gates.js";
 import { reobservationOutcome, runDaemon } from "../../../src/run/daemon.js";
 import { gitHead, shGit, shGitOk, verificationProtocol } from "../../../src/run/git.js";
 import { Journal, repairReachSinceApproval, repairsSinceApproval, type JournalEvent } from "../../../src/run/journal.js";
+import { nodeVersions, readNodeRuntimes } from "../../../src/run/node-runtime.js";
 import { ensureIntegration, integrationBranch } from "../../../src/run/merge.js";
 import { COMMIT, makeRepo, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
 
@@ -165,8 +166,9 @@ describe("OBS-1106 — infrastructure rechecks repark without buying a repair", 
     const commit = await gitHead(wt);
     const journal = Journal.create(repo, runId);
     journal.append("run-start", undefined, { pid: 111_111, baseRef, commands, branch, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) });
+    const versions = nodeVersions(readNodeRuntimes(wt));
     const row = (gate: string, attempt: number, data: Record<string, unknown>) =>
-      journal.append("gate-result", "T1", { gate, verification: verificationProtocol(), commit, attempt, ...data });
+      journal.append("gate-result", "T1", { gate, nodeVersions: versions, verification: verificationProtocol(), commit, attempt, ...data });
     journal.append("task-dispatch", "T1", { assignment: ASSIGNMENT, attempt: 0, retryMode: "fresh" });
     journal.append("worker-launch", "T1", {});
     journal.append("worker-result", "T1", { ok: true, summary: "landed", deviations: [], finished: true, exitCode: 0 });
@@ -243,8 +245,9 @@ describe("OBS-1106 — infrastructure rechecks repark without buying a repair", 
       j2.append("worker-launch", "T1", {});
       j2.append("worker-result", "T1", { ok: true, summary: "landed", deviations: [], finished: true, exitCode: 0 });
       j2.phaseStart("T1", "gates");
-      j2.append("gate-result", "T1", { gate: "build", verification: verificationProtocol(), commit: subject2, attempt: 0, pass: true });
-      j2.append("gate-result", "T1", { gate: "test", verification: verificationProtocol(), commit: subject2, attempt: 0, pass: false, details: legacyRed });
+      const versions2 = nodeVersions(readNodeRuntimes(wt2));
+      j2.append("gate-result", "T1", { gate: "build", nodeVersions: versions2, verification: verificationProtocol(), commit: subject2, attempt: 0, pass: true });
+      j2.append("gate-result", "T1", { gate: "test", nodeVersions: versions2, verification: verificationProtocol(), commit: subject2, attempt: 0, pass: false, details: legacyRed });
       j2.append("repair-attempt", "T1", { repair: 1, charge: 1, of: 2, gates: ["test"], commits: 1, findings: `test: ${legacyRed}` });
       j2.append("run-end", undefined, { runId: replayRunId, branch: branch2, done: [], failed: [], human: [], blocked: [], pending: ["T1"] });
       writeFileSync(join(j2.dir, "baseline.json"), JSON.stringify({

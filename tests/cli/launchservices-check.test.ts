@@ -1,7 +1,7 @@
 import type { spawn } from "node:child_process";
 import { execSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, test, vi } from "vitest";
@@ -12,7 +12,8 @@ import { verify } from "../../src/cli/commands/verify.js";
 import {
   parsePsIdentity, resetLaunchServicesProbeForTests, setLaunchServicesProbeForTests,
 } from "../../src/run/launchservices-check.js";
-import { COMMIT, makeRepo } from "../helpers/tmprepo.js";
+import { COMMIT, makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
+import { expectLaunchServicesVerdict } from "./launchservices-verdict.js";
 
 const LSD = "/System/Library/CoreServices/launchservicesd";
 const PRIOR = { pid: 377, start: "Wed Sep 30 21:54:33 2026" };
@@ -78,9 +79,10 @@ test("doctor/standalone verify persist one advisory from the closed Darwin ident
   expect(held(doctorRepo)).toEqual([expect.objectContaining({ pid: 412, advisory: expect.stringContaining("launchservicesd restarted") })]);
 
   // standalone verify: same table, same persisted record, and the verdict equal to an unprobed run.
+  const marker = join(makeTestTempDir("tickmarkr-identity-"), "gate.log");
   const verifyRepo = makeRepo({
     "package.json": JSON.stringify({ name: "fixture", version: "1.0.0", scripts: { test: "sh check.sh" } }),
-    "check.sh": "grep -q GOOD src.txt\n",
+    "check.sh": `printf x >> '${marker}'\ngrep -q GOOD src.txt\n`,
     "src.txt": "GOOD\n",
   });
   execSync("git checkout -q -b feature", { cwd: verifyRepo });
@@ -88,17 +90,17 @@ test("doctor/standalone verify persist one advisory from the closed Darwin ident
   execSync(`${COMMIT} change`, { cwd: verifyRepo });
   const fake: AuthHealth = { installed: false, authed: false, models: [] };
   writeDoctor(verifyRepo, { fake: { ...fake, launchServices: PRIOR } });
-  const verdict = (v: { out: string; code: number }) => ({ code: v.code, rows: v.out.split("\n").filter((l) => /^(PASS|FAIL) /.test(l)) });
   resetLaunchServicesProbeForTests();
-  const reference = verdict(await verify(["--no-review"], verifyRepo)); // the seam is off: no probe
-  expect(reference.code).toBe(0);
+  expectLaunchServicesVerdict(await verify(["--no-review"], verifyRepo), "ran", "unprobed");
+  expect(readFileSync(marker, "utf8")).toBe("xx"); // capture + candidate; no new launches on reuse
   expect(held(verifyRepo)).toEqual([PRIOR]);
   for (const r of table) {
     writeDoctor(verifyRepo, { fake: { ...fake, launchServices: PRIOR } });
     r.ps.calls.length = 0;
     setLaunchServicesProbeForTests({ platform: r.platform, spawn: r.ps.fn });
     const result = await verify(["--no-review"], verifyRepo);
-    expect(verdict(result), r.row).toEqual(reference);
+    expectLaunchServicesVerdict(result, "reused", r.row);
+    expect(readFileSync(marker, "utf8"), r.row).toBe("xx");
     const records = held(verifyRepo);
     expect(records, r.row).toHaveLength(1);
     const { advisory, ...identity } = records[0]!;
@@ -110,7 +112,8 @@ test("doctor/standalone verify persist one advisory from the closed Darwin ident
   // with no doctor.json there is nothing to persist into, and none is created
   rmSync(join(verifyRepo, ".tickmarkr", "doctor.json"));
   setLaunchServicesProbeForTests({ platform: "darwin", spawn: table[0].ps.fn });
-  expect(verdict(await verify(["--no-review"], verifyRepo))).toEqual(reference);
+  expectLaunchServicesVerdict(await verify(["--no-review"], verifyRepo), "reused", "no doctor");
+  expect(readFileSync(marker, "utf8")).toBe("xx");
   expect(readDoctor(verifyRepo)).toBeNull();
 }, 120_000);
 

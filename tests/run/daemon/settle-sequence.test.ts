@@ -6,6 +6,7 @@ import { stringify } from "yaml";
 import { expect, test, vi } from "vitest";
 import { runDaemon } from "../../../src/run/daemon.js";
 import { Journal, type JournalEvent } from "../../../src/run/journal.js";
+import { nodeVersions, readNodeRuntimes } from "../../../src/run/node-runtime.js";
 import { gitHead, shGitOk, verificationProtocol } from "../../../src/run/git.js";
 import * as merges from "../../../src/run/merge.js";
 import * as gates from "../../../src/gates/run-gates.js";
@@ -95,7 +96,8 @@ test("frozen production runDaemon settlement sequences preserve every nonempty f
       journal.append("worker-launch", "T1", {});
       journal.append("worker-result", "T1", { ok: true, summary: "landed work", deviations: [], finished: true, exitCode: 0 });
       journal.phaseStart("T1", "gates");
-      journal.append("gate-result", "T1", { gate: "build", pass: true, attempt: 0, commit: await gitHead(wt), verification: verificationProtocol(process.env, wt) });
+      journal.append("gate-result", "T1", { gate: "build", pass: true, attempt: 0, commit: await gitHead(wt), verification: verificationProtocol(process.env, wt),
+        nodeVersions: nodeVersions(readNodeRuntimes(wt)) });
       writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({ commands: Object.fromEntries(Object.keys(commands).map(g => [g, { exitCode: 0, fingerprints: [] }])) }));
       startLine = journal.read().length;
     }

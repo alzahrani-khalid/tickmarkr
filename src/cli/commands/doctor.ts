@@ -1,3 +1,5 @@
+import { stampDoctor } from "../../fleet/inventory.js";
+import { hasTmpdir } from "../../run/environment.js";
 import { seatLaunchModes, seatPermissionLine, seatRoles } from "../../adapters/seat-permissions.js";
 import { writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -1646,17 +1648,11 @@ export async function doctor(
       }
       if (stamped) resolvedIdentitySnapshot[alias] = resolvedIdentity;
       if (resolvedIdentity) {
-        if (!health["claude-code"].modelAuth) {
-          health["claude-code"].modelAuth = {};
-        }
-        const existing = health["claude-code"].modelAuth[alias] ?? {
-          authed: true,
-          probedAt: new Date().toISOString(),
-        };
-        health["claude-code"].modelAuth[alias] = {
-          ...existing,
-          identity: resolvedIdentity,
-        };
+        const h = health["claude-code"];
+        const existing = h.modelAuth?.[alias];
+        // An alias lookup is identity evidence, not a successful model turn.
+        if (existing) h.modelAuth![alias] = { ...existing, identity: resolvedIdentity };
+        else h.modelIdentities = { ...h.modelIdentities, [alias]: resolvedIdentity };
       }
       if (stamped && resolvedIdentity && resolvedIdentity !== stampedIdentity) {
         aliasDriftFindings.push(
@@ -1670,6 +1666,7 @@ export async function doctor(
   aliasDriftFindings.push(...discovery.findings);
   // Queue row 502; D-2187 add.363: snapshot facts after discovery and alias resolution, before the single write.
   recordModelFacts(cfg, catalog, health);
+  stampDoctor(cfg, adapters, health, priorHealth, scope);
   const portProbe = await probeLaunchServicesPorts();
   const launchServices = await recordLaunchServices(readDoctor(cwd), health, portProbe.observation);
   // Only scoped runs merge with the prior report. A full refresh must not revive
@@ -1773,6 +1770,9 @@ export async function doctor(
     herdrClaim.kind === "unselected" || herdrClaim.kind === "refused" ? `${herdrDetail} — ${herdrClaim.detail}` : herdrDetail));
   // Queue rows 196 and 197 (D-2102 add.1): where seats run, and the locale every gate inherits.
   for (const row of hostRows(process.env, cfg.visibility.llm, cfg.driver)) rows.push(alignedStatusRow(row.verdict, row.key, row.detail));
+  if (process.platform === "darwin" && !hasTmpdir(process.env.TMPDIR)) {
+    rows.push(alignedStatusRow("warn", "TMPDIR", "unset on macOS — the daemon can put temporary files in shared /tmp"));
+  }
   const locale = localeFinding(process.env);
   rows.push(alignedStatusRow(locale.verdict, "locale", locale.detail));
   const root = canonicalWorktreePath(cwd);
@@ -2005,6 +2005,9 @@ export async function doctor(
   const permissionRows: string[] = [];
   for (const adapter of adapters) {
     if (!health[adapter.id]?.installed) continue;
+    if (adapter.id === "freehand") {
+      permissionRows.push("  FreeHand omits AGENTS.md in worktrees it was never told to trust");
+    }
     for (const role of seatRoles) {
       for (const launchMode of role === "worker" ? seatLaunchModes : ["headless", "pane"] as const) {
         permissionRows.push(seatPermissionLine({

@@ -1,3 +1,4 @@
+import { currentRuntimeStop, RUNTIME_CHANGED_EVENT } from "../../run/node-runtime.js";
 import { existsSync } from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
@@ -261,6 +262,9 @@ export const decisionEventsFromJournal = (
       ...(typeof event.data.kind === "string" ? { kind: event.data.kind } : {}),
       ...(typeof event.data.reason === "string" ? { reason: event.data.reason } : {}),
     }];
+  }
+  if (event.event === RUNTIME_CHANGED_EVENT && typeof event.data.reason === "string") {
+    return [{ ...base, type: "phase-change", tier: "decision", phase: "stopped", reason: sanitizeTaskText(event.data.reason) }];
   }
   if (event.event === "run-end") {
     return [{
@@ -588,7 +592,7 @@ export const humanGateSuffix = (t: Task, st: TaskStatus, states: GateState[]): s
 const ECMA_48_CONTROL =
   /(?:\u001B\][\s\S]*?(?:\u0007|\u001B\\)|\u009D[\s\S]*?(?:\u0007|\u009C)|\u001B[P^_X][\s\S]*?\u001B\\|[\u0090\u0098\u009E\u009F][\s\S]*?\u009C|(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]|\u001B[@-_])/gu;
 
-const sanitizeTaskText = (text: string): string =>
+export const sanitizeTaskText = (text: string): string =>
   text.replace(ECMA_48_CONTROL, "").replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
 
 // Each open test phase holds its newest admission note, if one has arrived.
@@ -853,8 +857,9 @@ type DaemonLiveness =
 
 export const daemonLiveness = (events: JournalEvent[]): DaemonLiveness => {
   const pid = daemonPid(events);
+  const stop = currentRuntimeStop(events);
   if (pid === undefined) return { state: "unknown" };
-  return { state: isPidLive(pid) ? "alive" : "dead", pid };
+  return { state: stop || !isPidLive(pid) ? "dead" : "alive", pid };
 };
 
 const terminalFailureCause = (events: JournalEvent[]): string | undefined => {
@@ -910,6 +915,7 @@ const priorLifecycleIndex = (events: JournalEvent[], end: number): number => {
 // and recorded non-empty command set make a tip verification applicable. Unknown evidence stays
 // unknown rather than borrowing optimistic state from graph.json.
 const tipVerifyPhase = (events: JournalEvent[]): TipVerifyPhase | undefined => {
+  if (currentRuntimeStop(events)) return undefined;
   let lastRunEnd = -1;
   let lastLifecycle = -1;
   let attempts = 0;
@@ -1066,12 +1072,13 @@ const liveness = (events: JournalEvent[], daemon: DaemonLiveness, now: number): 
   const last = newestNonBeat(events);
   if (!last) return "last event unknown · daemon pid unknown";
   const age = fmtAge(now - Date.parse(last.ts));
-  const cause = terminalFailureCause(events);
+  const stopped = currentRuntimeStop(events);
+  const cause = stopped ? undefined : terminalFailureCause(events);
   if (daemon.state === "unknown") return `last event ${age} ago · daemon pid unknown${cause ? ` · ${cause}` : ""}`;
   // a dead pid after run-end is a clean exit, not a crash — "dead" is only alarming (red) while
   // the run is still incomplete (operator's crash indicator)
   const ended = events.some((e) => e.event === "run-end");
-  const state = daemon.state === "alive" ? "alive" : ended ? "finished" : "dead";
+  const state = stopped ? "stopped" : daemon.state === "alive" ? "alive" : ended ? "finished" : "dead";
   return `last event ${age} ago · daemon pid ${daemon.pid} ${state}${cause ? ` · ${cause}` : ""}`;
 };
 
@@ -1980,8 +1987,9 @@ const oneLine = (cwd: string, namedRunId?: string): string => {
   const { events } = record;
   // A fatal run-end leads right after the run id: no completion fraction or verify state reads first.
   const crash = fatalRunEndCause(events);
+  const stop = currentRuntimeStop(events);
   return sanitizeTaskText([
-    record.runId, ...(crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd)),
+    record.runId, ...(stop ? [stop] : crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd)),
     ...removedLines(removed), ...statusNotes(events), ...anomalies, ...(record.comparable ? pendingScopeGrantLines(events) : []),
   ].join(" · "));
 };

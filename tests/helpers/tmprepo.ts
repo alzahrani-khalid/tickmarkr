@@ -1,11 +1,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { isMap, isNode, parseDocument } from "yaml";
 import { FakeAdapter } from "../../src/adapters/fake.js";
-import { tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
+import { stateDirName, tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 
 export const COMMIT = "git add -A && git commit --no-gpg-sign -m";
@@ -53,6 +53,27 @@ export function makeTestTempDir(prefix: string): string {
   const root = (temps.root ??= TEST_TEMP_ROOT);
   mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(root, prefix));
+  temps.dirs.add(dir);
+  return dir;
+}
+
+/** Create a fixture for commands that must find no repository above their working directory. */
+export function makeNoRepoDir(root = TEST_TEMP_ROOT): string {
+  // Resolve aliases such as /tmp before walking the same ancestors as commands run from this cwd.
+  mkdirSync(root, { recursive: true });
+  const parent = realpathSync(root);
+  for (let current = parent; ; current = dirname(current)) {
+    const state = join(current, stateDirName(current));
+    if (lstatSync(state, { throwIfNoEntry: false })) {
+      throw new Error(`No-repository fixture blocked by state folder ${state}`);
+    }
+    const git = join(current, ".git");
+    if (lstatSync(git, { throwIfNoEntry: false })) {
+      throw new Error(`No-repository fixture blocked by repository marker ${git}`);
+    }
+    if (dirname(current) === current) break;
+  }
+  const dir = mkdtempSync(join(parent, "beat-none-"));
   temps.dirs.add(dir);
   return dir;
 }

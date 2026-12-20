@@ -17,7 +17,7 @@ import { agentEnvShellPrefix } from "../drivers/agent-env.js";
 import { HcReadUnavailableError } from "../drivers/hc-client.js";
 import { CHECKOUT_MARK, checkoutProofLine, type SeatLaunchCause } from "../drivers/orca.js";
 import { bannerShell, paneDispatchCommand, PLAIN_BANNER } from "../brand.js";
-import { sh } from "../run/git.js";
+import { sh, shell } from "../run/git.js";
 import { executionSignal, remainingExecutionMs } from "../run/execution-budget.js";
 import type { ReviewActivityTimeout } from "./verdict-cause.js";
 import {
@@ -456,6 +456,14 @@ export function withSeatHealth<T>(health: Readonly<Record<string, AuthHealth>>, 
   return seatHealth.run(health, run);
 }
 
+// `do` admits an installation, account and billing channel from its own
+// process. A login shell can change all three *after* the admission check.
+// Scope this to the caller's headless checks, not ordinary verify or payloads.
+const approvedEnvironment = new AsyncLocalStorage<() => NodeJS.ProcessEnv>();
+export function withApprovedSeatEnvironment<T>(environment: () => NodeJS.ProcessEnv, run: () => T): T {
+  return approvedEnvironment.run(environment, run);
+}
+
 // OBSERVER recorded one private --log-file per print invocation. The "x3" in the
 // evidence is the observed count of streamGenerateContent occurrences.
 class ReviewActivity {
@@ -656,7 +664,9 @@ async function runHeadlessDetailed(
         : undefined;
       // Queue row 340 (D-2180): every agent this launches is sealed from the caller's host addressing, including a
       // role-less caller the prompt cannot name a seat for; only a seat role (judge, review, scope) sets its marker.
-      try { return await sh(dispatch, cwd, hardMs + 30_000, {
+      const approved = approvedEnvironment.getStore();
+      const launch: typeof sh = approved ? (cmd, dir, ms, options) => shell(cmd, dir, ms!, false, options) : sh;
+      try { return await launch(dispatch, cwd, hardMs + 30_000, {
         onSpawn: pid => {
           if (bufferedReview) activity = new ReviewActivity(timeoutMs, readProgress);
           ceiling.onSpawn(pid);
@@ -666,7 +676,7 @@ async function runHeadlessDetailed(
         onDeadlineCheck: (clock, _atCeiling, gap) => ceiling.check(clock, gap),
         ownsLeader: ceiling.ownsLeader, agent: true,
         signal: kill.signal,
-        env: seatReadEnvironment(),
+        env: approved ? approved() : seatReadEnvironment(),
         ...(role ? { seat: role } : {}),
       }); }
       finally {

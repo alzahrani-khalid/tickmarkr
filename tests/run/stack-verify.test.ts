@@ -44,7 +44,7 @@ if (list) {
   const red = scenario === "red";
   const diagnostics = stranded ? ['Error: [vitest-worker]: Timeout calling "onTaskUpdate"'] : [];
   const certificate = scenario === "partial" ? {} : {
-    certificate: { at: 3, exitCode: expectedExit(), errors: diagnostics.length, diagnostics },
+    certificate: { at: 3, exitCode: expectedExit(), errors: diagnostics.length, suiteErrors: 0, diagnostics },
   };
   function expectedExit() { return stranded || red ? 1 : 0; }
   writeFileSync(process.env.TICKMARKR_TEST_REPORT, JSON.stringify({
@@ -53,6 +53,7 @@ if (list) {
     completed: Object.fromEntries(finished.map(file => [file, {
       at: 2, status: red ? "failed" : "passed",
       tests: { passed: red ? 0 : 1, failed: red ? 1 : 0, skipped: 0 },
+      recordedTests: red ? [{ project: "", file, title: "recorded-baseline", messages: [] }] : [],
       ...(red ? { failures: ["FAIL recorded-baseline"] } : {}),
     }])),
     scheduling: Object.fromEntries(expected.map(file => [file, { pool: "forks", singleFork: file === files[1] }])),
@@ -108,6 +109,10 @@ test("test: candidate script and manifest use the recorded task command and base
     const f = fixture();
     const testCommand = manifested ? f.manifest("red") : `${f.mark("script")}; echo 'FAIL recorded-baseline'; exit 1`;
     const taskBaseline = baseline(f.rawS, testCommand);
+    if (manifested) Object.assign(taskBaseline.commands.test!, {
+      capacity: gitTools.resolvedCapacity(),
+      recordedTests: [{ project: "", file: "tests/one.test.js", title: "recorded-baseline", messages: [] }],
+    });
     const store = getVerdictStore(f.state);
     const identity = await computeVerificationIdentity({
       worktree: f.repo, gate: "test", scope: "tip", tree: git(f.repo, "rev-parse", "HEAD^{tree}"),
@@ -140,7 +145,7 @@ require("node:module").syncBuiltinESMExports();
     const proof = proved(result).at(-1)!;
     expect(result.kind).toBe("forgiven");
     expect(proof.opening.configuredCommand).toBe(testCommand);
-    expect(proof.decision.verdict).toMatchObject({ kind: "forgiven", fingerprints: ["FAIL recorded-baseline"] });
+    expect(proof.decision.verdict).toMatchObject({ kind: "forgiven", fingerprints: [manifested ? "FAIL tests/one.test.js > recorded-baseline" : "FAIL recorded-baseline"] });
     expect(proof.decision.manifest.kind).toBe(manifested ? "complete" : "not-required");
     expect(f.lines()).toEqual(manifested ? ["build", "discovery", "first-pass", "lint"] : ["build", "script", "lint"]);
     expect(existsSync(sentinel)).toBe(false);
@@ -251,7 +256,13 @@ test("test: raw S is the only admissible checkout. A real Git replacement change
   const other = git(f.repo, "rev-parse", "HEAD");
   git(f.repo, "reset", "--hard", f.rawS);
   git(f.repo, "replace", f.rawS, other);
-  expect(git(f.repo, "show", `${f.rawS}:tracked`)).toBe("replacement");
+  // Focused verification starts its own Git commands with replacements disabled. This
+  // control deliberately observes the replacement before asking the candidate to refuse it.
+  const replacementEnv = { ...process.env };
+  delete replacementEnv.GIT_NO_REPLACE_OBJECTS;
+  expect(execFileSync("git", ["-C", f.repo, "show", `${f.rawS}:tracked`], {
+    encoding: "utf8", env: replacementEnv,
+  }).trim()).toBe("replacement");
   const startup = join(f.runDir, "bash-env");
   writeFileSync(startup, "unset GIT_NO_REPLACE_OBJECTS\n");
   const control = await f.run({ build: "touch ignored untracked",

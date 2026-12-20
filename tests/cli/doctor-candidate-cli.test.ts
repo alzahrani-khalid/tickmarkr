@@ -111,7 +111,7 @@ test("the production adapter enumeration over the shipped catalog yields qwen an
   try {
     // Enumeration first: allAdapters() over the SHIPPED catalog, not a fixture array.
     expect(allAdapters({ cliEntries: SHIPPED_CLI_CATALOG }).map((adapter) => adapter.id)).toEqual([
-      "claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "omp", "agy", "prime-agent",
+      "claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "freehand", "omp", "agy", "prime-agent",
     ]);
     expect(CANDIDATE_CLI_CATALOG).toContain(ADVISORY_FIXTURE);
     expect(CANDIDATE_CLI_CATALOG).not.toContain("omp");
@@ -165,6 +165,7 @@ describe("doctor candidate-CLI truth (v1.86 T12)", () => {
       // those rows as identity mismatches instead of installed.
       const banner = adapter.id === "omp" ? "omp/17.2.10"
         : adapter.id === "qwen" ? "0.21.15"
+        : adapter.id === "freehand" ? "freehand 0.1.5"
         : adapter.id === "agy" ? "1.1.12"
         : adapter.id === "prime-agent" ? "0.7.1"
         : `${adapter.id} fixture 1.0.0`;
@@ -198,6 +199,7 @@ describe("doctor candidate-CLI truth (v1.86 T12)", () => {
       "grok",
       "kimi",
       "qwen",
+      "freehand",
       "omp",
       "agy",
       "prime-agent",

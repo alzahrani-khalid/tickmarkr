@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AuthHealth, BillingChannel } from "../adapters/types.js";
 import type { TickmarkrConfig } from "../config/config.js";
+import { readNodeRuntimes, type NodeRuntimes } from "./node-runtime.js";
 import { FORK_CAP_ENV, resolvedForkCap } from "./git.js";
 
 // v1.70 T2: run environment identity, journaled on run-start alongside the graph/branch identity fields.
@@ -27,10 +28,15 @@ export interface RunEnvironment {
   // record this module MINTS carries both: see StampedRunEnvironment, which runEnvironment returns.
   cores?: number;
   forkCap?: number;
+  /** Optional when reading a journal written before TMPDIR presence was recorded. */
+  tmpdirSet?: "yes" | "no";
+  nodeRuntimes?: NodeRuntimes;
 }
 
-/** A record this run wrote: capacity is present by construction, so "absent" cannot compile. */
-export type StampedRunEnvironment = RunEnvironment & { cores: number; forkCap: number };
+/** Every new stamp records capacity and TMPDIR presence. */
+export type StampedRunEnvironment = RunEnvironment & { cores: number; forkCap: number; tmpdirSet: "yes" | "no"; nodeRuntimes: NodeRuntimes };
+
+export const hasTmpdir = (value: string | undefined): boolean => Boolean(value?.trim());
 
 /**
  * Both capacity readings come through providers so a test can state the host it is describing.
@@ -96,6 +102,7 @@ export function runEnvironment(
   channels: BillingChannel[],
   health: Record<string, AuthHealth>,
   capacity: CapacityProviders = {},
+  nodeRuntimes = readNodeRuntimes(process.cwd()),
 ): StampedRunEnvironment {
   return {
     tickmarkrVersion: tickmarkrVersion(),
@@ -103,5 +110,7 @@ export function runEnvironment(
     adapterVersions: adapterVersions(channels, health),
     cores: (capacity.cores ?? availableParallelism)(),
     forkCap: (capacity.forkCap ?? defaultForkCap)(),
+    nodeRuntimes,
+    tmpdirSet: hasTmpdir(process.env.TMPDIR) ? "yes" : "no",
   };
 }

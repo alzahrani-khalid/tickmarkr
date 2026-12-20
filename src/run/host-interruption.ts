@@ -77,6 +77,21 @@ function readDarwinSleepSegment(): SleepSegment | undefined {
     .map((m) => m ? Number(m[1]) * 1000 + Number(m[2]) / 1000 : NaN);
   return !rest.length && sleep! < wake! ? { sleep: sleep!, wake: wake! } : undefined;
 }
+/** Read once per sample. Verification clocks retain their own overlap/credit rules. */
+export function lastKernelSleep(): SleepSegment | undefined {
+  if (sleepEvidence.platform() !== "darwin" || (process.env.VITEST && sleepEvidence === systemSleepEvidence)) return undefined;
+  try {
+    const segment = (sleepEvidence.reader ?? readDarwinSleepSegment)();
+    return segment && Number.isFinite(segment.sleep) && Number.isFinite(segment.wake) && segment.sleep < segment.wake
+      ? segment : undefined;
+  } catch { return undefined; }
+}
+
+// Separate from the budget sink: seat clocks without a gate journal still see kernel evidence.
+export interface SleepObserver { observe?: (segment: SleepSegment) => void }
+const sleepObserver = new AsyncLocalStorage<SleepObserver>();
+export const withSleepObserver = <T>(observer: SleepObserver, run: () => T): T => sleepObserver.run(observer, run);
+
 /** One overdue gap's evidence: its wall-over-monotonic offset and its overlap [sleep, wake] with the kernel segment. */
 interface SuspendCredit { from: number; to: number; offsetMs: number; segment?: SleepSegment }
 /** Per gap, a file started at `startedAt` is credited the larger of the offset it sat through and its own overlap with
@@ -111,11 +126,11 @@ export function describeTimeout({ limitMs, activeMs, wallMs, latenessMs, gap, ca
     + (gap ? `, ${Math.round(gap.wallMs)} ms gap (${cause})` : "");
 }
 
-const sample = () => ({ wall: hangClocks.wall(), mono: hangClocks.mono() });
+export const hostClockSample = () => ({ wall: hangClocks.wall(), mono: hangClocks.mono() });
 
 /** One invocation's samples and credits. File budgets can look up only the part they lived through. */
 export class HostClock {
-  private readonly start = sample();
+  private readonly start = hostClockSample();
   private last = this.start;
   private current = this.start;
   private priorActiveMs = 0;
@@ -125,6 +140,7 @@ export class HostClock {
   private scheduledMs = 0;
   private gap?: HostInterruption;
   private readonly sink = interruptionSink.getStore();
+  private readonly sleep = sleepObserver.getStore();
 
   constructor(private readonly onGap?: (gap: HostInterruption) => void, private readonly journal = true) {}
 
@@ -144,7 +160,7 @@ export class HostClock {
     const previous = this.last;
     this.priorActiveMs = this.activeMs;
     this.scheduledMs = options?.scheduledMs ?? this.scheduledMs;
-    this.current = this.last = sample();
+    this.current = this.last = hostClockSample();
     let gap = classifyPollGap(previous, this.current, expectedMs);
     if (!gap) return undefined;
     // A driver wait that returned within its requested wall interval has no overdue time.
@@ -153,11 +169,11 @@ export class HostClock {
     if (gap.wallMs > 0 && gap.monoMs >= 0) {
       let os: SleepSegment | undefined;
       if (sleepEvidence.platform() === "darwin") {
-        try { os = (sleepEvidence.reader ?? readDarwinSleepSegment)(); } catch { os = undefined; }
+        os = lastKernelSleep();
         // Keep the bounded read's service time out of the next gap.
-        this.last = sample();
+        this.last = hostClockSample();
       }
-      if (os && !(Number.isFinite(os.sleep) && Number.isFinite(os.wake) && os.sleep < os.wake)) os = undefined;
+      if (os && os.sleep >= gap.from && os.wake <= gap.to) this.sleep?.observe?.(os);
       const from = Math.min(gap.to, Math.max(gap.from, this.creditedUntil));
       const offsetMs = Math.min(gap.subtractedMs, gap.to - from);
       const sleep = Math.max(os?.sleep ?? Infinity, from);

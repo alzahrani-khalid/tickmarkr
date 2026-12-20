@@ -110,3 +110,20 @@ test("host wire states permit unknown liveness but exclude a simultaneous halted
     expect(checkBoard({ ...uncertain, host: { ...host, relation: "local" } })).toEqual(defect("host.relation"));
   }
 });
+
+test("the optional configured root record checks every problem row and uses its own source vocabulary", () => {
+  const problems = ["holds no run", "not found", "not a directory", "cannot be read", "matches nothing"]
+    .map(state => ({ root: "./root", state }));
+  for (const from of ["configured", "session"]) {
+    expect(checkBoard({ ...base, roots: { problems, from } })).toEqual(snapshot("absent"));
+  }
+  expect(checkBoard({ ...base, roots: { problems: [], from: "local" } })).toEqual(defect("roots.from"));
+  expect(checkBoard({ ...base, roots: { problems } })).toEqual(defect("roots.from"));
+  expect(checkBoard({ ...base, roots: { problems: {}, from: "session" } })).toEqual(defect("roots.problems"));
+  expect(checkBoard({ ...base, roots: { problems: [{ root: 3, state: "not found" }], from: "session" } }))
+    .toEqual(defect("roots.problems[0].root"));
+  expect(checkBoard({ ...base, roots: { problems: [...problems, { root: "./other", state: "missing" }], from: "session" } }))
+    .toEqual(defect("roots.problems[5].state"));
+  expect(checkBoard({ version: 1, empty: "no run", roots: { problems, from: "session" } }))
+    .toEqual({ ok: false, code: "empty-shape" });
+});

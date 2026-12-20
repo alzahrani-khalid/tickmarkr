@@ -223,9 +223,9 @@ describe("codex mcp suppression — live surface (OBS-82)", () => {
 
 describe("registry + doctor", () => {
   test("getAdapter throws on unknown; fake only present when scripted", () => {
-    // Deliberate order assertion: the historical native sequence stays intact, qwen appends to it,
+    // Deliberate order assertion: the historical native sequence stays intact, FreeHand follows qwen,
     // and the catalog-driven omp/agy/prime-agent sequence remains last.
-    expect(allAdapters().map((a) => a.id)).toEqual(["claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "omp", "agy", "prime-agent"]);
+    expect(allAdapters().map((a) => a.id)).toEqual(["claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "freehand", "omp", "agy", "prime-agent"]);
     const dir = mkdtempSync(join(tmpdir(), "tickmarkr-reg-"));
     const sp = join(dir, "s.json");
     writeFileSync(sp, JSON.stringify({ tasks: {} }));

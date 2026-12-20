@@ -1,4 +1,4 @@
-import { applySeatPermission } from "./seat-permissions.js";
+import { applySeatPermission, seatRoleRefusal } from "./seat-permissions.js";
 import { FIRST_SEEN_KEY, type FirstSeen, withFirstSeen } from "../fleet/seen.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -24,7 +24,7 @@ import {
 } from "./catalog.js";
 import {
   type AuthHealth, type BillingChannel, channelKey, channelsFromConfig, failedVerdictLabel, type ModelAuth, type ModelListing,
-  modelAuthed, MODEL_ID_RE, MODEL_PROBE_ERRORS, type ModelProbeError, QUOTA_PHRASE_RE, shq, STATUS_LABEL, type WorkerAdapter,
+  INVENTORY_BLOCKS, modelAuthed, MODEL_ID_RE, MODEL_PROBE_ERRORS, type ModelProbeError, QUOTA_PHRASE_RE, shq, STATUS_LABEL, type WorkerAdapter,
 } from "./types.js";
 
 export type ProbeScopeOpts = { adapter?: string[]; model?: string[]; all?: boolean };
@@ -88,8 +88,9 @@ const declarativeBinaries = new WeakMap<WorkerAdapter, string>();
 // forbids catalog overlap checked against IT rather than against the adapters — so when kimi gained
 // an adapter and nobody updated the copy, the guard kept passing on a collision it existed to catch.
 // Derive it. A list that restates another list is the defect, not the entry that fell out of sync.
+export const adapterBinary = (a: WorkerAdapter): string | undefined => a.hardcodedFlags?.binary ?? declarativeBinaries.get(a);
 export function registeredAdapterBinaries(adapters: WorkerAdapter[] = allAdapters()): string[] {
-  return adapters.map((a) => a.hardcodedFlags?.binary ?? declarativeBinaries.get(a)).filter((b): b is string => !!b);
+  return adapters.map(adapterBinary).filter((b): b is string => !!b);
 }
 
 // OBS-117: worker panes run commands through `bash -lc` (SubprocessDriver + sh()), not bare spawnSync(bin).
@@ -184,6 +185,12 @@ export function invalidConfiguredModels(cfg: TickmarkrConfig, adapterId: string,
   // it — out whatever the overlap below. The fail-open that follows covers only ids with no such evidence.
   const hidden = new Set(h?.modelsHidden ?? []);
   const hiddenConfigured = configured.filter((m) => hidden.has(m) && !(h?.models ?? []).includes(m));
+  // FreeHand's provider-scoped listing is authoritative for prefixed ids even
+  // when every configured provider failed to list. Legacy snapshots have no listing outcome.
+  if (adapterId === "freehand" && h?.modelListing) {
+    const listed = new Set(h.models);
+    return configured.filter((m) => m.includes("/") && !listed.has(m));
+  }
   if (!modelListValidated(h)) return hiddenConfigured;
   const listed = new Set(h!.models);
   // Fail open until the CLI list intersects at least one configured model — proves the list is authoritative
@@ -490,6 +497,12 @@ export function getAdapter(id: string, adapters: WorkerAdapter[]): WorkerAdapter
   return a;
 }
 
+// No cache is not consent to execute PATH or catalog commands. Keep the in-process
+// deterministic fixture seam for offline plan and daemon callers.
+export function offlineAdapters(adapters: WorkerAdapter[]): WorkerAdapter[] {
+  return adapters.filter(a => !SHIPPED_NATIVE_ADAPTERS.has(a) && !declarativeBinaries.has(a));
+}
+
 export async function probeAll(adapters: WorkerAdapter[], opts: { cwd?: string } = {}): Promise<Record<string, AuthHealth>> {
   const cwd = opts.cwd ?? process.cwd();
   const out: Record<string, AuthHealth> = {};
@@ -644,7 +657,9 @@ export async function probeModels(
   await Promise.all(adapters.map(async (a) => {
     const h = health[a.id];
     if (!h?.installed) return;
-    const models = scope.filter((c) => c.adapter === a.id).map((c) => c.model);
+    const eligible = a.id === "freehand" ? new Set(a.channels(cfg).map((c) => c.model)) : undefined;
+    if (eligible) for (const model of invalidConfiguredModels(cfg, a.id, h)) eligible.delete(model);
+    const models = scope.filter((c) => c.adapter === a.id && (!eligible || eligible.has(c.model))).map((c) => c.model);
     if (!models.length) return;
     // Tests inject FakeAdapter; never let an incidental default adapter spend a real token in the suite.
     if (process.env.VITEST && SHIPPED_NATIVE_ADAPTERS.has(a)) return;
@@ -833,8 +848,7 @@ export function discoverChannels(
   gateway: string | undefined = claudeGatewayHost(),
 ): BillingChannel[] {
   const channels = discoverChannelIdentities(cfg, adapters, health, gateway);
-  if (!cfg.routing.allow && !cfg.routing.deny) return channels;
-  return channels.filter((c) => disallowedBy(c, cfg.routing, role) === null);
+  return channels.filter((c) => !seatRoleRefusal(c.adapter, role) && disallowedBy(c, cfg.routing, role) === null);
 }
 
 // Queue row 624(b): lifetime author identity comes from discovery before routing policy.
@@ -858,7 +872,7 @@ export function discoverChannelIdentities(
       // can opt into the prior unknown-is-routable behavior with routing.allowUnverifiedModels.
       // OBS-117: configured aliases absent from the adapter CLI's own model list are not dispatchable.
       return a.channels(cfg)
-        .filter((c) => !invalid.has(c.model) && modelAuthed(h, c.model, cfg.routing.allowUnverifiedModels) && (!s || s.includes(c.model)))
+        .filter((c) => !invalid.has(c.model) && !h[INVENTORY_BLOCKS]?.has(c.model) && modelAuthed(h, c.model, cfg.routing.allowUnverifiedModels) && (!s || s.includes(c.model)))
         .map((c) => {
           const identity = observedIdentity(health, a.id, c.model);
           // Queue row 502; D-2187 add.363: only the recorded identity's finite score travels to routing.
@@ -866,7 +880,14 @@ export function discoverChannelIdentities(
           const score = fact?.as === (identity ?? c.identity ?? c.model) && typeof fact.score === "number" && Number.isFinite(fact.score)
             ? fact.score : undefined;
           const { score: _score, ...channel } = c;
-          const observed = { ...channel, ...(identity ? { identity } : {}), ...(score !== undefined ? { score } : {}) };
+          const billing = h.modelBilling?.[c.model];
+          const observed = {
+            ...channel,
+            ...(billing === "sub" || billing === "api"
+              ? { channel: cfg.tiers[a.id]?.modelOverrides?.[c.model]?.channel ?? billing } : {}),
+            ...(identity ? { identity } : {}),
+            ...(score !== undefined ? { score } : {}),
+          };
           if (c.adapter !== "claude-code") return observed;
           // Behind a confirmed proxy the served family is the recorded vendor; undefined keeps the base reading.
           const served = proxy && proxiedClaudeVendor(c.model, identity);

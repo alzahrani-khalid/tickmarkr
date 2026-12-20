@@ -7,9 +7,12 @@ import { type FailureWindow, interruptedReason, LISTING_INVOCATION_SUFFIX } from
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
 import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { shq } from "../adapters/types.js";
-import { beginGateEvidence, redactGateOutput, type GateEvidenceOptions, type BaselineFileDuration } from "./baseline.js";
+import {
+  beginGateEvidence, captureCanRecordTests, classifyRunnerOutput, commandIdentity, normalizeRecordedTests, redactGateOutput,
+  type BaselineCommand, type BaselineProvenance, type GateEvidenceOptions, type BaselineFileDuration,
+} from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
-import { FORK_CAP_ENV, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, verificationProtocol, withoutGitReplacements, type PhaseCapacityStamp } from "../run/git.js";
+import { FORK_CAP_ENV, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, verificationProtocol, withoutGitReplacements, sameCapacity, type ShResult, type PhaseCapacityStamp } from "../run/git.js";
 
 import type { HostClock, HostInterruption, TimeoutObservation } from "../run/host-interruption.js";
 import { describeTimeout } from "../run/host-interruption.js";
@@ -135,6 +138,13 @@ export async function candidateChangedPaths(cwd: string, base: string | undefine
   });
 }
 
+export interface RecordedTestFailure {
+  project: string;
+  file: string;
+  title: string;
+  messages: string[];
+}
+
 export interface TestReportCompletion {
   at: number;
   /** R41: `skipped` = the module ran its lifecycle but executed NO test body (every test skipped);
@@ -149,6 +159,8 @@ export interface TestReportCompletion {
   evidence?: FailureEvidence[];
   /** One slot per failed test, in execution report order. Older reporters omitted this field. */
   failureHeads?: Array<FailureHead | null>;
+  /** One occurrence per failed body with all of its runner messages. */
+  recordedTests?: RecordedTestFailure[];
 }
 
 export interface FailureEvidence { test: string; text: string; truncated?: true; unavailable?: true }
@@ -179,6 +191,8 @@ export interface TestReport {
     /** Unhandled and module collection errors observed by the reporter; absent on older reports. */
     errors?: number;
     diagnostics?: string[];
+    /** Errors attached to nested suites, outside their test bodies. */
+    suiteErrors?: number;
   };
 }
 
@@ -218,6 +232,153 @@ export function readTestReport(path: string): TestReport | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Extract test identities only from a clean, invocation-bound lifecycle. A first pass
+ * awaiting recovery can leave files stranded; every observed completion still has to agree. */
+export function reportedTestFailures(report: TestReport | undefined, nonce: string | undefined, exitCode: number,
+  { allowStranded = false }: { allowStranded?: boolean } = {}): RecordedTestFailure[] | undefined {
+  const certificate = report?.certificate;
+  if (!report || nonce === undefined || report.nonce !== nonce || certificate?.exitCode !== exitCode
+    || (exitCode !== 0 && exitCode !== 1) || certificate.errors !== 0 || certificate.suiteErrors !== 0
+    || !Array.isArray(certificate.diagnostics) || certificate.diagnostics.length || report.duplicateCompletions?.length) return;
+
+  const requested = new Set(report.requested);
+  const stranded = report.requested.some(file => !Object.hasOwn(report.completed, file));
+  if (requested.size !== report.requested.length || Object.keys(report.started).some(file => !requested.has(file))
+    || (!allowStranded && stranded)) return;
+
+  const failures: RecordedTestFailure[] = [];
+  for (const file of Object.keys(report.completed).sort()) {
+    const { tests, status, recordedTests } = report.completed[file]!;
+    if (!requested.has(file) || !Object.hasOwn(report.started, file) || !tests
+      || !Number.isSafeInteger(tests.failed) || tests.failed < 0
+      || (status === "failed") !== (tests.failed > 0)
+      || !Array.isArray(recordedTests) || recordedTests.length !== tests.failed) return;
+    for (const failure of recordedTests) {
+      if (!failure || failure.file !== file || typeof failure.project !== "string" || typeof failure.title !== "string"
+        || !Array.isArray(failure.messages) || failure.messages.some(message => typeof message !== "string")) return;
+      failures.push(failure);
+    }
+  }
+  if (exitCode === 0 ? failures.length > 0 : failures.length === 0 && !stranded) return;
+  return failures;
+}
+
+interface ReportedFailurePhase {
+  manifest: readonly string[];
+  nonce: string;
+  report: TestReport | undefined;
+  process: ShResult;
+  verdict: ManifestVerdict;
+}
+
+export interface ManifestForgivenessBaseline {
+  entry: BaselineCommand;
+  provenance?: BaselineProvenance;
+}
+
+function testFailureKey(failure: RecordedTestFailure): string {
+  return JSON.stringify([failure.project, failure.file, failure.title, failure.messages]);
+}
+
+/** R414/R419. Match occurrences only after the discovery and report phases establish eligibility. */
+export function compareManifestFailures(verdict: ManifestVerdict, input: {
+  baseline: ManifestForgivenessBaseline | undefined;
+  command: string;
+  checkout: string;
+  env: NodeJS.ProcessEnv;
+  phases: readonly ReportedFailurePhase[];
+  listings: readonly ShResult[];
+  interrupted: boolean;
+  candidate?: boolean;
+}): ManifestVerdict {
+  const entry = input.baseline?.entry;
+  if (verdict.kind !== "work" || verdict.meta.infra || !entry?.exitCode || entry.infra || entry.invalidCause
+    || entry.missingCommand || entry.partial || entry.signalExit) return verdict;
+  if (!Array.isArray(entry.recordedTests)) return { ...verdict,
+    details: verdict.details + "\nThe red baseline has no recorded tests. Capture a new baseline with a new run." };
+  if (input.interrupted || entry.commandIdentity !== commandIdentity(input.command) || !entry.capacity) return verdict;
+
+  const { phases, listings } = input;
+  const completeProcess = (process: ShResult) => {
+    const output = process.stdout + "\n" + process.stderr;
+    return sameCapacity(entry.capacity, process.capacity) && captureCanRecordTests(process, output)
+      && classifyRunnerOutput(output, process.code) !== "infra";
+  };
+  if (listings.length !== phases.length || !listings.every(listing => listing.code === 0 && completeProcess(listing))) return verdict;
+
+  const first = phases[0];
+  const continuation = phases[1];
+  if (!first || phases.length > 2) return verdict;
+  if (input.candidate && typeof entry.fileCount === "number" && first.manifest.length < entry.fileCount) return verdict;
+  if (continuation) {
+    // A candidate's final exit must support its durable proof. Keep the existing red if the
+    // continuation itself exited green after the first pass recorded a red.
+    if (input.candidate && continuation.process.code === 0) return verdict;
+    const missing = first.manifest.filter(file => !Object.hasOwn(first.report?.completed ?? {}, file));
+    if (!missing.length || continuation.manifest.length !== missing.length
+      || !missing.every(file => continuation.manifest.includes(file))) return verdict;
+  }
+
+  const failures: RecordedTestFailure[] = [];
+  const evidence: Array<FailureEvidence | undefined> = [];
+  for (const phase of phases) {
+    if (phase.verdict.kind !== "work" && phase.verdict.kind !== "pass") return verdict;
+    const { report, process, manifest } = phase;
+    if (!completeProcess(process) || !report || report.requested.length !== manifest.length
+      || !manifest.every(file => report.requested.includes(file))) return verdict;
+    const reported = reportedTestFailures(report, phase.nonce, process.code,
+      { allowStranded: phase === first && continuation !== undefined });
+    if (!reported) return verdict;
+    failures.push(...reported);
+    for (const [file, completion] of Object.entries(report.completed).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+      completion.recordedTests?.forEach(({ title }, index) => {
+        const item = Array.isArray(completion.evidence) ? completion.evidence[index] : undefined;
+        evidence.push(isFailureEvidence(item) && item.test === `${file} > ${title}` ? item : undefined);
+      });
+    }
+  }
+  if (!failures.length) return verdict;
+
+  const remaining = new Map<string, number>();
+  for (const recorded of entry.recordedTests) {
+    if (!recorded || typeof recorded.project !== "string" || typeof recorded.file !== "string"
+      || typeof recorded.title !== "string" || !Array.isArray(recorded.messages)
+      || recorded.messages.some(message => typeof message !== "string")) return verdict;
+    const key = testFailureKey(recorded);
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  }
+
+  const fresh: string[] = [];
+  const forgiven: string[] = [];
+  const failingFiles = new Set<string>();
+  const failureEvidence: FailureEvidence[] = [];
+  normalizeRecordedTests(failures, input.checkout, input.env).forEach((failure, index) => {
+    const { file, title, project, messages } = failure;
+    const name = `FAIL ${file} > ${title}${project ? ` [${project}]` : ""}${messages.length ? ": " + messages.join("\n") : ""}`
+      .trimEnd().replaceAll("\0", "\\0");
+    const key = testFailureKey(failure);
+    const count = remaining.get(key) ?? 0;
+    if (count > 0) {
+      remaining.set(key, count - 1);
+      forgiven.push(name);
+    } else {
+      fresh.push(name);
+      failingFiles.add(file);
+      const item = evidence[index];
+      if (item) failureEvidence.push(item);
+    }
+  });
+
+  const provenance = input.baseline?.provenance;
+  const meta = { classification: "regression", killTextRead: true, forgivenFingerprints: forgiven,
+    ...(provenance ? { baselineProvenance: provenance } : {}) };
+  const count = `${forgiven.length} baseline-recorded failure occurrence(s)`;
+  if (!fresh.length) return { kind: "pass", pass: true, details: `only ${count} (forgiven)`, meta };
+  return { kind: "work", pass: false,
+    details: `new failing tests vs baseline:\n${fresh.join("\n")}\n\n${count}`,
+    meta: { ...meta, freshFingerprints: fresh, failingTests: fresh, failingFiles: [...failingFiles].sort(), failureEvidence } };
 }
 
 /** A baseline replacement requires complete execution even when the invocation was red. */
@@ -503,6 +664,7 @@ export function fileHangBudgetMs(file: string, baselineDurations?: readonly Base
 }
 
 export interface ManifestRunResult {
+  process: ShResult;
   capacityStamp?: PhaseCapacityStamp;
   evidenceReceipt: GateEvidenceReceipt;
   evidenceReceipts: GateEvidenceReceipt[];
@@ -594,6 +756,7 @@ export function runManifestedTest(
   }).then((result) => {
     const evidenceReceipt = evidence.finish(result.stdout, result.stderr);
     return {
+      process: result,
       evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt],
       ...(opts.phase ? { capacityStamp: { phase: opts.phase, nonce: opts.nonce, capacity: pid === undefined ? undefined : result.capacity } } : {}),
       exitCode: result.signalExit || result.timedOut ? undefined : result.code,
@@ -649,7 +812,7 @@ export function manifestChildEnv(cwd: string, base?: NodeJS.ProcessEnv): NodeJS.
   return scrubbedManifestEnv(manifestBaseEnv(cwd, base));
 }
 
-export interface DiscoveredManifest { files: string[]; listing: string; separator: string; listingExit: number | undefined; listingStdout: string; evidenceReceipt: GateEvidenceReceipt; evidenceReceipts: GateEvidenceReceipt[] }
+export interface DiscoveredManifest { process: ShResult; interruptions: HostInterruption[]; files: string[]; listing: string; separator: string; listingExit: number | undefined; listingStdout: string; evidenceReceipt: GateEvidenceReceipt; evidenceReceipts: GateEvidenceReceipt[] }
 
 /** OBS-1044: THE discovery seam — the files the runner would collect under this exact invocation,
  * from its own listing and never from a stdout summary. The gate and the baseline capture share it,
@@ -674,7 +837,7 @@ export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir
     files = [...new Set(rows.map((r) => toManifestPath(r.file, cwd)))].sort();
   } catch { throw discoveryError(`vitest cannot list files: invalid JSON listing: ${listed.stdout}`); }
   if (!files.length) throw discoveryError("vitest cannot list files: empty manifest");
-  return { files, listing: invocation.listing, separator: invocation.separator, listingExit: listed.exitCode, listingStdout: listed.stdout, evidenceReceipt: listed.evidenceReceipt, evidenceReceipts: listed.evidenceReceipts };
+  return { process: listed.process, interruptions: listed.interruptions, files, listing: invocation.listing, separator: invocation.separator, listingExit: listed.exitCode, listingStdout: listed.stdout, evidenceReceipt: listed.evidenceReceipt, evidenceReceipts: listed.evidenceReceipts };
 }
 
 /** The baseline capture's reading of the same seam: the manifest's file count, or null when the
@@ -699,9 +862,9 @@ export async function captureTestManifest(cmd: string, cwd: string, opts?: { env
   } finally { rmSync(dir, { recursive: true, force: true }); } // OBS-1155: the listing directory is the capture's alone, listed or not
 }
 
-/** Vitest's forks pool awaits the parallel phase, then throws before the single-fork phase
- * on any rejected worker. Recover only that exact, fully accounted-for boundary. */
-function strandedSingleForkFiles(files: string[], nonce: string, run: ManifestRunResult): string[] | undefined {
+/** The forks pool runs the parallel files before the single-fork files. Recover at that
+ * boundary only when the reports account for every parallel file and no single-fork file started. */
+function strandedSingleForkFiles(files: string[], nonce: string, run: ManifestRunResult, allowCleanRed: boolean): string[] | undefined {
   const r = run.report;
   if (run.killedFile || run.exitCode !== 1 || !r || r.nonce !== nonce || r.certificate?.exitCode !== 1) return;
   if (r.requested.length !== files.length || new Set(r.requested).size !== files.length
@@ -713,7 +876,8 @@ function strandedSingleForkFiles(files: string[], nonce: string, run: ManifestRu
       || files.some(f => !Object.hasOwn(scheduling, f) || scheduling[f]?.pool !== "forks"
         || typeof scheduling[f]?.singleFork !== "boolean")) return;
   const diagnostics = r.certificate.diagnostics;
-  if (!Array.isArray(diagnostics) || !diagnostics.length || r.certificate.errors !== diagnostics.length
+  const cleanRed = allowCleanRed && reportedTestFailures(r, nonce, run.exitCode, { allowStranded: true })?.length;
+  if (!Array.isArray(diagnostics) || (!diagnostics.length && !cleanRed) || r.certificate.errors !== diagnostics.length
       || diagnostics.some(d => {
         if (typeof d !== "string") return true;
         const timeout = /^(?:(.+): )?Error: \[vitest-worker\]: Timeout calling "[A-Za-z_$][\w$]*"$/.exec(d);
@@ -781,6 +945,8 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
   /** v2.6.6 C: false on the manifest gate's one outer re-measurement — the second sample is one
    * execution and never stacks the stranded single-fork recovery on top of the retry it already is. */
   allowStrandedRecovery?: boolean;
+  forgivenessBaseline?: ManifestForgivenessBaseline;
+  candidate?: boolean;
 }): Promise<ManifestGateOutcome> {
   const dir = opts.artifactDir ?? mkdtempSync(join(tmpdir(), "tickmarkr-test-report-"));
   let nonce = randomBytes(16).toString("hex");
@@ -804,6 +970,8 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         const invocation = await verificationPhase("discovery", `${nonce}${LISTING_INVOCATION_SUFFIX}`, join(dir, `listing-${nonce}.json`), () => discoverTestManifest(cmd, cwd, { dir, nonce, env, configuredCommand, overallCeilingMs: opts.overallCeilingMs, evidence }));
         evidenceReceipts.push(...invocation.evidenceReceipts);
         const files = invocation.files;
+        const listings = [invocation.process];
+        let listingInterrupted = invocation.interruptions.length > 0;
         // R41: the EXPECTED manifest is evidence in its own right — persisted beside the report with the
         // exact discovery invocation, so a later reader can tell what this invocation was asked to prove
         // without reconstructing it from the runner's own claims.
@@ -834,7 +1002,12 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         evidenceReceipts.push(...invoked.evidenceReceipts);
         interruptions.push(...invoked.interruptions);
         failureWindows.push(...measuredFailureWindows(invoked.report, nonce));
-        const stranded = opts.allowStrandedRecovery === false ? undefined : strandedSingleForkFiles(files, nonce, invoked);
+        const phases: ReportedFailurePhase[] = [{ manifest: files, nonce, report: invoked.report, process: invoked.process, verdict }];
+        const cleanRecovery = opts.forgivenessBaseline?.entry;
+        const hasRecordedRed = cleanRecovery?.exitCode === 1
+          && Array.isArray(cleanRecovery.recordedTests) && cleanRecovery.recordedTests.length > 0;
+        const stranded = opts.allowStrandedRecovery === false ? undefined
+          : strandedSingleForkFiles(files, nonce, invoked, hasRecordedRed);
         if (stranded) {
           const first = invoked.report!;
           if (verdict.meta.failingTests) retainedFirstVerdict = verdict;
@@ -846,6 +1019,8 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           const listed = await verificationPhase("continuation-discovery", `${nonce}${LISTING_INVOCATION_SUFFIX}`, join(dir, `listing-${nonce}.json`), () => discoverTestManifest(retryCommand, cwd, { dir, nonce, env, configuredCommand, continuation: true,
             overallCeilingMs: opts.overallCeilingMs, evidence }), recovery.firstNonce);
           evidenceReceipts.push(...listed.evidenceReceipts);
+          listings.push(listed.process);
+          listingInterrupted ||= listed.interruptions.length > 0;
           if (listed.files.length !== stranded.length || listed.files.some(f => !stranded.includes(f)))
             throw new Error("single fork retry discovery does not match the stranded set");
           writeFileSync(join(dir, `test-manifest-expected-${nonce}.json`), JSON.stringify({ nonce, files: stranded,
@@ -860,12 +1035,23 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           evidenceReceipts.push(...invoked.evidenceReceipts);
           interruptions.push(...invoked.interruptions);
           failureWindows.push(...measuredFailureWindows(invoked.report, nonce));
-          verdict = verifyContinuedManifestReport({ manifest: files, report: first, verdict }, { manifest: stranded, nonce, exitCode: invoked.exitCode,
-            report: invoked.report, killedFile: invoked.killedFile, hangBudgetMs: invoked.hangBudgetMs,
-            hangActiveMs: invoked.hangActiveMs, hangWallMs: invoked.hangWallMs });
-          verdict.details = `single fork retry ${nonce} after worker RPC timeout in ${recovery.firstNonce}: ${verdict.details}`;
+          const retryInput = { manifest: stranded, nonce, exitCode: invoked.exitCode, report: invoked.report,
+            killedFile: invoked.killedFile, hangBudgetMs: invoked.hangBudgetMs,
+            hangActiveMs: invoked.hangActiveMs, hangWallMs: invoked.hangWallMs };
+          phases.push({ ...retryInput, process: invoked.process, verdict: verifyManifestReport(retryInput) });
+          verdict = verifyContinuedManifestReport({ manifest: files, report: first, verdict }, retryInput);
+          const cause = first.certificate?.diagnostics?.length ? "worker RPC timeout in" : "stranded first pass";
+          verdict.details = `single fork retry ${nonce} after ${cause} ${recovery.firstNonce}: ${verdict.details}`;
         }
-        // Preserve the validator's verdict and classification; runner evidence only explains it.
+        if (opts.forgivenessBaseline) verdict = compareManifestFailures(verdict, {
+          baseline: opts.forgivenessBaseline, command: configuredCommand, checkout: realpathSync(cwd), env,
+          phases, listings, interrupted: listingInterrupted || interruptions.length > 0, candidate: opts.candidate,
+        });
+        // A matched report already names the fresh failures and their evidence. Raw output carries
+        // both halves and belongs in the invocation artifacts.
+        const compared = verdict.meta.killTextRead === true;
+        if (compared && recovery) verdict.details = `single fork retry ${nonce} after ${recovery.firstNonce}: ${verdict.details}`;
+        // Preserve the validator's verdict and classification when the report could not be compared.
         const evidenceReceipt = invoked.evidenceReceipt;
         const evidenceRoot = opts.evidence?.artifactDir ?? dir;
         const stdoutPath = join(evidenceRoot, evidenceReceipt.stdout.path);
@@ -878,7 +1064,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         const reporterErrors = typeof errors === "number" && Number.isInteger(errors) && errors >= 0 ? errors : "unknown";
         const reportedDiagnostics = report?.certificate?.diagnostics;
         const runnerErrors = Array.isArray(reportedDiagnostics) ? reportedDiagnostics.filter(error => typeof error === "string") : [];
-        const diagnostics = !verdict.pass
+        const diagnostics = !verdict.pass && !compared
           ? `\nclassification: ${verdict.meta.classification ?? "unknown"}; runner-level diagnostic: never-started ${neverStarted}; reporter errors ${reporterErrors}; runner vitest`
             + [...runnerErrors,
               stdoutTail.toString(), stderrTail.toString()].filter(Boolean).map(text => `\n${text}`).join("")
@@ -892,7 +1078,8 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           classification: verdict.meta.classification as "infra" | "regression" | undefined,
           meta: { ...verdict.meta, nonce, manifest: files, manifestPath, listingCommand: invocation.listing, verification,
             ...(recovery ? { recovery, retryable: false } : {}), ...(interruptions.length ? { interruptions } : {}),
-            ...(!verdict.pass && failureWindows.length ? { failureWindows } : {}),
+            ...(!verdict.pass && failureWindows.length ? { failureWindows: compared
+              ? failureWindows.filter(window => (verdict.meta.failingFiles as string[]).includes(window.file)) : failureWindows } : {}),
             ...(invoked.timeout ? { timeout: invoked.timeout } : {}),
             spawnedCommand, processExit: invoked.exitCode, pid: invoked.pid, stdoutPath, stderrPath },
           exitCode: invoked.exitCode ?? -1, reportPath });

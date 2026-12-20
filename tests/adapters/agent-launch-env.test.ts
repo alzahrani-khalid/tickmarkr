@@ -13,6 +13,7 @@ import { claudeCode, statedClaudeIdentity } from "../../src/adapters/claude-code
 import { codex } from "../../src/adapters/codex.js";
 import { codexSandbox } from "../../src/adapters/codex-commit-check.js";
 import { cursorAgent } from "../../src/adapters/cursor-agent.js";
+import { freehand } from "../../src/adapters/freehand.js";
 import { grok } from "../../src/adapters/grok.js";
 import { kimi } from "../../src/adapters/kimi.js";
 import { opencode } from "../../src/adapters/opencode.js";
@@ -57,6 +58,7 @@ function standIns(names: string[], opts: { linkSh?: boolean } = {}) {
       `k=ABSENT; [ -n "\${${KEY}+x}" ] && k=PRESENT`,
       `c=ABSENT; [ -n "\${${CANARY}+x}" ] && c=PRESENT`,
       `printf '%s key=%s canary=%s\\n' "\${1:-none}" "$k" "$c" >> ${shq(rec)}`,
+      ...(name === "freehand" ? ['[ "$1" = "--version" ] && printf "%s\\n" "freehand 0.1.5"'] : []),
       "exit 0",
       "",
     ].join("\n"));
@@ -127,13 +129,14 @@ describe("queue row 439: adapter CLI launches withhold the Artificial Analysis k
   });
 
   test("every adapter version help listing and sandbox probe and the kimi provider listing start their stand-ins without the key while the parent keeps it", async () => {
-    const names = ["claude", "codex", "qwen", "kimi", "opencode", "pi", "grok", "cursor-agent"];
+    const names = ["claude", "codex", "qwen", "freehand", "kimi", "opencode", "pi", "grok", "cursor-agent"];
     const s = standIns(names, { linkSh: true });
     arm();
     const worktree = makeTestTempDir("row439-wt-");
     await launchCell(s, "claude", ["--version"], () => claudeCode.probe());
     await launchCell(s, "codex", ["--version"], () => codex.probe());
     await launchCell(s, "qwen", ["--version"], () => qwen.probe());
+    await launchCell(s, "freehand", ["--version", "status", "--help"], () => freehand.probe());
     await launchCell(s, "opencode", ["--help"], () => probeHelpText("opencode"));
     await launchCell(s, "kimi", ["--help"], () => kimi.interactiveSeed!.launch("kimi-model"));
     await launchCell(s, "opencode", ["models"], () => opencode.listModels!());

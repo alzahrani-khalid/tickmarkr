@@ -108,7 +108,7 @@ export interface FleetModel {
 // Rows 501, 502 (D-2187 add.363): task i has complexity (i mod 10) + 1, 40 at each; any, ordered, pins and
 // open routing do not read it, so their counts do not move.
 export const sampleComplexity = (i: number): number => (i % 10) + 1;
-const sampleTask = (shape: Shape, i: number): Task => ({
+export const sampleTask = (shape: Shape, i: number): Task => ({
   id: `T${i + 1}`, title: shape, goal: `simulated ${shape} task ${i * 7919}`, shape, complexity: sampleComplexity(i), acceptance: ["simulated"], deps: [], files: [], context: [],
   gates: ["build", "test", "lint", "evidence", "scope", "acceptance", "review"], humanGate: false, status: "pending", evidence: { commits: [], artifacts: [], gateResults: [] },
 });
@@ -138,8 +138,8 @@ function modeFloors(mode: string): Record<string, Tier> {
 }
 
 /** Throws the loader's ConfigError when the two layers do not load: the caller shows it and draws nothing. */
-export function buildFleetModel(inputs: FleetInputs): FleetModel {
-  const { cfg, mode } = loadConfigWithMode("/", { userOverlayText: inputs.userText, repoOverlayText: inputs.repoText });
+export function buildFleetModel(inputs: FleetInputs, resolved?: { cfg: TickmarkrConfig; mode: ModeResolution }): FleetModel {
+  const { cfg, mode } = resolved ?? loadConfigWithMode("/", { userOverlayText: inputs.userText, repoOverlayText: inputs.repoText });
   const health = assumed(inputs.health, inputs.assume ?? [], inputs.now);
   const pools = health ? rolePools(cfg, inputs.adapters, health)
     : { worker: [], judge: [], review: [], consult: [] } as Record<PreferenceRole, BillingChannel[]>;
@@ -178,7 +178,7 @@ export function buildFleetModel(inputs: FleetInputs): FleetModel {
 }
 
 /** The judge and the reviewer one worker's task gets, by the calls `fleet --pick judge|review --author` makes. */
-function checkers(M: FleetModel, author: BillingChannel): { judge: string | null; independent: boolean; reviewer: string | null } {
+export function checkers(M: FleetModel, author: BillingChannel, task: Partial<Task> = {}): { judge: string | null; independent: boolean; reviewer: string | null } {
   const { cfg, pools, health, authorChannels } = M;
   const authors = [channelKey(author)];
   const seats = [...pools.judge, ...pools.review];
@@ -189,7 +189,7 @@ function checkers(M: FleetModel, author: BillingChannel): { judge: string | null
     const s = seats.find((c) => channelKey(c) === judge);
     independent = !!s && isIndependentJudge(s, carriedAuthorVendors(authorChannels, authors), authors);
   }
-  const { floor } = gateReviewerFloor({}, cfg, author, pools.review);
+  const { floor } = gateReviewerFloor(task, cfg, author, pools.review);
   const r = resolveSeats({ role: "review", pool: pools.review, authorChannels, prefer: cfg.review.prefer ?? [], author, authors, floor, cfg, adapters: M.inputs.adapters, health });
   if (r.pick) reviewer = channelKey(r.pick);
   return { judge, independent, reviewer };
@@ -271,7 +271,7 @@ export function consequence(A: FleetModel, B: FleetModel): Consequence {
 }
 
 /** Probe results older than this are old news: the header warns and the screen asks for a probe. */
-export const STALE_DAYS = 3;
+export { STALE_DAYS } from "./inventory.js";
 /** Days since the oldest probe result the team rests on (the models that take sample work); undefined when none is dated. */
 export function evidenceAgeDays(M: FleetModel): number | undefined {
   if (!M.hasProbe) return undefined;

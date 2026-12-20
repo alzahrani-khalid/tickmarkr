@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { onTestFinished, vi } from "vitest";
 import { allAdapters, writeDoctor } from "../../src/adapters/registry.js";
 import type { AuthHealth } from "../../src/adapters/types.js";
 import { fleetCommand, type FleetScreenIO } from "../../src/cli/commands/fleet-screen.js";
@@ -23,6 +24,10 @@ export function health(dead: string[] = [], extra: Record<string, string[]> = {}
 export function setup(opts: { repo?: string; dead?: string[]; probe?: boolean } = {}) {
   const cwd = makeRepo({ "keep.txt": "x" });
   const globalDir = mkdtempSync(join(tmpdir(), "tickmarkr-fleet-screen-"));
+  // Plain, piped and TTY output must see exactly the same synthetic roster.
+  // A live Codex can refresh its listing timestamp between the renders.
+  vi.stubEnv("CODEX_HOME", join(globalDir, "codex"));
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   mkdirSync(join(cwd, ".tickmarkr"), { recursive: true });
   if (opts.repo) writeFileSync(join(cwd, ".tickmarkr", "config.yaml"), opts.repo);
   if (opts.probe !== false) writeDoctor(cwd, health(opts.dead ?? ["claude-code:fable"]));

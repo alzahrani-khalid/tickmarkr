@@ -1,5 +1,5 @@
 // `tickmarkr board --json`: the run board as one JSON line for the Claude Code pane, through the real dispatcher.
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -137,4 +137,25 @@ test("the root usage and the board help name the json, root and release flags, t
     expect(await board(...argv), argv.join(" ")).toEqual({ out: help, code: 0 });
   }
   expect(read).not.toHaveBeenCalled();
+});
+
+test("test: the board command adds its own version to a local snapshot and to a remote one and leaves the empty answer at two keys", async () => {
+  const cli = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
+  const d = repo();
+  const empty = await board("--json");
+  expect(empty.code).toBe(0);
+  expect(oneLine(empty.out)).toStrictEqual({ version: 1, empty: `no tickmarkr run under ${join(d, ".tickmarkr")}` });
+
+  const runId = "run-20261101-000000-0000000000000001";
+  run(join(d, ".tickmarkr"), runId, 1000);
+  const local = await board("--json");
+  expect(local.code, local.out).toBe(0);
+  expect(oneLine(local.out)).toMatchObject({ version: 1, runId, cli });
+
+  const fixture = JSON.parse(readFileSync(new URL("../fixtures/board/run-2493-snapshot.json", import.meta.url), "utf8"));
+  const remote = { ...fixture, runId: "run-other-host", lastEventEpoch: null, cli: "0.0.0" };
+  const quoted = "'" + JSON.stringify(remote).replaceAll("'", "'\\''") + "'";
+  const relayed = await board("--json", `--remote=printf '%s\\n' ${quoted}`);
+  expect(relayed.code, relayed.out).toBe(0);
+  expect(oneLine(relayed.out)).toEqual({ ...remote, from: "remote", cli });
 });

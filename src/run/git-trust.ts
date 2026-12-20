@@ -297,6 +297,12 @@ function assertFilesRefStore(config: string, readConfig: typeof trustedConfig): 
   }
 }
 
+/** Verify must enforce the same ref-store contract even when it needs no detached baseline checkout. */
+export function assertCheckoutRefStore(cwd: string): void {
+  const authority = checkedAuthority(cwd);
+  if (authority) assertFilesRefStore(join(authority.common, "config"), trustedConfig);
+}
+
 /** A detached auto gc or maintenance would outlive its child and read refs through a view already released. */
 const NO_BACKGROUND_GIT = "'gc.auto=0' 'maintenance.auto=false'";
 

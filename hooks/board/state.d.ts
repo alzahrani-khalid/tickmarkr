@@ -50,7 +50,11 @@ export type TaskRow = {
   /** worker usage, credited once the task is done (telemetry rows carry no time) */
   tokens: { input: number; output: number; cacheRead: number } | null;
 };
-export type NeedsYou = { task: string; kind: string; reason: string; since: number; blocks: string[]; cmd: string };
+export type NeedsYou = {
+  task: string; kind: string; reason: string; since: number; blocks: string[]; cmd: string;
+  offers?: readonly { verb: "approve" | "waive" | "uphold" | "recheck"; command: string }[];
+  noDecision?: string;
+};
 /** One step of the release chain as the card draws it: CI, the tag, npm, private main. */
 export type ReleaseStage = { name: string; state: "pending" | "running" | "done" | "failed"; detail: string };
 /** The release card: the chosen release folder's last CI run and the stage files beside it. */
@@ -68,6 +72,8 @@ export type ReleaseSnapshot = {
 /** The full snapshot of wire version 1: `readAt` and `release` are always present. */
 export type RunSnapshot = {
   version: 1;
+  /** The package version of the CLI that printed this snapshot. */
+  cli?: string;
   runId: string;
   alive: boolean | null;
   host?: { name: string; relation: "foreign" | "unknown"; boundSec: number };
@@ -86,6 +92,10 @@ export type RunSnapshot = {
   halted?: { at: number; cause: "deliberate" | "unrecorded"; signal: string | null; line: number };
   lastEventEpoch?: number | null;
   from?: "local" | "remote";
+  roots?: {
+    problems: { root: string; state: "holds no run" | "not found" | "not a directory" | "cannot be read" | "matches nothing" }[];
+    from: "configured" | "session";
+  };
   /** epoch seconds the snapshot describes (the run's end once it ended) */
   atEpoch: number;
   startEpoch: number | null;

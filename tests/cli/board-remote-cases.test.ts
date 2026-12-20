@@ -9,6 +9,7 @@ vi.mock("../../src/board/read.js", () => ({ readRunBoard: vi.fn() }));
 const localRead = vi.mocked(readRunBoard);
 afterEach(() => localRead.mockReset());
 
+const cli = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
 const fixture = JSON.parse(readFileSync(new URL("../fixtures/board/run-2493-snapshot.json", import.meta.url), "utf8"));
 const remote = {
   ...fixture, from: "local", alive: false, pid: 4321, readAt: "00:01:02", lastEventEpoch: -1,
@@ -31,16 +32,16 @@ test("a remote snapshot is answered with from remote whatever the local side hol
       return value;
     });
     const result = await board(offer(remote), "--release", "local-releases/*");
-    expect(result).toEqual({ code: 0, out: JSON.stringify({ ...remote, from: "remote" }) });
+    expect(result).toEqual({ code: 0, out: JSON.stringify({ ...remote, from: "remote", cli }) });
     expect(localRead).not.toHaveBeenCalled();
   }
 });
 
 test("a remote empty answer yields the local run with from local or one empty answer naming both sides", async () => {
   localRead.mockReturnValue(local);
-  expect(await board()).toEqual({ code: 0, out: JSON.stringify(local) });
+  expect(await board()).toEqual({ code: 0, out: JSON.stringify({ ...local, cli }) });
   expect(await board(offer(remoteEmpty), "--root", "local-state", "--release", "local-releases/*"))
-    .toEqual({ code: 0, out: JSON.stringify({ ...local, from: "local" }) });
+    .toEqual({ code: 0, out: JSON.stringify({ ...local, from: "local", cli }) });
   expect(localRead).toHaveBeenLastCalledWith(process.cwd(), ["local-state"], ["local-releases/*"], expect.any(Number));
 
   localRead.mockReturnValue(localEmpty);

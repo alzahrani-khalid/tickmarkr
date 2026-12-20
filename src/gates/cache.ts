@@ -1,3 +1,4 @@
+import { nodeVersions, readNodeRuntimes, sameNodeVersions, type NodeVersions } from "../run/node-runtime.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -124,6 +125,7 @@ export function runnerInputsHash(env: NodeJS.ProcessEnv = process.env): string {
 
 export interface GateEnvironmentInput {
   nodeRuntime?: string;
+  gateNodeVersion?: string;
   /** the runner inputs hash; defaults to this process's (runnerInputsHash) */
   runner?: string;
   lockfile?: string;
@@ -137,6 +139,7 @@ export interface GateEnvironmentInput {
 
 export interface EnvironmentParts {
   nodeRuntime: string;
+  gateNodeVersion: string;
   runner: string;
   lockfile: string;
   capacity: RunCapacity;
@@ -146,6 +149,7 @@ export interface EnvironmentParts {
 
 export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint: string; parts: EnvironmentParts } {
   const nodeRuntime = env.nodeRuntime ?? process.version;
+  const gateNodeVersion = env.gateNodeVersion ?? readNodeRuntimes(env.worktree ?? process.cwd()).gate.version;
   const runner = env.runner ?? runnerInputsHash();
   const lockfile = env.lockfile ?? (env.worktree ? lockfileHash(env.worktree) : "no-lockfile");
   const cap = env.capacity ?? resolvedCapacity();
@@ -168,6 +172,7 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
   // explicit `false` and an npmrc `false` are the same policy for the child that ran.
   const payload = canonicalJson({
     nodeRuntime,
+    gateNodeVersion,
     runner,
     lockfile,
     capacity,
@@ -179,7 +184,7 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
   const fingerprint = createHash("sha256").update(payload).digest("hex").slice(0, 16);
   return {
     fingerprint,
-    parts: { nodeRuntime, runner, lockfile, capacity, selectedSet, verification },
+    parts: { nodeRuntime, gateNodeVersion, runner, lockfile, capacity, selectedSet, verification },
   };
 }
 
@@ -212,6 +217,7 @@ export async function computeVerificationIdentity(params: {
   tree?: string;
   lockfile?: string;
   nodeRuntime?: string;
+  gateNodeVersion?: string;
   verification?: VerificationProtocol;
 }): Promise<VerificationIdentity | undefined> {
   const tree = params.tree ?? (await getWorktreeTree(params.worktree));
@@ -225,6 +231,7 @@ export async function computeVerificationIdentity(params: {
     capacity: params.capacity,
     lockfile: params.lockfile,
     nodeRuntime: params.nodeRuntime,
+    gateNodeVersion: params.gateNodeVersion,
     scope: params.scope,
     verification: params.verification,
   });
@@ -255,7 +262,7 @@ export function verificationIdentityKey(id: VerificationIdentity): string {
 export function formatReusedDetails(originalDetails: string, id: VerificationIdentity): string {
   const unadorned = originalDetails.replace(/^reused verdict \(identity: [^)]+\):\s*/, "");
   const envDesc = id.envParts
-    ? ` [node=${id.envParts.nodeRuntime}, runner=${id.envParts.runner}, lockfile=${id.envParts.lockfile}, capacity=${describeCapacity(id.envParts.capacity)}${id.envParts.selectedSet ? `, selected=${id.envParts.selectedSet.join(",")}` : ""}, protocol=${id.envParts.verification.protocol}, lifecycle=${id.envParts.verification.lifecycle} (${id.envParts.verification.source})]`
+    ? ` [node=${id.envParts.nodeRuntime}, gateNode=${id.envParts.gateNodeVersion}, runner=${id.envParts.runner}, lockfile=${id.envParts.lockfile}, capacity=${describeCapacity(id.envParts.capacity)}${id.envParts.selectedSet ? `, selected=${id.envParts.selectedSet.join(",")}` : ""}, protocol=${id.envParts.verification.protocol}, lifecycle=${id.envParts.verification.lifecycle} (${id.envParts.verification.source})]`
     : "";
   const gate = id.gate ?? "gate";
   const prefix = `reused ${id.scope === "tip" ? "tip " : ""}verdict (identity: gate=${gate} tree=${id.tree}${id.worktree ? ` worktree=${id.worktree}` : ""} command=${id.command} baseline=${id.baseline} env=${id.environment}${envDesc})`;
@@ -406,6 +413,7 @@ export function resolveVerdictStoreDir(stateDir: string): string {
 }
 
 export interface StoredVerdictRecord {
+  nodeVersions?: NodeVersions;
   key: string;
   identity: VerificationIdentity;
   verdict: CachedVerdict;
@@ -447,20 +455,25 @@ export class VerdictStore {
     }
   }
 
-  // R41: an identity whose lifecycle policy could not be measured is never answered and never
-  // stored — an unknown policy is not comparable to anything, so the battery runs the command.
-  private static unknownPolicy(id: VerificationIdentity): boolean {
-    return id.envParts?.verification?.lifecycle === "unknown";
+  // A caller with a fully measured identity supplies the pair for its checkout.
+  // Low-level callers can still use an opaque identity; new writes bind it to this runtime.
+  private static runtime(id: VerificationIdentity): NodeVersions {
+    return id.envParts
+      ? { daemon: id.envParts.nodeRuntime, gate: id.envParts.gateNodeVersion }
+      : nodeVersions(readNodeRuntimes(id.worktree ?? process.cwd()));
   }
 
   get(id?: VerificationIdentity): CachedVerdict | undefined {
-    if (!id || !id.tree || VerdictStore.unknownPolicy(id)) return undefined;
+    if (!id || !id.tree || id.envParts?.verification?.lifecycle === "unknown") return undefined;
     const key = verificationIdentityKey(id);
     const p = join(this.dir, `verdict-${key}.json`);
     if (existsSync(p)) {
       try {
         const raw = JSON.parse(readFileSync(p, "utf8")) as StoredVerdictRecord;
         // Row 337 (D-2181 D1): an interrupted verdict on disk is never an answer, whatever wrote it.
+        const recorded = raw?.identity?.envParts;
+        const pair = recorded ? { daemon: recorded.nodeRuntime, gate: recorded.gateNodeVersion } : raw?.nodeVersions;
+        if (!sameNodeVersions(pair, VerdictStore.runtime(id))) return undefined;
         const verdict = raw?.verdict;
         if (!verdict || isInterruptedResult(verdict)) return undefined;
         // The lookup key describes the intended environment. The verdict describes what ran.
@@ -474,8 +487,9 @@ export class VerdictStore {
   }
 
   set(id: VerificationIdentity | undefined, verdict: GateResult | CachedVerdict): boolean {
-    if (!id || !id.tree || VerdictStore.unknownPolicy(id)) return false;
-    if (isInfraResult(verdict)) return false;
+    if (!id || !id.tree || id.envParts?.verification?.lifecycle === "unknown" || isInfraResult(verdict)) return false;
+    const runtime = VerdictStore.runtime(id);
+    if (!sameNodeVersions(runtime, runtime)) return false;
 
     mkdirSync(this.dir, { recursive: true });
     this.initSequenceFromDisk();
@@ -485,6 +499,7 @@ export class VerdictStore {
     const record: StoredVerdictRecord = {
       key,
       identity: id,
+      ...(id.envParts ? {} : { nodeVersions: runtime }),
       verdict: {
         gate: verdict.gate ?? id.gate ?? "gate",
         pass: verdict.pass,

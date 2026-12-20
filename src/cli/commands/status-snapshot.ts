@@ -6,10 +6,11 @@ import { GATE_NAMES } from "../../graph/schema.js";
 import { STALE_RUNNING_RECOVERY } from "../../run/daemon.js";
 import { decisionCommands } from "../../run/decision-verbs.js";
 import { effectiveEvents, fatalRunEndCause, Journal, type JournalEvent } from "../../run/journal.js";
+import { currentRuntimeStop } from "../../run/node-runtime.js";
 import { UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, livePhases, readRunRecord, recordProjection, runningGateLimits, statusRunInputs } from "./status.js";
+import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, livePhases, readRunRecord, recordProjection, runningGateLimits, sanitizeTaskText, statusRunInputs } from "./status.js";
 
 const instant = z.iso.datetime({ offset: true });
 const gate = z.enum(["unknown", "not-run", "disabled", "queued", "running", "passed", "failed"]);
@@ -23,6 +24,7 @@ export const StatusSnapshotSchema = z.strictObject({
   observedAt: instant,
   daemon: z.enum(["alive", "dead", "unknown"]),
   lifecycle: z.enum(["PENDING", "RUNNING", "PARTIAL", "APPROVED", "COMPLETE", "UNKNOWN"]),
+  runtimeStop: z.string().optional(),
   verdict: z.strictObject({
     green: z.boolean(),
     fatal: z.boolean(),
@@ -100,6 +102,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const source = join(cwd, stateDirName(cwd), "runs", original.runId, "journal.jsonl");
   const { graph, record, operator, removed } = statusRunInputs(loaded, original, source);
   const events = effectiveEvents(record.events);
+  const stop = currentRuntimeStop(events);
   const liveness = daemonLiveness(events);
   const daemon = liveness.state;
   const sequence = original.raw.split("\n").length - (original.raw.endsWith("\n") ? 1 : 0);
@@ -165,9 +168,10 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const degraded = newestDegradedCapture(events);
   return StatusSnapshotSchema.parse({
     version: 1, runId: record.runId, sequence: original.raw.length ? sequence : 0,
-    observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: state.lifecycle,
+    observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: stop === undefined ? state.lifecycle : "PARTIAL",
+    ...(stop === undefined ? {} : { runtimeStop: sanitizeTaskText(stop) }),
     verdict: {
-      green: state.green, fatal: fatalRunEndCause(events) !== undefined, currentTip: state.currentTip,
+      green: stop === undefined && state.green, fatal: fatalRunEndCause(events) !== undefined, currentTip: state.currentTip,
       buckets: Object.fromEntries(Object.entries(state.buckets).map(([name, ids]) => [name, ids ?? null])),
       outstanding: !readable ? { known: false, reason: "complete journal holds an invalid line" }
         : state.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }

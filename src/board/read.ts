@@ -2,10 +2,12 @@
 // tests/fixtures/board/reference/summarize.py lines 425–560 (history_p50, suite_progress, expand, release_status and
 // main), under tests/fixtures/board/PORT-RULES.md rules R1–R14. It reads files only: never git, never a process (R10).
 // The one call beyond the file system is the lock's `process.kill(pid, 0)` liveness probe (R5), which spawns nothing.
-import { closeSync, constants, fstatSync, openSync, readlinkSync, statfsSync, readdirSync, readFileSync, realpathSync, statSync, lstatSync, type Dirent } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readlinkSync, statfsSync, readdirSync, readFileSync, realpathSync, lstatSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { readHostIdentity } from "../run/host-identity.js";
+import { decisionCommands, type DecisionCommands } from "../run/decision-verbs.js";
+import { newestPark } from "../run/newest-park.js";
 import { probePid } from "../run/lock.js";
 import { readJournalSnapshot, type JournalSnapshot } from "../run/journal.js";
 import { TaskSchema, type RunGraph } from "../graph/schema.js";
@@ -14,6 +16,10 @@ import { runTruth, type RunTruth } from "./run-truth.js";
 import { haltFields, type HaltFields } from "./halt.js";
 import { bindHost, engagementEvidence, isEngagementStart, qualifiedId, type BoardHost, type LockClaim, type ReaderIdentity } from "./host.js";
 import { byCodePoint, nextBoundary, runSpec, successorSpec, supersedingRelease, type NextSpec } from "./next.js";
+import {
+  configuredRoots, isDir, isFile, join, mtimeNs, newerRun, pyJoin, realOr, runUnder, rootSource,
+  type BoardRoots, type RunCandidate,
+} from "./roots.js";
 
 export type ReleaseStage = { name: string; state: "pending" | "running" | "done" | "failed"; detail: string };
 export type ReleaseSnapshot = {
@@ -21,11 +27,14 @@ export type ReleaseSnapshot = {
   stages: ReleaseStage[];
 };
 /** Wire contract version 1 (R1): a full snapshot, or exactly the empty answer. */
-export type RunBoard = (RunTruth & HaltFields & { // R13 (queue row 398): the summary with run-truth applied
+type BoardNeed = RunTruth["needsYou"][number] & { offers?: DecisionCommands["commands"]; noDecision?: string };
+export type RunBoard = (Omit<RunTruth, "needsYou"> & HaltFields & {
+  needsYou: BoardNeed[]; // R13 (queue row 398): the summary with run-truth applied
   version: 1; readAt: string; host?: BoardHost; release: ReleaseSnapshot | null; spec: string | null;
   /** R12 (queue row 393, D-2187 add.16): the release card's version when it is newer than this ended or halted run, else null */
   supersededBy: string | null;
   next: NextSpec | null;
+  roots?: BoardRoots;
 }) | { version: 1; empty: string };
 
 // ---- Python semantics the reader needs (S1–S5; summarize.ts keeps its own copies private) ----
@@ -75,18 +84,6 @@ function dur(sec: number): string {
 // ---- files and paths, with posixpath's string rules so a path reads back as it was given ----
 
 const lexists = (p: string): boolean => { try { return lstatSync(p, { throwIfNoEntry: false }) !== undefined; } catch { return false; } };
-const isDir = (p: string): boolean => { try { return statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false; } catch { return false; } };
-const isFile = (p: string): boolean => { try { return statSync(p, { throwIfNoEntry: false })?.isFile() ?? false; } catch { return false; } };
-const mtimeNs = (p: string): bigint | null => { try { return statSync(p, { bigint: true, throwIfNoEntry: false })?.mtimeNs ?? null; } catch { return null; } };
-/** A path's PHYSICAL target (queue row 394, D-2187 add.52): libc realpath, as the kernel and Python resolve it, never
- *  node's realpathSync, which collapses `..` as text first (so `A/alias/..`, alias -> B/src, would read as A, not B).
- *  A path that does not exist is its longest existing prefix's real path with the rest appended. */
-const realOr = (p: string): string => {
-  try { return realpathSync.native(p); } catch {
-    const up = dirname(p);
-    return up === p ? resolve(p) : resolve(realOr(up), basename(p));
-  }
-};
 /** A session path made absolute. A `..` segment names the parent of what the kernel reaches, so such a path is its
  *  physical target (D-2187 add.52); any other keeps its spelling, tidied (R2 shows its roots as the session spells them). */
 const sessionPath = (cwd: string): string => (/(^|\/)\.\.(\/|$)/.test(cwd) ? realOr(cwd) : resolve(cwd));
@@ -99,10 +96,6 @@ function pySplit(p: string): [string, string] {
   const head = p.slice(0, i);
   return [head && !/^\/+$/.test(head) ? head.replace(/\/+$/, "") : head, p.slice(i)];
 }
-const pyJoin = (a: string, b: string): string => (b.startsWith("/") ? b : a === "" || a.endsWith("/") ? a + b : `${a}/${b}`);
-/** os.path.join, never node's join: no `..` collapses as text, so every read goes where the kernel goes (D-2187 add.52). */
-const join = (...parts: string[]): string => parts.reduce(pyJoin);
-
 // ---- expand (R3): ~, then glob.glob's rules, each pattern's matches sorted by code point ----
 
 const MAGIC = /[*?[]/;
@@ -176,10 +169,16 @@ function glob(pat: string, dironly = false): string[] {
     .map((n) => pyJoin(d, n)));
 }
 
-function expand(cwd: string, patterns: readonly string[]): string[] {
-  const home = (p: string) => (p === "~" || p.startsWith("~/") ? homedir().replace(/\/+$/, "") + p.slice(1) || "/" : p);
+const expandHome = (p: string): string =>
+  p === "~" || p.startsWith("~/") ? homedir().replace(/\/+$/, "") + p.slice(1) || "/" : p;
+
+function expandPattern(cwd: string, pattern: string): string[] {
   const base = cwd.replace(/[*?[]/g, "[$&]"); // glob.escape: a relative pattern's folder is literal
-  return patterns.map(home).flatMap((p) => glob(isAbsolute(p) ? p : pyJoin(base, p)).sort(byCodePoint));
+  return glob(isAbsolute(pattern) ? pattern : pyJoin(base, pattern)).sort(byCodePoint);
+}
+
+function expand(cwd: string, patterns: readonly string[]): string[] {
+  return patterns.map(expandHome).flatMap(pattern => expandPattern(cwd, pattern));
 }
 
 /** Each real path once, first occurrence kept (R3). */
@@ -311,13 +310,22 @@ function identity(at: ReturnType<typeof enclosing>): Identity | null {
 const sameProject = (a: Identity, b: Identity): boolean => a.common === b.common
   || (a.readable && b.readable && (a.hop === b.common || b.hop === a.common));
 
+/** For a missing root, require a known foreign checkout before excluding it. */
+function projectFilter(cwd: string): (physical: string, present: boolean) => boolean {
+  const own = identity(enclosing(realOr(cwd)));
+  return (physical, present) => {
+    if (!own) return false;
+    const project = identity(enclosing(physical));
+    return project ? !sameProject(own, project) : present;
+  };
+}
+
 /** The given paths split into the session's project and the rest; a session outside every repository counts all (R3).
  *  The session path and each given path are read at their physical targets (D-2187 add.29, add.52), so a symlink counts as the
  *  project it points into, never the one it sits in or its spelling; R2's own roots are read the same way. */
 function ownProject(cwd: string, paths: readonly string[]): { counted: string[]; ignored: string[] } {
-  const own = identity(enclosing(realOr(cwd)));
-  if (own === null) return { counted: [...paths], ignored: [] };
-  const keep = paths.map((p) => { const id = identity(enclosing(realOr(p))); return id !== null && sameProject(own, id); });
+  const otherProject = projectFilter(cwd);
+  const keep = paths.map(p => !otherProject(realOr(p), true));
   return { counted: paths.filter((_, i) => keep[i]), ignored: paths.filter((_, i) => !keep[i]) };
 }
 
@@ -675,21 +683,26 @@ function readNextSpec(root: string, runDir: string, journal: JournalSnapshot, gr
 /** The newest run across the state roots, as wire contract version 1 (R1), at `now` (epoch seconds). Invalid input
  *  throws a nonempty error (R9). */
 export function readRunBoard(cwd: string, roots: readonly string[], releases: readonly string[], now: number): RunBoard {
-  const { counted: searched, ignored, repo } = searchRoots(cwd, roots);
+  const session = sessionPath(cwd);
+  const { counted: repo, ignored } = ownCheckoutRoots(session);
+  const given = configuredRoots(roots.map(root => {
+    const pattern = expandHome(root);
+    const isGlob = MAGIC.test(pattern);
+    const paths = isGlob ? expandPattern(session, pattern) : [pyJoin(session, pattern)];
+    return { root, isGlob, paths };
+  }), projectFilter(session));
+  const searched = once([...repo, ...given.counted]);
   const releaseDirs = releaseFolders(cwd, releases);
-  let best: { root: string; runs: string; name: string; t: bigint } | null = null;
+  let best: (RunCandidate & { root: string; runs: string }) | undefined;
   for (const root of searched) {
-    const runs = join(root, "runs");
-    if (!isDir(runs)) continue;
-    for (const name of readdirSync(runs).sort(byCodePoint)) { // name order, then the newest mtime; the later name wins a tie (R4)
-      const t = mtimeNs(join(runs, name, "journal.jsonl"));
-      if (t !== null && (!best || t > best.t || (t === best.t && byCodePoint(name, best.name) > 0))) best = { root, runs, name, t };
-    }
+    const candidate = runUnder(root, repo.includes(root), given);
+    if (candidate && (!best || newerRun(candidate, best))) best = { ...candidate, root, runs: join(root, "runs") };
   }
   if (!best) {
-    const foreign = [...ignored, ...releaseDirs.ignored]; // R11: never searched, but named so the empty board says why
+    const foreign = [...once([...ignored, ...given.ignored]), ...releaseDirs.ignored];
     const under = searched.length ? ` under ${searched.join(", ")}` : ""; // every R2 root may be another project's (row 394)
-    return { version: 1, empty: `no tickmarkr run${under}${foreign.length ? `; ignored as another project's: ${foreign.join(", ")}` : ""}` };
+    const problems = given.problems.map(({ root, state }) => `${root}: ${state}`);
+    return { version: 1, empty: `no tickmarkr run${under}${foreign.length ? `; ignored as another project's: ${foreign.join(", ")}` : ""}${problems.length ? `; configured roots: ${problems.join(", ")}` : ""}` };
   }
   const runDir = join(best.runs, best.name);
   // The line is the --park token. The reader numbers every line itself, overriding any `_line` the journal carries, so
@@ -697,6 +710,16 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const journal = readJournalSnapshot(join(runDir, "journal.jsonl"));
   const events: (Dict & { _line: number })[] = lfLines(journal.classifiedRaw)
     .flatMap((l, i) => (startsJson(l) ? [{ ...JSON.parse(l), _line: i + 1 }] : []));
+  // The reference timeline requires a time. An untimed park can still explain why no decision is possible.
+  // Anchor only its display span at the preceding event; never invent a binding or count it as a fresh observation.
+  let previous: string | undefined;
+  const untimed = new Set<number>();
+  for (const e of events) {
+    if (e.event === "task-human" && (typeof e.ts !== "string" || !e.ts)) {
+      untimed.add(e._line);
+      e.ts = previous ?? "1970-01-01T00:00:00Z";
+    } else if (typeof e.ts === "string") previous = e.ts;
+  }
   const graphPath = join(runDir, "graph.json");
   const graph: unknown = mtimeNs(graphPath) !== null ? JSON.parse(read(graphPath)) : { tasks: [] };
   const telPath = join(runDir, "telemetry.jsonl");
@@ -705,7 +728,6 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const runId = validRunId(events, best.name);
   const completeThrough = lfLines(journal.raw).length - 1;
   const start = [...events].reverse().find((row) => isEngagementStart(row) && row._line <= completeThrough);
-  const startIndex = start ? events.indexOf(start) : -1;
   const lock = lockState(best.root);
   const owner = bindHost(lock, start, best.name, readerIdentity());
   const { pid } = owner;
@@ -717,7 +739,14 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   // R13 (queue row 398, D-2187 add.24): a run that cannot finish says so and names its roots, and each failed task
   // adds its retry entry beside the park entries
   const summary = runTruth(summarize(events, graph, pid, alive, now, hist, telemetry, suiteProgress(runDir)), events);
-  const needsYou = summary.needsYou.map((n) => ({ ...n, cmd: n.cmd.replaceAll("{run}", () => runId) }));
+  const needsYou = summary.needsYou.map((need): BoardNeed => {
+    if (need.kind === "failed") return { ...need, cmd: need.cmd.replaceAll("{run}", () => runId) };
+    // The same classified, physically numbered rows status uses, not the pane's timeline or a second file read.
+    const park = newestPark(journal.events, need.task);
+    const { commands: offers, noDecision } = decisionCommands(runId, need.task, park);
+    const legacy = offers.find(o => o.verb === "approve") ?? offers.find(o => o.verb === "recheck");
+    return { ...need, offers, ...(noDecision && { noDecision }), cmd: legacy?.command ?? `tickmarkr status ${runId}` };
+  });
   const at = new Date(Math.floor(now) * 1000);
   const readAt = `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`;
   // R6b (queue row 334): without a worker sample every phase would schedule at 0 s and floor at a minute, so no ETA.
@@ -726,7 +755,8 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const eta = summary.eta?.cannotFinish || (hist.worker !== null && hist.worker !== undefined) ? summary.eta : null;
   const chosen = chooseRelease(releaseDirs.counted);
   const release = chosen && releaseCard(chosen.dir, now);
-  const { latest, boundSec } = engagementEvidence(events, startIndex, completeThrough, hist.test);
+  const observed = untimed.size ? events.filter(e => !untimed.has(e._line)) : events;
+  const { latest, boundSec } = engagementEvidence(observed, start ? observed.indexOf(start) : -1, completeThrough, hist.test);
   const host: BoardHost | undefined = alive === null && owner.name
     ? { name: owner.name, relation: owner.relation === "foreign" ? "foreign" : "unknown", boundSec }
     : undefined;
@@ -735,6 +765,7 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const supersededBy = supersedingRelease(cutoff, chosen, release?.version);
   const next = cutoff !== null && supersededBy === null && repo.includes(best.root)
     ? readNextSpec(best.root, runDir, journal, graph, cutoff) : null;
+  const rootInfo = rootSource(best.root, given);
   return { version: 1, ...summary, ...halt, ...(host && { host }),
-    runId, needsYou, eta, readAt, release, spec: specName(graph), supersededBy, next };
+    runId, needsYou, eta, readAt, release, spec: specName(graph), supersededBy, next, ...(rootInfo && { roots: rootInfo }) };
 }

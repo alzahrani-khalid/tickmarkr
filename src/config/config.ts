@@ -63,10 +63,10 @@ export const MapEntrySchema = z.object({
 export type MapEntry = z.infer<typeof MapEntrySchema>;
 
 const DeclaredVendorSchema = z.string().trim().min(1, "vendor must be nonempty");
-// OBS-1182: effort is launch metadata only these CLIs accept (claude --effort, codex -c
+// OBS-1182: effort is launch metadata (Claude and FreeHand --effort, Codex -c
 // model_reasoning_effort=). Every other adapter's override refuses the key outright, so config
 // load and the emitted JSON schema both reject an effort that could never be launched.
-export const EFFORT_ADAPTERS = ["claude-code", "codex"] as const;
+export const EFFORT_ADAPTERS = ["claude-code", "codex", "freehand"] as const;
 const EffortEnum = z.enum(EFFORTS, {
   error: (iss) => `Invalid effort: expected one of "low"|"medium"|"high" (got ${JSON.stringify(iss.input)})`,
 });

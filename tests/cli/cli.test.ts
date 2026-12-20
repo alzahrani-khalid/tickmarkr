@@ -1024,6 +1024,7 @@ describe("built-cli helper (OBS-96 piece 1)", () => {
     "tests/cli/bin.test.ts": "the built CLI responds identically through every bin symlink",
     "tests/cli/cli.test.ts": "built CLI: help/-h/--help exit 0 with USAGE on stdout",
     "tests/cli/focused-verify-exit.test.ts": "the built CLI gives a sandboxed fake worker a focused daemon fixture red then green with matching commits and no full proof",
+    "tests/cli/route.test.ts": "built CLI: literal argv, repeated files, stdout JSON, no launches or writes even on refusal",
     "tests/cli/version.test.ts": "the built CLI's version command reports the same version string as the package manifest",
     "tests/e2e/deaf-board.e2e.test.ts": "pointer report, then Down: the built CLI moves the selection",
   };
@@ -1302,6 +1303,7 @@ describe("OBS-96 fix (piece 3) — dist mid-suite rewrite race", () => {
       "tests/cli/bin.test.ts",
       "tests/cli/cli.test.ts",
       "tests/cli/focused-verify-exit.test.ts",
+      "tests/cli/route.test.ts",
       "tests/cli/version.test.ts",
       "tests/e2e/deaf-board.e2e.test.ts",
     ]);

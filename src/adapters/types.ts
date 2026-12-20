@@ -40,7 +40,7 @@ export type ModelProbeError = typeof MODEL_PROBE_ERRORS[number];
 // Queue rows 353, 362 and 367 R3 (D-2187 condition 2): the probe's typed failure class. Every class stays
 // unroutable (authed false); it changes only the record and the word each surface renders for it.
 export type ModelProbeFailure = "launch-fault" | "timeout";
-export interface ModelAuth { authed: boolean; reason?: string; cause?: "unknown-model"; failure?: ModelProbeFailure; probeError?: ModelProbeError; probedAt: string; identity?: string }
+export interface ModelAuth { context?: string; authed: boolean; reason?: string; cause?: "unknown-model"; failure?: ModelProbeFailure; probeError?: ModelProbeError; probedAt: string; identity?: string }
 /** Rows 353 and 367 R3: the failed verdict's word — a launch fault or a timeout is never rendered as a sign-out. */
 export const failedVerdictLabel = (failure: ModelProbeFailure | undefined): string =>
   failure === "launch-fault" ? "launch fault" : failure === "timeout" ? "timed out" : "unauthed";
@@ -52,7 +52,13 @@ export interface ModelListing extends ModelListingOutcome { models: string[] }
 export interface ModelRetirement { retiresAt: string; successor?: string }
 // Queue row 502; D-2187 add.363: fetched facts belong to the observed identity, never a floating alias.
 export interface ModelFacts { as: string; score?: number; priceIn?: number; priceOut?: number; speed?: number; name?: string }
+// A process-local veto, not a probe. Symbols cannot leak into doctor.json when a
+// runtime writer persists a readmission or other unrelated verdict.
+export const INVENTORY_BLOCKS = Symbol("fleet inventory exclusions");
 export interface AuthHealth {
+  [INVENTORY_BLOCKS]?: ReadonlySet<string>;
+  observation?: { context: string; at: string; previousVersion?: string;
+    lastListing?: { models: string[]; at: string }; previousAliases?: Record<string, string> };
   installed: boolean; authed: boolean; version?: string; models: string[]; note?: string;
   // v1.5 MODEL-02: ISO timestamp — additive-optional, pre-v1.5 doctor.json lacks it, readers use ?.
   modelsDetectedAt?: string;
@@ -68,6 +74,8 @@ export interface AuthHealth {
   modelAuth?: Record<string, ModelAuth>;
   modelIdentities?: Record<string, string>;
   modelFacts?: Record<string, ModelFacts>;
+  // Billing observed by doctor, independent of the configured tier and model vendor.
+  modelBilling?: Record<string, BillingChannel["channel"]>;
   // v2.6.4 T2 (B1a): per listed model — null = listed with NO retirement notice (known clean), a record
   // = the CLI's notice; v2.6.9 also records a hidden row's dated notice (never null for a hidden row, D-1526).
   // A missing key is unknown (the CLI's notice was absent or malformed); the whole
@@ -332,6 +340,7 @@ export const ADAPTER_PROMPT_GLYPHS = {
   "grok": ">",
   "kimi": ">",
   "qwen": ">",
+  "freehand": ">",
   "omp": ">",
   "agy": ">",
   "prime-agent": ">",
@@ -481,7 +490,11 @@ export interface WorkerAdapter {
   probeConcurrency?: number;
   probe(): Promise<AuthHealth>;
   channels(cfg: TickmarkrConfig): BillingChannel[];
-  // OBS-1182: `effort` absent = the CLI's own default; only claude-code and codex render it.
+  /** Extract the CLI's failure text from raw output. An empty string means no failure text. */
+  failureText?(raw: string): string;
+  /** A single optional line in the worker harness contract. */
+  workerBriefLine?: string;
+  // OBS-1182: `effort` absent = the CLI's own default; adapters that support effort render it.
   headlessCommand(promptFile: string, model: string, effort?: Effort, output?: "stream"): string;
   // llm.ts opts judge/review calls into streaming; workers and consults retain the text command.
   streamTurn?(raw: string): StreamTurn;
@@ -518,6 +531,8 @@ export interface WorkerAdapter {
   // Fails OPEN to [] — deliberate inversion of the gates' fail-closed posture: detection is advisory,
   // a broken list surface must never fail an otherwise-healthy doctor.
   listModels?(): Promise<string[]>;
+  // The auth probe snapshots the listing and its account evidence together.
+  probeListsModels?: true;
   // Declarative runner only: it sees the command's exit status, so it can attest an empty list.
   listModelsResult?(): Promise<ModelListing>;
   // v1.5 MODEL-05: cache-backed adapters (codex) know when the knowledge was actually FETCHED, not
@@ -568,12 +583,14 @@ export interface WorkerAdapter {
   hardcodedFlags?: { binary: string; flags: string[] };
 }
 
-export function channelsFromConfig(adapterId: string, cfg: TickmarkrConfig): BillingChannel[] {
+export function channelsFromConfig(
+  adapterId: string, cfg: TickmarkrConfig, readVendor?: (model: string) => string | undefined,
+): BillingChannel[] {
   const e = cfg.tiers[adapterId];
   if (!e) return [];
   return Object.entries(e.models).flatMap(([model, tier]) => {
     const override = e.modelOverrides?.[model];
-    const vendor = override?.vendor ?? e.vendor;
+    const vendor = override?.vendor ?? (readVendor ? readVendor(model) : e.vendor);
     // Parsed configs guarantee this only occurs for invalid data, but direct callers must fail closed
     // too: an undeclared vendor is not review diversity and provider prefixes are never provenance.
     if (!vendor?.trim()) return [];

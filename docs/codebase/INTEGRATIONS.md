@@ -5,7 +5,7 @@
 > Tickmarkr is a spec-driven orchestration harness for AI coding **agent CLIs**. It deliberately has no
 > database, no backend services, and no network APIs — this is a stated invariant in `CLAUDE.md`
 > ("state is files + git only"). What would normally be "external integrations" in a web app are,
-> here, **subprocess CLIs**: seven AI coding-agent CLIs it dispatches work to, plus the `herdr` terminal
+> here, **subprocess CLIs**: AI coding-agent CLIs it dispatches work to, plus the `herdr` terminal
 > multiplexer CLI it optionally uses as an execution driver and the `orca` CLI it uses as an
 > auto-detected-inside-Orca or explicitly named one. Every integration in this document is a
 > local binary invoked with `spawn`/`bash -lc`, never an HTTP call.
@@ -15,6 +15,8 @@
 **AI coding-agent CLIs (the "workers"):**
 
 Tickmarkr never calls a vendor HTTP API directly. It shells out to a locally installed CLI, which handles its own auth/billing with the vendor. Each adapter implements the same `WorkerAdapter` interface (`src/adapters/types.ts:10-20`): `probe()`, `channels()`, `headlessCommand()`, `interactiveCommand()`, `invoke()`, `parse()`.
+
+The list below covers the seven AI coding-agent CLIs in the original native roster and FreeHand.
 
 - **claude-code** (`claude` binary) - vendor `anthropic` - `src/adapters/claude-code.ts`
   - Headless: `claude -p "$(cat <prompt>)" --model <model> --permission-mode acceptEdits --output-format text`
@@ -50,6 +52,12 @@ Tickmarkr never calls a vendor HTTP API directly. It shells out to a locally ins
 - **kimi** (`kimi` binary) - vendor `moonshot` - `src/adapters/kimi.ts`
   - Headless: `kimi -p "$(cat <prompt>)" --model <model> --permission-mode acceptEdits --output-format text`
   - Interactive: `kimi --model <model> --permission-mode acceptEdits "$(cat <prompt>)"`
+
+- **freehand** (`freehand` binary) — vendor `mixed` — `src/adapters/freehand.ts`
+  - Worker launches use `freehand --provider '<provider>' --model '<model>' [--effort '<effort>'] -p '-' --json < '<prompt>'`. Tickmarkr splits the model ID at the first slash and uses the same headless command in a visible pane.
+  - For `openai-chat`, the adapter reads `api_base` and `api_key_env` from `$FREEHAND_HOME/config.json` or `~/.freehand/config.json`. It passes the environment variable name and requires an HTTP(S) endpoint free of credentials, query and fragment.
+  - FreeHand skips the workspace trust prompt in headless mode. In an untrusted worktree, FreeHand omits project instructions and skills and reports the omission on stderr when applicable.
+  - Only the final JSON result with status `done` or `replied` and a schema-1 session supplies a summary to the worker trailer parser. The adapter probes with `--version` and `status` and uses the status exit code for auth. FreeHand ships without default tiers or channels. [FreeHand 0.1.5 CLI usage](https://github.com/microsoft/FreeHand/blob/v0.1.5/docs/usage.md)
 
 **Auth/health probing:**
 - `probeVersion(bin)` runs `<bin> --version` with a 10s timeout; installed+exit 0 is treated as "authed assumed", with real auth/quota failures only detected later from CLI output at dispatch time (`src/adapters/claude-code.ts:31-40`, note field: "auth assumed; verified at dispatch")

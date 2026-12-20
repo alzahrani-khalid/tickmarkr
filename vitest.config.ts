@@ -1,6 +1,7 @@
 import { VITEST_CACHE_ENV, worktreeVitestCache } from "./src/gates/test-manifest.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { configDefaults, coverageConfigDefaults, defineConfig, type Plugin } from "vitest/config";
 import type { SerializedError } from "vitest/node";
@@ -63,72 +64,140 @@ export const DIST_COUPLED_TESTS = [
   "tests/cli/bin.test.ts", // reader: builds a private entry, links each bin name to it and packs ROOT
   "tests/cli/cli.test.ts", // reader: spawns the helper's entry (ROOT when current, else private)
   "tests/cli/focused-verify-exit.test.ts", // reader: sandboxed worker uses the helper's built entry
+  "tests/cli/route.test.ts", // reader: offline routing through the built binary
   "tests/cli/version.test.ts", // reader: as cli.test.ts
   // reader (OBS-965): pty-spawns the helper's entry. Its body is TICKMARKR_E2E-gated (skipped under `npm test`),
   // but the file is still collected, and `npm run e2e` runs it for real.
   "tests/e2e/deaf-board.e2e.test.ts",
 ];
 
-/** OBS-96: include write metadata so rebuilding identical bytes still fails the comparison. */
-export function snapshotRootDist(root: string): Map<string, string> {
+// Include write metadata so rewriting identical bytes still fails the comparison.
+function snapshotTree(root: string, tree: string, strict = false): Map<string, string> {
   const snapshot = new Map<string, string>();
   const ancestors = new Set<string>();
   const stamp = (entry: BigIntStats) =>
     `${entry.dev}:${entry.ino}:${entry.mode}:${entry.mtimeNs}:${entry.ctimeNs}`;
-  const visit = (rel: string) => {
+  const visit = (rel: string, optional: boolean) => {
     const path = join(root, rel);
-    const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    const entry = lstatSync(path, { bigint: true, throwIfNoEntry: !optional });
     if (!entry) return;
     const link = entry.isSymbolicLink() ? readlinkSync(path) : undefined;
-    const target = link === undefined ? entry : statSync(path, { bigint: true, throwIfNoEntry: false });
+    const target = link === undefined ? entry : statSync(path, { bigint: true, throwIfNoEntry: strict });
     const digest = target?.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : undefined;
     snapshot.set(rel, JSON.stringify([stamp(entry), link, target && stamp(target), digest]));
     if (!target?.isDirectory()) return;
     const id = `${target.dev}:${target.ino}`;
     if (ancestors.has(id)) return;
     ancestors.add(id);
-    for (const name of readdirSync(path)) visit(join(rel, name));
+    for (const name of readdirSync(path)) visit(join(rel, name), !strict);
     ancestors.delete(id);
   };
-  visit("dist");
+  visit(tree, true);
   return snapshot;
 }
 
-const rootDistGuard: Plugin = {
-  name: "tickmarkr-root-dist-guard",
-  configureVitest({ vitest, project }) {
-    if (project !== vitest.projects[0] || vitest.config.mergeReports) return;
-    const root = vitest.config.root;
-    let before: ReturnType<typeof snapshotRootDist> | undefined;
-    let failure: SerializedError | undefined;
-    // Vitest 3.2.7 has resolved --reporter by this hook, but has not instantiated the reporters yet.
-    // Register once for the run, including when the CLI picks a subset of projects or reporters.
-    vitest.config.reporters.unshift({
-      onTestRunStart() {
-        before = snapshotRootDist(root);
-        failure = undefined;
-      },
-      onTestRunEnd(_modules, errors) {
-        const baseline = before;
-        if (!baseline) return;
-        before = undefined;
-        const after = snapshotRootDist(root);
-        const changed = [...new Set([...baseline.keys(), ...after.keys()])]
-          .filter((path) => baseline.get(path) !== after.get(path)).sort();
-        if (changed.length === 0) return;
-        failure = { name: "Error", message: `OBS-96: root dist changed during Vitest: ${changed.join(", ")}`, type: "Unhandled Error" };
-        process.exitCode = 1;
-        vitest.state.catchError(failure, "Unhandled Error");
-        // Vitest dispatches the modern and legacy reporter hooks with separate error arrays.
-        // Attach the failure before the CI record and blob/default reporters read those arrays.
-        (errors as SerializedError[]).push(failure);
-      },
-      onFinished(_files, errors) {
-        if (failure) errors.push(failure);
-      },
-    });
-  },
-};
+export const snapshotRootDist = (root: string): Map<string, string> => snapshotTree(root, "dist");
+
+function changedEntries(before: Map<string, string>, after: Map<string, string>): string[] {
+  return [...new Set([...before.keys(), ...after.keys()])]
+    .filter((path) => before.get(path) !== after.get(path)).sort();
+}
+
+type TempRootSnapshot = Map<string, { entries: Map<string, string> } | { error: string }>;
+
+function snapshotTempRoots(roots: readonly string[]): TempRootSnapshot {
+  const snapshots: TempRootSnapshot = new Map();
+  for (const root of roots) {
+    let parent = resolve(root);
+    try {
+      parent = realpathSync(parent);
+    } catch (error) {
+      // A missing base has no state folder. Let the tree read distinguish absence from other errors.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        snapshots.set(join(parent, ".tickmarkr"), { error: String(error) });
+        continue;
+      }
+    }
+    const state = join(parent, ".tickmarkr");
+    if (snapshots.has(state)) continue;
+    try {
+      snapshots.set(state, { entries: snapshotTree(parent, ".tickmarkr", true) });
+    } catch (error) {
+      snapshots.set(state, { error: String(error) });
+    }
+  }
+  return snapshots;
+}
+
+function tempRootChanges(before: TempRootSnapshot, after: TempRootSnapshot): string | undefined {
+  const failures: string[] = [];
+  for (const state of new Set([...before.keys(), ...after.keys()])) {
+    const start = before.get(state);
+    const end = after.get(state);
+    const unreadable = [
+      start && "error" in start ? `at start: ${start.error}` : "",
+      end && "error" in end ? `at end: ${end.error}` : "",
+    ].filter(Boolean);
+    if (unreadable.length) {
+      failures.push(`${state} unreadable ${unreadable.join("; ")}`);
+      continue;
+    }
+    const changed = changedEntries(
+      start && "entries" in start ? start.entries : new Map(),
+      end && "entries" in end ? end.entries : new Map(),
+    );
+    if (changed.length) failures.push(`${state} changed: ${changed.join(", ")}`);
+  }
+  return failures.length ? `Temp root state guard failed:
+${failures.join("\n")}` : undefined;
+}
+
+function filesystemGuard<T>(
+  name: string,
+  snapshot: (root: string) => T,
+  explainChanges: (before: T, after: T) => string | undefined,
+): Plugin {
+  return {
+    name,
+    configureVitest({ vitest, project }) {
+      if (project !== vitest.projects[0] || vitest.config.mergeReports) return;
+      const root = vitest.config.root;
+      let before: T | undefined;
+      let failure: SerializedError | undefined;
+      // Vitest 3.2.7 has resolved --reporter by this hook, but has not instantiated the reporters yet.
+      // Register once for the run, including when the CLI picks a subset of projects or reporters.
+      vitest.config.reporters.unshift({
+        onTestRunStart() {
+          before = snapshot(root);
+          failure = undefined;
+        },
+        onTestRunEnd(_modules, errors) {
+          const baseline = before;
+          if (baseline === undefined) return;
+          before = undefined;
+          const message = explainChanges(baseline, snapshot(root));
+          if (!message) return;
+          failure = { name: "Error", message, type: "Unhandled Error" };
+          process.exitCode = 1;
+          vitest.state.catchError(failure, "Unhandled Error");
+          // Vitest dispatches the modern and legacy reporter hooks with separate error arrays.
+          (errors as SerializedError[]).push(failure);
+        },
+        onFinished(_files, errors) {
+          if (failure) errors.push(failure);
+        },
+      });
+    },
+  };
+}
+
+const rootDistGuard = filesystemGuard("tickmarkr-root-dist-guard", snapshotRootDist, (before, after) => {
+  const changed = changedEntries(before, after);
+  if (changed.length) return `OBS-96: root dist changed during Vitest: ${changed.join(", ")}`;
+});
+
+export const tempRootGuard = (roots: readonly string[]): Plugin =>
+  filesystemGuard("tickmarkr-temp-root-guard", () => snapshotTempRoots(roots), tempRootChanges);
 
 // The one project that stays single-fork in every layout: its members drive a fake daemon world through group SIGKILLs
 // and a `sleep 30` child, so they run alone after the fan-out, where no foreign child process of another file exists.
@@ -244,7 +313,8 @@ const ciBlobPath = ciBlobValue ? resolve(ciBlobValue) : undefined;
 
 export const createVitestConfig = (forkCapValue: string | undefined, lean = leanCiGuard(), record = ciRecordPath, blob = ciBlobPath) => defineConfig({
   cacheDir: worktreeVitestCache(process.cwd(), process.env[VITEST_CACHE_ENV]),
-  plugins: [rootDistGuard],
+  // A nested runner inherits the base from tests/setup.ts, ahead of its relocated TMPDIR.
+  plugins: [rootDistGuard, tempRootGuard(["/tmp", process.env.TICKMARKR_TEST_BASE_TMPDIR ?? tmpdir()])],
   test: {
     ...(census ? { provide: { testCensus: census } } : {}),
     setupFiles: ["tests/setup.ts"], // v1.51 T2: scrub leaked TICKMARKR_QUALITY/NO_EXPLORE (gate hermeticity)

@@ -1,4 +1,4 @@
-import { boardIdentity, readableLastEvent, type BoardProps } from "./board";
+import { boardIdentity, promptAge, type BoardProps } from "./board";
 import { budget } from "./budget";
 import type { BoardState, RunSnapshot } from "./state";
 import { checkBoard } from "./wire";
@@ -78,7 +78,8 @@ export function parseBoard(ran: BoardRun): BoardState {
  */
 export function copyTarget(snapshot: RunSnapshot | null, posted: unknown): string | undefined {
   if (snapshot === null || snapshot.from === "remote" || typeof posted !== "string") return undefined;
-  const matches = new Set(snapshot.needsYou.map(need => need.cmd).filter(cmd => visible(cmd) === posted));
+  const commands = snapshot.needsYou.flatMap(need => need.offers?.map(offer => offer.command) ?? [need.cmd]);
+  const matches = new Set(commands.filter(cmd => visible(cmd) === posted));
   return matches.size === 1 ? [...matches][0] : undefined;
 }
 
@@ -86,14 +87,15 @@ export function copyTarget(snapshot: RunSnapshot | null, posted: unknown): strin
 export function boardStatusLine(s: RunSnapshot): string {
   const done = s.tasks.filter(t => t.state === "done").length;
   const busy = s.tasks.filter(t => t.state !== "done" && t.state !== "pending").map(t => `${t.id} ${t.state}`);
-  const eventAt = readableLastEvent(s);
+  const now = Date.now() / 1000;
+  const recency = promptAge(s, now);
   const life = s.ended ? "ended" : s.alive === false ? "daemon down" : s.alive === true ? "live"
-    : s.host ? `on ${s.host.name}${eventAt !== null && Date.now() / 1000 - eventAt > s.host.boundSec ? " quiet" : ""}`
+    : s.host ? `on ${s.host.name}${recency ? " quiet" : ""}`
     : "liveness unknown";
   const needs = s.needsYou.length ? ` · NEEDS YOU ${s.needsYou.map(n => n.task).join(", ")}` : "";
   const ci = s.release?.stages.find(g => g.name === "CI");
   const rel = s.release ? ` · ${s.release.version} CI ${ci?.state === "done" ? "green" : ci?.state ?? "?"}` : "";
-  return visible(`tkr ${s.runId.slice(-4)} ${life} · ${done}/${s.tasks.length} done${needs}${busy.length ? " · " + busy.join(", ") : ""}${rel}`);
+  return visible(`tkr ${s.runId.slice(-4)} ${life}${recency ? ` · ${recency}` : ""} · ${done}/${s.tasks.length} done${needs}${busy.length ? " · " + busy.join(", ") : ""}${rel}`);
 }
 
 export const EMPTY_HEAD = "No tickmarkr runs found.";
@@ -101,15 +103,37 @@ export const EMPTY_TAIL = "Compile a spec and review its plan, then run tickmark
 export const WAITING = "Waiting for the first read of the run…";
 const EMPTY_PREFIX = "no tickmarkr run under ";
 
+const plainVersion = /^[0-9]+\.[0-9]+\.[0-9]+$/;
+
+function versionWarning(plugin: string | undefined, cli: string | undefined): string | undefined {
+  if (plugin === undefined || cli === undefined || plugin === cli) return undefined;
+  const pluginText = `plugin ${visible(plugin).replaceAll("\n", "\\n")}`;
+  const cliText = `tickmarkr ${visible(cli).replaceAll("\n", "\\n")}`;
+  if (!plainVersion.test(plugin) || !plainVersion.test(cli)) return `${pluginText} and ${cliText} differ`;
+
+  const pluginParts = plugin.split(".").map(part => BigInt(part));
+  const cliParts = cli.split(".").map(part => BigInt(part));
+  const differing = pluginParts.findIndex((part, index) => part !== cliParts[index]);
+  if (differing === -1) return undefined;
+  return pluginParts[differing] < cliParts[differing]
+    ? `${pluginText} is older than ${cliText} — run claude plugin update tickmarkr@tickmarkr, then restart Claude Code`
+    : `${pluginText} is newer than ${cliText} — run npm i -g tickmarkr@latest`;
+}
+
 /**
  * What the pane draws: the board over the shown snapshot, or one block of visible text. Queue row 408 (D-2187 add.48,
  * add.49): the props pass through the board budget. R239, PORT-RULES B12 draws a fixed error for a remote answer
  * still over a bound after shedding.
  */
 export type BoardView = { props: BoardProps } | { text: string };
-export function view(state: BoardState, marks: "glyph" | "devicons" = "glyph", fit?: number): BoardView {
+export function view(state: BoardState, marks: "glyph" | "devicons" = "glyph", fit?: number, pluginVersion?: string): BoardView {
   if (state.snapshot !== null) {
-    const result = budget({ snap: shown(state.snapshot), error: null, marks, ...(fit === undefined ? {} : { fit }) });
+    const warning = versionWarning(pluginVersion, state.snapshot.cli);
+    const result = budget({
+      snap: shown(state.snapshot), error: null, marks,
+      ...(fit === undefined ? {} : { fit }),
+      ...(warning === undefined ? {} : { versionWarning: warning }),
+    });
     return state.snapshot.from === "remote" && !result.fits
       ? { text: "the remote board answer is too large to draw" }
       : { props: result.props };

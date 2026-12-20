@@ -11,6 +11,7 @@ import { doctor } from "../../src/cli/commands/doctor.js";
 import { verify, verifyStateDir } from "../../src/cli/commands/verify.js";
 import { LAUNCHSERVICES_PROBE_CEILING_MS, resetLaunchServicesProbeForTests, setLaunchServicesProbeForTests, type ProbeTimer } from "../../src/run/launchservices-check.js";
 import { COMMIT, makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
+import { expectLaunchServicesVerdict } from "./launchservices-verdict.js";
 
 const PID = 412;
 const identity = `  ${PID} Thu Oct  1 09:12:05 2026     /System/Library/CoreServices/launchservicesd\n`;
@@ -113,7 +114,6 @@ test("test: through production verify a count of 200000 or 200000+ refuses with 
     expect(existsSync(verifyStateDir(refusedRepo))).toBe(false);
     expect(t.calls).toHaveLength(2);
   }
-  const verdict = (r: { out: string; code: number }) => ({ code: r.code, rows: r.out.split("\n").filter((s) => /^(PASS|FAIL) /.test(s)) });
   // Keep the real verify and gate command path; the sandbox denies only the lease's process census.
   vi.doMock("../../src/run/lease.js", async (importOriginal) => ({
     ...await importOriginal<typeof import("../../src/run/lease.js")>(),
@@ -125,9 +125,9 @@ test("test: through production verify a count of 200000 or 200000+ refuses with 
     const { setLaunchServicesProbeForTests: setGateProbe, resetLaunchServicesProbeForTests: resetGateProbe } = await import("../../src/run/launchservices-check.js");
     resetGateProbe();
     const referenceMarker = join(makeTestTempDir("tickmarkr-ports-reference-"), "gate.log");
-    const reference = verdict(await gateVerify(["--no-review"], repoWithGate(referenceMarker)));
-    expect(reference.code).toBe(0);
-    expect(reference.rows).toContain("PASS test");
+    // Each marker is unique and part of the base commit: one capture and one candidate execution.
+    expectLaunchServicesVerdict(await gateVerify(["--no-review"], repoWithGate(referenceMarker)), "ran", "unprobed");
+    expect(readFileSync(referenceMarker, "utf8")).toBe("xx");
     for (const [row, output] of [
       ["below", top("199999")], ["down mark", top("199999-")],
       ["prefix", top("+200000")], ["double mark", top("200000++")],
@@ -137,8 +137,8 @@ test("test: through production verify a count of 200000 or 200000+ refuses with 
       const t = transport(identity, output);
       setGateProbe({ platform: "darwin", spawn: t.spawnPs, spawnTop: t.spawnTop });
       const marker = join(makeTestTempDir("tickmarkr-ports-gate-"), "gate.log");
-      expect(verdict(await gateVerify(["--no-review"], repoWithGate(marker))), row).toEqual(reference);
-      expect(readFileSync(marker, "utf8").length, row).toBeGreaterThan(0);
+      expectLaunchServicesVerdict(await gateVerify(["--no-review"], repoWithGate(marker)), "ran", row);
+      expect(readFileSync(marker, "utf8"), row).toBe("xx");
       expect(diagnostics.filter((line) => line.startsWith("verify: ports ")), row)
         .toEqual([`verify: ports ${row === "below" || row === "down mark" ? "199999" : "unknown"}`]);
       expect(t.calls, row).toHaveLength(2);
@@ -161,8 +161,8 @@ test("test: through production verify a count of 200000 or 200000+ refuses with 
       return child(top("1234", 377));
     }) as typeof spawn;
     setGateProbe({ platform: "darwin", spawn: restartPs, spawnTop: restartTop });
-    expect(verdict(await gateVerify(["--no-review"], restartedRepo))).toEqual(reference);
-    expect(readFileSync(restartedMarker, "utf8").length).toBeGreaterThan(0);
+    expectLaunchServicesVerdict(await gateVerify(["--no-review"], restartedRepo), "ran", "restarted");
+    expect(readFileSync(restartedMarker, "utf8")).toBe("xx");
     expect(restartCalls.map((call) => call[0])).toEqual(["/bin/ps", "/usr/bin/top", "/bin/ps"]);
     expect(restartCalls[1]?.at(-1)).toBe("377");
     expect(readDoctor(restartedRepo)?.fake?.launchServices).toMatchObject({ pid: 412,

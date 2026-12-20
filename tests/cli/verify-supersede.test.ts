@@ -293,7 +293,9 @@ test("every supersede refusal leaves the run journal byte identical and a previo
   expect(scopeReport.owed).toMatchObject({ debt: 1, superseded: [], refused: "the verdict is not green" });
   for (const line of recipe(obligation)) expect(scopeReport.owed.recover.join("\n")).toContain(line);
   const scopeText = await refused(journal, argv.filter((a) => a !== "--json"), repo);
-  expect(scopeText.out).toContain("verify --record refused supersede: the verdict is not green");
+  expect(scopeText.code).toBe(2);
+  expect(scopeText.out.split("\n")[0]).toBe("verify --record refused supersede: the verdict is not green");
+  expect(scopeText.out).toMatch(/^battery RED — [0-9a-f]{12}\.\.[0-9a-f]{12} \(no merge\)$/m);
   for (const line of recipe(obligation)) expect(scopeText.out).toContain(line);
 
   // The captured owed review range, re-review still red: exit 2, the check stays outstanding.
@@ -316,6 +318,14 @@ test("every supersede refusal leaves the run journal byte identical and a previo
   const discharges = join(journal.dir, "discharges");
   writeFileSync(discharges, "not a directory\n");
   expect(JSON.parse((await refused(journal, argv, repo)).out)).toMatchObject({ green: true, ...durableRefusal });
+  const refusedProof = await refused(journal, argv.filter(a => a !== "--json"), repo);
+  expect(refusedProof.code).toBe(2);
+  expect(refusedProof.out.split("\n").slice(0, 3)).toEqual([
+    `verify --record refused supersede: ${durableRefusal.owed.refused}`,
+    `owed checks for ${RUN}: debt 1 — outstanding T1/review ${obligation.id}`,
+    `battery GREEN — ${obligation.base.slice(0, 12)}..${fixHead.slice(0, 12)} (no merge)`,
+  ]);
+  expect(refusedProof.out).not.toMatch(/^verify GREEN/m);
   rmSync(discharges);
   let attempted = "";
   fsHook.durable = (path) => { fsHook.durable = undefined; attempted = path; writeFileSync(path, "{}\n"); };

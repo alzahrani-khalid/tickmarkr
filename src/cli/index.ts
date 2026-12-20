@@ -6,6 +6,7 @@ import { acp } from "./commands/acp.js";
 import { beat } from "./commands/beat.js";
 import { board } from "./commands/board.js";
 import { compile } from "./commands/compile.js";
+import { doCommand } from "./commands/do.js";
 import { doctor } from "./commands/doctor.js";
 import { evalCommand } from "./commands/eval.js";
 import { fleetCommand as fleet } from "./commands/fleet-screen.js";
@@ -15,6 +16,7 @@ import { plan } from "./commands/plan.js";
 import { profile } from "./commands/profile.js";
 import { report } from "./commands/report.js";
 import { resume } from "./commands/resume.js";
+import { routeCommand } from "./commands/route.js";
 import { run } from "./commands/run.js";
 import { scope } from "./commands/scope.js";
 import { start } from "./commands/start.js";
@@ -34,7 +36,7 @@ const normalize = (r: CommandResult): { out: string; code: number } =>
   typeof r === "string" ? { out: r, code: 0 } : r;
 
 export const COMMANDS = {
-  acp, init, doctor, fleet, start, compile, scope, plan, run, status, wait, board, stats, resume, report, profile, ui, unlock, approve, beat, version, verify, "focused-verify": focusedVerify, eval: evalCommand,
+  acp, init, doctor, fleet, route: routeCommand, do: doCommand, start, compile, scope, plan, run, status, wait, board, stats, resume, report, profile, ui, unlock, approve, beat, version, verify, "focused-verify": focusedVerify, eval: evalCommand,
 } satisfies CommandMap;
 export type RegisteredCommand = keyof typeof COMMANDS;
 
@@ -44,12 +46,22 @@ const HELP_CMDS = new Set(["help", "-h", "--help"]);
 
 import { BANNER } from "../brand.js";
 
-export const USAGE = `tickmarkr — spec-driven orchestration harness for AI coding agents
+export const USAGE = `tickmarkr — Spec in, verified work out.
 usage: tickmarkr <command>
+  Check a committed branch: tickmarkr verify --base main --criteria criteria.txt --files shipping.cjs --no-review
+  Run one feature: init → start "<idea>" → run → status
+  Coordinate a fleet: fleet → plan → run
+
+  verify        run the gate battery standalone against merge-base(--base, HEAD)..HEAD — verdict/JSON on stdout, progress on stderr; 2>&1 corrupts the verdict stream (--base main --criteria <file> | --task <id> [--files <glob>] [--author adapter:model] [--no-review] [--verbose] [--json])
   acp           serve Agent Client Protocol v1 over stdio (stdout is protocol only)
   init          guided setup + doctor; init --agent [--force] [--docs] adds agent skills/docs
   doctor        re-probe adapters, hosts, auth; print capability matrix (--fix writes the test-runner ignore when a safe edit exists)
+  fleet recommend [quality|balanced|economy|throughput] [--allow-paid] [--json]  preview only
+  fleet policy  preview a reversible team; fleet qualify tests models with a budget; fleet outcomes explains verified history
+  fleet scan    refresh local inventory (no model calls); fleet sync previews scoped doctor calls
   fleet         your team and what needs you (--plain, --json; --edit opens the model editor; --print for CI drift checks)
+  do "<task>"    preview, then confirm one routed action (no automatic merge or full run)
+  route "<task>" choose a workflow and eligible model from cached evidence (advice only)
   start "<idea>" one sentence → drafted spec, compiled graph and routed plan card (--yes --force; never runs)
   compile <src> spec → .tickmarkr/graph.json (fails without acceptance criteria)
   scope <intent> preview locally with --preview; draft after confirmation or --yes (--force to overwrite)
@@ -60,7 +72,6 @@ usage: tickmarkr <command>
   wait [<run>]  block until attention or run end (--after <line> --timeout <n>s|m|h --json)
   board --json  print the newest run as one JSON line for the Claude Code board pane (--root <dir|glob> --release <dir|glob>, each repeatable). --remote=COMMAND prefers a remote run (10 s bound, one board JSON line), e.g. '--remote=ssh board.example tickmarkr board --json'
   stats         all-run channel delivery, red, rescue, author and reviewer statistics
-  verify        run the gate battery standalone against merge-base(--base, HEAD)..HEAD — verdict/JSON on stdout, progress on stderr; 2>&1 corrupts the verdict stream (--base main --criteria <file> | --task <id> [--files <glob>] [--author adapter:model] [--no-review] [--json])
   focused-verify <paths>  request focused tests of the worker’s committed HEAD through its daemon
   resume <id>   continue a run from its journal
   report <id>   cost/quality report (--md writes Markdown to stdout; redirect to save a record)
@@ -114,7 +125,9 @@ if (argv1Real && import.meta.url === pathToFileURL(argv1Real).href) {
     // A focused-verify verdict is JSON on stdout whatever its exit; only its thrown errors use stderr.
     const verdict = cmd === "focused-verify" && out.startsWith("{");
     if (out) (code === 1 && !out.endsWith(USAGE) && !verdict ? console.error : console.log)(out);
-    if (code !== 0) process.exit(code);
+    // A failed `do --json` can carry a large verification report. Drain stdout before exiting.
+    if (cmd === "do") process.exitCode = code;
+    else if (code !== 0) process.exit(code);
   });
 }
 /* v8 ignore stop */

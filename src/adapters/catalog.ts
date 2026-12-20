@@ -9,6 +9,7 @@ import { cursorAgent } from "./cursor-agent.js";
 import { grok } from "./grok.js";
 import { kimi } from "./kimi.js";
 import { opencode } from "./opencode.js";
+import { freehand, FREEHAND_VERSION_IDENTITY } from "./freehand.js";
 import { qwen, QWEN_VERSION_IDENTITY } from "./qwen.js";
 import { pi } from "./pi.js";
 import { TRUST_DIALOG_VARIANTS, TrustDialogSchema, type WorkerAdapter } from "./types.js";
@@ -149,6 +150,7 @@ export const CLI_CATALOG: readonly CliEntry[] = [
   native(grok, "grok"),
   native(kimi, "kimi"),
   native(qwen, "qwen", QWEN_VERSION_IDENTITY.source),
+  native(freehand, "freehand", FREEHAND_VERSION_IDENTITY.source),
   "gemini", "aider", "goose", "amp", "droid", "auggie", "crush",
   {
     id: "omp",

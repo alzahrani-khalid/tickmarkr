@@ -11,11 +11,11 @@ import { beat } from "../../src/cli/commands/beat.js";
 import { dispatch } from "../../src/cli/index.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
 import { BEAT_LOOP_FIXTURE_DIR, beatLoopFixtureSource, teardownBeatFixture } from "../helpers/beat-loop.js";
-import { makeTestTempDir } from "../helpers/tmprepo.js";
+import { makeNoRepoDir, makeTestTempDir } from "../helpers/tmprepo.js";
 import { TeardownLedger } from "../helpers/owned-process.js";
 import { fakeProcessTable } from "../setup.js";
 import {
-  BEAT_GENERATION_ENV, beatClaimPath, beatLogPath, beatOwnerPath, defaultBeatDeps, readProcessIdentity,
+  BEAT_GENERATION_ENV, beatClaimPath, beatLogPath, beatOwnerPath, defaultBeatDeps, readBeatOwner, readProcessIdentity,
   type BeatLifecycleDeps, type BeatOwner, type ProcessIdentity,
 } from "../../src/run/beat-lifecycle.js";
 import {
@@ -506,29 +506,142 @@ test("production dispatch revalidates every tier's owner beat arm and marker aft
   } finally { await rig.close(); }
 }, 120_000);
 
-test("production dispatch carries the expected complete generation through final launch inspection and every rollback identity boundary", async () => {
-  // Before the owner has bound its epoch, a swapped current arm must not supply that epoch. The exact
-  // child's beat still names the original epoch; capture that evidence and retain the replacement.
-  for (const both of [false, true]) {
-    const rig = boundaryRig();
-    const repo = mkRepo();
-    let replaced: ReturnType<typeof recordSnapshot> | undefined;
-    rig.identityHook((pid) => {
-      if (replaced || !existsSync(supervisionBeatPath(repo, "overseer"))) return;
-      const current = JSON.parse(readFileSync(beatOwnerPath(repo, "overseer"), "utf8")) as BeatOwner;
-      if (current.armEpoch !== undefined || beatRecord(repo, "overseer").pid !== pid) return;
-      replaceEpoch(repo, "overseer", both);
-      replaced = recordSnapshot(repo, "overseer");
-    });
-    try {
-      expect(await run(repo, ["start", "overseer", "--seat", "s"], rig.d)).toMatchObject({ code: 1 });
-      expect(replaced).toBeDefined();
-      expect(rig.kills).toEqual([]);
-      expect(recordSnapshot(repo, "overseer")).toEqual(replaced);
-      expect(existsSync(supervisionStandDownPath(repo, "overseer"))).toBe(false);
-    } finally { await rig.close(); }
-  }
+const START_TIER = "overseer";
+const FIRST_BEAT_WAIT_MS = 15_000;
+const firstBeatPause = new Int32Array(new SharedArrayBuffer(4));
 
+function waitForFirstBeat(repo: string, timeoutMs = FIRST_BEAT_WAIT_MS) {
+  const path = supervisionBeatPath(repo, START_TIER);
+  const deadline = performance.now() + timeoutMs;
+  while (!existsSync(path)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error(`missing first beat at ${path}`);
+    Atomics.wait(firstBeatPause, 0, 0, Math.min(10, remaining));
+  }
+}
+
+function unboundEpochHook(
+  repo: string, launchedPid: () => number | undefined, change: "epoch" | "both" | "none",
+  release: () => void, timeoutMs = FIRST_BEAT_WAIT_MS,
+) {
+  const seen: { order?: "early" | "late"; replacements: number; replacement?: ReturnType<typeof recordSnapshot> } = { replacements: 0 };
+  return {
+    seen,
+    inspect(pid: number) {
+      if (seen.order !== undefined || pid === process.pid || pid !== launchedPid()) return;
+      const current = readBeatOwner(repo, START_TIER);
+      if (typeof current !== "object" || current.pid !== pid || current.armEpoch !== undefined) return;
+
+      seen.order = existsSync(supervisionBeatPath(repo, START_TIER)) ? "early" : "late";
+      if (seen.order === "late") release();
+      waitForFirstBeat(repo, timeoutMs);
+      expect(beatRecord(repo, START_TIER).pid).toBe(pid);
+      if (change !== "none") {
+        replaceEpoch(repo, START_TIER, change === "both");
+        seen.replacements++;
+        seen.replacement = recordSnapshot(repo, START_TIER);
+      }
+    },
+  };
+}
+
+async function checkUnboundStart(change: "epoch" | "both" | "none", order: "early" | "late", probeOtherPids = false) {
+  const rig = boundaryRig();
+  const repo = mkRepo();
+  const gate = join(repo, "release-child");
+  let childPid: number | undefined;
+  let hookFailure: unknown;
+  let probed = false;
+  const hook = unboundEpochHook(repo, () => childPid, change, () => writeFileSync(gate, ""));
+  try {
+    const result = await run(repo, ["start", START_TIER, "--seat", "s"], {
+      ...rig.d,
+      spawn: (command, args, options) => {
+        const childArgs = order === "early" ? args : [
+          ...args.slice(0, 2), "--input-type=module", "--eval",
+          `import { existsSync } from "node:fs"; while (!existsSync(${JSON.stringify(gate)})) await new Promise(r => setTimeout(r, 10)); await import(process.argv[1]);`,
+          ...args.slice(2),
+        ];
+        // The fixture parks at its first loop sleep while the IPC channel is open.
+        const stdio = Array.isArray(options.stdio) ? [...options.stdio, "ipc" as const] : options.stdio;
+        const child = rig.d.spawn(command, childArgs, { ...options, stdio });
+        childPid = child.pid;
+        if (order === "early") waitForFirstBeat(repo);
+        return child;
+      },
+      identity: (pid) => {
+        try {
+          if (probeOtherPids && pid === childPid && !probed) {
+            const current = readBeatOwner(repo, START_TIER);
+            if (typeof current === "object" && current.pid === pid) {
+              const before = recordSnapshot(repo, START_TIER);
+              for (const other of [process.pid, process.ppid]) {
+                hook.inspect(other);
+                expect(hook.seen).toEqual({ replacements: 0 });
+                expect(recordSnapshot(repo, START_TIER)).toEqual(before);
+              }
+              probed = true;
+            }
+          }
+          hook.inspect(pid);
+        } catch (error) {
+          // Lifecycle treats a throwing identity reader as unreadable. Surface the fixture error to Vitest.
+          hookFailure ??= error;
+          throw error;
+        }
+        return rig.d.identity(pid);
+      },
+    });
+    if (hookFailure !== undefined) throw hookFailure;
+    expect(probed).toBe(probeOtherPids);
+    expect(hook.seen.order, result.out).toBe(order);
+    expect(hook.seen.replacements).toBe(change === "none" ? 0 : 1);
+    expect(rig.kills).toEqual([]);
+    if (change === "none") {
+      expect(result.code, result.out).toBe(0);
+      const arm = JSON.parse(readFileSync(supervisionArmPath(repo, START_TIER), "utf8"));
+      expect(arm.armEpoch).toEqual(expect.any(String));
+      expect(readBeatOwner(repo, START_TIER)).toMatchObject({ pid: childPid, armId: arm.armId, armEpoch: arm.armEpoch });
+      expect(beatRecord(repo, START_TIER)).toMatchObject({ pid: childPid, armId: arm.armId, armEpoch: arm.armEpoch });
+    } else {
+      expect(result.code, result.out).toBe(1);
+      expect(result.out).toContain(change === "both" ? "owner record no longer names this generation" : "replaced generation");
+      expect(recordSnapshot(repo, START_TIER)).toEqual(hook.seen.replacement);
+      expect(existsSync(supervisionStandDownPath(repo, START_TIER))).toBe(false);
+    }
+  } finally { await rig.close(); }
+}
+
+test("a replaced epoch refuses the start whether the first beat lands before or after the identity read", async () => {
+  for (const order of ["early", "late"] as const) await checkUnboundStart("epoch", order);
+}, 120_000);
+
+test("a replaced epoch and owner refuse the start and both stay in place", async () => {
+  for (const order of ["early", "late"] as const) await checkUnboundStart("both", order);
+}, 120_000);
+
+test("an untouched start binds its own child and the hook reports no replacement", async () => {
+  for (const order of ["early", "late"] as const) await checkUnboundStart("none", order);
+}, 120_000);
+
+test("a first beat that never appears fails the case and names the missing beat", () => {
+  const repo = mkRepo();
+  const pid = process.pid + 1;
+  const current: BeatOwner = {
+    tier: START_TIER, seat: "s", generation: "gen", armId: "gen", cwd: repo, startedAt: new Date().toISOString(),
+    pid, birth: "fixture-birth", command: "fixture-child", pgid: pid,
+  };
+  put(beatOwnerPath(repo, START_TIER), JSON.stringify(current));
+  const hook = unboundEpochHook(repo, () => pid, "epoch", () => {}, 20);
+  expect(() => hook.inspect(pid)).toThrow(`missing first beat at ${supervisionBeatPath(repo, START_TIER)}`);
+  expect(hook.seen).toEqual({ order: "late", replacements: 0 });
+});
+
+test("an identity read of the caller or of another pid never replaces the epoch", async () => {
+  await checkUnboundStart("epoch", "early", true);
+}, 120_000);
+
+test("production dispatch carries the expected complete generation through final launch inspection and every rollback identity boundary", async () => {
   for (const change of ["arm", "owner-and-arm", "beat-empty", "beat-types", "stand-down", "pre-launch-beat"] as const) {
     const rig = boundaryRig();
     const repo = mkRepo();
@@ -722,7 +835,7 @@ test("test: the start rollback fixture determinism holds the child through both 
 describe("beat start", () => {
   test("test: production beat start reports the closed start outcome table versus a falsely successful launch", async () => {
     // Invalid input / nonrepository: refused before any mutation.
-    const outside = realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-none-")));
+    const outside = makeNoRepoDir();
     expect((await run(outside, ["start", "overseer", "--seat", "s"])).code).toBe(1);
     expect(existsSync(join(outside, ".tickmarkr"))).toBe(false);
     // Missing state directory in a valid repository: refused, nothing created.
@@ -1048,7 +1161,7 @@ describe("beat stop", () => {
       kill: (pid, signal) => { kills.push([pid, signal]); process.kill(pid, signal); }, ...over,
     });
     // Invalid input / nonrepository / missing state: refused before mutation.
-    const outside = realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-none-")));
+    const outside = makeNoRepoDir();
     expect((await run(outside, ["stop", "overseer", "--seat", "s"], watched())).code).toBe(1);
     expect(existsSync(join(outside, ".tickmarkr"))).toBe(false);
     const bare = mkRepo(false);

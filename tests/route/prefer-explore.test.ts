@@ -5,7 +5,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { allAdapters, discoverChannels, writeDoctor } from "../../src/adapters/registry.js";
 import { plan } from "../../src/cli/commands/plan.js";
 import { saveGraph } from "../../src/graph/graph.js";
@@ -97,10 +97,14 @@ describe("O-1 starvation: under-observed codex within prefer routes to terra wit
 // warm score-only deviation must NOT fire explore (marker precision).
 // ═══════════════════════════════════════════════════════════════════════════
 describe("O-7 preview: plan output names the within-prefer exploration pick before a run", () => {
-  test("plan() shows probe provenance and the ⇄ deviation line", async () => {
+  test("plan() shows probe provenance and the ⇄ deviation line", async ({ onTestFinished }) => {
     // preview-before-bite: guards the marker rewrite — a sort-only fix with the old staticCmp(w,ru)===0
     // probe condition leaves this red (Pitfall 3).
-    const { repo } = emptyRepo();
+    const { repo, globalDir } = emptyRepo();
+    // Keep the historical DOCTOR5 sample independent of the current local model list.
+    vi.stubEnv("CODEX_HOME", globalDir);
+    vi.stubEnv("XDG_CONFIG_HOME", globalDir);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     mkdirSync(join(repo, ".tickmarkr"), { recursive: true });
     saveGraph(repo, validateGraph({
       version: 1, spec: { source: "prd", paths: ["p"], hash: "h" },

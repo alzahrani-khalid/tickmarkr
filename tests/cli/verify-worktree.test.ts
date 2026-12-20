@@ -403,7 +403,7 @@ test("test: verify semantic red exits 2 before a separate repository-lease holde
   getVerdictStore(join(repo, ".tickmarkr")).clear();
   writeFileSync(trace, "");
   scripted(true);
-  const pending = verify(["--criteria", criteria, "--files", "src.txt"], repo);
+  const pending = verify(["--verbose", "--criteria", criteria, "--files", "src.txt"], repo);
   // A verify that settles before queueing on the lease fails here with its own output.
   await Promise.race([
     vi.waitFor(() => expect(tokens()).toContain("lease-wait"), { timeout: 60_000, interval: 50 }),

@@ -1,9 +1,16 @@
 import { parseArgs } from "node:util";
-import { readRunBoard } from "../../board/read.js";
+import { readRunBoard, type RunBoard } from "../../board/read.js";
 import { readRemoteBoard } from "../board-remote.js";
+import { version } from "./version.js";
 
 const refuse = (out: string) => ({ out, code: 1 });
 const invalidArgs = "invalid board arguments; see tickmarkr board --help";
+
+/** Stamp snapshots with the package version of the CLI printing the answer. */
+async function printBoard(answer: RunBoard, from?: "local" | "remote"): Promise<string> {
+  if ("empty" in answer) return JSON.stringify(answer);
+  return JSON.stringify({ ...answer, ...(from === undefined ? {} : { from }), cli: await version() });
+}
 
 /** The run board as one JSON line for the Claude Code pane. The dispatcher handles help before parsing. */
 export async function board(argv: string[]) {
@@ -34,12 +41,12 @@ export async function board(argv: string[]) {
   const readLocal = () => readRunBoard(process.cwd(), values.root ?? [], values.release ?? [], Date.now() / 1000);
   // R239, PORT-RULES R18, remote-preferred CASE table C1–C7: the remote decision comes first.
   // Never compare host clocks. Only a valid remote empty answer permits a local read.
-  if (values.remote === undefined) return JSON.stringify(readLocal());
+  if (values.remote === undefined) return printBoard(readLocal());
   const result = await readRemoteBoard(values.remote);
   if (!result.ok) return refuse(`remote board source: ${result.reason}`);
-  if (!("empty" in result.board)) return JSON.stringify({ ...result.board, from: "remote" });
+  if (!("empty" in result.board)) return printBoard(result.board, "remote");
 
   const local = readLocal();
-  if (!("empty" in local)) return JSON.stringify({ ...local, from: "local" });
+  if (!("empty" in local)) return printBoard(local, "local");
   return JSON.stringify({ version: 1, empty: `${local.empty}; remote: ${result.board.empty}` });
 }

@@ -1,11 +1,10 @@
-import { afterEach } from "vitest";
 import { setAttemptHardTimeoutMsForTests, resetAttemptHardTimeoutMsForTests } from "../../../src/run/daemon.js";
 // OBS-1182 launch: the daemon hands each worker transport the routed seat's effort. A recording seat
 // wears a real adapter's id and renders the REAL adapter's command from exactly what the daemon passed,
 // while the scripted fake shell does the work — so every assertion reads a real CLI's argv, zero tokens.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { claudeCode } from "../../../src/adapters/claude-code.js";
 import { codex } from "../../../src/adapters/codex.js";
 import { FakeAdapter } from "../../../src/adapters/fake.js";
@@ -17,7 +16,7 @@ import { tickmarkrDir } from "../../../src/graph/graph.js";
 import type { Effort, Task } from "../../../src/graph/schema.js";
 import { runDaemon } from "../../../src/run/daemon.js";
 import { Journal } from "../../../src/run/journal.js";
-import { NO_TESTS_DECLARATION, COMMIT, authedModels, setupRepo, T } from "../../helpers/tmprepo.js";
+import { NO_TESTS_DECLARATION, COMMIT, authedModels, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
 
 type Transport = "headless" | "interactive" | "resume";
 interface Launch { task: string; transport: Transport; command: string }
@@ -94,7 +93,10 @@ async function run(adapterId: keyof typeof SEATS, interactive: boolean, resume: 
 }
 
 describe("OBS-1182 daemon effort delivery", () => {
-  test("the production daemon delivers configured high effort across both Claude and Codex headless interactive transports plus Claude resume versus omitted effort retaining defaults, so a transport dropping the setting fails", async () => {
+  test("the production daemon delivers configured high effort across both Claude and Codex headless interactive transports plus Claude resume versus omitted effort retaining defaults, so a transport dropping the setting fails", async ({ onTestFinished }) => {
+    // A live Codex cache can omit a historical model and turn the high-effort pin into a fallback.
+    vi.stubEnv("CODEX_HOME", makeTestTempDir("effort-codex-"));
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const cases: Array<[keyof typeof SEATS, boolean, boolean, Transport[]]> = [
       ["claude-code", false, false, ["headless"]],
       ["claude-code", true, true, ["interactive", "resume"]],

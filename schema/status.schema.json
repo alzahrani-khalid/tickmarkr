@@ -39,6 +39,9 @@
         "UNKNOWN"
       ]
     },
+    "runtimeStop": {
+      "type": "string"
+    },
     "verdict": {
       "type": "object",
       "properties": {

@@ -370,7 +370,7 @@ test("the fable alias stamp reads claude-fable-5-1 with a dated comment and the 
       }];
     }));
   };
-  const beforeEntries: CliEntry[] = SHIPPED_CLI_CATALOG.map((entry) => entry.id === "qwen"
+  const beforeEntries: CliEntry[] = SHIPPED_CLI_CATALOG.filter((entry) => entry.id !== "freehand").map((entry) => entry.id === "qwen"
     ? { id: "qwen", binary: "qwen", identity: ".+", vendor: null }
     : entry);
   const before = recordRegistry(beforeEntries);
@@ -424,10 +424,14 @@ test("the fable alias stamp reads claude-fable-5-1 with a dated comment and the 
   expect(CLAUDE_ALIAS_IDENTITY_STAMPS.fable).toBe("claude-fable-5-1");
   expect(before.qwen).toEqual({ routable: false, vendor: null, command: null, trust: null, identity: ".+" });
   expect(after.qwen).toMatchObject({ routable: true, vendor: "alibaba", identity: "^\\d+\\.\\d+\\.\\d+" });
-  expect(Object.keys(after)).toEqual(Object.keys(before));
+  expect(Object.keys(after).filter((id) => id !== "freehand")).toEqual(Object.keys(before));
   expect(digestMap(before)).toEqual(expectedBeforeDigests);
   // 2026-09-04 (OBS-902): repinned when qwen headless gained --safe-mode. Only qwen's tuple moved.
-  expect(digestMap(after)).toEqual({ ...expectedBeforeDigests, qwen: "c92184732fd47b178be17282c5ea4784911d85a7f7f82a8ec39df1bb65c5af78" });
+  expect(digestMap(after)).toEqual({
+    ...expectedBeforeDigests,
+    qwen: "c92184732fd47b178be17282c5ea4784911d85a7f7f82a8ec39df1bb65c5af78",
+    freehand: "91ddd40a35355464657033972c3fd5ce63facd336ebeb9a3312b428ac78e5fd0",
+  });
   for (const id of Object.keys(before).filter((candidate) => candidate !== "qwen")) {
     expect(after[id], id).toEqual(before[id]);
   }

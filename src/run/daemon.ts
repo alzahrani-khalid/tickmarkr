@@ -1,3 +1,11 @@
+import { gateSatisfied } from "../gates/satisfaction.js";
+import { admitFleet } from "../fleet/admission.js";
+import { routingEvidence } from "../fleet/inventory.js";
+import {
+  checkNodeRuntimes, checkRuntimeReceipt, childCouldNotStart, monitorNodeRuntimes, nodePathDependsOnCheckout, nodeVersions,
+  readNodeRuntimes, RUNTIME_CHANGED_EVENT, RuntimeChangedError, runtimeCheckedEvidence, sameNodeVersions, stopRuntimeCommands,
+  withNodeRuntimeObservations, withRuntimeCommandCleanup,
+} from "./node-runtime.js";
 import { isSilentReviewFailure } from "../gates/verdict-cause.js";
 import { withSeatHealth } from "../gates/llm.js";
 import { resolveSeatPermission, seatExchangeEnvironment, SeatPermissionLaunchError, selectWorkerLaunch, withSeatPermission, type SeatLaunchMode } from "../adapters/seat-permissions.js";
@@ -9,9 +17,10 @@ import { cancellableTipBattery, checkoutChange, closeVerificationCheckout, openV
 import { z } from "zod";
 import { HOST_PROBE_SAMPLE_MS, HOST_PROBE_SAMPLES, HostDegradedError, hostDegraded, observeHost, type HostObservation } from "./host-health.js";
 import { isVitestTestCommand, VITEST_CACHE_ENV, worktreeVitestCache } from "../gates/test-manifest.js";
-import { journalInterruption, runWithInterruptionSink } from "./host-interruption.js";
+import { journalInterruption, runWithInterruptionSink, withSleepObserver, type SleepObserver } from "./host-interruption.js";
+import { startKeepAwake, sleepText, type KeepAwakeOptions, type SleepTotal } from "./keep-awake.js";
 import { COMMAND_LEASE_TOKEN_ENV, CommandLeases, isRunnerCommand, runWithCommandLease } from "./lease.js";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, type Hash, randomBytes, randomUUID } from "node:crypto";
 import { promptFitsArgv, shq } from "../adapters/types.js";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -21,7 +30,7 @@ import { fileURLToPath } from "node:url";
 import { batchedProcessProbes, runnerPids } from "./suite-census.js";
 import { parse, stringify } from "yaml";
 import { BOOTSTRAP_FAILURE_RE, classifyDeadChannel, classifyTransientCapacity, trailerPattern, writePrompt } from "../adapters/prompt.js";
-import { allAdapters, discoverChannelIdentities, getAdapter, modelAuthExclusions, probeAll, readDoctor, refreshReviewPool, rolePools } from "../adapters/registry.js";
+import { allAdapters, discoverChannelIdentities, getAdapter, modelAuthExclusions, refreshReviewPool } from "../adapters/registry.js";
 import { matchStartupBanner, startupBannersFor } from "../adapters/startup-banners.js";
 import { type Assignment, SettledTrailerTracker, addUsage, CAPACITY_RE, channelKey, matchesInputBox, matchesTrustDialog, quotaSignal, type TokenUsage, type WorkerAdapter, type WorkerResult } from "../adapters/types.js";
 import { bannerShell, paneDispatchCommand } from "../brand.js";
@@ -237,10 +246,7 @@ export interface RunOptions {
   /** Bounded wait at a drain caused solely by parked tasks. */
   approvalWindowMs?: number;
   /** Keep-awake dependencies; an injected spawner also runs under vitest. */
-  keepAwake?: {
-    spawn?: (command: string, args: string[], options: { stdio: "ignore" }) => ChildProcess;
-    platform?: NodeJS.Platform;
-  };
+  keepAwake?: KeepAwakeOptions;
   driver?: ExecutorDriver;
   driverOverride?: DriverChoice;
   /** Queue row 340 (D-2180): run/resume's launch snapshot of an inherited HC_SCOPE (boolean only). Direct daemon entry
@@ -334,6 +340,7 @@ function readDiffCap(paths: readonly string[]): number | "absent" | "invalid" | 
 }
 
 export interface RunSummary {
+  hostSleep?: SleepTotal;
   runId: string;
   branch: string;
   done: string[];
@@ -466,7 +473,7 @@ export function formatSummary(s: RunSummary): string {
     ...(s.pendingScopeGrants ?? []),
   ].map((line) => `\n${line}`).join("");
   const forgiven = (s.forgiven ?? []).map((f) => `\nforgiven vs baseline — ${formatForgiven(f)}`).join("");
-  return `done: ${s.done.length}, failed: ${s.failed.length}, human: ${s.human.length}, blocked: ${s.blocked.length}, pending: ${s.pending.length}\nintegration branch: ${s.branch}${test}${tip}${outstanding}${stopped}${pendingScope}${forgiven}`;
+  return `done: ${s.done.length}, failed: ${s.failed.length}, human: ${s.human.length}, blocked: ${s.blocked.length}, pending: ${s.pending.length}\nintegration branch: ${s.branch}${test}${tip}${outstanding}${stopped}${pendingScope}${forgiven}${s.hostSleep ? `\n${sleepText(s.hostSleep)}` : ""}`;
 }
 
 /** The narrator enters the production Run cockpit for this exact run. The
@@ -509,7 +516,7 @@ const isOracleFailure = (g: GateResult) => g.details.startsWith("oracle failed:"
  * reporting `pass: true` is exactly how a run that never verified anything gets merged. A declared
  * skip stays satisfied; a gate that ran and passed stays satisfied.
  */
-export const gateSatisfied = (g: GateResult) => (g.pass || g.meta?.skipped === true) && g.meta?.infra !== true;
+export { gateSatisfied };
 const gateFailed = (g: GateResult) => !gateSatisfied(g);
 
 const SIGNAL_EXIT_RE = /\b(?:SIGTERM|SIGKILL|signal\s+(?:9|15)|exit(?:s|ed|\s+code)?\s+(?:137|143))\b/i;
@@ -1881,9 +1888,12 @@ interface VerifyCycle {
 type TipEnvironment = ReturnType<typeof environmentFingerprint>;
 
 // Queue row 24 (D-2134): refuse links before npm probes; an unreadable identity stays absent for the battery's infra row.
-function measureTipEnvironment(worktree: string, capacity: RunCapacity): TipEnvironment | undefined {
+function measureTipEnvironment(worktree: string, capacity: RunCapacity, runtimeCheckout = worktree): TipEnvironment | undefined {
   if (dependencyLinkRefusal(worktree)) return undefined;
-  try { return environmentFingerprint({ worktree, scope: "tip", capacity }); }
+  try {
+    const { daemon, gate } = readNodeRuntimes(runtimeCheckout);
+    return environmentFingerprint({ worktree, scope: "tip", capacity, nodeRuntime: daemon.version, gateNodeVersion: gate.version });
+  }
   catch { return undefined; }
 }
 
@@ -1894,7 +1904,8 @@ function sameTipEnvironment(recorded: unknown, current: TipEnvironment | undefin
   if (fingerprint !== current.fingerprint || !parts || typeof parts !== "object" || Array.isArray(parts)) return false;
   const p = parts as Record<string, unknown>;
   const verification = p.verification as Record<string, unknown> | undefined;
-  return p.nodeRuntime === current.parts.nodeRuntime && p.runner === current.parts.runner
+  return sameNodeVersions({ daemon: p.nodeRuntime, gate: p.gateNodeVersion },
+    { daemon: current.parts.nodeRuntime, gate: current.parts.gateNodeVersion }) && p.runner === current.parts.runner
     && p.lockfile === current.parts.lockfile && p.selectedSet === undefined
     && p.capacity !== undefined && sameCapacity(p.capacity, current.parts.capacity)
     && !!verification && (verification.source === "explicit" || verification.source === "npm-config")
@@ -2154,6 +2165,7 @@ export function appendIdentityFailure(journal: Journal, f: {
   started: boolean; branch: string; expected?: string; leg: IdentityLeg; details: string;
   state?: IntegrationRefState; cmdHash: string; capacity: RunCapacity; tipEnvironment?: TipEnvironment; infra?: boolean;
 }): void {
+  checkNodeRuntimes();
   if (!f.started) journal.append("tip-verify-start", undefined, { tip: f.expected, identityFailure: true, cmdHash: f.cmdHash, capacity: f.capacity, tipEnvironment: f.tipEnvironment, gates: [], cached: false });
   const found = f.state?.kind === "regular" || f.state?.kind === "symbolic" ? f.state.commit : undefined;
   journal.append("tip-verify-failed", undefined, {
@@ -2208,12 +2220,19 @@ export async function verifyIntegrationTipCached(
   journal: Journal,
   opts: TipVerifyOptions & { identity?: TipIdentity } = {},
 ): Promise<boolean | TipClose> {
+  return withNodeRuntimeObservations(() => verifyTipCycle(intWt, commands, journal, opts));
+}
+
+async function verifyTipCycle(intWt: string, commands: Record<string, string>, journal: Journal,
+  opts: TipVerifyOptions & { identity?: TipIdentity }): Promise<boolean | TipClose> {
   opts.signal?.throwIfAborted();
+  checkNodeRuntimes();
   const cmdHash = commandsHash(commands);
   const { identity } = opts;
   // Queue row 24 (D-2134): measure once against the repository whose installed packages the verifier receives.
   const capacity = resolvedCapacity();
-  const tipEnvironment = measureTipEnvironment(identity?.repo ?? intWt, capacity);
+  const relativeLookup = identity !== undefined && nodePathDependsOnCheckout();
+  let tipEnvironment = relativeLookup ? undefined : measureTipEnvironment(identity?.repo ?? intWt, capacity);
   const identityFailure = (f: Omit<Parameters<typeof appendIdentityFailure>[1], "branch" | "cmdHash" | "capacity" | "tipEnvironment">): TipClose => {
     appendIdentityFailure(journal, { ...f, branch: identity!.branch, cmdHash, capacity, tipEnvironment });
     return { failed: true, identityFailed: true, deferred: [], tipEnvironment };
@@ -2229,6 +2248,36 @@ export async function verifyIntegrationTipCached(
     const porcelain = await shGit("git status --porcelain", intWt);
     clean = porcelain.code === 0 && porcelain.stdout.trim() === "";
   }
+  let checkout: string | undefined;
+  let cleanupCancelled = false;
+  const openCheckout = () => openVerificationCheckout(identity!.repo, tip, (dir) => { checkout = dir; });
+  let close: boolean | TipClose;
+  try {
+    const earlyCheckout = relativeLookup ? await openCheckout() : undefined;
+    if (earlyCheckout && !earlyCheckout.ok) return identityFailure({ started: false, expected: tip, ...earlyCheckout });
+    if (earlyCheckout?.ok) tipEnvironment = measureTipEnvironment(identity!.repo, capacity, earlyCheckout.dir);
+    close = await measureOrReuseTip(intWt, commands, journal, opts, {
+      tip, clean, cmdHash, capacity, tipEnvironment, identityFailure, openCheckout, earlyCheckout,
+    });
+  } finally {
+    if (identity && checkout) cleanupCancelled = await closeVerificationCheckout(identity.repo, checkout, journal);
+  }
+  return cleanupCancelled && typeof close !== "boolean" ? { ...close, cancelled: "cleanup-permission", deferred: [] } : close;
+}
+
+async function measureOrReuseTip(
+  intWt: string,
+  commands: Record<string, string>,
+  journal: Journal,
+  opts: TipVerifyOptions & { identity?: TipIdentity },
+  { tip, clean, cmdHash, capacity, tipEnvironment, identityFailure, openCheckout, earlyCheckout }: {
+    tip: string; clean: boolean; cmdHash: string; capacity: RunCapacity; tipEnvironment?: TipEnvironment;
+    identityFailure: (failure: Omit<Parameters<typeof appendIdentityFailure>[1], "branch" | "cmdHash" | "capacity" | "tipEnvironment">) => TipClose;
+    openCheckout: () => ReturnType<typeof openVerificationCheckout>;
+    earlyCheckout?: Awaited<ReturnType<typeof openVerificationCheckout>>;
+  },
+): Promise<boolean | TipClose> {
+  const { identity } = opts;
   const history = journal.read();
   const last = lastVerifyCycle(history);
   const hasEngagement = history.some((row) => row.event === "run-start" || row.event === "run-resume");
@@ -2250,6 +2299,7 @@ export async function verifyIntegrationTipCached(
   journal.append("tip-verify-start", undefined, { tip, cmdHash, capacity, tipEnvironment, gates, cached: clean && cached });
   opts.signal?.throwIfAborted();
   if (clean && cached) {
+    checkNodeRuntimes();
     journal.append("tip-verify-cached", undefined, { tip, cmdHash, capacity, tipEnvironment, gates });
     // The skip must not read as a red. Every surface derives the tip's verdict from this cycle's
     // `tip-verify` events (cockpit derive.ts tipVerificationPassed: a run-end claiming "passed" with
@@ -2268,6 +2318,7 @@ export async function verifyIntegrationTipCached(
     for (const r of await runWithInterruptionSink(journalInterruption(journal, undefined), () => opts.signal
       ? cancellableTipBattery(dir, commands, journal.dir, opts.baseline, opts.signal, opts.evidence, deferVerdicts)
       : verifyIntegrationTip(dir, commands, journal.dir, opts.baseline, opts.evidence, { deferVerdicts }))) {
+      checkNodeRuntimes();
       if (r.deferredVerdict) deferred.push(r.deferredVerdict);
       const measuredCapacity = (r as typeof r & { capacity?: RunCapacity }).capacity ?? capacity;
       const evidence = r.reused ? reusedTipEvidence(r) : {
@@ -2305,23 +2356,13 @@ export async function verifyIntegrationTipCached(
     return { tipFailed, deferred };
   };
   if (!identity) return (await battery(intWt)).tipFailed;
-  let checkout: string | undefined;
-  let close: TipClose;
-  let cleanupCancelled = false;
-  try {
-    const opened = await openVerificationCheckout(identity.repo, tip, (dir) => { checkout = dir; });
-    if (!opened.ok) close = identityFailure({ started: true, expected: tip, ...opened });
-    else {
-      const { tipFailed, deferred } = await battery(opened.dir);
-      const changed = await checkoutChange(opened.dir, tip, opened.h0);
-      close = changed
-        ? identityFailure({ started: true, expected: tip, leg: "checkout", details: `verification checkout changed during the battery: ${changed}` })
-        : { failed: tipFailed, expected: tip, identityFailed: false, deferred, tipEnvironment };
-    }
-  } finally {
-    if (checkout) cleanupCancelled = await closeVerificationCheckout(identity.repo, checkout, journal);
-  }
-  return cleanupCancelled ? { ...close, cancelled: "cleanup-permission", deferred: [] } : close;
+  const opened = earlyCheckout ?? await openCheckout();
+  if (!opened.ok) return identityFailure({ started: true, expected: tip, ...opened });
+  const { tipFailed, deferred } = await battery(opened.dir);
+  const changed = await checkoutChange(opened.dir, tip, opened.h0);
+  return changed
+    ? identityFailure({ started: true, expected: tip, leg: "checkout", details: `verification checkout changed during the battery: ${changed}` })
+    : { failed: tipFailed, expected: tip, identityFailed: false, deferred, tipEnvironment };
 }
 
 async function commitsAheadOfRef(base: string, head: string, cwd: string): Promise<string[]> {
@@ -3180,6 +3221,11 @@ export function assertFreshGraphHasNoRunningTasks(graph: RunGraph): void {
 }
 
 export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promise<RunSummary> {
+  const sleep: SleepObserver = {};
+  return withSleepObserver(sleep, () => withNodeRuntimeObservations(() => runDaemonSession(repoRoot, opts, sleep), { fresh: true }));
+}
+
+async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: SleepObserver): Promise<RunSummary> {
   // Row 412 (D-2187 add.67, add.156): a task checkout's registration is asked of the run's repository
   const preserveWorktree = (cwd: string, producer: PreserveProducer) => preserveInRepository(cwd, producer, repoRoot);
   stripArtificialAnalysisKeyFromDaemon(); // queue row 407 (D-2187 add.35): first, before any child spawns
@@ -3236,8 +3282,12 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   let graph!: RunGraph;
   let fatalPhase = "setup";
   let deliberateTermination = false;
+  let runtimeStop: RuntimeChangedError | undefined;
+  let runtimeReap: Promise<void> | undefined;
+  let runEnded = false;
   const fatalStop = new AbortController();
   const hostStop = new AbortController();
+  const runtimeAbort = new AbortController();
   const hostChecks = new Set<Promise<unknown>>();
   const inflight = new Map<string, Promise<void>>();
   const focusedAttempts = new Map<string, FocusedVerifyBroker>();
@@ -3254,7 +3304,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   let releaseApprovalSerialization: (() => void) | undefined;
   let baselineCapture: Promise<void> = Promise.resolve();
   let baselineFailed = false;
-  let stopKeepAwake: (() => void) | undefined;
+  let awake: ReturnType<typeof startKeepAwake>;
   // Called only after THIS invocation successfully appends its run-end, with no await before
   // the post. Historical rows and post-end cleanup can never fund a second notification.
   const postRunEnd = (phase?: string): void => {
@@ -3303,7 +3353,6 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     savedGraph = persisted;
   };
   if (!opts.resume) assertFreshGraphHasNoRunningTasks(graph);
-  const health = readDoctor(repoRoot) ?? (await probeAll(adapters));
   const originalGraphBytes = opts.resume ? undefined : readFileSync(join(repoRoot, stateDirName(repoRoot), "graph.json"));
   const durations = opts.reviewMedians === false ? undefined : trackReviewMedians(repoRoot, runId);
   const reviewMedians = durations?.medians;
@@ -3400,6 +3449,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   const capLayers = [join(globalDir, "config.yaml"), repoOverlayPath(repoRoot)];
   const rm = resolveRunMode(repoRoot, { flag: opts.mode, spec: graph.mode, globalDir });
   const cfg = rm.cfg;
+  const { health, inventory } = await routingEvidence(repoRoot, cfg, adapters);
   const freshTestIntent = opts.resume ? undefined : resolveTestIntent(repoRoot, cfg);
   if (freshTestIntent && freshTestIntent.intent === undefined) {
     throw new Error(`refusing to start: unresolved test intent. ${TEST_INTENT_REMEDY}`);
@@ -3448,7 +3498,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // call below reads it exactly as before — while the judge, review and consult seats each receive
   // the pool their own deny scope allows, so routing.deny.workers benches a channel for dispatch
   // without also removing it from the seats that verify the work.
-  const pools = rolePools(cfg, adapters, health);
+  const admission = admitFleet(repoRoot, rm, adapters, health, inventory, graph.tasks, opts.resume ? journal.read() : undefined);
+  const pools = admission.pools;
   const authorChannels = discoverChannelIdentities(cfg, adapters, health);
   const channels = pools.worker;
   // v1.6 ROUTE-06: build the learned profile ONCE at startup (never per task, never in the comparator).
@@ -3543,9 +3594,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       }
       return s;
     },
-    run: (s, cmd) => {
+    run: async (s, cmd) => {
       fatalStop.signal.throwIfAborted();
-      return driver.run(s, cmd);
+      checkNodeRuntimes();
+      try { await driver.run(s, cmd); }
+      catch (error) {
+        checkNodeRuntimes(childCouldNotStart(error));
+        throw error;
+      }
     },
     waitOutput: (s, p, ms, o) => driver.waitOutput(s, p, ms, o),
     waitAgentStatus: (s, st, ms) => driver.waitAgentStatus(s, st, ms),
@@ -3586,8 +3642,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   aborted.catch(() => { /* pre-handled: a signal after the loop drained must not crash as unhandled */ });
   let reaping = false;
   const exit = opts.exit ?? ((code: number) => process.exit(code));
-  onTermination = (sig: NodeJS.Signals) => {
+  const terminate = async (sig?: NodeJS.Signals, changed?: RuntimeChangedError) => {
     stopQuietBeat?.();
+    awake?.finish();
     termSignal = sig;
     deliberateTermination = true;
     // Row 396 (D-2187): a deliberate stop counts every window still deferred before exit, as late as it
@@ -3597,41 +3654,53 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         console.error(`tickmarkr ${runId}: deferred no-trailer windows could not be journalled (${error instanceof Error ? error.message : String(error)})`);
       }
     };
-    void (async () => {
-      if (!reaping) {
-        reaping = true;
-        try { journal?.append("exit-cause", undefined, { cause: "deliberate", signal: sig }); }
-        catch (error) {
-          console.error(`tickmarkr ${runId}: deliberate exit cause could not be journalled (${error instanceof Error ? error.message : String(error)})`);
-        }
-        // Stop the scheduler before the first awaited retirement. Otherwise a freed slot can fund a
-        // new attempt while this reaper is still closing the old ones.
-        const termination = new Error(`terminated by ${sig}`);
-        abortRun(termination);
-        hostStop.abort(termination);
-        await closeFocusedAttempts();
-        await Promise.allSettled(hostChecks);
-        if (activeTipVerify) {
-          activeTipVerify.controller.abort(termination);
-          await activeTipVerify.settled;
-        }
-        if (cfg.visibility.keepPanes === "forever") {
-          for (const s of Array.from(liveSlots)) {
-            try { await reapWorker(s); } catch { /* survivor evidence is retained by the reaper */ }
-          }
-        }
-        if (cfg.visibility.keepPanes !== "forever") {
-          for (const s of Array.from(liveSlots)) { // snapshot: failed closes restore membership for the next sweep
-            try { await closeSlot(s); } catch { /* cosmetic — reconcile is the backstop */ }
-          }
-          try { await driver.reconcile?.(new Set(), runId, { endedRunIds }); } catch { /* cosmetic — visibility is never a gate */ }
-        }
-        countDeferred();
-        releaseRunLock(repoRoot); // the process dies at exit() below — the finally never runs on this path
-      } else countDeferred(); // a second signal exits before the first reaper finishes
+    if (!reaping) {
+      reaping = true;
+      try { journal?.append("exit-cause", undefined, { cause: "deliberate", signal: sig }); }
+      catch (error) {
+        console.error(`tickmarkr ${runId}: deliberate exit cause could not be journalled (${error instanceof Error ? error.message : String(error)})`);
+      }
+      // Stop the scheduler before the first awaited retirement. Otherwise a freed slot can fund a
+      // new attempt while this reaper is still closing the old ones.
+      const termination = changed ?? new Error(`terminated by ${sig}`);
+      if (changed) {
+        fatalStop.abort(changed);
+        runtimeAbort.abort(changed);
+        stopRuntimeCommands();
+      }
+      abortRun(termination);
+      hostStop.abort(termination);
       await closeFocusedAttempts();
-      exit(sig === "SIGINT" ? 130 : 143);
-    })();
+      await Promise.allSettled(hostChecks);
+      if (activeTipVerify) {
+        activeTipVerify.controller.abort(termination);
+        await activeTipVerify.settled;
+      }
+      if (cfg.visibility.keepPanes === "forever") {
+        for (const s of Array.from(liveSlots)) {
+          try { await reapWorker(s); } catch { /* survivor evidence is retained by the reaper */ }
+        }
+      }
+      if (cfg.visibility.keepPanes !== "forever") {
+        for (const s of Array.from(liveSlots)) { // snapshot: failed closes restore membership for the next sweep
+          try { await closeSlot(s); } catch { /* cosmetic — reconcile is the backstop */ }
+        }
+        try { await driver.reconcile?.(new Set(), runId, { endedRunIds }); } catch { /* cosmetic — visibility is never a gate */ }
+      }
+      countDeferred();
+      if (changed) {
+        await Promise.allSettled(inflight.values());
+        await baselineCapture.catch(() => {});
+        await Promise.resolve().then(() => driver.notify(`tickmarkr ${runId}: ${changed.message}`, { tier: "attention" })).catch(() => {});
+      }
+      releaseRunLock(repoRoot); // the process dies at exit() below — the finally never runs on this path
+    } else countDeferred(); // a second signal exits before the first reaper finishes
+    await closeFocusedAttempts();
+    awake?.close();
+    exit(changed ? 2 : sig === "SIGINT" ? 130 : 143);
+  };
+  onTermination = (sig) => {
+    if (!runtimeStop) void terminate(sig);
   };
 
   if (!opts.resume) journal = Journal.create(repoRoot, runId, observeJournalAppend);
@@ -3727,7 +3796,23 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   let baseline!: Baseline;
   let recapture = false;
   let baselineReady = false;
-  let supersededBaseline: { bytes: Buffer; archive: string; reuse: boolean; capacity: RunCapacity } | undefined;
+  let supersededBaseline: { bytes: Buffer; archive: string; reuse: boolean } | undefined;
+  let recaptureCapacity: RunCapacity | undefined;
+  let baselineRuntimeMismatch: Record<string, unknown> | undefined;
+  let baselineRuntimeUnrecorded = false;
+  const sessionRuntimes = readNodeRuntimes(repoRoot);
+  const sessionNodeVersions = nodeVersions(sessionRuntimes);
+  monitorNodeRuntimes(repoRoot, sessionRuntimes, () => runStarted && !deliberateTermination && !runEnded, current => {
+    runtimeStop ??= new RuntimeChangedError(runId, sessionRuntimes, current);
+    if (!runtimeReap) {
+      journal.append(RUNTIME_CHANGED_EVENT, undefined, {
+        recorded: runtimeStop.recorded, current: runtimeStop.current, reason: runtimeStop.message, resume: runtimeStop.resume,
+      });
+      console.error(`tickmarkr ${runId}: ${runtimeStop.message}`);
+      runtimeReap = terminate(undefined, runtimeStop);
+    }
+    throw runtimeStop;
+  });
   let baselineCapacityMismatch: Record<string, unknown> | undefined;
   let pendingSplit: ReturnType<typeof pendingRemovalTransition>;
   let initializedTip: string | undefined;
@@ -3763,6 +3848,12 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       return [...new Set([...Object.keys(recorded), ...Object.keys(commands)])]
         .filter((name) => recorded[name] !== commands[name] || String(recorded[name]).includes(MASK)).sort();
     };
+    const requireMatchingCommands = () => {
+      const changed = changedCommands();
+      if (changed.length > 0) {
+        throw new Error(`refusing to resume ${runId}: baseline recapture refused — effective commands differ from (or are masked in) run-start's journaled commands: ${changed.join(", ")}`);
+      }
+    };
     let baselineBytes: Buffer | undefined;
     try {
       baselineBytes = readFileSync(baselinePath);
@@ -3778,11 +3869,17 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           : "Original baseline provenance is unavailable. Start a fresh run with `tickmarkr run --concurrency 1`.";
         throw new Error(`refusing to resume ${runId}: existing baseline.json is unreadable (${baselinePath}: ${error instanceof Error ? error.message : String(error)}) — it is never recaptured over. ${remedy}`);
       }
-      const changed = changedCommands();
-      if (changed.length > 0) {
-        throw new Error(`refusing to resume ${runId}: baseline recapture refused — effective commands differ from (or are masked in) run-start's journaled commands: ${changed.join(", ")}`);
-      }
+      requireMatchingCommands();
       recapture = true;
+    }
+    if (baselineBytes) {
+      if (!Object.hasOwn(baseline, "nodeVersions")) {
+        baselineRuntimeUnrecorded = !launchEvents.some(e => e.event === "baseline-runtime-unrecorded");
+      } else if (!sameNodeVersions(baseline.nodeVersions, sessionNodeVersions)) {
+        requireMatchingCommands();
+        baselineRuntimeMismatch = { recorded: baseline.nodeVersions, current: sessionNodeVersions };
+        recapture = true;
+      }
     }
     if (baselineBytes && commands.test) {
       const baselineCapacity = baseline?.commands?.test?.capacity;
@@ -3805,19 +3902,24 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           baseline = { ...baseline, commands: Object.fromEntries(Object.entries(baseline.commands).map(([name, entry]) =>
             [name, entry?.capacity === undefined ? entry : { ...entry, capacity: { forkCap: 0, cores: 0 } }])) };
         } else {
-          const archives = readdirSync(journal.dir)
-            .filter(name => /^baseline\.superseded-[1-9]\d*\.json$/.test(name))
-            .sort((a, b) => a.length - b.length || a.localeCompare(b));
-          const existing = archives.find(name => readFileSync(join(journal.dir, name)).equals(baselineBytes));
-          const occupied = new Set(archives);
-          let k = 1;
-          while (occupied.has(`baseline.superseded-${k}.json`)) k++;
-          const archive = existing ?? `baseline.superseded-${k}.json`;
-          supersededBaseline = { bytes: baselineBytes, archive, reuse: existing !== undefined, capacity: current.capacity };
-          baselineCapacityMismatch = { ...mismatch, archive, remedy: "recapture" };
+          recaptureCapacity = current.capacity;
+          baselineCapacityMismatch = { ...mismatch, remedy: "recapture" };
           recapture = true;
         }
       }
+    }
+    if (baselineBytes && recapture) {
+      const archives = readdirSync(journal.dir)
+        .filter(name => /^baseline\.superseded-[1-9]\d*\.json$/.test(name))
+        .sort((a, b) => a.length - b.length || a.localeCompare(b));
+      const existing = archives.find(name => readFileSync(join(journal.dir, name)).equals(baselineBytes));
+      const occupied = new Set(archives);
+      let k = 1;
+      while (occupied.has(`baseline.superseded-${k}.json`)) k++;
+      const archive = existing ?? `baseline.superseded-${k}.json`;
+      supersededBaseline = { bytes: baselineBytes, archive, reuse: existing !== undefined };
+      if (recaptureCapacity && baselineCapacityMismatch) baselineCapacityMismatch.archive = archive;
+      if (baselineRuntimeMismatch) baselineRuntimeMismatch.archive = archive;
     }
     baselineReady = !recapture && !!baseline?.commands;
     // Row 581: a removed task is in no bucket — the replay never sets its status (its worktree, branch and refs stay).
@@ -4102,6 +4204,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     let resetEligible = resuming && hostReferenceMs !== undefined;
     for (;;) {
       signal.throwIfAborted();
+      checkNodeRuntimes();
       const count = await liveSuiteCount(repoRoot);
       signal.throwIfAborted();
       const remaining = suiteWaitCeilingMs - (Date.now() - startedAt);
@@ -4110,7 +4213,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // Later polls retain the latest complete observation when a full batch no longer fits.
       const probeBudget = HOST_PROBE_SAMPLE_MS * HOST_PROBE_SAMPLES;
       if (!observation || (!first && remaining >= probeBudget)) {
-        observation = await observeHost(signal, probeBudget);
+        checkNodeRuntimes();
+        observation = await withRuntimeCommandCleanup(() => observeHost(signal, probeBudget));
+        checkNodeRuntimes();
         journalObservation(taskId, observation, resuming);
       }
       first = false;
@@ -4150,7 +4255,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   };
   const initializeHost = () => trackHost((async () => {
     const signal = hostSignal();
-    const observation = await observeHost(signal);
+    checkNodeRuntimes();
+    const observation = await withRuntimeCommandCleanup(() => observeHost(signal));
+    checkNodeRuntimes();
     journalObservation(undefined, observation, !!opts.resume);
     if (hostReferenceMs === undefined) recordReference(observation);
     if (opts.resume || observation.medianMs === null) await admitHost(undefined, signal, observation, !!opts.resume);
@@ -4189,6 +4296,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           if (gate) startGatePhase(taskId, gate, { admitted: true });
           else journal.append("suite-admitted", taskId, {});
         }
+        checkNodeRuntimes();
         if (count > 0) {
           journal.append("suite-budget", taskId, {
             count, occupancyCap: occupancyCapacity.forkCap, conservativeCap: conservativeCapacity.forkCap,
@@ -4199,7 +4307,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       }, (count) => {
         waited = true;
         journal.append("suite-wait", taskId, { count, ...(gate ? { gate } : {}) });
-      }, SUITE_POLL_MS, signal);
+      }, SUITE_POLL_MS, signal ? AbortSignal.any([signal, runtimeAbort.signal]) : runtimeAbort.signal);
     }, () => runWithInterruptionSink(journalInterruption(journal, taskId), async () => {
       try {
         const result = await run();
@@ -4208,6 +4316,17 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         return result;
       } finally { if (taskId) activeGatePhases.delete(taskId); }
     }));
+  };
+
+  const captureForEngagement = async (cwd: string, priors?: Record<string, unknown>) => {
+    checkNodeRuntimes();
+    const captured = await withRuntimeCommandCleanup(() => captureBaseline(cwd, commands, {
+      priors,
+      evidence: runtimeCheckedEvidence(),
+      onReceipt: checkRuntimeReceipt,
+    }));
+    checkNodeRuntimes();
+    return captured;
   };
 
   let baselinePending = false;
@@ -4261,10 +4380,11 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // Keep the loaded-config hash's existing meaning; resolved execution inputs are explicit beside it.
   // Journal.append applies the normal credential redaction to the readable policy snapshot.
   const sessionMetadata = {
-    environment: runEnvironment(cfg, channels, health),
+    environment: runEnvironment(cfg, channels, health, {}, sessionRuntimes),
     distFingerprint: distFingerprint(),
     verification: sessionVerification,
     effectivePolicy: { config: cfg, concurrency, driver: driver.id, commands },
+    ...(admission.snapshot ? { adaptiveFleet: admission.snapshot } : {}),
     mode: rm.mode.mode,
     modeSource: rm.source,
   };
@@ -4273,6 +4393,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     if (!inheritedHcScope) return;
     journal.append("host-scope-inherited", undefined, { warning: HC_SCOPE_WARNING });
     process.stderr.write(`tickmarkr: warning: ${HC_SCOPE_WARNING}\n`);
+  };
+  // Protect an admitted engagement from its lifecycle row, including resume board placement.
+  // Neither the child nor its observations may precede that row or be started on refusal.
+  const startEngagement = () => {
+    runStarted = true;
+    if (deliberateTermination) return;
+    stopQuietBeat = startQuietBeat(journal, engagement.engagementId, opts.quietBeatClock);
+    return startKeepAwake(journal, sleep, opts.keepAwake);
   };
   if (resumeGraph) {
     const { loadedHash } = resumeGraph;
@@ -4310,12 +4438,13 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       ...(releaseGraph ? { graphChanged: true } : {}), // OBS-1073: the release is the engagement's
       ...declaredBaseRow,
     });
-    runStarted = true;
-    if (!deliberateTermination) stopQuietBeat = startQuietBeat(journal, engagement.engagementId, opts.quietBeatClock);
+    awake = startEngagement();
     releaseApprovalSerialization?.();
     releaseApprovalSerialization = undefined;
     warnInheritedScope();
     await placeBoard();
+    if (baselineRuntimeUnrecorded) journal.append("baseline-runtime-unrecorded", undefined, { current: sessionNodeVersions });
+    if (baselineRuntimeMismatch) journal.append("baseline-runtime-mismatch", undefined, baselineRuntimeMismatch);
     if (baselineCapacityMismatch) journal.append("baseline-capacity-mismatch", undefined, baselineCapacityMismatch);
     if (recapture) {
       // Moved HEAD is never baseline authority: measure the journaled base in a detached checkout this
@@ -4338,14 +4467,20 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           if (added.code !== 0) throw new Error(`baseline recapture: journaled base ${baseRef} cannot be checked out: ${added.stderr.trim()}`);
           if (!linkNodeModules(repoRoot, pristine, { force: true })) throw new Error("baseline recapture: pristine node_modules link could not be provisioned");
           await initializeHost();
-          const captured: Baseline = { ...await captureBaseline(pristine, commands, { priors: newestCapturePriors(repoRoot, runId) }),
+          const captured: Baseline = { ...await captureForEngagement(pristine, newestCapturePriors(repoRoot, runId)),
             provenance: { baseRef, capturedAt: new Date().toISOString() } };
-          if (supersededBaseline) {
+          if (baselineRuntimeMismatch) {
+            if (captured.refusal) throw new Error(`baseline recapture: ${captured.refusal}`);
+            const invalid = Object.entries(captured.commands).find(([, entry]) => entry.invalidCause || entry.signalExit || entry.partial);
+            if (invalid) throw new Error(`baseline recapture: ${invalid[0]} recorded no complete measurement`);
+          }
+          if (recaptureCapacity) {
             const measuredCapacity = captured.commands.test?.capacity;
-            if (readCapacity(measuredCapacity).state !== "present" || !sameCapacity(measuredCapacity, supersededBaseline.capacity)) {
+            if (readCapacity(measuredCapacity).state !== "present" || !sameCapacity(measuredCapacity, recaptureCapacity)) {
               journal.append("baseline-recapture-unpublished", undefined, {
-                currentCapacity: supersededBaseline.capacity, measuredCapacity: measuredCapacity ?? null,
+                currentCapacity: recaptureCapacity, measuredCapacity: measuredCapacity ?? null,
               });
+              if (baselineRuntimeMismatch) throw new Error("baseline recapture: measured test capacity differs from the proposed capacity");
               return;
             }
           }
@@ -4380,6 +4515,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     writeFileSync(join(journal.dir, "graph.json"), originalGraphBytes!);
     journal.append("run-start", undefined, {
       ...sessionMetadata,
+      ...(inventory.probes.length ? { fleetRefreshSuggested: inventory.probes } : {}),
       pid: process.pid, baseRef, commands, testIntent: freshTestIntent?.intent, channels: channels.map(channelKey),
       channelsByRole: {
         worker: pools.worker.map(channelKey),
@@ -4394,8 +4530,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       ...(prior && !("error" in integration) ? { runId, supersedes: prior.runId } : {}),
       ...declaredBaseRow,
     }); // graphDefinitionHash: T3 engagement identity (status+resume share it); pid: v1.13 (VIS-11) liveness; mode/modeSource: v1.51 T2; supersedes: v1.53 T5
-    runStarted = true;
-    if (!deliberateTermination) stopQuietBeat = startQuietBeat(journal, engagement.engagementId, opts.quietBeatClock);
+    awake = startEngagement();
     if ("error" in integration) throw integration.error;
     if (freshTestIntent) {
       const recorded = recordedTestIntent(journal.read(), currentTestIntent);
@@ -4416,21 +4551,24 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     baselineCapture = withCommandContext(undefined, async () => {
       // With no commands, capture is already complete: persist it before the probe can wait.
       // Otherwise a kill during startup can strand a resumable run without baseline.json.
-      const emptyCapture = Object.keys(commands).length === 0 ? await captureBaseline(repoRoot, commands) : undefined;
+      const emptyCapture = Object.keys(commands).length === 0 ? await captureForEngagement(repoRoot) : undefined;
       if (emptyCapture) {
-        writeFileSync(baselinePath, JSON.stringify(emptyCapture, null, 2), { flush: true });
+        // This startup placeholder has no measurements. The completed publication below carries the stamp.
+        writeFileSync(baselinePath, JSON.stringify({ commands: emptyCapture.commands }, null, 2), { flush: true });
         baselineReady = true;
       }
       await initializeHost();
       // OBS-1123: the capture's identity and publication time ride the measurement every forgiveness reads.
-      const captured: Baseline = { ...(emptyCapture ?? await captureBaseline(repoRoot, commands, { priors: newestCapturePriors(repoRoot, runId) })),
+      const captured: Baseline = { ...(emptyCapture ?? await captureForEngagement(repoRoot, newestCapturePriors(repoRoot, runId))),
         provenance: { baseRef, capturedAt: new Date().toISOString() } };
       writeFileSync(baselinePath, JSON.stringify(captured, null, 2), { flush: true });
       baselineReady = true;
       baseline = captured;
       for (const warning of captured.warnings ?? []) journal.append("baseline-warning", undefined, { ...warning });
       // These warning-only command oracles also run on the pristine repo before gates begin.
-      for (const w of await detectVacuousOracles(repoRoot, graph.tasks)) journal.append("baseline-warning", w.taskId, { ...w });
+      const warnings = await withRuntimeCommandCleanup(() => detectVacuousOracles(repoRoot, graph.tasks));
+      checkNodeRuntimes();
+      for (const w of warnings) journal.append("baseline-warning", w.taskId, { ...w });
     }).finally(() => { baselinePending = false; });
     // Attach a rejection handler immediately; gate and run-close awaits still propagate the error.
     void baselineCapture.catch(() => { baselineFailed = true; });
@@ -4448,37 +4586,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   // A fresh run starts with an empty tally and needs no journal read before integration setup.
   const reviewNoVerdicts = replayedReviewNoVerdicts(resumeGraph ? journal.read() : []);
 
-  // Keep this session's rows after its lifecycle boundary: pre-resume rows would erase
-  // the prior engagement's interruption span, and refused resumes must not start a child.
-  // caffeinate follows this daemon's pid even if termination bypasses our finally.
-  // Only the default spawner is suppressed in vitest; injected dependencies exercise this path.
-  if ((opts.keepAwake?.platform ?? process.platform) === "darwin"
-      && (opts.keepAwake?.spawn !== undefined || !process.env.VITEST)) {
-    try {
-      const child = (opts.keepAwake?.spawn ?? spawn)("caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" });
-      stopKeepAwake = () => { try { child.kill(); } catch { /* best effort */ } };
-      const error = await new Promise<string | undefined>((resolve) => {
-        let settled = false;
-        const finish = (error?: string) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          child.removeListener("exit", onExit);
-          resolve(error);
-        };
-        const onExit = (code: number | null, signal: NodeJS.Signals | null) =>
-          finish(`caffeinate exited within one second (code ${code}, signal ${signal})`);
-        const timer = setTimeout(() => finish(), 1_000);
-        // Retain the error listener through cleanup so even a late child error stays best effort.
-        child.on("error", (error) => finish(String(error)));
-        child.once("exit", onExit);
-      });
-      journal.append(error === undefined ? "keep-awake" : "keep-awake-failed", undefined,
-        error === undefined ? { pid: child.pid } : { error });
-    } catch (error) {
-      journal.append("keep-awake-failed", undefined, { error: String(error) });
-    }
-  }
+  // Wait for the startup result outside the approval serializer, before dispatch.
+  await awake?.ready;
 
   // OBS-547: ONE full per-task collateral prediction for the whole run, computed here — uncapped, and
   // handed whole to every scope gate below (never recomputed at a red, never the plan's 20-item view).
@@ -4513,6 +4622,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   const noTrailerStreak = noTrailer = new NoTrailerStreak((taskId, ck, streak) => {
     // OBS-57: two consecutive no-trailer windows in one run demote the channel for later attempts.
     if (streak >= NO_TRAILER_DEMOTION_STREAK && !demotedChannels.has(ck)) {
+      if (!deliberateTermination) checkNodeRuntimes();
       demotedChannels.add(ck);
       journal.append("channel-demotion", taskId, { channel: ck, streak });
     }
@@ -4713,6 +4823,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
   };
 
   const park = async (task: Task, reason: string, kind: ParkKind, assignment: Assignment | null, attempts: number, startMs: number, gateFails = 0, consults = 0, tokens?: TokenUsage, metered = 0, retryMode: RetryMode = "fresh", details: Record<string, unknown> & { reviewCapGuidance?: string; onRedDisposition?: OnRedDenial; repairHint?: string[]; refusingRepair?: true; refusingReplay?: true } = {}) => {
+    checkNodeRuntimes();
     const { refusingRepair, refusingReplay, ...diagnostics } = details;
     const refused = refusePendingDecision(task.id, reason, refusingRepair, refusingReplay);
     // Routing and brief preparation can use a tentative widening. The park and its
@@ -4740,6 +4851,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     }
     const hint = refusingReplay && refused && repairHint ? repairHint : [...new Set(paths)].filter((path) => !allowed(path) && grantableRepairPath(path)).sort();
     if (hint.length) reason += ` — files[] repair hint: ${hint.join(", ")}`;
+    checkNodeRuntimes();
     graph = setStatus(graph, t.id, "human");
     saveProjection(graph);
     // Queue row 372 (D-2186): the park definition record — the task as this daemon held it when it parked
@@ -5458,6 +5570,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // round — and is never struck task-wide or run-wide: a later round may seat it again.
     let roundTimeouts: string[] = [];
     const noteReviewEvent = (note: Extract<GateEvent, { phase: "note" }>) => {
+      if (note.result) checkNodeRuntimes();
       // The same-seat launch retry is bounded per candidate: its row carries the commit it was spent on.
       const pick = note.name === "review-pick" || note.name === "review-closure-pick";
       const e = (note.name === "review-infra-retry" || pick) && gateSubject
@@ -5593,6 +5706,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         if (!blocked || !retired.includes(channelKey(blocked))) return undefined;
         const seat = channelKey(blocked);
         const causes = reviewNoVerdicts.get(seat) ?? [];
+        checkNodeRuntimes();
         journal.append("review-infra-retry", t.id, { reviewer: seat, cause: "retired", cannotSeat: true, causes });
         const { noEligibleReviewer: _none, ...meta } = r.meta ?? {};
         return stampStructuredInfra({ ...r, pass: false, meta: { cause: "retired", ...meta, noVerdict: true, cannotSeat: seat, infra: true, classification: "infra" },
@@ -5607,6 +5721,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           if (parked) round.results = round.results.map((g) => g === review ? parked : g);
           break;
         }
+        checkNodeRuntimes();
         journal.append("review-infra-retry", t.id, { reviewer: channelKey(next), cause: review.meta.cause, rerunGates: ["review"] });
         const retried = await gateRound({ ...task, gates: ["review"] }, `review recovery after ${review.meta.reviewer}: ${review.meta.cause}`);
         const replacement = retried.results.find((g) => g.gate === "review");
@@ -5638,6 +5753,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // decision reads identity instead of re-parsing prose, and line-number churn is not a new finding.
     // One helper, both onGate sites (satisfied-gate resume + main attempt loop).
     // `journaledGates` narrows replayMeasurement to the gates an interrupted round already journaled (C).
+    let gateWorktree: string | undefined;
     let gateSubject: { commit: string; head?: string; attempt: number; reuseSemantics?: boolean; replayMeasurement?: true; journaledGates?: readonly string[]; replayedFromAttempt?: number } | undefined;
     // Row 337 (D-2181 D2): the reserved retry is ONE fresh, complete, test-only job on the same subject
     // through the ordinary gate round (suite admission, lease, cleanup). Its row is journaled on its own
@@ -5652,6 +5768,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       return results.find((g) => g.gate === "test");
     };
     const journalGateResult = (g: GateResult) => {
+      checkNodeRuntimes();
       const blocking = g.meta?.infra !== true && gateFailed(g) && (g.gate === "review" || g.gate === "acceptance");
       // The stable subject token is used for replay. The Git object is what the next reviewer can diff.
       const reviewHead = gateSubject?.replayedFromAttempt === undefined ? gateSubject?.head : g.meta?.reviewedCommit;
@@ -5688,6 +5805,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       journal.append("gate-result", t.id, withTestProvenance(g, {
         ...(unconfigured ? { testProof: UNCONFIGURED_PROOF } : {}),
         gate: g.gate, ...(unverdicted ? {} : { pass: g.pass }), details: g.details,
+        ...(gateWorktree ? { nodeVersions: nodeVersions(readNodeRuntimes(gateWorktree)) } : {}),
         ...(g.meta?.verificationKey === undefined ? {} : { verificationKey: g.meta.verificationKey, verificationTree: g.meta.verificationTree }),
         ...(g.meta?.skipped !== true && g.meta?.reused !== true && gateSubject?.replayedFromAttempt === undefined
           && g.meta?.rerunReason !== undefined ? { rerunReason: g.meta.rerunReason } : {}),
@@ -6391,10 +6509,11 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     };
 
     const runConsult = async (trigger: string, transcript: string, diffOrFeedback: string, gates: GateResult[]): Promise<ConsultVerdict> => {
+      checkNodeRuntimes();
       consults++;
       // OBS-1182: every launched consult seat, failed ones included, rides the verdict into the journal.
       const invocations: ConsultInvocation[] = [];
-      const v = await consult(
+      const v = await withRuntimeCommandCleanup(() => consult(
         {
           taskId: t.id, trigger,
           journalTail: JSON.stringify(journal.read().slice(-20)),
@@ -6406,7 +6525,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         // v1.54 T1: channels = this run's doctor-filtered live list — consult.prefer seat liveness
         // is judged against it, never rebuilt from config (installed-but-unauthed seats would stall).
         { keep: keepLlm, onSlot: keepLlm ? (s: Slot) => keptSlots.push(s) : undefined, onInvocation: (inv) => invocations.push(inv), runId, channels: pools.consult, health },
-      );
+      ));
       // A lone answering seat is already the row's adapter/model/vendor/effort; the list is journaled
       // only when a seat failed, so the row never repeats itself and a failed seat never vanishes.
       return invocations.some((inv) => inv.outcome === "failed") ? { ...v, invocations } : v;
@@ -6416,6 +6535,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // trigger (why the consult ran) is threaded in so the decompose/human park keeps its cause —
     // rows 6/10/11 of the mapping (gate-fail vs stall vs merge-conflict) would otherwise conflate.
     const applyVerdict = async (v: ConsultVerdict, attempts: number, trigger: ParkKind): Promise<boolean> => {
+      checkNodeRuntimes();
       journal.append("consult-verdict", t.id, {
         action: v.action, notes: v.notes,
         ...(v.action === "reroute" ? { definition: parkDefinition(t), bannedChannel: channelKey(assignment) } : {}),
@@ -6523,10 +6643,12 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       if (!found || (!found.launch && !found.result)) return found?.assignment;
       const { attempt } = found;
       const wt = worktreePath(repoRoot, `${branch}--${t.id}`);
-      const recordHarvest = (commits: string[], finished: boolean, summary: string) =>
+      const recordHarvest = (commits: string[], finished: boolean, summary: string) => {
+        checkNodeRuntimes();
         journal.append("worker-result-harvested", t.id, {
           attempt, commits, summary: finished ? summary : HARVESTED_RESULT_SUMMARY, source: RESUME_HARVEST_SOURCE, trailer: finished,
         });
+      };
       // A declined attempt leaves the fold's spare (interruptedAttempt closes on this row), so its pane
       // is swept here, before the ordinary recovery path dispatches beside it — the baseline sweep, late.
       const decline = async (reason: string): Promise<undefined> => {
@@ -6610,6 +6732,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       if (uncertain) return decline(uncertain);
       const commits = await commitsAheadOf(taskBase, wt); // re-measured: the reaped writer is gone now
       // The source tag makes a death between these two rows recoverable: the next resume finishes the record.
+      checkNodeRuntimes();
       journal.append("worker-result", t.id, {
         ok: parsed.ok, summary: parsed.summary, deviations: parsed.deviations, finished, exitCode: null, attempt,
         source: RESUME_HARVEST_SOURCE, ...(parsed.cause ? { cause: parsed.cause } : {}),
@@ -6755,6 +6878,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       const reuseOnApproval = recheck || unsettledRecheck ? recheckingTestPark
         : satisfiedGate === undefined ? undefined : satisfiedGate === "test";
       const wt = await recreateTaskWorktree(taskBranch, taskBase, priorWt);
+      gateWorktree = wt;
+      const replayNodeVersions = nodeVersions(readNodeRuntimes(wt));
+      const sameRuntime = (e: Pick<JournalEvent, "data">) => sameNodeVersions(e.data.nodeVersions, replayNodeVersions);
       const { carried: carriedCommits, accounted: accountedCommits } = await cherryPickCommits(wt, commitsToCarry, keepTestHead(taskHistory, reuseOnApproval), t.gates.some(isSemanticGate));
       // Reuse is about the tree the gates will actually inspect. The integration tip may have moved
       // while the daemon was down, so compare after recreating the task on today's taskBase rather
@@ -6802,7 +6928,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       }
       if (await npmDependencyManifestChanged(wt, taskBase)) {
         const installCommand = npmDependencyInstallCommand(wt);
-        const installed = await sh(installCommand, repoRoot, 10 * 60_000);
+        checkNodeRuntimes();
+        const installed = await withRuntimeCommandCleanup(() => sh(installCommand, repoRoot, 10 * 60_000, { onReceipt: checkRuntimeReceipt }));
+        checkNodeRuntimes();
         if (installed.code !== 0) {
           throw new Error(`dependency install failed (exit ${installed.code}): ${installed.stderr || installed.stdout}`);
         }
@@ -6850,6 +6978,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       let remainingGates: GateName[];
       // Row 337 (D-2181 D2): false when T15 below refuses replayed rows measured in another world.
       let replayComparable = true;
+      let sameRuntimePair = true;
       if (recheck || (unsettledRecheck && !replayedGates)) { // row 413: no recorded results re-runs the battery
         remainingGates = declaredGates.filter((gate) => gate !== satisfiedGate);
       } else if (harvestAuthor) {
@@ -6901,8 +7030,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             commit: replayedGates!.commit, recorded: replayedVerifications, resolved: replayVerification,
           });
         }
-        replayComparable = sameWorld && sameProtocol;
-        let reusable = sameWorld && sameProtocol && (exactCurrentCommit || canonicalCurrentCommit || recreatedLegacyCommit);
+        sameRuntimePair = replayedRows.every(sameRuntime);
+        if (!sameRuntimePair) {
+          journal.append("gate-replay-runtime-changed", t.id, {
+            commit: replayedGates!.commit, recorded: replayedRows.map(e => e.data.nodeVersions ?? null), resolved: replayNodeVersions,
+          });
+        }
+        replayComparable = sameWorld && sameProtocol && sameRuntimePair;
+        let reusable = replayComparable && (exactCurrentCommit || canonicalCurrentCommit || recreatedLegacyCommit);
         // Row 337 (D-2181 D3): a replayed test green never answers a fresh force still owed on its subject.
         const forceOwed = freshForce(replayedGates!.commit).kind !== "none";
         for (const gate of declaredGates) {
@@ -7012,11 +7147,13 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           const round = claim.rows.filter((e) => e.data.commit === gateSubject!.commit);
           const witnessed = claim.witnessed;
           const executed = round.some((e) => executedFullTest(e.data, witnessed));
-          // A persisted round is restored only as comparable proof — measured under this session's capacity
-          // and verification protocol, with any build provisioning this session owed green. Otherwise its
+          // A persisted round is restored only as comparable proof — measured under this session's runtime,
+          // capacity and verification protocol, with any build provisioning this session owed green. Otherwise its
           // one execution stays consumed and it parks infra: a stale green never reaches a merge.
           const protocol = verificationProtocol(process.env, wt);
           const stale = !executed ? undefined
+            : !sameRuntimePair || !round.every(sameRuntime)
+              ? "has no matching recorded Node runtime pair"
             : !replayComparable || !round.every((e) => sameGateCapacity(e.data, sessionCapacity) && sameVerification(e.data.verification, protocol))
               ? "was measured under another capacity or verification protocol than this session's"
               : provisionedRow !== undefined && provisionedRow.exitCode !== 0 ? "cannot stand: this session's build provisioning failed" : undefined;
@@ -7083,7 +7220,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             await park(t, interruptedParkReason(owed, false), "infra", gateAuthor, rs?.attempts ?? 0,
               startMs, gateFails, consults, tokens, metered, retryMode, interruptedParkDetails(owed));
             return;
-          } else if (owed.state.kind === "consumed" && last !== undefined && last.data.pass !== true && !satisfiedGate && !harvestAuthor) {
+          } else if (owed.state.kind === "consumed" && last !== undefined && last.data.pass !== true && sameRuntime(last) && !satisfiedGate && !harvestAuthor) {
             persistedRetry = [restoreGateRow({ ...last.data, gate: "test", pass: false })];
           }
         }
@@ -7126,7 +7263,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           const latest = testRedsOnSubject(lastRound, subject).at(-1)!;
           const measuredCommit = String(latest.data.commit);
           const evidence = parkTestEvidence(t, measuredCommit);
-          if (lastRound.some((e) => outsideScopeForceOn(t, e, subject)) || (evidence.kind === "fresh" && evidence.funded)) {
+          if (sameRuntime(latest) && (lastRound.some((e) => outsideScopeForceOn(t, e, subject)) || (evidence.kind === "fresh" && evidence.funded))) {
             if (await adjudicateInfraShapedRed(t, [restoreGateRow(latest.data)], wt, measuredCommit, rs?.attempts ?? 0, true, (reason) =>
               park(t, reason, "infra", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode))) return;
             const { reason, repairHint } = outsideScopePark(t, measuredCommit, lastRound, subject);
@@ -7188,6 +7325,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
               journal.append(row.event, t.id, row.data);
               reviewNoVerdicts.delete(seat);
               refreshReviewPool(pools.review, cfg, adapters, health);
+              admission.restrictReview?.(pools.review);
               authorChannels.splice(0, authorChannels.length, ...discoverChannelIdentities(cfg, adapters, health));
             });
         };
@@ -7253,6 +7391,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         if (!persisted && recheckInterrupted) journal.append(INTERRUPTED_RECHECK_EVENT, t.id, { commit: gateSubject.commit });
         let { results } = persisted ? { results: persisted }
           : await withCommandContext(t.id, async () => runReviewRecovery(resumedTask, resumedCtx, false, singleExecution || fundedRefresh));
+        checkNodeRuntimes();
         results.forEach(classifyInfraResult);
         if (recheckInterrupted && !persisted && satisfiedGate !== "test") {
           // Row 337 (D-2181 D2): the recheck's one execution must be an EXECUTED full test after its claim. A
@@ -7284,6 +7423,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         }
         const approvedCommits = await commitsAheadOf(taskBase, wt);
         const persistGateEvidence = () => {
+          checkNodeRuntimes();
           graph = addEvidence(graph, t.id, { commits: approvedCommits, gateResults: results });
           saveProjection(graph);
         };
@@ -7312,6 +7452,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         });
         if (settled.kind === "red") {
           results = settled.results; // row 337: a reserved retry's evidence, never the interrupted red it replaced
+          checkNodeRuntimes();
           gateFails++;
           // Observed green gates are only measurements. If the resumed suffix is red, preserve that
           // result in the journal and return to the ordinary attempt/consult ladder. A post-waive
@@ -7696,6 +7837,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       vendorEscalated.delete(channelKey(assignment)); // dispatched now: from here on it IS tried
       const recordDispatch = () => {
         fatalStop.signal.throwIfAborted();
+        checkNodeRuntimes();
         journal.append("task-dispatch", t.id, {
           base: taskBase,
           ...(scopeApproval?.data.release === "scope-request" ? { files: t.files, graphDefinitionHash: graphDefinitionHash(graph) } : {}),
@@ -7732,6 +7874,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       const commitsToCarry = [...work.commits];
       if (preserved) commitsToCarry.push(preserved);
       const wt = await recreateTaskWorktree(taskBranch, taskBase, priorWt);
+      gateWorktree = wt;
       // OBS-58: quota-failover and every retry recreate the task worktree from the integration tip —
       // cherry-pick prior attempts' landed commits forward so a failover dispatch cannot silently
       // orphan work a consult already verified as landed.
@@ -7880,7 +8023,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         // cannot mutate the operator's panes. Worker/judge/review/consult are sealed at the driver
         // boundary (SubprocessDriver spawn env / HerdrDriver pane seed); this is the remaining
         // daemon-owned child shell that is not a driver.slot.
-        const sr = await sh(`${herdrSealShellPrefix()}${cfg.setup}`, wt, 10 * 60_000);
+        const sr = await withRuntimeCommandCleanup(() => sh(`${herdrSealShellPrefix()}${cfg.setup}`, wt, 10 * 60_000, { onReceipt: checkRuntimeReceipt }));
+        checkNodeRuntimes();
         journal.append("worktree-setup", t.id, { code: sr.code });
         if (sr.code !== 0) {
           await park(t, `worktree setup failed (exit ${sr.code}): ${cfg.setup}`, "setup", assignment, attempt, startMs, gateFails, consults, tokens, metered, retryMode);
@@ -7924,7 +8068,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // itself before gates regardless of what the worker does with it.
       const brief = readFileSync(promptFile, "utf8");
       const workerBrief = (withExchange: boolean) =>
-        `${WORKTREE_LAYOUT_CONTRACT}\n\n${workerContract}${withExchange ? focusedContract : ""}\n\n${brief}`;
+        `${WORKTREE_LAYOUT_CONTRACT}\n\n${workerContract}${adapter.workerBriefLine ? `\n${adapter.workerBriefLine}` : ""}${withExchange ? focusedContract : ""}\n\n${brief}`;
       const paneWorker = cfg.visibility.worker === "interactive" && driver.interactive;
       const resuming = retryMode === "resume";
       const hasSeed = !resuming && paneWorker && !!adapter.interactiveSeed;
@@ -8370,6 +8514,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           output = seedResult.output;
         } else {
           try {
+            checkNodeRuntimes();
             await workerTransport.run(slot, paneDispatchCommand(dispatchScript));
           } catch (error) {
             if (!(error instanceof DeliveryReadinessError)) throw error;
@@ -8566,7 +8711,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             // OBS-1161: a transient-capacity banner rides the SAME filter, streak and silence gates,
             // and concludes the attempt the same way — only its post-loop outcome differs (bounded
             // requeue on this seat, then same-floor failover, never demotion). Quota wins a tie.
-            const bannerRows = stallSnapshotBannerRows(paneText);
+            const bannerRows = adapter.failureText?.(paneText) ?? stallSnapshotBannerRows(paneText);
             const quotaBanner = quotaSignal(bannerRows);
             const bannerMatch = quotaBanner ?? CAPACITY_RE.exec(bannerRows);
             if (bannerMatch) quotaStreak++;
@@ -9024,6 +9169,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         }
       } else {
         try {
+          checkNodeRuntimes();
           await workerTransport.run(slot, paneDispatchCommand(dispatchScript));
         } catch (error) {
           if (!(error instanceof DeliveryReadinessError)) throw error;
@@ -9149,6 +9295,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // cannot: every dispatch owns bytes that must remain independently recoverable, so derive the
       // append-only dispatch ordinal from the journal instead of overwriting an earlier a<n>.out.
       const streamAttempt = journal.read().filter((event) => event.event === "task-dispatch" && event.taskId === t.id).length - 1;
+      checkNodeRuntimes(childCouldNotStart({ code: exitCode }) || /\[tickmarkr subprocess error\]/.test(output));
       const capturedStream = await captureWorkerStream(journal.dir, t.id, streamAttempt, { ...trackedDriver, ...workerTransport }, slot, output);
       // An interactive settle already selected the bounded parse it is allowed to use. Every other
       // path parses the common final stream snapshot — notably envelope adapters whose trailer is
@@ -9160,6 +9307,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       if (unsettledTrailer) {
         result = { ok: false, summary: `premature-idle: trailer did not settle; busy markers: ${[...trailerFrames.busyMarkersSeen].join(", ") || "awaiting two idle samples"}`, deviations: [], raw: output };
       }
+      const failureText = adapter.failureText?.(capturedStream.output);
       const adapterCause = result.cause;
       // Law 46: there is one completion fact. A classified adapter result with no parse-failure cause
       // means its decoder found the nonce-bound trailer even when the raw JSON envelope escaped it.
@@ -9170,7 +9318,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         : !interactive && hardTimedOut ? "hard-timeout"
         : unsettledTrailer ? "premature-idle"
         : adapterStartupFailure ? "startup-failure"
-        : classifyWorkerResultCause({ output, ok: result.ok, finished: workerFinished, exitCode, summary: result.summary, timedOut, deadChannel: deadChannelKilled });
+        : classifyWorkerResultCause({ output: failureText ?? output, ok: result.ok, finished: workerFinished, exitCode, summary: result.summary, timedOut, deadChannel: deadChannelKilled });
 
       // OBS-897/889(4): neither a timeout/quiet-harvest nor a trailer is a verdict on a tree while
       // its writer remains alive. Reap through the same driver lifecycle every execution surface
@@ -9213,6 +9361,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // Count only after cleanup and before the first possible retry row. An
       // unreadable range never supplies the zero required for a refund.
       const range = reapFailure || deadWorkerPark ? undefined : await shGit(`git rev-list --count ${shq(launchHead)}..HEAD`, wt);
+      checkNodeRuntimes();
       const commitsAhead = range?.code === 0 && /^\d+$/.test(range.stdout.trim()) ? Number(range.stdout) : undefined;
       if (!reapFailure && !deadWorkerPark && !workerFinished && (!processExited || startupEvidence)) {
         // Row 571: cleanup is complete. Publish the bound disposition before either terminal
@@ -9380,6 +9529,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         if (harvestedCommits.length > 0) {
           result = { ok: true, summary: HARVESTED_RESULT_SUMMARY, deviations: [], raw: output };
           finished = true;
+          checkNodeRuntimes();
           journal.append("worker-result-harvested", t.id, {
             attempt, commits: harvestedCommits, summary: HARVESTED_RESULT_SUMMARY, source: "harvest",
           });
@@ -9403,23 +9553,24 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // this repository's own fixture prose. The matched bytes and their stream offset ride the
       // row so a false positive is legible from the record alone.
       const quotaMatch = (interactive ? !workerFinished : (!workerFinished && exitCode !== 0))
-        ? quotaSignal(stallSnapshotBannerRows(output))
+        ? quotaSignal(failureText ?? stallSnapshotBannerRows(output))
         : null;
       // OBS-1161: transient capacity reads the SAME tail under the same guards — a live idle banner
       // and a no-trailer capacity exit classify identically — through the parse-boundary rule that a
       // parsed verdict (either way) is work, so a trailer QUOTING the phrase never lands here.
       const capacityMatch = !quotaMatch && (interactive ? !workerFinished : (!workerFinished && exitCode !== 0))
-        ? classifyTransientCapacity({ ...preHarvestResult, raw: stallSnapshotBannerRows(output) })
+        ? classifyTransientCapacity({ ...preHarvestResult, raw: failureText ?? stallSnapshotBannerRows(output) })
         : null;
       // Q-1: a graph pin is an operator instruction — a quota match ALONE never overrides it; only a
       // channel-attributed error (auth/setup/outage/timeout, the typed dead-channel classes) may.
       const pin = t.routingHints?.pin;
       const onPin = !!pin && assignment.adapter === pin.via && assignment.model === pin.model;
-      const channelError = quotaMatch && onPin ? classifyDeadChannel({ ...preHarvestResult, raw: output }) : undefined;
+      const channelError = quotaMatch && onPin ? classifyDeadChannel({ ...preHarvestResult, raw: failureText ?? output }) : undefined;
       const pinRefusesQuota = !!quotaMatch && onPin && !channelError;
       // a refused quota window is not a no-trailer verdict on the pinned channel: counting it would
       // demote the pin two tails in and the demotion re-dispatch would move the task off it.
       // Queue row 396 (D-2187 add.25): a harvested window's decision waits for its gate round.
+      checkNodeRuntimes();
       noTrailerStreak.window(t.id, channelKey(assignment), {
         certifies: preHarvestResult.ok && workerFinished,
         counts: !workerFinished && cause !== "provider-death" && !pinRefusesQuota && !capacityMatch,
@@ -9552,9 +9703,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // T2 review: classify the PRE-HARVEST parse — classifyDeadChannel bails on any ok:true
       // result, so reading the synthesized harvest result would swallow auth-required /
       // setup-required / provider-outage for every committed-but-walled attempt (in both modes).
-      const dead = classifyDeadChannel({ ...preHarvestResult, raw: output })
+      const dead = classifyDeadChannel({ ...preHarvestResult, raw: failureText ?? output })
         ?? (earlyLaunchDead || adapterStartupFailure ? "setup-required" : undefined);
       if (dead) {
+        checkNodeRuntimes();
         const from = channelKey(assignment);
         demotedChannels.add(from); // excluded for later attempts AND later tasks in this run
         journal.append("channel-exclusion", t.id, {
@@ -9630,7 +9782,9 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       // committed files are the deliverable, while this step only provisions the gate-visible tree.
       if (await npmDependencyManifestChanged(wt, taskBase)) {
         const installCommand = npmDependencyInstallCommand(wt);
-        const installed = await sh(installCommand, repoRoot, 10 * 60_000);
+        checkNodeRuntimes();
+        const installed = await withRuntimeCommandCleanup(() => sh(installCommand, repoRoot, 10 * 60_000, { onReceipt: checkRuntimeReceipt }));
+        checkNodeRuntimes();
         if (installed.code !== 0) {
           throw new Error(`dependency install failed (exit ${installed.code}): ${installed.stderr || installed.stdout}`);
         }
@@ -9722,9 +9876,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           await park(t, forceUnprovable(force), "infra", assignment, attempt + 1, startMs, gateFails, consults, tokens, metered, retryMode);
           return;
         }
+        const currentNodeVersions = nodeVersions(readNodeRuntimes(wt));
         const replay = !explicitlyFundedAttempt && !freshTimeout && !outsideScopeForced && force.kind === "none" && previousRows.length > 0
           && previousRows.every((e) => e.data.commit === gateSubject!.commit
-            && !isUnconfiguredProof(e.data.testProof))
+            && !isUnconfiguredProof(e.data.testProof) && sameNodeVersions(e.data.nodeVersions, currentNodeVersions))
           // The no-commit repair shortcut also borrows stamped verdicts from the earlier measurement.
           && previousRows.every((e) => !Object.hasOwn(e.data, "capacityStamp") || sameGateCapacity(e.data, sessionCapacity))
           && previousRows.some((e) => e.data.pass === false && e.data.skipped !== true)
@@ -9795,6 +9950,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           const ctx = roundCtx;
           ({ results, commits } = await withCommandContext(t.id, async () => runReviewRecovery(t, ctx, !fundedRefresh, fundedRefresh)));
         }
+        checkNodeRuntimes();
         results.forEach(classifyInfraResult);
         graph = addEvidence(graph, t.id, { commits, gateResults: results, artifacts: [promptFile] });
         saveProjection(graph);
@@ -9853,6 +10009,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         break gateLoop;
       }
 
+      checkNodeRuntimes();
       gateFails++; // this attempt's gates failed — the one place quality degradation is verified (never inferred from attempts)
       // v1.53 T3: prefer the CLI's own session id captured from this attempt's output (kimi's resume
       // trailer) over the harness slot name; absent hook or no capture keeps today's slot-name id.
@@ -9936,6 +10093,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           if (await applyVerdict(v, attempt + 1, "gate-fail")) continue;
           return;
         }
+        checkNodeRuntimes();
         journal.append("consult-verdict", t.id, {
           action: v.action, notes: v.notes,
           adapter: v.adapter ?? "unknown", model: v.model ?? "unknown", vendor: v.vendor ?? "unknown",
@@ -10149,6 +10307,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         .filter((t) => !inflight.has(t.id))
         .slice(0, Math.max(0, concurrency - inflight.size));
       for (const t of ready) {
+        checkNodeRuntimes();
         const p = executeWithPolicy(t)
           .finally(() => closeFocusedAttempt(t.id))
           .catch(async (err) => {
@@ -10164,6 +10323,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
               }
             }
             if (fatalStop.signal.aborted) throw fatalStop.signal.reason;
+            if (!deliberateTermination) checkNodeRuntimes(childCouldNotStart(err));
             const cleanupEvidence = cleanupErrors.length ? { cleanupErrors } : {};
             // Row 412 (D-2187 add.67, add.159): every park below prints the creation's recovery record
             const recordKey = worktreePath(repoRoot, `${branch}--${t.id}`);
@@ -10232,6 +10392,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
             // OBS-206: shared rule with `resume --retry-failed` — see classifyTaskFailure.
             const kind: ParkKind = stopped ? "dispatch" : classifyTaskFailure(taskEvents);
             const attempts = dispatch && Number.isInteger(dispatch.data.attempt) ? dispatch.data.attempt as number : 0;
+            if (!deliberateTermination) checkNodeRuntimes();
             graph = setStatus(graph, t.id, "failed");
             saveProjection(graph);
             // a trust refusal keeps its task-failed ending; the record rides in its error text (D-2187 add.159)
@@ -10247,6 +10408,8 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
           })
           .finally(() => { inflight.delete(t.id); engagements.delete(t.id); });
         inflight.set(t.id, p);
+        // The stop can win the scheduler race before every task has joined its next waiter set.
+        void p.catch(() => {});
       }
       if (inflight.size === 0) {
         const parked = new Set(graph.tasks.filter((t) => t.status === "human").map((t) => t.id));
@@ -10321,6 +10484,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     });
 
     fatalPhase = "tip-verify";
+    checkNodeRuntimes();
     // OBS-34: post-merge integration-tip verify — the battery forgives only what its baseline entry recorded red
     // (src/run/merge.ts, the same predicate as the gate battery).
     const lastMergedTask = [...journal.read()].reverse().find((e) => e.event === "merge" && e.taskId)?.taskId;
@@ -10412,6 +10576,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     let commandFreeTip: string | undefined;
     if (!tipClose.identityFailed && tipClose.expected !== undefined) {
       const closing = await checkIntegrationIdentity(repoRoot, branch, tipClose.expected);
+      checkNodeRuntimes();
       if (!closing.ok) {
         const capacity = resolvedCapacity();
         const tipEnvironment = tipStarted ? tipClose.tipEnvironment : measureTipEnvironment(repoRoot, capacity);
@@ -10433,10 +10598,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         for (const { id, verdict } of tipClose.deferred) store.set(id, verdict);
       }
     }
+    checkNodeRuntimes();
     if (testProof) summary.testProof = testProof;
     stopQuietBeat?.();
+    const total = awake?.finish();
+    if (total) summary.hostSleep = total;
     noTrailerStreak.flush(); // row 396: a window still deferred at run-end counts
     journal.append("run-end", undefined, { ...summary, ...(commandFreeTip === undefined ? {} : { commandFreeTip }) });
+    runEnded = true;
     postRunEnd();
     await reconcile(); // run-end boundary: nothing in flight — full sweep (empty desired set)
     // Queue row 240 (D-2138): every task checkout of this run is removed once its recovery ref is recorded,
@@ -10465,6 +10634,7 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
     // reported alongside err, never instead of it; recordFatalRunEnd never throws, so the original
     // error (message, stack, cause) always reaches the caller verbatim.
     // Freeze failure-time buckets, stop new dispatch, and drain all journal writers before closing.
+    if (runStarted && !runEnded && !deliberateTermination) checkNodeRuntimes(childCouldNotStart(err));
     if (!deliberateTermination) {
       const failedGraph = graph;
       const phase = taskLoopStarted ? (baselineFailed ? "baseline" : fatalPhase) : "setup";
@@ -10473,8 +10643,10 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
       await Promise.allSettled(inflight.values());
       await baselineCapture.catch(() => {});
       if (runStarted && !deliberateTermination && !settlingSplit) {
+        if (!runEnded) checkNodeRuntimes();
         // Row 396: the run ended first, so a deferred window counts; a dead sink never replaces the crash record.
         try { noTrailer?.flush(); } catch { /* recordFatalRunEnd reports the sink */ }
+        awake?.finish();
         const tipProof = recordFatalRunEnd(journal, runId, branch, err,
           taskLoopStarted || opts.resume ? failedGraph : undefined, phase, testProof);
         // The fatal close states its proof too; a dead notifier never replaces the original error.
@@ -10489,13 +10661,14 @@ export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promis
         }
       }
     }
-    throw err;
+    throw runtimeStop ?? err;
   } finally {
     stopQuietBeat?.();
     // Startup/dispatch errors must not leave a capture running after its daemon releases the lock.
-    stopKeepAwake?.();
+    awake?.close();
     await closeFocusedAttempts();
     await baselineCapture.catch(() => {});
+    await runtimeReap;
     // v1.54 T2: deregister on EVERY exit (normal run end, throw, termination unwind) — the daemon
     // test suite runs runDaemon dozens of times in one process; a leaked handler would close a
     // later run's slots.

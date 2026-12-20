@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
@@ -7,7 +7,7 @@ import { allAdapters, discoverChannelIdentities, discoverChannels, modelAuthExcl
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
 import { globalConfigDir, loadConfigWithMode, parseVerifyOverlay, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig, type VerifyOverlay, type VerifyOverlayRecord } from "../../config/config.js";
 import { captureBaseline, staleFileCountCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
-import { getVerdictStore, lockfileKeyBytes, runnerInputsHash, type StoredVerdictRecord } from "../../gates/cache.js";
+import { getVerdictStore, lockfileKeyBytes, runnerInputsHash } from "../../gates/cache.js";
 import { gateReviewerFloor, modelProvider } from "../../gates/review.js";
 import { runGates } from "../../gates/run-gates.js";
 import { isVitestTestCommand } from "../../gates/test-manifest.js";
@@ -17,6 +17,7 @@ import { GATE_NAMES, validateGraph, type AcceptanceItem, type GateName, type Run
 import { exclusionCollector } from "../../route/preference.js";
 import { effectiveReviewPool } from "../../route/seat-resolver.js";
 import { executionSignal } from "../../run/execution-budget.js";
+import { assertCheckoutRefStore } from "../../run/git-trust.js";
 import { addDetachedWorktree, gitSync, linkNodeModules, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
 import {
   effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
@@ -25,10 +26,13 @@ import {
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
 import { isPidLive, withApprovalRecoveryLock } from "../../run/lock.js";
 import { LAUNCHSERVICES_PORT_STOP, probeLaunchServicesPorts, recordLaunchServices } from "../../run/launchservices-check.js";
-import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
+import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF } from "../../run/outcome.js";
 import { recordedTestIntent, resolveTestIntent } from "../../run/test-intent.js";
 import { withRulings } from "../../run/rulings.js";
 import { leaseOrphanFailure } from "../../run/verification-job.js";
+import { enabledByShape, phaseSatisfied } from "../../gates/satisfaction.js";
+import { watchSubject, refusedSubject, stageVerdicts } from "../verify-subject.js";
+import { verifySummary } from "../verify-summary.js";
 import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeiling, verdictlessCommands } from "../verify-speed.js";
 
 /**
@@ -247,7 +251,7 @@ export function excludeAuthorProvider(channels: BillingChannel[], author: Billin
  * holds the human sentinel's frontier floor, so the reviewer floor is never lowered. Same-vendor, so it
  * can never be seated. An identity nothing declares refuses by name.
  */
-function authorIdentity(claim: string, cfg: TickmarkrConfig, adapters: WorkerAdapter[], health: Record<string, AuthHealth>, pool: BillingChannel[]): BillingChannel {
+export function authorIdentity(claim: string, cfg: TickmarkrConfig, adapters: WorkerAdapter[], health: Record<string, AuthHealth>, pool: BillingChannel[]): BillingChannel {
   const [adapter = "", ...rest] = claim.split(":");
   const model = rest.join(":");
   const member = pool.find((c) => c.adapter === adapter && c.model === model);
@@ -371,9 +375,10 @@ const supersedeRecipe = (o: OwedCheck, author: string): string[] => [
   `recover: git switch -c <branch> ${shq(o.head)}; commit the in-scope fix there; run tickmarkr verify --record ${shq(o.runId)} --task ${shq(o.taskId)} --base ${shq(o.base)} --supersede ${shq(o.id)} --author ${shq(author)} on that branch; then merge that branch into the integration branch`,
 ];
 
-export const VERIFY_HELP = `usage: tickmarkr verify [--base <ref>] [--criteria <file> | --task <id>] [--config-overlay <file>] [--json]
+export const VERIFY_HELP = `usage: tickmarkr verify [--base <ref>] [--criteria <file> | --task <id>] [--config-overlay <file>] [--verbose] [--json]
        tickmarkr verify --record <runId> --task <taskId> --base <ref> --supersede <checkId> --author <adapter:model|human> [--reviewer <adapter:model>]
        tickmarkr verify --record <runId> --task <taskId> --base <owed-base> --reviewer <adapter:model>
+--verbose shows progress, receipt diagnostics and full gate details.
 --reviewer selects an independent seat for one exact owed review or a supersede. For a supersede it must also be independent of --author.
 --supersede closes one owed check of the run with a verified fix on a range containing it; --author names who wrote the fix.
 --config-overlay reads one ignored or external YAML file for this verification. It overrides only gates.diffCap and review.timeoutMs (positive whole numbers).
@@ -398,7 +403,18 @@ export function publicationUncertain(id: string, why: string, json: boolean): { 
   return { code: 1, out: json ? JSON.stringify({ owed: { discharged: [], superseded: "unknown", mayAlreadyBeRecorded: [id], publication: said } }, null, 2) : `verify --supersede: ${said}` };
 }
 
-export async function verify(argv: string[], cwd = process.cwd(), options: { evidence?: GateEvidenceOptions } = {}): Promise<{ out: string; code: number }> {
+interface VerifyOptions {
+  evidence?: GateEvidenceOptions;
+  // Internal only. A confirmed `do` may narrow standalone verification, never
+  // substitute an unchecked worker result, refresh health or add a gate seat.
+  routed?: {
+    repo: string; head: string; base: string; mergeBase: string; criteria: string; goal?: string; adapters: WorkerAdapter[];
+    judge?: string; reviewer?: string;
+    validate: (cfg: TickmarkrConfig, commands: Record<string, string>) => void;
+  };
+}
+
+export async function verify(argv: string[], cwd = process.cwd(), options: VerifyOptions = {}): Promise<{ out: string; code: number }> {
   if (argv.some((arg) => arg === "--help" || arg === "-h")) return { out: VERIFY_HELP, code: 0 };
   const explicit = argv.some((arg) => /^--reviewer(?:=|$)/.test(arg));
   const supersede = argv.some((arg) => /^--supersede(?:=|$)/.test(arg));
@@ -426,7 +442,7 @@ export async function verify(argv: string[], cwd = process.cwd(), options: { evi
   return !json || isJsonDocument(result.out) ? result : { out: supersedeDoc({ refused: result.out }), code: result.code };
 }
 
-async function verifyCommand(argv: string[], cwd: string, options: { evidence?: GateEvidenceOptions },
+async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions,
   onPublish: (checkId: string) => void = () => {}): Promise<{ out: string; code: number }> {
   const { values } = parseArgs({
     args: argv,
@@ -441,12 +457,16 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       "config-overlay": { type: "string" },
       record: { type: "string" },
       supersede: { type: "string" },
+      verbose: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       "no-review": { type: "boolean", default: false },
       "no-acceptance": { type: "boolean", default: false },
     },
     allowPositionals: false,
   });
+  // Preserve the machine and journal workflows' diagnostic streams.
+  const routed = options.routed;
+  const diagnostics = !routed && (values.verbose || values.json || !!values.record);
   const reviewerKey = values.reviewer;
   if (reviewerKey !== undefined && (!/^[^:\s]+:[^\s]+$/.test(reviewerKey) || !values.record || !values.task
     || values["no-review"])) {
@@ -466,19 +486,21 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   const verifyOverlay = overlayPath === undefined ? undefined : readVerifyOverlay(overlayPath, cwd, noLazy);
   const portProbe = await probeLaunchServicesPorts({ requireTop: true });
   const ports = portProbe.ports;
-  if (ports.status === "read" || ports.status === "unknown") {
+  if (!routed && (ports.status === "read" || ports.status === "unknown")) {
     console.error(`verify: ports ${ports.status === "read" ? ports.count : "unknown"}`);
   }
   if (ports.status === "read" && ports.count >= LAUNCHSERVICES_PORT_STOP) {
     return { out: `verify refused: launchservicesd has ${ports.count} ports (threshold ${LAUNCHSERVICES_PORT_STOP}); log out or restart to reset launchservicesd before verifying`, code: 1 };
   }
 
-  const stateRoot = await verifyStateRoot(cwd, noLazy);
+  // A cached or supplied baseline must not skip the ref-store check made by a fresh capture.
+  assertCheckoutRefStore(cwd);
+  const stateRoot = routed?.repo ?? await verifyStateRoot(cwd, noLazy);
   const fileRoot = (file: typeof STATE_FILES[number]) =>
-    existsSync(join(cwd, ".tickmarkr", file)) ? cwd : stateRoot;
+    (!routed && existsSync(join(cwd, ".tickmarkr", file))) ? cwd : stateRoot;
   const configPath = join(cwd, ".tickmarkr", "config.yaml");
   const exactReviewNomination = reviewerKey !== undefined && values.supersede === undefined;
-  if (resolve(stateRoot) !== resolve(cwd)) {
+  if (!routed && resolve(stateRoot) !== resolve(cwd)) {
     // Queue row 195 / D-2102: the fallback is no longer "read-only" — the one line names every
     // state file with the path it was read from and its origin, AND every path this invocation
     // writes: the shared verdict store always, doctor.json when present, the --record journal when given.
@@ -558,7 +580,6 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   if (fault) {
     throw new Error(`verify refused: HEAD's reflog cannot witness the candidate (${fault}) — record HEAD moves in this checkout, then verify again`);
   }
-  const headReflogAtCapture = capturedWitness.lines.join("\n");
   // Row 339 (D-2181 D5): a supersede resolves its range through the no-lazy-fetch seam — a promisor clone missing an
   // object refuses as unreadable history instead of running a transport. --base is operator text and rev-parse echoes
   // an unknown option verbatim, so the ref and its resolution are shell-quoted wherever they reach a shell.
@@ -577,6 +598,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   } else {
     mergeBase = (await ownGitOk(`git merge-base ${shq(baseTip)} HEAD`, cwd, false)).trim();
   }
+  if (routed && (routed.head !== head || routed.base !== baseTip || routed.mergeBase !== mergeBase)) throw new Error("Confirmed verification range changed.");
   if (mergeBase === head) {
     throw new Error(`nothing to verify — HEAD is contained in ${values.base} (merge-base == HEAD). Commit work on a branch first.`);
   }
@@ -584,7 +606,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   // Criteria: an explicit compiled task, a criteria file, or none (deterministic gates + review only).
   let acceptance: AcceptanceItem[] = [];
   let files = values.files ?? [];
-  let goal = `independent verification of the ${values.base}..HEAD diff`;
+  let goal = routed?.goal ?? `independent verification of the ${values.base}..HEAD diff`;
   let compiledTask: Task | undefined;
   let outOfScope: string[] | undefined; // row 419 (D-2187 add.89): every verify of a task carries its spec's outOfScope
   if (sup) {
@@ -596,7 +618,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     goal = t.goal;
     outOfScope = t.outOfScope;
   } else if (values.criteria) {
-    acceptance = parseCriteria(readFileSync(values.criteria, "utf8"));
+    acceptance = parseCriteria(routed?.criteria ?? readFileSync(values.criteria, "utf8"));
     if (!acceptance.length) throw new Error(`--criteria ${values.criteria}: no criteria found (bullets or command:/test:/judge: lines)`);
   }
 
@@ -629,6 +651,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
 
   const resolvedTest = resolveTestIntent(cwd, cfg);
   const { commands } = resolvedTest;
+  routed?.validate(cfg, commands);
 
   // PRECONDITIONS (OBS-541) — every check that can refuse this candidate, evaluated together and
   // BEFORE the baseline capture below. Both read cheap local state (one `git status`, the doctor
@@ -651,7 +674,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     return dirt ? `${DIRTY_WHY}:\n${dirt}` : undefined;
   };
   const dirt = await candidateDirt();
-  if (dirt) throw new Error(dirt);
+  if (dirt) throw new Error(`${dirt}\nCommit or stash changes, then rerun verify from a clean checkout.`);
 
   // C1: a --record into a run that owes checks is a discharge attempt, bound before any seat or
   // capture is spent. It must name the exact obligation — its run, task, immutable range (or that
@@ -754,10 +777,16 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   let carriedAuthors: string[] = [];
   let recordedAuthorChannels: BillingChannel[] | undefined;
   let fixer: BillingChannel | undefined;
-  const adapters = allAdapters();
-  if (wantAcceptance || wantReview || sup) {
+  const adapters = routed?.adapters ?? allAdapters();
+  // runGates still resolves a configured adapter even for local oracles, but those
+  // oracles never dispatch it. Keep identity checks for explicit agent claims and
+  // run-bound evidence; an ordinary deterministic check needs no health probes.
+  const localOnly = acceptance.every(item => typeof item !== "string" && (item.oracle === "command" || item.oracle === "test"))
+    && !values.record && (!values.author || values.author === "human");
+  if ((wantAcceptance && !localOnly) || wantReview || sup) {
     const cachedHealth = readDoctor(fileRoot("doctor.json"));
     if (reviewerKey !== undefined && !cachedHealth) return refuseDischarge("doctor health is unavailable; run tickmarkr doctor");
+    if (routed && !cachedHealth) throw new Error("Confirmed doctor evidence missing; no probes authorized.");
     const health = cachedHealth ?? (await probeAll(adapters));
     if (reviewerKey === undefined) {
       const pools = rolePools(cfg, adapters, health);
@@ -823,6 +852,15 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       channels = excludeAuthorProvider(channels, claimed);
     } else {
       channels = [...channels, HUMAN_CHANNEL];
+    }
+    if (routed) {
+      // The author is identity evidence, not a second reviewer. Preserve it
+      // for the resolver while intersecting the two dispatch pools.
+      judgeChannels = judgeChannels?.filter(c => channelKey(c) === routed.judge);
+      channels = channels.filter(c => channelKey(c) === routed.reviewer || channelKey(c) === channelKey(author));
+      if (!channels.some(c => channelKey(c) === routed.reviewer) || (routed.judge && !judgeChannels?.length)) {
+        throw new Error("Confirmed verification seat is no longer eligible.");
+      }
     }
     if (wantReview && !channels.some((c) => c.vendor !== "human")) {
       throw new Error("review gate needs at least one authed LLM channel (run `tickmarkr doctor`) — or pass --no-review");
@@ -897,10 +935,10 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
       if (!cached) rmSync(cachePath, { force: true });
     }
     if (cached) {
-      console.error(`verify: reusing cached baseline for ${mergeBase.slice(0, 12)} (${names.join(", ")}: ${cachePath})`);
+      if (!routed) console.error(`verify: reusing cached baseline for ${mergeBase.slice(0, 12)} (${names.join(", ")}${diagnostics ? `: ${cachePath}` : ""})`);
       return cached;
     }
-    console.error(`verify: capturing baseline at merge-base ${mergeBase.slice(0, 12)} for ${names.join(", ")} (cached by base, lockfile, command and effective runner hashes at ${cachePath})`);
+    if (!routed) console.error(`verify: capturing baseline at merge-base ${mergeBase.slice(0, 12)} for ${names.join(", ")}${diagnostics ? ` (cached by base, lockfile, command and effective runner hashes at ${cachePath})` : ""}`);
     // Unleased captures of the SAME checkout overlap, so each owns a unique base worktree and removes
     // only its own; the pid in the name lets a later verify sweep what a killed one left behind.
     for (const entry of readdirSync(stateDir)) {
@@ -948,7 +986,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     result: { ok: true, summary: "standalone verify — no worker claims to trust", deviations: [], raw: "" },
     author, authorChannels: recordedAuthorChannels, ...(carriedAuthors.length ? { carriedAuthors } : {}), commands, baseline, channels, modelAuthExclusions: reviewModelAuthExclusions, ...(judgeChannels ? { judgeChannels } : {}), adapters, cfg,
     evidence: options.evidence,
-    verificationScope: "standalone", testProof, artifactDir, stateDir: stagedStateDir,
+    verificationScope: "standalone", testProof, artifactDir, stateDir: stage.stateDir,
     ...(reviewerKey !== undefined ? { reviewHead: head } : {}),
     onGate: async (e) => {
       // Every gate boundary re-validates (and latches) the subject: see subjectChange below.
@@ -956,68 +994,40 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
         const changed = await subjectChange();
         if (reviewerKey !== undefined && changed && e.phase === "start") throw new Error(refusedSubject(changed));
       }
-      if (e.phase === "start") console.error(`verify: → ${e.gate} (${e.index}/${e.total})`);
-      else if (e.phase === "note") {
+      if (e.phase === "start") {
+        if (diagnostics) console.error(`verify: → ${e.gate} (${e.index}/${e.total})`);
+      } else if (e.phase === "note") {
         if (reviewerKey !== undefined && e.gate === "review" && e.name === "review-no-verdict") explicitReviewMissed = true;
+        if (routed || (!diagnostics && ["build-receipt", "gate-reused-verdict", "test-cost", "review-pick"].includes(e.name))) return;
         console.error(`verify: note ${e.gate} ${e.name} ${JSON.stringify(e.payload)}`);
-      } else {
+      } else if (diagnostics) {
         const result = reviewResult(e.result);
-        console.error(`verify: ${e.gate === "test" && result.meta?.skipped === true ? "·" : result.pass ? "✓" : "✗"} ${result.gate} — ${result.details.split("\n")[0] ?? ""}`);
+        console.error(`verify: ${result.meta?.skipped === true ? "·" : result.pass ? "✓" : "✗"} ${result.gate} — ${result.details.split("\n")[0] ?? ""}`);
       }
     },
   })).results.map(reviewResult);
-  const isGreen = (rows: GateResult[]) => rows.length > 0 && rows.every((r) => r.pass || r.meta?.skipped === true);
+  const complete = (rows: GateResult[], expected: GateName[]) =>
+    phaseSatisfied(rows, expected.filter(gate => enabledByShape(cfg, ruled.shape, gate)));
 
   const cheapBaseline = await baselineFor(cheapCommands);
   if (cheapBaseline.refusal) return { out: cheapBaseline.refusal, code: 1 };
   // Unleased verifies of one checkout can start in the same millisecond: the timestamp only orders
   // the directories, the exclusive suffix makes each invocation's artifact its own.
   const artifactDir = mkdtempSync(join(stateDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-`));
-  // The store keys a green on the tree its command STARTED from, so a build that committed a fix would
-  // publish a green "for" the unfixed tree — and a verify killed before any cleanup would leave it for a
-  // later verify or discharge to reuse. So this invocation's gates read and write a store private to it:
-  // seeded only with verdicts a completed subject validation published, and published from only after
-  // every phase's subject check held (below). A killed invocation's staging is never read again.
-  const sharedVerdicts = getVerdictStore(join(stateRoot, ".tickmarkr"));
-  const stagedStateDir = join(artifactDir, "staged-verdicts");
-  const staged = getVerdictStore(stagedStateDir);
-  const storedRows = (dir: string) => readdirSync(dir).filter((f) => f.startsWith("verdict-") && f.endsWith(".json")).flatMap((file) => {
-    try { return [{ file, record: JSON.parse(readFileSync(join(dir, file), "utf8")) as StoredVerdictRecord }]; } catch { return []; }
+  const subjectChange = watchSubject(head, capturedWitness, {
+    head: () => ownGitOk("git rev-parse HEAD", cwd, noLazy).then(out => out.trim(), () => undefined),
+    witness: () => headWitness(cwd, noLazy), dirt: candidateDirt,
   });
-  for (const { file, record } of storedRows(sharedVerdicts.dir)) {
-    if (typeof record.verdict?.meta?.validatedSubject === "string") copyFileSync(join(sharedVerdicts.dir, file), join(staged.dir, file));
-  }
-  // The subject is immutable: every row must answer for `head` on a clean tree. A gate command that
-  // commits or dirties the candidate (a build step landing a fix) measured other bytes than the verdict,
-  // artifact and any discharge name, so each phase AND each gate boundary (onGate start/end) is checked.
-  // The first change LATCHES: a later gate restoring HEAD (lint resetting the build's commit) or the
-  // tree never un-refuses it, and HEAD's reflog witnesses a move a single command made and undid.
-  // HEAD is re-read through the same reader that captured `head`, so both sides compare like for like.
-  let subjectLatch: string | undefined;
-  const subjectChange = async (): Promise<string | undefined> => {
-    const now = await ownGitOk("git rev-parse HEAD", cwd, noLazy).then((out) => out.trim(), () => undefined);
-    // The latch reads HEAD's reflog through git as a validated witness, refuses before capture when it
-    // is absent or invalid, and compares it line for line at every subject check.
-    const witness = now === head ? await headWitness(cwd, noLazy) : undefined;
-    const reflogMoved = witness !== undefined && (
-      witness.code !== 0 || witness.lines.join("\n") !== headReflogAtCapture || witness.lines[0] !== head);
-    const why = now === undefined ? "HEAD is unreadable"
-      : now !== head ? `HEAD moved from ${head.slice(0, 12)} to ${now.slice(0, 12)}`
-      : reflogMoved ? `HEAD moved and was restored to ${head.slice(0, 12)} (its reflog recorded the move)`
-      : await candidateDirt();
-    if (why) subjectLatch ??= why;
-    return subjectLatch;
-  };
-  const refusedSubject = (why: string) => `refusing the verdict: the candidate changed while its gates ran, so no one subject carries every gate — ${why}`;
+  const stage = stageVerdicts(stateRoot, artifactDir, head, subjectChange);
   const cheapGates = gates.filter((g) => !leased.includes(g));
   const changedBefore = await subjectChange();
   let results: GateResult[] = changedBefore
     ? [{ gate: cheapGates[0]!, pass: false, details: refusedSubject(changedBefore), meta: { subjectChanged: changedBefore } }]
     : await gateRun(cheapGates, cheapBaseline);
   // Latch a change before the leased phase. The final boundary withdraws all affected rows.
-  await subjectChange();
+  const changedBetween = await subjectChange();
 
-  if (leased.length && !subjectLatch && isGreen(results)) {
+  if (leased.length && !changedBetween && complete(results, cheapGates)) {
     // ...and the suite must measure those same bytes: its green may only join the AND verdict if they still hold.
     const refused = (why: string) => `refusing the suite verdict: the candidate changed between semantic completion and suite completion, so no one subject carries every gate — ${why}`;
     // OBS-1042: one runner root per repository across every linked worktree — the suite baseline and
@@ -1030,7 +1040,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
         // Contract C resolves here, inside the reservation, immediately before the candidate job.
         const cachePath = baselineCachePath(cwd, mergeBase, suiteCommands);
         const ceiling = resolveManifestedCeiling(cachePath, suiteCommands, cwd);
-        console.error(ceilingLine(ceiling));
+        if (!routed) console.error(ceilingLine(ceiling));
         rows = (await gateRun(leased, manifestedBaseline(ceiling))).map((row) => manifestedRow(row, ceiling, cachePath, mergeBase));
       } else {
         const baseline = await baselineFor(suiteCommands);
@@ -1061,23 +1071,9 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   // The last boundary. A change latched anywhere above refuses every row (so nothing is discharged) and
   // publishes nothing; otherwise every gate answered for `head` on a clean tree, and this invocation's
   // fresh verdicts are published, stamped with the subject they were validated against.
-  const changedAtEnd = await subjectChange();
-  if (changedAtEnd) {
-    results = results.map(r => {
-      if (r.meta?.subjectChanged) return r;
-      const unconfigured = isUnconfiguredProof(r.meta?.testProof);
-      return { ...r, pass: false,
-        details: unconfigured ? refusedSubject(changedAtEnd) : `${refusedSubject(changedAtEnd)}\n${r.details}`,
-        meta: { ...r.meta, ...(unconfigured ? { testProof: undefined, skipped: undefined } : {}), subjectChanged: changedAtEnd } };
-    });
-  } else {
-    for (const { record } of storedRows(staged.dir)) {
-      if (record.verdict?.meta?.runDir === artifactDir) sharedVerdicts.set(record.identity, { ...record.verdict, meta: { ...record.verdict.meta, validatedSubject: head } });
-    }
-  }
-  rmSync(stagedStateDir, { recursive: true, force: true });
-
-  const green = !changedAtEnd && isGreen(results);
+  const final = await stage.finish(results);
+  results = final.rows;
+  const green = !final.changed && complete(results, gates);
   const reviewRows = results.filter((result) => result.gate === "review");
   const reviewFindings = reviewRows.flatMap((result) => result.details.split("\n").flatMap((line) => {
     const match = /^- \[([^\]]+)\] (.*)$/.exec(line);
@@ -1101,7 +1097,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
     writeFileSync(artifactPath, artifactBytes, { flag: "wx" });
     artifactSha256 = createHash("sha256").update(artifactBytes).digest("hex");
     artifactAvailability = "available";
-    console.error(`verify: artifacts written to ${artifactPath}`);
+    if (diagnostics) console.error(`verify: artifacts written to ${artifactPath}`);
   } catch {
     console.error(`verify: evidence capture failed for ${artifactPath}`);
   }
@@ -1243,7 +1239,7 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
   // that restarted the daemon is caught and the verdict, exit code and retries never depend on it.
   // It rides the doctor.json verify read; with none there it creates no state file.
   const doctorRoot = fileRoot("doctor.json");
-  const priorDoctor = reviewerKey === undefined ? readDoctor(doctorRoot) : null;
+  const priorDoctor = !routed && reviewerKey === undefined ? readDoctor(doctorRoot) : null;
   const launchServices = priorDoctor ? await recordLaunchServices(priorDoctor, priorDoctor) : undefined;
   if (launchServices && launchServices.health !== priorDoctor) {
     // Evidence only, not a probe: keep doctor.json's mtime (the auth-cache freshness signal, doctorAgeMs),
@@ -1265,11 +1261,14 @@ async function verifyCommand(argv: string[], cwd: string, options: { evidence?: 
         : { debt: owedAfter.debt, discharged: dischargeRefusal ? [] : owed.map((o) => o.id), ...(dischargeRefusal ? { refused: dischargeRefusal } : {}) } } : {}),
     }, null, 2), code };
   }
-  const lines = results.map((r: GateResult) =>
-    isUnconfiguredProof(r.meta?.testProof) ? `test — ${UNCONFIGURED_PROOF_TEXT}`
-      : `${r.gate === "test" && r.meta?.skipped === true && !r.meta.subjectChanged ? "SKIP" : r.pass ? "PASS" : "FAIL"} ${r.gate}\n${r.details.split("\n").map((l) => `  ${l}`).join("\n")}`);
-  const verdict = green
-    ? `verify GREEN — ${results.filter(r => r.gate !== "test" || r.meta?.skipped !== true).length} gate(s) passed on ${mergeBase.slice(0, 12)}..${head.slice(0, 12)} (merge is a human decision; artifacts: ${artifactPath})`
-    : `verify RED — first failure decides; artifacts: ${artifactPath}`;
-  return { out: [...lines, "", verdict, ...(configOverlay ? [overlayLine(configOverlay)] : []), ...owedLines].join("\n"), code };
+  const lines = verifySummary(results, {
+    green, range: `${mergeBase.slice(0, 12)}..${head.slice(0, 12)}`,
+    artifact: artifactAvailability === "available" ? artifactPath : undefined,
+    verbose: values.verbose, gates, recordRefused: !!dischargeRefusal,
+    disabledAcceptance: values["no-acceptance"],
+  });
+  if (configOverlay) lines.push(overlayLine(configOverlay));
+  // A passing battery does not mean the requested proof was recorded. Lead with
+  // the refusal and current debt rather than a successful invocation headline.
+  return { out: (dischargeRefusal ? [...owedLines, ...lines] : [...lines, ...owedLines]).join("\n"), code };
 }

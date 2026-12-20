@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fsyncSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { loadavg } from "node:os";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -8,7 +8,7 @@ import type { Baseline, GateEvidenceOptions } from "../gates/baseline.js";
 import { fileCountDeficit } from "../gates/baseline.js";
 import { canonicalJson, isInfraResult } from "../gates/cache.js";
 import {
-  isVitestTestCommand, manifestChildEnv, provesBaselineRerun, readTestReport, toManifestPath, verifyContinuedManifestReport,
+  compareManifestFailures, isVitestTestCommand, manifestChildEnv, readTestReport, toManifestPath, verifyContinuedManifestReport,
   verifyManifestReport, type TestReport,
 } from "../gates/test-manifest.js";
 import { RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "../gates/timeout-shaped.js";
@@ -89,8 +89,8 @@ type Completed = Execution & { close: NonNullable<Execution["close"]> };
 type ManifestPlan = {
   manifest: Extract<StackProofDecision["manifest"], { kind: "complete" }>;
   verdict: ReturnType<typeof verifyManifestReport>;
-  phases: Completed[];
-  raw: string;
+  reportPhases: Parameters<typeof compareManifestFailures>[1]["phases"];
+  listings: Parameters<typeof compareManifestFailures>[1]["listings"];
   retain(): void;
 };
 
@@ -159,11 +159,12 @@ function planManifest(phases: Completed[], final: Completed, runDir: string): Ma
   const firstInput = { manifest, report: initial.contents, nonce: first.invocation.nonce, exitCode: first.close.measured.result.code };
   const firstVerdict = verifyManifestReport(firstInput);
   const reports = [{ invocationId: first.invocation.invocationId, sha256: initial.sha256 }];
+  const reportPhases = [{ ...firstInput, process: first.close.measured.result, verdict: firstVerdict }];
+  const listings = [discovery.close.measured.result];
   let continuation: typeof reports[number] | undefined;
   let verdict = firstVerdict;
   const required = [{ path: listing.path, sha256: sha256(listing.bytes), contents: listing.bytes },
     { path: initial.path, sha256: initial.sha256 }];
-  let raw = output(first);
   if (phases.length === 2 && final === first) {
     if (!hasFiles(Object.keys(initial.contents.completed), manifest)
       || initial.contents.certificate?.errors !== 0 || initial.contents.certificate.diagnostics?.length !== 0) return undefined;
@@ -179,19 +180,19 @@ function planManifest(phases: Completed[], final: Completed, runDir: string): Ma
       || !hasFiles(report.contents.requested, stranded) || !hasFiles(Object.keys(report.contents.started), stranded)
       || !hasFiles(Object.keys(report.contents.completed), stranded)
       || Object.keys(initial.contents.completed).some(file => !manifest.includes(file))) return undefined;
-    verdict = verifyContinuedManifestReport({ manifest, report: initial.contents, verdict: firstVerdict }, {
-      manifest: stranded, report: report.contents, nonce: retry.invocation.nonce, exitCode: retry.close.measured.result.code,
-    });
+    const retryInput = { manifest: stranded, report: report.contents, nonce: retry.invocation.nonce, exitCode: retry.close.measured.result.code };
+    verdict = verifyContinuedManifestReport({ manifest, report: initial.contents, verdict: firstVerdict }, retryInput);
+    reportPhases.push({ ...retryInput, process: retry.close.measured.result, verdict: verifyManifestReport(retryInput) });
+    listings.push(rediscovery.close.measured.result);
     continuation = { invocationId: rediscovery.invocation.invocationId, sha256: sha256(listed.bytes) };
     required.push({ path: listed.path, sha256: continuation.sha256, contents: listed.bytes }, { path: report.path, sha256: report.sha256 });
     reports.push({ invocationId: retry.invocation.invocationId, sha256: report.sha256 });
-    raw += "\n" + output(retry);
   }
   return {
     manifest: { kind: "complete", expectedFiles: manifest.length, completedFiles: manifest.length,
       listing: { invocationId: discovery.invocation.invocationId, sha256: sha256(listing.bytes) },
       ...(continuation ? { continuationListing: continuation } : {}), reports },
-    verdict, phases, raw,
+    verdict, reportPhases, listings,
     retain() {
       for (const item of required) retainBytes(item.path, item.sha256, item.contents);
       const fd = openSync(runDir, constants.O_RDONLY | constants.O_DIRECTORY);
@@ -213,7 +214,7 @@ type GateAssessment =
   | { kind: "unproved" | "failed"; details: string };
 
 function assessGate(row: TipVerifyResult, invocations: Map<string, Execution>, manifested: boolean,
-  baseline: Baseline | undefined, runDir: string, settling: boolean): GateAssessment {
+  baseline: Baseline | undefined, runDir: string, checkoutRoot: string, settling: boolean): GateAssessment {
   const phases = verifiedReceipts(row, [...invocations.values()].filter(entry => entry.invocation.gate === row.gate));
   const final = phases?.at(-1);
   const hasManifest = row.gate === "test" && manifested;
@@ -221,7 +222,7 @@ function assessGate(row: TipVerifyResult, invocations: Map<string, Execution>, m
   if (!phases || !final || (hasManifest && !plan) || isInfraResult(row) || row.exitCode !== final.close.measured.result.code) {
     return { kind: "unproved", details: row.details };
   }
-  const raw = plan?.raw ?? output(final);
+  const raw = output(final);
   const entry = baseline?.commands[row.gate];
   if (plan && typeof entry?.fileCount === "number" && plan.manifest.completedFiles < entry.fileCount) {
     return { kind: "unproved", details: "candidate test is below the recorded file count" };
@@ -229,21 +230,19 @@ function assessGate(row: TipVerifyResult, invocations: Map<string, Execution>, m
   const manifest = plan?.manifest ?? { kind: "not-required" };
   let fingerprints: string[] | undefined;
   if (row.forgiven || !row.pass) {
-    const forgive = (text: string) => candidateForgiveness(baseline, row.gate, row.cmd, text, row.exitCode, final.invocation.capacity);
-    if (!hasManifest) fingerprints = forgive(raw);
-    else if (plan?.verdict.kind === "work"
-      && provesBaselineRerun(final.close.report?.contents, final.invocation.nonce, plan.phases.at(-2)!.close.listing!.files, row.exitCode)) {
-      const names = plan.verdict.meta.failingTests;
-      if (Array.isArray(names) && names.length && names.every(name => typeof name === "string")) {
-        const reported = forgive(names.join("\n"));
-        const printed = raw.trim() ? forgive(raw) : reported;
-        if (reported && printed) fingerprints = [...new Set([...reported, ...printed])];
-      }
+    if (!hasManifest) fingerprints = candidateForgiveness(baseline, row.gate, row.cmd, raw, row.exitCode, final.invocation.capacity);
+    else if (plan && entry && !baseline?.refusal) {
+      const verdict = compareManifestFailures(plan.verdict, {
+        baseline: { entry, provenance: baseline?.provenance }, command: row.cmd, checkout: checkoutRoot, env: process.env,
+        phases: plan.reportPhases, listings: plan.listings, candidate: true, interrupted: row.meta?.interruptions !== undefined,
+      });
+      if (verdict.pass && Array.isArray(verdict.meta.forgivenFingerprints)) fingerprints = verdict.meta.forgivenFingerprints;
     }
   }
-  if (fingerprints && (row.forgiven || hasManifest)) {
+  if (fingerprints && row.forgiven) {
+    const provenance = baseline?.provenance;
     return { kind: "forgiven", phases, retain: plan?.retain, decision: { manifest, verdict: {
-      kind: "forgiven", baselineSha256: sha256(canonicalJson({ entry, provenance: baseline!.provenance })), fingerprints,
+      kind: "forgiven", baselineSha256: sha256(canonicalJson({ entry, ...(provenance ? { provenance } : {}) })), fingerprints,
     } } };
   }
   if (!row.pass) {
@@ -338,6 +337,7 @@ export async function verifyCandidate(options: VerifyCandidateOptions): Promise<
   let provenanceRefusal = false;
   let commands: Record<string, string> = {};
   let baseline: Baseline | undefined;
+  let checkoutRoot = "";
   try {
     const inherited = executionSignal();
     signal = inherited ? AbortSignal.any([signal, inherited]) : signal;
@@ -362,6 +362,7 @@ export async function verifyCandidate(options: VerifyCandidateOptions): Promise<
     if (!opened.ok) throw new Error(opened.details);
     signal.throwIfAborted();
     const checkout = candidateCheckoutWitness(opened.dir, job.rawS);
+    checkoutRoot = realpathSync(opened.dir);
     producer = createStackProofProducer(proofDirectory, job);
     const parent = producer;
     manifested = isVitestTestCommand(commands.test!, opened.dir);
@@ -493,7 +494,7 @@ export async function verifyCandidate(options: VerifyCandidateOptions): Promise<
       },
       proceed(row) {
         if (active || refused || row.gate !== sequence[cursor] || row.cmd !== commands[row.gate]) return false;
-        const assessment = assessGate(row, invocations, manifested, baseline, runDir, Boolean(options.register));
+        const assessment = assessGate(row, invocations, manifested, baseline, runDir, checkoutRoot, Boolean(options.register));
         if ("details" in assessment || assessment.kind === "failed") return false;
         cursor++;
         return true;
@@ -539,7 +540,7 @@ export async function verifyCandidate(options: VerifyCandidateOptions): Promise<
     let forgiven = false;
     let failed: TipVerifyResult | undefined;
     for (const row of gates) {
-      const assessed = assessGate(row, invocations, manifested, baseline, runDir, Boolean(options.register));
+      const assessed = assessGate(row, invocations, manifested, baseline, runDir, checkoutRoot, Boolean(options.register));
       if ("details" in assessed) return { ...assessed, gates, ...(retryable ? { retryable: true } : {}), ...(continued ? { continued: true } : {}) };
       if (assessed.kind === "failed") {
         if (!options.register) return { kind: "failed", gates, details: row.details };

@@ -4,6 +4,7 @@ import { DEFAULT_CONFIG, type TickmarkrConfig, TIER_RANK, type Tier } from "../c
 import { filesGlob } from "../graph/files-glob.js";
 import { gitSync } from "../run/git.js";
 import type { Task } from "../graph/schema.js";
+import { freehandModelVendor } from "./freehand.js";
 import { piModelVendor } from "./pi.js";
 import { buildTaskPrompt } from "./prompt.js";
 import { reviewEntryMatcher } from "../route/seat-resolver.js";
@@ -660,13 +661,14 @@ export function modelListingLints(
 ): string[] {
   const summarize = (ids: string[]) => `${ids.length}${ids.length ? ` (${ids.slice(0, LINT_CAP).join(", ")}${ids.length > LINT_CAP ? `, +${ids.length - LINT_CAP} more` : ""})` : ""}`;
   return adapters.flatMap((adapter) => {
-    if (!adapter.listModels) return [];
+    if (!adapter.listModels && !adapter.probeListsModels) return [];
     const id = adapter.id;
     const h = health[id];
     // Native nonempty lists establish success; native [] is ambiguous. Only declarative
     // execution can attest success with zero rows. Unavailability overrides any stale ids.
     const listed = h?.installed && (h.modelListing?.status === "succeeded"
       || (h.modelListing === undefined && (h.models ?? []).length > 0));
+    if (adapter.probeListsModels && !h?.installed) return [];
     if (!listed) return [`${id}: model listing unavailable${h?.modelListing?.reason ? ` — ${h.modelListing.reason}` : ""}`];
     const offered = [...new Set(h.models ?? [])];
     const configured = Object.keys(cfg.tiers[id]?.models ?? {});
@@ -697,7 +699,7 @@ export function modelLints(
         }
       }
     }
-    if (!adapter.listModels) {
+    if (!adapter.listModels && !adapter.probeListsModels) {
       // The seed stamp presumes a configured tier table. An unclassified adapter instead
       // names its classification debt, without dating knowledge it does not have.
       lints.push(Object.keys(cfg.tiers[id]?.models ?? {}).length > 0
@@ -708,6 +710,12 @@ export function modelLints(
     const h = health[id];
     const detected = h?.models ?? []; // MANDATORY default: pre-v1.5 files lack a populated models array
     const configured = Object.keys(cfg.tiers[id]?.models ?? {});
+    if (id === "freehand") {
+      for (const model of new Set([...configured, ...detected])) {
+        if (cfg.tiers.freehand?.modelOverrides?.[model]?.vendor?.trim() || freehandModelVendor(model)) continue;
+        lints.push(`freehand: ${model} has no declared vendor — set tiers.freehand.modelOverrides.${model}.vendor to open a channel`);
+      }
+    }
     // a configured id the CLI stopped listing but still carries a dated notice for gets the dated lint, not the bare one
     const noticed = (model: string) => !!adapter.listModelsRetirements && !!storedRetirement(h?.modelRetirements, model);
     if (detected.length === 0 || h?.modelListing?.status === "unavailable" || h?.installed === false) {
@@ -778,7 +786,7 @@ export function suggestOverlay(
   // including those the overlay omits: display filtering must not change the fleet top.
   const drifts = adapters.flatMap((adapter) => {
     const id = adapter.id;
-    if (!adapter.listModels) return [];      // no list surface → nothing to diff (mirror modelLints)
+    if (!adapter.listModels && !adapter.probeListsModels) return [];      // no list surface → nothing to diff (mirror modelLints)
     const h = health[id];
     if (h?.modelListing?.status === "unavailable" || h?.installed === false) return [];
     const detected = h?.models ?? [];

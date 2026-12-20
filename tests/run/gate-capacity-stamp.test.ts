@@ -26,6 +26,7 @@ import type { GateName } from "../../src/graph/schema.js";
 import { runDaemon, verifyIntegrationTipCached } from "../../src/run/daemon.js";
 import { deriveForkCap, FORK_CAP_ENV, gitHead, type RunCapacity, sameCapacity, shGitOk, verificationProtocol } from "../../src/run/git.js";
 import { Journal, type JournalEvent } from "../../src/run/journal.js";
+import { nodeVersions, readNodeRuntimes } from "../../src/run/node-runtime.js";
 import { ensureIntegration, integrationBranch, verifyIntegrationTip } from "../../src/run/merge.js";
 import { COMMIT, makeRepo, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -258,9 +259,11 @@ async function seedGreenAttempt(runId: string, capacity: unknown): Promise<{ rep
   journal.append("task-dispatch", "T1", { assignment: ASSIGNMENT, attempt: 0, retryMode: "fresh" });
   journal.append("worker-result", "T1", { ok: true, summary: "landed", deviations: [], finished: true, exitCode: 0 });
   journal.phaseStart("T1", "gates");
+  const versions = nodeVersions(readNodeRuntimes(taskWorktree));
   for (const gate of SHELL_GATES) {
     journal.append("gate-result", "T1", {
       gate: gate as GateName, pass: true, details: "exit 0", commit, attempt: 0,
+      nodeVersions: versions,
       verification: verificationProtocol(), // R41: a current-session row; the capacity is what this test varies
       ...(gate === "test" ? { fullSuite: true } : {}),
       ...(capacity === undefined ? {} : { capacity }),

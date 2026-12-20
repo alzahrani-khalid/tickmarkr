@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -49,7 +50,17 @@ const golden = (name: string) => readFileSync(join(import.meta.dirname, "../fixt
 // labels themselves are pinned against real trees in harness.test.ts; what these fix is the surface:
 // where the line sits, what it is prefixed with, and that plan never invents a claim from raw text.
 const PINNED_HARNESS = "/opt/tickmarkr/lib/node_modules/tickmarkr/dist/cli/index.js";
-const goldenPlan = (repo: string, argv: string[] = []) => plan(argv, repo, allAdapters(), PINNED_HARNESS);
+// These snapshots measure the fixed, old doctor observations below, not the operator's
+// installed binaries or Codex listing. Keep all the production routing checks active.
+const goldenPlan = async (repo: string, argv: string[] = []) => {
+  const { PATH, CODEX_HOME } = process.env;
+  const bin = mkdtempSync(join(tmpdir(), "tickmarkr-brand-inventory-"));
+  symlinkSync(execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim(), join(bin, "git"));
+  vi.stubEnv("CODEX_HOME", bin);
+  vi.stubEnv("PATH", bin);
+  try { return await plan(argv, repo, allAdapters(), PINNED_HARNESS); }
+  finally { vi.stubEnv("PATH", PATH); vi.stubEnv("CODEX_HOME", CODEX_HOME); }
+};
 
 // The committed fixtures pin routing and layout. Check the appended permission diagnostics separately.
 function expectPlanGolden(output: string, fixture: string, rows: number): void {

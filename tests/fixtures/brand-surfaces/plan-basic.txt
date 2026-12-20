@@ -5,6 +5,8 @@ harness: /opt/tickmarkr/lib/node_modules/tickmarkr/dist/cli/index.js (unresolved
 
 alias identity unknown: claude-code:fable, opus, sonnet, haiku — doctor persisted no resolved identity (run tickmarkr doctor)
 
+Fleet: 18 paths need a check — tkr fleet sync lists them (no model calls)
+
 seat pools:
   worker: claude-code:fable, claude-code:opus, claude-code:sonnet, claude-code:haiku, codex:gpt-6-astra, codex:gpt-6-sol, codex:gpt-6-luna, codex:gpt-5.6-sol, codex:gpt-5.6-terra, codex:gpt-5.6-luna, cursor-agent:composer-2.5, cursor-agent:composer-2.5-fast, cursor-agent:claude-fable-5-1, cursor-agent:gemini-3.8-flash, opencode:zai-coding-plan/glm-5.2, pi:zai/glm-5.2, pi:zai/glm-5.3, pi:zai/glm-5.3-flash
   judge: claude-code:fable, codex:gpt-6-astra, codex:gpt-6-sol, codex:gpt-5.6-sol, cursor-agent:claude-fable-5-1, pi:zai/glm-5.3, codex:gpt-5.6-terra, cursor-agent:composer-2.5, cursor-agent:gemini-3.8-flash, opencode:zai-coding-plan/glm-5.2, pi:zai/glm-5.2, pi:zai/glm-5.3-flash, codex:gpt-6-luna, codex:gpt-5.6-luna, cursor-agent:composer-2.5-fast, claude-code:opus, claude-code:sonnet, claude-code:haiku

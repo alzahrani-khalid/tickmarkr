@@ -10,6 +10,7 @@ import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { gitHead, shGit, shGitOk, verificationProtocol } from "../../src/run/git.js";
 import { GATE_FINGERPRINT_CAP, identicalGateFailures, Journal, normalizeGateFailure, type JournalEvent } from "../../src/run/journal.js";
+import { nodeVersions, readNodeRuntimes } from "../../src/run/node-runtime.js";
 import { ensureIntegration, integrationBranch } from "../../src/run/merge.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -324,8 +325,9 @@ describe("gate fingerprint — copied evidence is one occurrence (OBS-1106)", ()
       j.append("worker-launch", "T1", {});
       j.append("worker-result", "T1", { ok: true, summary: "landed", deviations: [], finished: true, exitCode: 0 });
       j.phaseStart("T1", "gates");
-      j.append("gate-result", "T1", { gate: "build", verification: verificationProtocol(), commit: subject, attempt: 0, pass: true });
-      j.append("gate-result", "T1", { gate: "test", verification: verificationProtocol(), commit: subject, attempt: 0, pass: false, details,
+      const versions = nodeVersions(readNodeRuntimes(wt));
+      j.append("gate-result", "T1", { gate: "build", nodeVersions: versions, verification: verificationProtocol(), commit: subject, attempt: 0, pass: true });
+      j.append("gate-result", "T1", { gate: "test", nodeVersions: versions, verification: verificationProtocol(), commit: subject, attempt: 0, pass: false, details,
         evidenceReceipt: { invocationId: "inv-original" } });
       j.append("repair-attempt", "T1", { repair: 1, charge: 1, of: 2, gates: ["test"], commits: 1, findings: `test: ${details}` });
       j.append("run-end", undefined, { runId, branch, done: [], failed: [], human: [], blocked: [], pending: ["T1"] });

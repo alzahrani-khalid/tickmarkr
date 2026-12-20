@@ -9,6 +9,155 @@ out by complexity), `src/fleet/` and
 `src/cli/commands/fleet.ts` (the editor behind `tickmarkr fleet --edit`, and `--pick`, `--print`),
 `src/cli/commands/run.ts` (run flags).
 
+## Before a spec: `tickmarkr route`
+
+Pass one quoted request and repeat `--files` for intended paths. Use `--json` for the
+request, workflow, grounds, suggested worker and next step. `direct` needs no orchestrator;
+`edit-verify` and `orchestrate` also preview judge and reviewer availability independent
+of that worker. They need not be independent of each other. A worker preview is not a
+spec drafter or a binding assignment. Compiled tasks get routed individually. `--committed`
+asks for verification guidance only: no new worker and no assumption about who wrote it.
+Exit 2 means clarify the task or address a staffing gap. Exit 0 is advice, **not** a verdict.
+
+For `edit-verify` and `verify`, JSON `verification` is a **partial recipe**, not a command
+to execute. Its `scopeArgs` are separate argv entries (`--files=...`) preserving your paths
+or globs, not inferred from the diff. Never join them into a shell string. Confirm scope before
+editing. Supply every `required` input: a correct base, a trusted criteria file, allowed files if
+missing, and the actual author. The suggested worker is not proof of authorship. On clean committed
+HEAD, use `tkr verify` with those inputs; check the independent review and individual gate results.
+Verify resolves its own live eligibility. A preview neither pins those seats nor authorizes spend.
+
+The local rules use English phrasing and intended scope, not the diff. Check them. A difficult
+question can need a frontier model without needing a run. The worker must meet the floor even
+for a pin or pool, and needs fresh, positive model evidence in the current context. Start with
+`tkr fleet sync` to preview stale or missing probes; check the policy and role restrictions
+before spending anything. Subscriptions only by default. `--allow-paid` can preview explicit API
+channels, never widen a saved policy or authorize a call. Route changes no settings or runs.
+
+## One action: `tickmarkr do`
+
+Run from the root of a **clean, trusted Git repository**. `route` is advice; `do` resolves
+its own executable plan. Preview is free of model calls and writes. In a terminal, read the
+plan and answer `y` to proceed (default no). `--preview`, `--json` or redirected input/output
+stops at preview unless you explicitly confirm. Examples:
+
+```sh
+tkr do 'Where is shipping calculated?' --preview
+tkr do 'Fix a spelling typo in README.md' --preview
+tkr do 'Fix shipping at the threshold in shipping.cjs' --preview
+tkr do 'Fix shipping at the threshold' --files shipping.cjs --criteria criteria.txt --json
+tkr do 'Change the authorization check' --preview
+tkr do --committed --base main --author human --files shipping.cjs --criteria criteria.txt --no-review --preview
+```
+
+For new edits, a unique tracked filename in the request can supply a **suggestion**.
+Check `plan.files` and `plan.acceptance` before approval. For a bounded change, one tracked
+root `criteria.txt` or `acceptance.txt` can supply the checks. Make sure they actually test
+this change. Override with `--criteria` or repeated `--files` for ambiguous names, spaced paths
+and multiple files. A diff never chooses the allowed scope. Committed work still needs explicit
+scope, criteria, base and writer. If the project's `implement` settings disable a required gate,
+resolve the policy conflict before asking `do` to proceed.
+
+For scripts, inspect `plan` and `confirm` from `--json`. To authorize exactly that action,
+repeat the same arguments (without `--preview`) and append `--confirm TOKEN` with the returned
+value. Use once within 15 minutes; after a refusal or failure, preview again. This checks
+for accidental replay and drift, not user identity. Keep the same repository, HEAD, request,
+scope, criteria, configuration and eligible model identities. A different plan needs a new
+approval. No background probes, paid API fallback, auto-merge or automatic full run.
+
+Alternatively, save a JSON preview yourself **outside** the checkout. Treat it as private:
+it contains the task, check commands and a single-use token. For example:
+
+```sh
+preview=$(mktemp) || exit 1  # use a private temporary directory outside the repository
+tkr do 'Fix shipping at the threshold in shipping.cjs' --json > "$preview"
+cat "$preview"              # inspect the entire plan; stop unless you approve
+# In a separate step, replace TOKEN with the reviewed confirm value:
+tkr do --from-preview "$preview" --confirm TOKEN --json
+```
+
+Do not mix `--from-preview` with new task inputs. The saved file is not authorization:
+`--preview` still does nothing, and confirming recomputes the plan against the checkout and
+current permissions. A changed plan requires a new preview. Delete the file when done.
+
+| Request | After confirmation | What it proves |
+| --- | --- | --- |
+| Question | `answered` | Model response only, not verified. |
+| Simple prose correction | `proposed` | Unverified diff on a new `tickmarkr/do-*` branch. |
+| Bounded fix | `verified` or `failed` | Standalone gates on the proposed commit, including review independent of the writer. Inspect the diff even on a pass. |
+| Broad or consequential change | `drafted` | A structurally checked spec, not implemented work. Read the returned draft and its commands before saving or compiling. |
+| `--committed` | `verified`, `local-passed` or `failed` | Existing diff against the merge base. No worker. Pass the actual writer as `--author adapter:model` or `human`. |
+
+Repeat `--files` for every allowed path. Use literal ordinary paths, no globs, traversal,
+hidden paths or dependency trees. Proposals replace unique text in small existing tracked UTF-8
+files, not symlinks, creates or renames. Keep the trusted criteria file separate from edit targets.
+Use `command:` or `test:` lines for local criteria; plain text or `judge:` needs an independent
+judge. Only human commits with local criteria may opt out of review with `--no-review`.
+`local-passed` never counts as review. A declared absence of tests is not test proof.
+
+Model requests use subscription quota and share project context. The restricted transports are
+Codex and Claude Code with current Fleet evidence. The executable selection can differ from
+`route` but cannot widen a closed pool or ignore a pin. A checker may retry on its approved
+model. **Git worktrees are not sandboxes**: Git hooks, criteria and project checks can execute
+code, including the proposed changes, as you. Use only trusted projects and environments.
+
+Exit 0 means preview or a completed action, **not necessarily a passing verification**. Exit 2
+means blocked, declined or failed. Check JSON `status`, `proposal` (branch and commit when
+created) and `verification.results` for actual coverage. A failed check can leave a review
+branch; inspect it using `git diff BASE COMMIT`, with `plan.head` and `proposal.commit`.
+
+## When a new model appears
+
+Start with `tkr fleet sync` for a local inventory and probe preview. Check the CLI and expected
+account first, especially after switching accounts. A listing, a current positive doctor result,
+a passed qualification and an approved family are separate facts. Inspect `tkr fleet policy`
+for the primary, standby and reasons a newer worker isn't selected. `tkr route` may suggest a
+manual seat that `tkr do` cannot confine. A probe cannot add a missing restricted transport.
+Local criteria can remove the need for a judge, not the independent review of agent work.
+A draft uses a planner, not the provisional implementation worker shown by `route`.
+
+`tickmarkr fleet scan` checks known CLI paths without executing them and records private
+inventory history, including with `--json`. For a read-only view, use `tickmarkr fleet --json`.
+The Codex model cache can reveal additions before the next doctor check. Other adapters can add local hints and
+previous doctor observations, not proof of access. A newer version in the same family is a suggestion, not evidence
+of access, quality, retirement of the older version, or permission to change a pin.
+
+`tickmarkr fleet sync` previews the scoped probes. Check the exact models and billing before
+running the separate doctor command. `tickmarkr fleet recommend` previews `balanced` by default;
+try `quality`, `economy` or `throughput` for comparison. `--allow-paid` includes API channels in
+the preview only. No preference is saved. Check the reviewer and coverage gaps before changing
+a line in Fleet. A subscription without a fresh positive probe can be missing from a preview.
+
+## Approve a strategy for new runs
+
+To follow the next qualified Astra, start with an eligible incumbent and preview the change:
+
+```sh
+tickmarkr fleet qualify --auto --preview
+tickmarkr fleet policy balanced --latest codex:gpt-6.2-astra --updates assisted
+```
+
+Check every allowed role and fallback, then repeat the policy command with `--confirm TOKEN`
+using the printed token. A blocked preview cannot be saved. This replaces the whole policy:
+repeat `--latest` for each family to follow. A policy defaults to subscriptions only; `--allow-paid`
+on **policy** also permits eligible API paths on future runs. `tickmarkr fleet policy` shows the
+current order for this checkout. Without approval, routing stays unchanged.
+
+- `manual` keeps the approved choice. `assisted` suggests a new preview when a replacement qualifies.
+- `automatic` reconsiders only followed worker families when a new run starts. The exact successor
+  must be configured, permitted, freshly probed and qualified in the approved context. It cannot
+  cross billing channels, override a pin or a denial, leave a closed pool, lower the required tier,
+  or bypass independent review. An eligible predecessor stays available for fallback. A resumed
+  run keeps its recorded team, subject to current restrictions.
+- Challenges are separate from approval. For example, `tickmarkr fleet qualify --model codex:gpt-6.3-astra --budget 1`
+  authorizes **one potentially billable launch**, not a token or price ceiling. No background calls
+  are scheduled. A challenge pass is not a grant or a tier. `tickmarkr fleet outcomes` reports
+  verified local history separately.
+
+To undo a change, review `tickmarkr fleet policy history`, then preview `tickmarkr fleet policy rollback`
+(optionally append an earlier revision) or `tickmarkr fleet policy disable`. Both require a new
+`--confirm TOKEN` and affect only new runs.
+
 ## Routing precedence
 
 Routing obeys a strict precedence — **pin > floors > prefer > marginal-cost auto**; floors filter channel eligibility before preference ordering applies:

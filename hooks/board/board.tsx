@@ -12,7 +12,7 @@ import type { AttemptLine, AttemptPart, RunSnapshot, TaskRow } from "./state"
  * narrower proportional font, so a line cut at the cell count ends well short of the edge.
  */
 /** `more` (queue row 408, D-2187 add.48 and add.49): the count of last tasks the board budget left out of `snap`. */
-export type BoardProps = { snap: RunSnapshot; error: string | null; fit?: number; marks?: 'glyph' | 'devicons'; more?: number }
+export type BoardProps = { snap: RunSnapshot; error: string | null; fit?: number; marks?: 'glyph' | 'devicons'; more?: number; versionWarning?: string }
 type BoardState = { identity: string; ticks: number; seen: number; live: boolean; sel: string | null; readAt: string; unreadSec: number; readTicks: number; anchor: number }
 type Layout = 'wide' | 'medium' | 'narrow'
 type Mark = 'pass' | 'fail' | 'running' | 'queued' | 'pending'
@@ -82,6 +82,12 @@ const hmOf = (epoch: number): string => {
 export const readableLastEvent = (s: RunSnapshot): number | null => {
   const at = s.lastEventEpoch
   return typeof at === 'number' && Math.abs(at) <= 8640000000000 ? at : null
+}
+/** Only the age at an operator prompt; head liveness and work clocks have their own rules. */
+export const promptAge = (s: RunSnapshot, now: number): string => {
+  const at = readableLastEvent(s)
+  return !s.ended && s.alive !== true && at !== null && now - at > (s.host?.boundSec ?? 600)
+    ? `last event ${ageOf(now - at)} ago` : ''
 }
 const fill = (text: string, since: number | null | undefined, now: number): string => (since == null ? text : text.replace('{since}', dur(now - since)))
 const sentence = (s: string): string => s.toLowerCase().replace(/^\w/, c => c.toUpperCase())
@@ -261,7 +267,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
   // One step below body for the whole board, set once here so no Text can miss it; a Text that names a size keeps it.
   // The terminal has one size and ignores the step.
   const Text: typeof surface.elements.Text = p => surface.elements.Text({ size: TEXT_SIZE, ...p })
-  const { snap: s, error, fit = 1, marks: logos = 'glyph', more = 0 } = raw as unknown as BoardProps
+  const { snap: s, error, fit = 1, marks: logos = 'glyph', more = 0, versionWarning } = raw as unknown as BoardProps
   const live = s.ended === null
   const remote = s.from === 'remote'
   const identity = boardIdentity(s)
@@ -300,6 +306,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
   const event = eventAt === null ? null : { at: eventAt, age: frame - eventAt }
   const foreign = live && s.alive === null && s.host?.relation === 'foreign' ? s.host : undefined
   const quiet = foreign !== undefined && event !== null && event.age > foreign.boundSec
+  const recency = promptAge(s, frame)
   const cols = surface.columns
   const layout = layoutFor(cols)
   const W = Math.max(30, (cols || 110) - 2) // the room inside the 1-cell side padding
@@ -362,6 +369,13 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
    * gates. Under the title: the models (the one working now in amber), when it started and for how long, and what it is
    * doing now. A parked card carries its approve command. Every row wraps or cuts inside the card, so any width holds.
    */
+  const first = s.needsYou[0]
+  const approveKey = !remote && first && (first.offers === undefined
+    ? /^tickmarkr approve(?: |$)/.test(first.cmd) && !/ --(?:waive|uphold|recheck)\b/.test(first.cmd)
+    : first.offers.some(o => o.verb === 'approve'))
+  const decisions = s.needsYou.some(n => n.offers !== undefined)
+  const hasCommands = s.needsYou.some(n => n.offers === undefined || n.offers.length > 0)
+  const hint = !decisions ? 'the approve command is' : hasCommands ? 'decisions and commands are' : 'see the reason'
   const card = (t: TaskRow, copyKey: boolean) => {
     const isStopped = stopped(t)
     const st = isStopped ? { word: 'STOPPED', color: INK.fail } : statusOf(t)
@@ -408,12 +422,13 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
             {t.state === 'done' ? null : <Text color={isStopped ? INK.fail : stateColor(t)} wrap="wrap">{isStopped ? `stopped ${stoppedAt} · was ${nowOf(t)}` : nowOf(t)}</Text>}
             {/* row 398 (D-2187 add.24): the reason is drawn once (no ↳ line when the now-sentence already carries it) and wraps whole */}
             {red && t.note && !nowOf(t).includes(t.note) ? <Text color={stateColor(t)} wrap="wrap">{`↳ ${t.note}`}</Text> : null}
-            {need ? (
-              <Box key={`need-c-${t.id}`} flexDirection="row" columnGap={1}>
-                {remote ? null : <Button key={`copy-${t.id}`} label="Copy" variant="primary" {...(copyKey ? { hotkey: 'c' } : {})} onPress={() => surface.post({ copy: need.cmd })} />}
-                <Box key={`need-cmd-${t.id}`} flexShrink={1} minWidth={0}><Text wrap="wrap">{remote ? `${need.cmd} · on the remote board source` : need.cmd}</Text></Box>
+            {need?.noDecision ? <Text color={INK.warn} wrap="wrap">{need.noDecision}</Text> : null}
+            {need && (need.offers ?? [{ verb: 'approve', command: need.cmd }]).map(({ verb, command }) => (
+              <Box key={`need-c-${t.id}-${verb}`} flexDirection="row" columnGap={1}>
+                {remote ? null : <Button key={`copy-${t.id}-${verb}`} label="Copy" variant="primary" {...(copyKey && approveKey && verb === 'approve' ? { hotkey: 'c' } : {})} onPress={() => surface.post({ copy: command })} />}
+                <Box key={`need-cmd-${t.id}-${verb}`} flexShrink={1} minWidth={0}><Text wrap="wrap">{remote ? `${command} · on the remote board source` : command}</Text></Box>
               </Box>
-            ) : null}
+            ))}
           </Box>
         </Box>
       </Box>
@@ -459,6 +474,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
           <Text color={INK.chrome}>│</Text>
           <Text color={life.color} bold {...(live && s.alive === null && !stale ? { wrap: 'wrap' as const } : {})}>● {next && !stale ? 'PREVIOUS RUN · ' : ''}{life.word}</Text>
         </Box>
+        {versionWarning ? <Text color={INK.warn} wrap="wrap">{versionWarning}</Text> : null}
         {remote ? <Text color="subtle">read from the remote board source</Text> : null}
         {stale ? <Text color={INK.warn}>not refreshed since {s.readAt} — /tickmarkr-board reloads it</Text> : null}
         {quiet ? <Text color={INK.warn} wrap="wrap">use the configured remote board source.</Text> : null}
@@ -466,6 +482,8 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
         {s.ended ? <Text color={INK.warn}>{`no run live — showing the last run, ${s.runId}, ended ${age} ago`}</Text> : null}
         {(s.ended || halt) && s.supersededBy ? <Text color={INK.warn}>{`older than release ${s.supersededBy} — a newer run left no journal under these roots`}</Text> : null}
         {next ? <Text color={INK.warn} wrap="wrap">{`NEXT · spec ${next.name} · file updated ${ageOf(frame - next.atEpoch)} ago`}</Text> : null}
+        {s.roots?.problems.map(({ root, state }) => <Text color={INK.warn} wrap="wrap">{`configured root ${root}: ${state}`}</Text>)}
+        {s.roots?.from === 'session' ? <Text color={INK.warn} wrap="wrap">this run comes from the session folder, not from a configured root</Text> : null}
         {/* queue row 398 (D-2187 add.24): one line per channel excluded run-wide; none without an entry */}
         {(s.exclusions ?? []).map(x => <Text color={INK.warn}>{`excluded run-wide: ${x.channel} — ${x.cause} (journal line ${x.line})`}</Text>)}
         <Box key="head-2" flexDirection={layout === 'narrow' ? 'column' : 'row'} columnGap={1}>
@@ -491,7 +509,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
       {s.needsYou.length || (halt && s.approvalWindow) ? (
         <Box key="needs" flexDirection="column" borderStyle="round" borderColor={INK.park} paddingX={1}>
           {s.needsYou.length ? <Text color={INK.park} bold wrap="truncate-end">
-            {clip(`◍ ${s.needsYou.map(n => n.task).join(', ')} ${s.needsYou.length > 1 ? 'need' : 'needs'} you — the approve command is in ${s.needsYou.length > 1 ? 'their cards' : 'its card'}`, TW - 4)}
+            {clip(`◍ ${recency ? `${recency} · ` : ''}${s.needsYou.map(n => n.task).join(', ')} ${s.needsYou.length > 1 ? 'need' : 'needs'} you — ${hint} in ${s.needsYou.length > 1 ? 'their cards' : 'its card'}`, TW - 4)}
           </Text> : null}
           {(() => {
             const w = s.approvalWindow
@@ -591,7 +609,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
       ) : null}
       {error ? <Text color={INK.fail}>last read failed: {error}</Text> : null}
       <Text key="keys" color={INK.chrome} wrap="truncate-end">
-        {`1–${Math.min(9, s.tasks.length)} attempts${!remote && s.needsYou.length ? ' · c copy the approve command' : ''} · /tickmarkr-board reopens · read every 5s`}
+        {`1–${Math.min(9, s.tasks.length)} attempts${approveKey ? ' · c copy the approve command' : ''}${decisions && hasCommands ? ' · commands in cards' : ''} · /tickmarkr-board reopens · read every 5s`}
       </Text>
     </Box>
   )

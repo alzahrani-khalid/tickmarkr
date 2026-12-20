@@ -1019,3 +1019,18 @@ test("test: the verdict command the release runbook and the overseer law print f
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("the release guide keeps the check before the export apart from the public run after it and recommends no container", () => {
+  const guide = readFileSync(RELEASING_MD, "utf8");
+  const preflight = guide.indexOf("Before the release cut, require a green Linux export check for the exact private candidate SHA");
+  const publish = guide.indexOf("bash scripts/export-public.sh --onto", preflight);
+  expect(preflight).toBeGreaterThan(0);
+  expect(publish).toBeGreaterThan(preflight);
+  const before = guide.slice(preflight, publish).replace(/\s+/g, " ");
+  expect(before).toContain("private CI job");
+  expect(before).toContain("Linux virtual machine where root owns process 1 and the caller is not root");
+  expect(before).toContain("could not prove that the tests cannot signal process 1");
+  expect(before).not.toMatch(/ubuntu:|docker run|use (?:a )?container/i);
+  expect(guide.slice(publish)).toContain("After the push**, the exact mirror commit needs its own public CI proof");
+});

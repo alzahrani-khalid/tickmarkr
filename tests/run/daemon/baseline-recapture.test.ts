@@ -1,15 +1,16 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { parseDocument, stringify } from "yaml";
 import { afterEach, expect, test, vi } from "vitest";
 import { SubprocessDriver } from "../../../src/drivers/subprocess.js";
 import * as baselines from "../../../src/gates/baseline.js";
 import { runDaemon } from "../../../src/run/daemon.js";
+import { nodeVersions, readNodeRuntimes } from "../../../src/run/node-runtime.js";
 import { Journal } from "../../../src/run/journal.js";
-import { gitHead, shGitOk, WORKTREES_DIR } from "../../../src/run/git.js";
+import { FORK_CAP_ENV, gitHead, shGitOk, WORKTREES_DIR } from "../../../src/run/git.js";
 import { graphDefinitionHash, loadGraph, tickmarkrDir } from "../../../src/graph/graph.js";
 import { releaseRunLock } from "../../../src/run/lock.js";
-import { NO_TESTS_DECLARATION, COMMIT, setupRepo, T } from "../../helpers/tmprepo.js";
+import { NO_TESTS_DECLARATION, COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
 
 // Pass-through fs whose one hook observes the staged baseline at the instant it would be published.
 const fsHooks = vi.hoisted(() => ({
@@ -50,7 +51,7 @@ const pristineLeft = (repo: string) => {
   return existsSync(dir) ? readdirSync(dir).filter((d) => d.startsWith("baseline-recapture-")) : [];
 };
 
-afterEach(() => { fsHooks.beforeRename = undefined; fsHooks.initialCut = undefined; vi.restoreAllMocks(); });
+afterEach(() => { fsHooks.beforeRename = undefined; fsHooks.initialCut = undefined; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 /** The interrupted-capture state: run-start journaled, no baseline.json published. */
 async function seeded(runId: string, status: "human" | "pending" = "human", recorded: Record<string, string> = commands) {
@@ -314,3 +315,103 @@ test("a cut in the real initial baseline write produces a named-file refusal wit
   expect(readFileSync(unavailablePath)).toEqual(partial);
   expect(rows(unavailable.journal, "run-resume")).toEqual([]);
 }, 300_000);
+
+function installRuntimeScript(version: string) {
+  const bin = makeTestTempDir("baseline-node-");
+  const file = join(bin, "node");
+  const set = (value: string) => writeFileSync(file, `#!/bin/sh\nprintf '%s\n' '${value}'\n`, { mode: 0o755 });
+  vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH}`);
+  set(version);
+  return { set };
+}
+
+test("a resume under another version of either runtime captures the baseline again and keeps the old file", async () => {
+  const node = installRuntimeScript("v24.1.0");
+  for (const changed of ["daemon", "gate", "appeared", "unknown"] as const) {
+    node.set("v24.1.0");
+    const { repo, fake, baseRef, journal } = await seeded(`run-runtime-${changed}`);
+    const path = join(journal.dir, "baseline.json");
+    const baseline = await baselines.captureBaseline(repo, commands);
+    if (changed === "daemon") baseline.nodeVersions!.daemon = "v1.2.3";
+    if (changed === "appeared") baseline.nodeVersions!.gate = "absent";
+    if (changed === "unknown") baseline.nodeVersions!.gate = "unknown";
+    const old = JSON.stringify(baseline) + "\n";
+    writeFileSync(path, old);
+    if (changed === "gate") node.set("v24.2.0");
+    const archived = readFileSync(path);
+    await moveHead(repo, baseRef);
+    await runDaemon(repo, { adapters: [fake], runId: journal.runId, resume: true });
+    const newer = JSON.parse(readFileSync(path, "utf8"));
+    expect(newer.provenance).toEqual({ baseRef, capturedAt: expect.any(String) });
+    expect(newer.commands.test.fingerprints).toEqual(baseline.commands.test!.fingerprints);
+    expect(newer.nodeVersions).toEqual(nodeVersions(readNodeRuntimes(repo)));
+    expect(readFileSync(join(journal.dir, "baseline.superseded-1.json"))).toEqual(archived);
+    expect(rows(journal, "baseline-recapture-complete")).toHaveLength(1);
+  }
+}, 120_000);
+
+test("a run without a test command also captures again and a changed capacity adds no second archive", async () => {
+  const node = installRuntimeScript("v24.1.0");
+  for (const gates of [{ build: "true" }, commands]) {
+    node.set("v24.1.0");
+    vi.stubEnv(FORK_CAP_ENV, "1");
+    const { repo, fake, journal } = await seeded(`run-runtime-capacity-${Object.keys(gates).length}`, "human", gates);
+    const baseline = await baselines.captureBaseline(repo, gates);
+    const old = JSON.stringify(baseline);
+    const path = join(journal.dir, "baseline.json");
+    writeFileSync(path, old);
+    vi.stubEnv(FORK_CAP_ENV, "2");
+    node.set("v24.2.0");
+    await runDaemon(repo, { adapters: [fake], runId: journal.runId, resume: true });
+    expect(readdirSync(journal.dir).filter(name => name.startsWith("baseline.superseded-"))).toEqual(["baseline.superseded-1.json"]);
+    expect(readFileSync(join(journal.dir, "baseline.superseded-1.json"), "utf8")).toBe(old);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ nodeVersions: { gate: "v24.2.0" }, commands: baseline.commands.test ? { test: { capacity: { forkCap: 2 } } } : { build: { exitCode: 0 } } });
+    expect(rows(journal, "baseline-recapture-complete")).toHaveLength(1);
+    if (baseline.commands.test) expect(rows(journal, "baseline-capacity-mismatch")[0]?.data.archive).toBe("baseline.superseded-1.json");
+  }
+}, 120_000);
+
+test("a resume with another runtime and changed commands is refused and leaves the baseline bytes", async () => {
+  const node = installRuntimeScript("v24.1.0");
+  for (const masked of [false, true]) {
+    node.set("v24.1.0");
+    const recorded = { build: masked ? "BUILD_TOKEN=fixture-value true" : "true" };
+    const { repo, fake, journal } = await seeded(`run-runtime-refused-${masked}`, "pending", recorded);
+    const path = join(journal.dir, "baseline.json");
+    const old = JSON.stringify(await baselines.captureBaseline(repo, recorded));
+    writeFileSync(path, old);
+    if (masked) expect(rows(journal, "run-start")[0]?.data.commands).toEqual({ build: "BUILD_TOKEN=[REDACTED] true" });
+    else writeFileSync(join(tickmarkrDir(repo), "config.yaml"), stringify({ gates: { build: "echo changed", noTests: true } }));
+    node.set("v24.2.0");
+    await expect(runDaemon(repo, { adapters: [fake], runId: journal.runId, resume: true })).rejects.toThrow(/baseline recapture refused.*build/);
+    expect(readFileSync(path, "utf8")).toBe(old);
+    expect(rows(journal, "baseline-recapture-")).toEqual([]);
+    expect(rows(journal, "gate-result")).toEqual([]);
+    expect(readdirSync(journal.dir).filter(name => name.startsWith("baseline.superseded-"))).toEqual([]);
+  }
+}, 120_000);
+
+test("a baseline without recorded versions is kept and one row says so", async () => {
+  const { repo, fake, journal } = await seeded("run-runtime-legacy", "human", { build: "true" });
+  const path = join(journal.dir, "baseline.json");
+  const old = '{ "commands": { "build": { "exitCode": 0, "fingerprints": [] } } }\n';
+  writeFileSync(path, old);
+  for (let i = 0; i < 2; i++) await runDaemon(repo, { adapters: [fake], runId: journal.runId, resume: true });
+  expect(readFileSync(path, "utf8")).toBe(old);
+  expect(rows(journal, "baseline-runtime-unrecorded")).toHaveLength(1);
+  expect(rows(journal, "baseline-recapture-")).toEqual([]);
+}, 120_000);
+
+test("failed runtime recapture leaves the previous baseline and never runs a gate with it", async () => {
+  const node = installRuntimeScript("v24.1.0");
+  const { repo, fake, journal } = await seeded("run-runtime-cut", "pending");
+  const path = join(journal.dir, "baseline.json");
+  const old = JSON.stringify(await baselines.captureBaseline(repo, commands));
+  writeFileSync(path, old);
+  node.set("v24.2.0");
+  vi.spyOn(baselines, "captureBaseline").mockRejectedValue(new Error("capture interrupted"));
+  await expect(runDaemon(repo, { adapters: [fake], runId: journal.runId, resume: true })).rejects.toThrow("capture interrupted");
+  expect(readFileSync(path, "utf8")).toBe(old);
+  expect(rows(journal, "gate-result")).toEqual([]);
+  expect(rows(journal, "baseline-recapture-complete")).toEqual([]);
+}, 120_000);

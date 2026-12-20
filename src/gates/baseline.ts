@@ -1,9 +1,10 @@
+import { nodeVersions, readNodeRuntimes, type NodeVersions } from "../run/node-runtime.js";
 import { describeTimeout } from "../run/host-interruption.js";
 import { isNpmCacheAccessDenial, splitNpmCacheAccessDenial } from "./host-fault.js";
 import { createHash, randomUUID } from "node:crypto";
 import { type EvidenceArtifact, type GateEvidenceReceipt, type ShellReceipt } from "../run/protocol.js";
 import { EVICTION_TOMBSTONE_LIMIT, EVICTION_TOMBSTONES_FILE, type EvictionTombstone, parseEvictionTombstones } from "../run/receipt-resolver.js";
-import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, rmdirSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, rmdirSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -16,7 +17,7 @@ import type { GateResult } from "./types.js";
 import { stampStructuredInfra } from "./cache.js";
 import { shq } from "../adapters/types.js";
 import { testReporterSource } from "./test-reporter.js";
-import { captureTestManifest, isVitestTestCommand, manifestChildEnv, manifestFileCount, provesBaselineRerun, readTestReport, singleForkRetryCommand, type TestReport } from "./test-manifest.js";
+import { captureTestManifest, isVitestTestCommand, manifestChildEnv, manifestFileCount, provesBaselineRerun, readTestReport, reportedTestFailures, singleForkRetryCommand, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
 
 /**
  * T7: the capacity a gate's own command ran under rides the RESULT, beside the verdict it explains,
@@ -266,6 +267,8 @@ export interface BaselineCommand {
    */
   exitCode?: number;
   fingerprints: string[];
+  /** Vitest failures from the deciding pass. Absent when test identities could not be certified. */
+  recordedTests?: RecordedTestFailure[];
   /**
    * S22: `2` when captureBaseline wrote one table-T / layout-L fingerprint per occurrence. Absent on every
    * earlier and every hand-built entry (LEGACY, compared exactly as 2.7.8 did); any other value is unreadable.
@@ -353,6 +356,7 @@ export interface Baseline {
   /** No command ran because the dependency inventory could not establish isolation. */
   refusal?: string;
   provenance?: BaselineProvenance;
+  nodeVersions?: NodeVersions;
   /** Observational capture receipts stay outside the forgiveness-bearing command entries. */
   evidenceReceipts?: Record<string, GateEvidenceReceipt>;
   recoveryEvidenceReceipts?: Record<string, GateEvidenceReceipt>;
@@ -381,7 +385,7 @@ export interface DegradedCaptureWarning {
   firstPassStrandedFiles: number | null;
 }
 
-const commandIdentity = (cmd: string): string => createHash("sha256").update(cmd).digest("hex");
+export const commandIdentity = (cmd: string): string => createHash("sha256").update(cmd).digest("hex");
 
 /** Row 570: a reference is comparable only for a valid prior of the same command identity and capacity. */
 function comparableReferenceMs(prior: unknown, cmd: string, capacity: RunCapacity | undefined): number | null {
@@ -751,6 +755,26 @@ const canonicalToken = (token: string): string => {
 };
 /** A v2 line: every whitespace token canonicalized by table T, joined with one space. */
 const normalizeV2 = (l: string): string => l.split(/\s+/).filter(Boolean).map(canonicalToken).join(" ");
+
+const SYSTEM_TEMP_ROOTS = String.raw`(?:/private)?/(?:tmp|var/tmp|var/folders/[^/\s]+/[^/\s]+/T)`;
+
+/** Shared format for comparing a live runner message with a captured message. */
+export function normalizeTestFailureMessage(message: string, checkout: string, tempRoot = tmpdir()): string {
+  const text = message.replace(ANSI_RE, "").replace(
+    new RegExp(reEscape(checkout) + String.raw`(?=[/\\\s'"\x60),:;!?]|\.(?=\s|$)|$)`, "g"), "<root>");
+  const localTemp = tempRoot.replace(/[/\\]+$/, "");
+  const roots = localTemp ? reEscape(localTemp) + "|" + SYSTEM_TEMP_ROOTS : SYSTEM_TEMP_ROOTS;
+  const prefix = "(?:" + roots + ")" + String.raw`[/\\]`;
+  // Quotes delimit paths with spaces. Bare paths may end in a display ellipsis or
+  // sentence punctuation, which is kept separately from the path.
+  const paths = new RegExp(String.raw`(?<![\w/\\.-])(?:(['"\x60])(file://)?` + prefix + String.raw`[^\r\n]*?\1|(file://)?`
+    + prefix + String.raw`[^\s'"\x60<>()\[\]{},;]*)`, "g");
+  return text.replace(paths, (path, quote, quotedUrl, bareUrl) => {
+    if (quote) return quote + (quotedUrl ?? "") + "<tmp>" + quote;
+    const punctuation = /(?:…|\.{3})?[.!?:]*$/.exec(path)?.[0] ?? "";
+    return (bareUrl ?? "") + "<tmp>" + punctuation.replace(/^(?:…|\.{3})/, "");
+  }).split(/(\s+)/).map(canonicalToken).join("");
+}
 
 // S22 layout L: when a stylish header is PROVEN for an error row. A stream is keyed by its turbo-style
 // label (CONTENT keeps the runner's own indentation, unlike TURBO_PREFIX_RE); unlabelled output is one stream.
@@ -1189,7 +1213,23 @@ const captureInfraLines = (output: string): string[] => withoutVitestEchoBlocks(
   return !PASS_LINE_RE.test(evidence) && !OPERATOR_LINE_RE.test(evidence) && isInfraLine(evidence);
 });
 
-async function recoverRedCapture(name: string, cmd: string, cwd: string, first: TestReport, durationMs: number, remainingMs: () => number,
+export function normalizeRecordedTests(failures: RecordedTestFailure[], checkout: string, env: NodeJS.ProcessEnv): RecordedTestFailure[] {
+  return failures.map(failure => ({
+    ...failure, messages: failure.messages.map(message => normalizeTestFailureMessage(message, checkout, env.TMPDIR || tmpdir())),
+  }));
+}
+
+function recordedCaptureTests(failures: RecordedTestFailure[] | undefined, cwd: string, env: NodeJS.ProcessEnv): Pick<BaselineCommand, "recordedTests"> {
+  return failures ? { recordedTests: normalizeRecordedTests(failures, failures.length ? realpathSync(cwd) : cwd, env) } : {};
+}
+
+export function captureCanRecordTests(result: ShResult, output: string): boolean {
+  return !result.cancelled && !result.signalExit && !result.timedOut && !result.timeout && !result.reapedGroup && !result.reapError
+    && !firstKillLine(output) && !captureInfraLines(output).length;
+}
+
+async function recoverRedCapture(name: string, cmd: string, cwd: string, first: TestReport, firstResult: ShResult, firstNonce: string | undefined,
+  durationMs: number, remainingMs: () => number,
   opts: BaselineReceiptOptions, env: NodeJS.ProcessEnv): Promise<{ entry: BaselineCommand; receipt?: GateEvidenceReceipt }> {
   const failed = new Set(Object.keys(first.completed).filter(file => first.completed[file]!.status === "failed"));
   // A later project may have overwritten the completion for the same path. The reporter keeps
@@ -1235,17 +1275,23 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
 
   recovery.droppedFiles = [...failed].filter(file => report.completed[file]!.status === "passed").length;
   const raw = output.split(cwd).join("");
+  const firstOutput = firstResult.stdout + "\n" + firstResult.stderr;
+  const recordedTests = sameCapacity(firstResult.capacity, result.capacity) && sameCapacity(result.capacity, firstResult.capacity)
+    && captureCanRecordTests(firstResult, firstOutput)
+    && reportedTestFailures(first, firstNonce, firstResult.code, { allowStranded: true })
+    && !result.cancelled ? reportedTestFailures(report, receipt.nonce, result.code) : undefined;
   return {
     entry: {
       ...count, recovery, exitCode: result.code, fingerprintVersion: 2,
       fingerprints: result.code === 0 ? [] : fingerprintOccurrences(raw).map(o => o.id).sort(),
+      ...recordedCaptureTests(recordedTests, cwd, env),
     },
     receipt,
   };
 }
 
 export async function captureBaseline(cwd: string, commands: Record<string, string>, opts: BaselineReceiptOptions & { priors?: Record<string, unknown> } = {}): Promise<Baseline> {
-  const base: Baseline = { commands: {} };
+  const base: Baseline = { commands: {}, nodeVersions: nodeVersions(readNodeRuntimes(cwd, opts.evidence?.env)) };
   const measured: Record<string, { durationMs: number; capacity?: RunCapacity; signalExit?: boolean }> = {};
   const refusal = dependencyLinkRefusal(cwd);
   if (refusal) {
@@ -1336,7 +1382,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     if (env && report && r.code !== 0) {
       const firstFinishedAt = performance.now();
       const deadline = Math.min(startedAt + ceilingMs, firstFinishedAt + ceilingMs - durationMs);
-      const recovered = await recoverRedCapture(name, cmd, cwd, report, durationMs, () => Math.floor(deadline - performance.now()), opts, env);
+      const recovered = await recoverRedCapture(name, cmd, cwd, report, r, receipt.nonce, durationMs, () => Math.floor(deadline - performance.now()), opts, env);
       if (recovered.receipt) (base.recoveryEvidenceReceipts ??= {})[name] = recovered.receipt;
       base.commands[name] = {
         ...recovered.entry, durationMs, ...fileTiming(files, durationMs), ceilingMs: effectiveCeilingMs({ durationMs }),
@@ -1361,6 +1407,8 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       // compare step then has to forgive. S22: one v2 identity per occurrence, sorted.
       fingerprints: r.code === 0 || runnerVerdict === "green-teardown" ? [] : fingerprintOccurrences(raw).map((o) => o.id).sort(),
       fingerprintVersion: 2,
+      ...(env && vitest && captureCanRecordTests(r, combinedOutput)
+        ? recordedCaptureTests(reportedTestFailures(report, receipt.nonce, r.code), cwd, env) : {}),
       missingCommand: missingConfiguredCommand(cmd, r),
       durationMs,
       ...fileTiming(files, durationMs),

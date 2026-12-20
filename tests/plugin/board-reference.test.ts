@@ -217,5 +217,53 @@ const fill = (text: string, since: number | null | undefined, now: number): stri
   replaceOne("{s.ended && s.supersededBy ?", "{(s.ended || halt) && s.supersededBy ?");
   replaceOne("        {/* queue row 398 (D-2187 add.24): one line",
     '        {next ? <Text color={INK.warn} wrap="wrap">{`NEXT · spec ${next.name} · file updated ${ageOf(frame - next.atEpoch)} ago`}</Text> : null}\n        {/* queue row 398 (D-2187 add.24): one line');
+  replaceOne("        {/* queue row 398 (D-2187 add.24): one line",
+    `        {s.roots?.problems.map(({ root, state }) => <Text color={INK.warn} wrap="wrap">{\`configured root \${root}: \${state}\`}</Text>)}
+        {s.roots?.from === 'session' ? <Text color={INK.warn} wrap="wrap">this run comes from the session folder, not from a configured root</Text> : null}
+        {/* queue row 398 (D-2187 add.24): one line`);
+  // BOARD-PLUGIN-SKEW: one warning below the primary header row.
+  replaceOne("more?: number }", "more?: number; versionWarning?: string }");
+  replaceOne("more = 0 } = raw", "more = 0, versionWarning } = raw");
+  replaceOne('        {remote ? <Text color="subtle">read from the remote board source</Text> : null}',
+    '        {versionWarning ? <Text color={INK.warn} wrap="wrap">{versionWarning}</Text> : null}\n        {remote ? <Text color="subtle">read from the remote board source</Text> : null}');
+  replaceOne("const fill = (text:",
+    `/** Only the age at an operator prompt; head liveness and work clocks have their own rules. */
+export const promptAge = (s: RunSnapshot, now: number): string => {
+  const at = readableLastEvent(s)
+  return !s.ended && s.alive !== true && at !== null && now - at > (s.host?.boundSec ?? 600)
+    ? \`last event \${ageOf(now - at)} ago\` : ''
+}
+const fill = (text:`);
+  replaceOne("  const cols = surface.columns",
+    `  const recency = promptAge(s, frame)
+  const cols = surface.columns`);
+  replaceOne("clip(`◍ ${s.needsYou.map",
+    "clip(`◍ ${recency ? `${recency} · ` : ''}${s.needsYou.map");
+  replaceOne("  const card = (t: TaskRow, copyKey: boolean) => {",
+    `  const first = s.needsYou[0]
+  const approveKey = !remote && first && (first.offers === undefined
+    ? /^tickmarkr approve(?: |$)/.test(first.cmd) && !/ --(?:waive|uphold|recheck)\\b/.test(first.cmd)
+    : first.offers.some(o => o.verb === 'approve'))
+  const decisions = s.needsYou.some(n => n.offers !== undefined)
+  const hasCommands = s.needsYou.some(n => n.offers === undefined || n.offers.length > 0)
+  const hint = !decisions ? 'the approve command is' : hasCommands ? 'decisions and commands are' : 'see the reason'
+  const card = (t: TaskRow, copyKey: boolean) => {`);
+  replaceOne(`            {need ? (
+              <Box key={\`need-c-\${t.id}\`} flexDirection="row" columnGap={1}>
+                {remote ? null : <Button key={\`copy-\${t.id}\`} label="Copy" variant="primary" {...(copyKey ? { hotkey: 'c' } : {})} onPress={() => surface.post({ copy: need.cmd })} />}
+                <Box key={\`need-cmd-\${t.id}\`} flexShrink={1} minWidth={0}><Text wrap="wrap">{remote ? \`\${need.cmd} · on the remote board source\` : need.cmd}</Text></Box>
+              </Box>
+            ) : null}`,
+    `            {need?.noDecision ? <Text color={INK.warn} wrap="wrap">{need.noDecision}</Text> : null}
+            {need && (need.offers ?? [{ verb: 'approve', command: need.cmd }]).map(({ verb, command }) => (
+              <Box key={\`need-c-\${t.id}-\${verb}\`} flexDirection="row" columnGap={1}>
+                {remote ? null : <Button key={\`copy-\${t.id}-\${verb}\`} label="Copy" variant="primary" {...(copyKey && approveKey && verb === 'approve' ? { hotkey: 'c' } : {})} onPress={() => surface.post({ copy: command })} />}
+                <Box key={\`need-cmd-\${t.id}-\${verb}\`} flexShrink={1} minWidth={0}><Text wrap="wrap">{remote ? \`\${command} · on the remote board source\` : command}</Text></Box>
+              </Box>
+            ))}`);
+  replaceOne("you — the approve command is in ${s.needsYou.length",
+    "you — ${hint} in ${s.needsYou.length");
+  replaceOne("${!remote && s.needsYou.length ? ' · c copy the approve command' : ''}",
+    "${approveKey ? ' · c copy the approve command' : ''}${decisions && hasCommands ? ' · commands in cards' : ''}");
   expect(source("hooks/board/board.tsx")).toBe(expected);
 });

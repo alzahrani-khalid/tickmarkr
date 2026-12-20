@@ -62,10 +62,12 @@ export default class TickmarkrReporter {
   }
   onTestModuleEnd(module) {
     const file = this.file(module);
+    const project = module.project?.name ?? '';
     const failed = module.state() === 'failed';
     const failures = [];
     const evidence = [];
     const failureHeads = [];
+    const recordedTests = [];
     // R41: count test bodies by their own state so a module whose every test was skipped (a
     // describe.skipIf gate) is recorded as SKIPPED — present in the lifecycle, but never as
     // executed test-body success. 'passed'/'failed' executed; anything else did not run.
@@ -77,6 +79,7 @@ export default class TickmarkrReporter {
         if (failed) {
           const errors = test.result().errors || [];
           const name = file + ' > ' + test.fullName;
+          recordedTests.push({ project, file, title: test.fullName, messages: errors.map(e => e?.message) });
           failureHeads.push(this.failureHead(errors[0]));
           evidence.push(this.evidence(name, errors));
           failures.push(...(errors.length ? errors.map(e => 'FAIL ' + file + ' > ' + test.fullName + ': ' + e?.message) : ['FAIL ' + file + ' > ' + test.fullName]));
@@ -88,11 +91,10 @@ export default class TickmarkrReporter {
     const status = failed ? 'failed' : tests.passed + tests.failed === 0 ? 'skipped' : 'passed';
     const durationMs = module.diagnostic?.()?.duration;
     if (Number.isFinite(durationMs) && durationMs >= 0) {
-      const project = module.project?.name ?? '';
       this.report.fileDurations[JSON.stringify([file, project])] = { file, project, durationMs, status, ...(failed ? { failed: true } : {}) };
     }
     if (file in this.report.completed) this.report.duplicateCompletions.push(file);
-    this.report.completed[file] = { at: Date.now(), status, failures, tests, ...(evidence.length ? { evidence, failureHeads } : {}) };
+    this.report.completed[file] = { at: Date.now(), status, failures, tests, recordedTests, ...(evidence.length ? { evidence, failureHeads } : {}) };
     this.save();
   }
   onTestRunEnd(modules, errors, reason) {
@@ -100,8 +102,13 @@ export default class TickmarkrReporter {
     // Collection failures can reach run end without a module start/end event. Keep their
     // identity as diagnostics, without inventing lifecycle records or changing the verdict.
     const loadErrors = modules.flatMap(module => module.errors().map(e => this.file(module) + ': ' + e.message));
+    const suiteErrors = modules.reduce((count, module) => {
+      for (const suite of module.children.allSuites?.() ?? []) count += suite.errors().length;
+      return count;
+    }, 0);
     this.report.certificate = { at: Date.now(), exitCode: failed ? 1 : 0,
       errors: errors.length + loadErrors.length,
+      suiteErrors,
       diagnostics: [...loadErrors, ...errors.map(e => [e.testPath, e.name, e.message].filter(Boolean).join(': '))] };
     this.save();
   }

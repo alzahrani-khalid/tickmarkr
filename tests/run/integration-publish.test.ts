@@ -13,6 +13,7 @@ import { runDaemon, type RunSummary } from "../../src/run/daemon.js";
 import * as gateRunner from "../../src/gates/run-gates.js";
 import * as git from "../../src/run/git.js";
 import { integrationMapped, Journal, type JournalEvent, type OwedCheck, rangePatch, rangePatches } from "../../src/run/journal.js";
+import { nodeVersions, readNodeRuntimes } from "../../src/run/node-runtime.js";
 import * as merge from "../../src/run/merge.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 import { conflictPair } from "../helpers/worker-barrier.js";
@@ -567,8 +568,9 @@ async function gatedResume(runId: string, land: (fx: Fixture, journal: Journal, 
   journal.append("task-dispatch", "T1", { assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" }, attempt: 0, retryMode: "fresh" });
   journal.append("worker-result", "T1", { ok: true, summary: "landed", deviations: [], finished: true, exitCode: 0 });
   journal.phaseStart("T1", "gates");
+  const versions = nodeVersions(readNodeRuntimes(wt));
   for (const gate of SEEDED_GATES) {
-    journal.append("gate-result", "T1", { gate, pass: true, details: "exit 0", verification: git.verificationProtocol(), commit: gated, attempt: 0,
+    journal.append("gate-result", "T1", { gate, pass: true, details: "exit 0", nodeVersions: versions, verification: git.verificationProtocol(), commit: gated, attempt: 0,
       ...(gate === "test" ? { fullSuite: true } : {}) });
   }
   writeFileSync(join(journal.dir, "baseline.json"), JSON.stringify({

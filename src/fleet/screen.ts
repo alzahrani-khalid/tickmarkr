@@ -24,6 +24,8 @@ import { type Need, needs, type NeedsContext, needSignature } from "./needs.js";
 export type { Line, Seg, Style } from "./draw.js";
 /** `paths` are where the two layers are written; `labels` are how the screen names them. */
 export interface ScreenSource {
+  inventory?: import("./inventory.js").Inventory;
+  activity?: import("./succession.js").Activity;
   inputs: FleetInputs; ctx: NeedsContext; paths: Record<Layer, string>; labels?: Record<Layer, string>;
   /** Set in a linked worktree with no config of its own: the main checkout's file the repo layer was read from. A save never writes there. */
   inherited?: string;
@@ -525,7 +527,7 @@ export function frame(src: ScreenSource, st: ScreenState, cols = 80, rows = 24, 
   // an item opened with Enter (5.8; row 500; D-2187 add.363): the 2.26.1 details view is gone
   const opened = st.view === "item" && !plain ? itemInput(src, st, d) : undefined;
   if (opened) return itemLayout(opened, cols, rows).lines;
-  if (d.base && (st.view === "home" || st.view === "item") && !plain) return oneScreen(oneInput(src, st, d, st.choose ? chooseRow(st.choose) : st.msg), cols, rows);
+  if (d.base && (st.view === "home" || st.view === "item") && !plain) return oneScreen(oneInput(src, st, d, st.choose ? chooseRow(st.choose) : st.msg || (src.inventory ? `Inventory: tkr fleet scan · ${src.inventory.probes.length} paths to check (tkr fleet sync)` : "")), cols, rows);
   // a message too long for one row takes a second one from the body, so its end is never cut off
   const said = st.msg ? wrap(st.msg, cols - 4) : [];
   const note = said.length > 2 ? [said[0], `${said[1]} …`] : said;

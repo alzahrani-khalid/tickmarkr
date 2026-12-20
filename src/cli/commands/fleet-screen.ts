@@ -1,3 +1,9 @@
+import { outcomeCommand, outcomeRanker } from "../../fleet/outcomes.js";
+import { qualificationCommand, qualifiedKeys } from "../../fleet/qualification.js";
+import { fleetPolicy } from "./fleet-policy.js";
+import { existsSync } from "node:fs";
+import { graphPath, loadGraph } from "../../graph/graph.js";
+import { PREFERENCES, type Preference, recommend, recommendationText } from "../../fleet/recommend.js";
 // `tickmarkr fleet`: one screen. YOUR TEAM, then NEEDS YOU. This command owns the files the screen
 // reads and the one guarded write; the screen itself is pure (src/fleet/screen.ts).
 import { parseArgs } from "node:util";
@@ -8,7 +14,8 @@ import type { Layer, Texts } from "../../fleet/edits.js";
 import { type FloorChoice, floorOf, type HandChoice, handLines } from "../../fleet/hand.js";
 import { dismissNeed, loadFleetSource, restoreNeed, UnreadableConfig } from "../../fleet/load.js";
 import { keptOut, type Line, lineOf } from "../../fleet/lines.js";
-import { evidenceAgeDays } from "../../fleet/model.js";
+import { inventoryText, inventoryView } from "../../fleet/succession.js";
+import { evidenceAgeDays, type FleetModel } from "../../fleet/model.js";
 import { freeSeat, othersOf } from "../../fleet/rules.js";
 import { disallowedBy, observedSeat, type PreferenceRole } from "../../route/preference.js";
 import { SHAPES, type Shape } from "../../graph/schema.js";
@@ -48,11 +55,20 @@ export function saveFleet(src: ScreenSource, texts: Texts, touched: readonly Lay
   return `Saved to ${touched.map(name).join(" and ")}.`;
 }
 
-function jsonScreen(src: ScreenSource): string {
+// Only overlay currently valid worker receipts on the read-only view. Never
+// change inventory evidence, doctor, configured tiers, or any role pool.
+function currentInventory(cwd: string, src: ScreenSource, base: FleetModel) {
+  if (!src.inventory) return;
+  const keys = qualifiedKeys(cwd, base, src.inventory, Date.parse(src.inventory.asOf));
+  return inventoryView(src.inventory, base, src.activity, keys);
+}
+
+function jsonScreen(cwd: string, src: ScreenSource): string {
   const d = derive(src, initialScreen());
   if (!d.base) return JSON.stringify({ ok: false, error: d.error, in: errorFiles(src, d.errorIn) }, null, 2);
   const age = evidenceAgeDays(d.base);
   return JSON.stringify({
+    inventory: currentInventory(cwd, src, d.base),
     ok: true, mode: d.base.mode.mode, working: d.base.working, probed: d.base.hasProbe, probedDaysAgo: age === undefined ? null : Math.floor(age),
     team: teamRows(d.base).map(({ section, label, models, note, status }) => ({ section, line: label, models, ...(note ? { note } : {}), status })),
     needs: d.items.map((n) => ({ id: n.id, title: n.title, ask: n.ask, answerable: !!n.edits, changes: (n.edits ?? []).map((e) => ({ layer: e.layer, path: e.path.join("."), value: e.value ?? null })) })),
@@ -173,8 +189,25 @@ function answer(load: () => ScreenSource, ids: string[], sets: string[], save: b
 }
 
 export async function fleetCommand(argv: string[], cwd = process.cwd(), adapters: WorkerAdapter[] = allAdapters(), io: FleetScreenIO = {}): Promise<Result> {
+  if (argv[0] === "policy") return fleetPolicy(argv.slice(1), cwd, adapters, io.now);
+  if (argv[0] === "qualify") return qualificationCommand(argv.slice(1), cwd, adapters, io.now);
+  if (argv[0] === "outcomes") return outcomeCommand(argv.slice(1), cwd, io.now);
+  if (argv[0] === "recommend") {
+    const { values, positionals } = parseArgs({ args: argv.slice(1), allowPositionals: true, options: {
+      "allow-paid": { type: "boolean" }, "global-dir": { type: "string" }, plain: { type: "boolean" }, json: { type: "boolean" },
+    } });
+    const preference = (positionals[0] ?? "balanced") as Preference;
+    if (!PREFERENCES.includes(preference) || positionals.length > 1) return { out: `fleet recommend: choose ${PREFERENCES.join(" | ")}`, code: 1 };
+    const src = loadFleetSource(cwd, { adapters, globalDir: values["global-dir"], now: io.now });
+    const { base } = derive(src, initialScreen());
+    if (!base || !src.inventory) return { out: values.json ? jsonScreen(cwd, src) : plainOne(src), code: 1 };
+    const tasks = existsSync(graphPath(cwd)) ? loadGraph(cwd).tasks : undefined;
+    const view = recommend(base, src.inventory, preference, values["allow-paid"], tasks, outcomeRanker(cwd, io.now ?? Date.now()));
+    return values.json ? JSON.stringify(view, null, 2) : recommendationText(view);
+  }
+  const action = ["scan", "sync"].includes(argv[0]) ? argv[0] : undefined;
   const { values } = parseArgs({
-    args: argv,
+    args: action ? argv.slice(1) : argv,
     options: {
       plain: { type: "boolean" },
       json: { type: "boolean" },
@@ -191,12 +224,14 @@ export async function fleetCommand(argv: string[], cwd = process.cwd(), adapters
       fresh: { type: "boolean" },
     },
   });
+  if (action && Object.keys(values).some(k => !["plain", "json", "global-dir"].includes(k))) return { out: "fleet scan/sync: use only --plain or --json; no probes or edits", code: 1 };
+  if (values.json && values.fresh) return { out: "fleet --json is read-only; use fleet sync for a probe preview", code: 1 };
   // The seat picker, the YAML print, the why report and the 2.24.0 editor keep their command.
   if (values.pick !== undefined || values.author !== undefined || values["exclude-vendor"]?.length || values.print || values.why || values.edit) {
     return fleet(argv.filter((a) => a !== "--edit"), cwd, adapters, io);
   }
   const globalDir = values["global-dir"] ?? globalConfigDir();
-  const load = (): ScreenSource => loadFleetSource(cwd, { globalDir, adapters, ...(io.now !== undefined ? { now: io.now } : {}) });
+  const load = (): ScreenSource => loadFleetSource(cwd, { scan: action === "scan", globalDir, adapters, ...(io.now !== undefined ? { now: io.now } : {}) });
   const input = io.input ?? (process.stdin as FleetInput), output = io.output ?? (process.stdout as FleetOutput);
   const probe = async (): Promise<void> => { output.write(`${await (io.doctor ?? doctor)([], cwd, adapters, { banner: false, compact: true, globalDir })}\n`); };
   // --json prints the screen and changes nothing: beside an answer it would report as if nothing had been asked
@@ -208,12 +243,18 @@ export async function fleetCommand(argv: string[], cwd = process.cwd(), adapters
   const reported = (src: ScreenSource, out: string): Result => (loads(src) ? out : { out, code: 1 });
   if (values.json) {
     // (a config file that cannot be read is an answer in the same form, not a line of text where JSON was asked for)
-    try { const src = load(); return reported(src, jsonScreen(src)); }
+    try { const src = load(); return reported(src, jsonScreen(cwd, src)); }
     catch (e) { if (e instanceof UnreadableConfig) return { out: JSON.stringify({ ok: false, error: e.message, in: [e.path] }, null, 2), code: 1 }; throw e; }
   }
   if (values.yes?.length || values.set?.length) return answer(load, values.yes ?? [], values.set ?? [], values.save ?? false);
   // Without a terminal the screen is printed, never refused: an agent in a pipe reads the same thing.
-  if (values.plain || input.isTTY !== true || output.isTTY !== true) { const src = load(); return reported(src, plainOne(src, 100)); }
+  if (action || values.plain || input.isTTY !== true || output.isTTY !== true) {
+    const src = load(), { base } = derive(src, initialScreen());
+    const current = base && currentInventory(cwd, src, base);
+    if (!current) return reported(src, plainOne(src, 100));
+    const inventory = inventoryText(current, !!action);
+    return action ? inventory : `${plainOne(src, 100)}\n\n${inventory}`;
+  }
 
   return fleetScreenLoop(cwd, { load, probe, input: input as NodeJS.ReadStream, output: output as NodeJS.WriteStream, runScreen: io.runScreen });
 }

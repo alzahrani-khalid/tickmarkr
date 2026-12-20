@@ -576,3 +576,66 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
 - ISOLATE-TRACKED covers escaped processes and writes that were restored before inspection.
 - SCRIPT-COMPLETENESS covers cached results and early green or baseline-matched exits.
 - STATE-TAMPER covers deliberate journal, state or reflog rewrites by repository writers.
+
+### BOARD-ROOT-MISSING
+
+Configured state roots have the following diagnostics. Paths are displayed as supplied, with the concrete matched
+path used for an unreadable glob match. Arguments are reported in CLI order and a glob's matches in code point order.
+
+| Configured state root | Diagnostic |
+| --- | --- |
+| Directory with a run | None |
+| Directory with no run, including a missing or non-directory `runs` entry | `holds no run` |
+| Absent path, including a dangling symbolic link | `not found` |
+| Existing non-directory | `not a directory` |
+| Other filesystem error while checking the root, its runs directory or a run directory | `cannot be read` |
+| Glob with zero matches | `matches nothing` |
+| Glob with a run in any match | None for the pattern. Each unreadable match is still reported. |
+| Glob whose matches contain no run | `holds no run` once for the pattern when its matches were readable. |
+
+R11 still filters existing paths. A missing root is excluded only when its nearest existing parent belongs
+to another project. Excluded roots do not contribute to the diagnostics or fallback notice. A failure to read a
+configured root leaves the other roots available. Automatic session roots keep their existing file error behavior.
+
+A snapshot includes `roots: { problems: [{ root, state }], from }` when there are problems or the run came from
+the session folder despite configured roots. `from` is `configured` when the selected root has a physical
+path equal to a configured root, otherwise `session`. The empty response keeps `version` and `empty`
+and appends the findings to the latter as `; configured roots: <root>: <state>, …`.
+
+The pane draws one warning per problem and a further warning for `from: "session"`. A snapshot without
+`roots` draws the same lines as before.
+
+### BOARD-PLUGIN-SKEW
+
+Wire version 1 snapshots accept an optional nonblank string `cli`. The printing CLI stamps its own
+package version on every snapshot, including relayed remote snapshots. Empty answers keep two keys.
+
+On session start or the first board command, the register reads `.claude-plugin/plugin.json` from
+`$.plugin.root` once for the session. The first board read proceeds independently of the manifest read.
+
+The pane shows the following warning under the primary header row, passing both version strings
+through `visible`. The status line is unchanged.
+
+| Versions | Pane warning |
+| --- | --- |
+| Plugin older, comparing three plain numeric components | plugin &lt;x&gt; is older than tickmarkr &lt;y&gt; — run claude plugin update tickmarkr@tickmarkr, then restart Claude Code |
+| Plugin newer, comparing three plain numeric components | plugin &lt;x&gt; is newer than tickmarkr &lt;y&gt; — run npm i -g tickmarkr@latest |
+| Unequal strings with either version outside that format | plugin &lt;x&gt; and tickmarkr &lt;y&gt; differ |
+| Equal versions, missing CLI field, missing or unreadable manifest or version, or no snapshot | None |
+
+### BOARD-STALE-RUN
+
+For a non-ended run not known live, strictly beyond the host's quiet bound (otherwise 600s),
+`last event <age> ago` precedes the tasks in the banner and follows the liveness word in the
+status line. Both use `promptAge`; the banner keeps the frame clock even when stale. Missing,
+unreadable and future times add nothing. Age never changes the commands or proves abandonment.
+
+### BOARD-APPROVE-VERB
+
+Wire v1 parked items add `offers` in status order and, when there are none, `noDecision`.
+The board reads the same physical journal rows as status; an untimed park anchors its display
+span at the preceding event (epoch zero if none), not a decision token or fresh observation.
+For older panes, `cmd` prefers plain approve, then recheck, then status, never waiver.
+A present empty list means no Copy, not a fallback. With no available commands the banner points to reasons and the footer promises no command. Older answers without `offers` and failed
+retry lines still draw `cmd`. Only the first task's plain approval can bind `c`. Remote lines
+are display only, and the size budget keeps all commands of every named task together.

@@ -379,9 +379,9 @@ export async function consult(
   // Row 367 R1 (D-2187): the seat resolver walks strict consult.prefer order with the explicit pin
   // appended last (Q-b), each seat under its observed identity; v1.87 T2: every seat, the pin included,
   // passes the operator's consult policy with the full deny grammar. Its skips are only reported.
-  const allowedSeats = resolveSeats({
+  const { ranked: allowedSeats, pinRefusal } = resolveSeats({
     role: "consult", cfg, pool: live, health: opts.health, pin: { adapter: cfg.consult.adapter, model: cfg.consult.model },
-  }).ranked;
+  });
   const seatIdentity = (seat: { adapter: string; model: string }) => {
     let vendor = opts.channels?.find((candidate) =>
       candidate.adapter === seat.adapter && candidate.model === seat.model)?.vendor;
@@ -394,6 +394,10 @@ export async function consult(
     return { adapter: seat.adapter, model: seat.model, vendor: vendor ?? "unknown" };
   };
   if (!allowedSeats.length) {
+    if (pinRefusal) return {
+      action: "human",
+      notes: `consult pin ${cfg.consult.adapter}:${cfg.consult.model} refused: ${pinRefusal} — failing safe to human`,
+    };
     // Only an all-disallowed walk is empty: the pin is always appended, so it names the refusal.
     const d = disallowedBy(observedSeat(opts.health, cfg.consult.adapter, cfg.consult.model), cfg.routing, "consult")!;
     return {

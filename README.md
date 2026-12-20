@@ -7,39 +7,133 @@
 
 # tickmarkr
 
-**Assertions are free. Tickmarks are earned.**
+**Spec in, verified work out.** Keep your coding agent. Check what it committed against a
+requirement and an allowed set of files, even when the existing tests pass.
 
-tickmarkr is a spec-driven orchestration harness for AI coding agent CLIs. You write a spec with
-acceptance criteria; the engine routes tasks to the best installed agent CLI (claude-code, codex,
-cursor-agent, opencode, grok, pi, kimi) by cost and capability, dispatches work in git worktrees for
-change isolation — as interactive TUIs when running under [herdr](https://herdr.dev), headless
-subprocesses otherwise, or in [Orca](https://onorca.dev) terminals when auto detects both Orca
-markers (name that driver explicitly outside one) — and independently verifies each committed
-result by checking for no new
-baseline failures per task, then strictly verifying the integration tip. Green tasks consolidate onto a
-`tickmarkr/<runId>` branch; merging to your mainline is always your call, never automated. Engage
-with full visibility into routing decisions, worker progress, and gate verdicts — or run headless
-and review the local execution log afterward.
+On a clean feature branch with `main` available and `tickmarkr` on PATH, try this shape
+(replace the shipping filenames and check with yours):
 
-Here, **isolated git worktrees** means change isolation: each task gets its own worktree and branch
-so its diff is separated from sibling tasks. It is not a process sandbox or host-containment boundary.
+```sh
+tickmarkr verify --base main --criteria criteria.txt --files shipping.cjs --no-review
+```
 
-## Invariants
+1. [Verify a branch](#verify-a-branch) — try a failing example and fix it without an agent login.
+2. [Run one feature](#run-one-feature) — draft a spec and execute it with installed agents.
+3. [Coordinate a fleet](#coordinate-a-fleet) — choose models, costs and routing.
 
-These are law; the codebase fails closed around them:
+## Verify a branch
 
-- `acceptance[]` required on every task; compile fails without it
-- new engagements consolidate to a `tickmarkr/<runId>` branch — never main
-- gates never trust worker claims; each task is checked for no new baseline failures and the merged
-  integration tip is strictly re-verified
-- state is files + git only; no DB, no services
-- worker/judge/review/consult prompts end with machine-parseable trailers
-  (structured JSON verdicts); parse defensively, fail closed
+**Trust the code first.** The candidate, base, configuration and criteria can run commands as you.
+Git worktrees separate changes; they do not sandbox processes. Don't run an untrusted PR with
+credentials. Use macOS or Linux with Bash, `mktemp`, Git 2.28+, Node ≥ 20.3 and npm.
 
-Any agent (or human) operating this repo must respect the same five rules above — they are not
-merely internal implementation details, they are the contract the gates enforce.
+### Try it without a login
 
-## Install
+In an interactive shell, install locally in a temporary directory (no global setup). The
+[shipping fixture](fixtures/verify-first/README.md) makes a new disposable repository. Its
+`main` contains two tests and a check for exactly $50. The `feature` branch changes only
+`shipping.cjs`. Stop if installation or setup fails.
+
+```sh
+tool=$(mktemp -d) && npm install --prefix "$tool" tickmarkr &&
+export PATH="$tool/node_modules/.bin:$PATH"
+```
+
+```sh
+repo=$(sh "$tool/node_modules/tickmarkr/fixtures/verify-first/setup.sh") && cd "$repo" || exit 1
+git diff main -- shipping.cjs
+cat criteria.txt
+npm test
+tickmarkr verify --base main --criteria criteria.txt --files shipping.cjs --no-review
+```
+
+Expect **two passing tests**, then `verify RED` and `FAIL acceptance` (exit 2). The tests cover
+49 and 100. `> 50` charges shipping at 50. The command in `criteria.txt` checks the missed case:
+
+```text
+command: node -e "require('node:assert/strict').equal(require('./shipping.cjs')(50), 0, '50 must ship free')"
+```
+
+Fix it **in the demo repository**, with an unrelated edit to see the scope check:
+
+```sh
+printf '%s\n' 'module.exports = total => total >= 50 ? 0 : 5' > shipping.cjs
+echo 'Extra note' >> README.md
+git commit -qam 'Fix boundary plus unrelated note'
+tickmarkr verify --base main --criteria criteria.txt --files shipping.cjs --no-review
+```
+
+`FAIL scope` names `README.md`. Remove the unrelated change, not the check:
+
+```sh
+git restore --source=main README.md
+git commit -qam 'Keep only the shipping change'
+tickmarkr verify --base main --criteria criteria.txt --files shipping.cjs --no-review
+```
+
+Expect `verify GREEN` (exit 0). Evidence, scope, acceptance and test passed. No build or lint
+command was configured; no reviewer ran. Run again to see any reused verdicts. Open the reported
+`verify-results.json` for evidence or use `--verbose` for progress and diagnostics. Nothing merged.
+
+### Use your own change
+
+Commit your work, check `git status` is clean and run from the repository root. The range is
+`merge-base(--base, HEAD)..HEAD`, not your working copy. Use a resolvable target such as
+`--base origin/main`. Keep the criteria file outside the checkout or already on the base.
+Use one `command: ...` per line (zero exit required); `test: ...` names a test for a compatible
+runner. Plain text and `judge: ...` ask a model, **even with `--no-review`**. Repeat `--files`
+with quoted globs for more paths. No allowlist means no scope check. No criteria means no
+acceptance check. Configure `gates.test` or a package test script to get test coverage. A failed
+early check can stop before tests; a green comparison can forgive pre-existing failures.
+[CI recipes](#ci-require-a-verdict) show how to require more than green.
+
+### Add an independent reviewer
+
+Review is **on by default**. The demo explicitly turns it off. For agent-written work, configure
+eligible models in `.tickmarkr/config.yaml`, authenticate the CLIs and check `tickmarkr doctor`
+first (real calls can use quota or money). Remove `--no-review` and pass `--author adapter:model`
+using the **actual writer**, not the desired reviewer. For example, only if `codex:gpt-5` wrote it:
+
+```sh
+tickmarkr verify --base main --criteria criteria.txt --files shipping.cjs --author codex:gpt-5
+```
+
+Name an installed, doctor-listed or configured author identity. `--author human` is for a real
+human author; omission assumes human with a warning and may let the writer's vendor review its own
+work. A reviewer must be authenticated, allowed, meet the tier floor and be independent of the
+writer's vendor/provider. A second CLI alone isn't enough. If none qualifies, fix availability or
+policy; disabling review does **not** buy review proof. See [fleet configuration](https://github.com/alzahrani-khalid/tickmarkr/blob/main/FLEET.md).
+
+## Choose a workflow before drafting a spec
+
+```sh
+tkr route 'Where is the parser defined?'
+tkr route 'Fix rounding for negative values' --files lib/round.ts --json
+tkr route 'Change one line of the authorization check'
+tkr route --committed
+```
+
+`route` is offline advice, not dispatch. `tkr fleet sync` previews missing probes; doctor can
+spend tokens. To act on a clean, trusted repository, preview the request with `do`:
+
+```sh
+tkr do 'Fix rounding for negative values in lib/round.ts' --preview
+tkr do 'Fix rounding for negative values' --files lib/round.ts --criteria checks.txt --preview
+```
+
+For a bounded edit, `do` can suggest one named tracked file and the project's tracked
+`criteria.txt` or `acceptance.txt`. Check the exact path, criteria and commands; use explicit
+flags to correct them. Omit `--preview` in a terminal to confirm. Questions get answers,
+prose corrections get an unverified proposal, and bounded fixes get a separate branch and
+independent verification. High-impact work gets a draft spec, never a run or merge.
+For existing commits, [verify the branch](#use-your-own-change) with the actual writer.
+See [actions and approvals](https://github.com/alzahrani-khalid/tickmarkr/blob/main/FLEET.md#one-action-tickmarkr-do).
+
+## Run one feature
+
+### Install for ongoing use
+
+If you prefer a global install instead of the temporary one:
 
 ```bash
 npm i -g tickmarkr
@@ -53,7 +147,7 @@ prefer, every example below works with either.
 - **macOS or Linux.** Every command shells out through `bash`, so native Windows is not
   supported — use WSL (untested).
 - Node ≥ 20.3 and `git` on PATH.
-- At least one agent CLI on PATH (`claude`, `codex`, `cursor-agent`, `opencode`, `grok`, `pi`,
+- For orchestration, at least one agent CLI on PATH (`claude`, `codex`, `cursor-agent`, `opencode`, `grok`, `pi`,
   or `kimi`), authenticated through its own login. tickmarkr never handles vendor API keys itself.
 
 Then verify your fleet:
@@ -71,7 +165,9 @@ at 60s.
 advisory `detected — no adapter; not routable` row for any found on PATH — a freshly installed
 harness is visible the day it lands, and never routed until an adapter ships for it.
 
-## Quickstart (5 minutes)
+### From an idea to an integration branch
+
+In your own trusted repository, not the demo, with eligible worker, judge and reviewer channels:
 
 ```bash
 tickmarkr init                 # guided setup + doctor; scaffolds config and spec template
@@ -92,6 +188,42 @@ validates and builds the graph, `plan` shows routing decisions and cost, `run` d
 installed CLIs and checks each task for no new baseline failures before strictly verifying the
 integration tip, and `report` documents the outcome. All
 green tasks land on `tickmarkr/<runId>` — merge to your mainline is your decision.
+
+## Coordinate a fleet
+
+tickmarkr is a spec-driven orchestration harness for AI coding agent CLIs. You write a spec with
+acceptance criteria; the engine routes tasks to the best installed agent CLI (claude-code, codex,
+cursor-agent, opencode, grok, pi, kimi) by cost and capability, dispatches work in git worktrees for
+change isolation — as interactive TUIs when running under [herdr](https://herdr.dev), headless
+subprocesses otherwise, or in [Orca](https://onorca.dev) terminals when auto detects both Orca
+markers (name that driver explicitly outside one) — and independently verifies each committed
+result by checking for no new
+baseline failures per task, then strictly verifying the integration tip. Green tasks consolidate onto a
+`tickmarkr/<runId>` branch; merging to your mainline is always your call, never automated. Engage
+with full visibility into routing decisions, worker progress, and gate verdicts — or run headless
+and review the local execution log afterward.
+
+Here, **isolated git worktrees** means change isolation: each task gets its own worktree and branch
+so its diff is separated from sibling tasks. It is not a process sandbox or host-containment boundary.
+
+Choose your [fleet](#choosing-your-fleet-tickmarkr-fleet), check the plan and monitor
+[execution](#monitor-and-supervise). For the routing and steering reference, see
+[FLEET.md](https://github.com/alzahrani-khalid/tickmarkr/blob/main/FLEET.md).
+
+## Invariants
+
+These are law; the codebase fails closed around them:
+
+- `acceptance[]` required on every task; compile fails without it
+- new engagements consolidate to a `tickmarkr/<runId>` branch — never main
+- gates never trust worker claims; each task is checked for no new baseline failures and the merged
+  integration tip is strictly re-verified
+- state is files + git only; no DB, no services
+- worker/judge/review/consult prompts end with machine-parseable trailers
+  (structured JSON verdicts); parse defensively, fail closed
+
+Any agent (or human) operating this repo must respect the same five rules above — they are not
+merely internal implementation details, they are the contract the gates enforce.
 
 ## Agent-ready repos: `tickmarkr init --agent`
 
@@ -140,6 +272,59 @@ Consent rules (queue row 244; D-2141; D-2152):
   are removed, and existing shipped files needing overwrite consent are skipped with their complete
   earlier snapshots intact; use `--force` to refresh them. The summary names
   what was removed, kept or skipped and which flag would enable a refresh
+
+## CI: require a verdict
+
+Use these as separate shell steps. Pin a trusted CLI and trusted checks, use a clean checkout with
+history (including the target ref and a HEAD reflog), and keep diagnostics on stderr. Never use
+`2>&1` here. Each step checks the command **and** parses exactly one stdout document. A refusal,
+missing tool, empty stream, invalid JSON or unexpected verdict fails the step.
+
+**Standalone shipping candidate.** `.green` covers this invocation only. Unconfigured commands can
+skip; baseline comparison can forgive existing failures. This stricter example requires evidence,
+scope, the command criterion and a successful project test command with exit-zero receipt for HEAD
+(fresh or valid reuse). It doesn't require build, lint or review, prove test adequacy, or merge anything.
+Use trusted criteria outside the candidate in real CI; adapt the allowlist and suite to your project.
+
+```sh
+# CI: standalone
+head=$(git rev-parse HEAD) || exit 1
+base=$(git merge-base main HEAD) || exit 1
+result=$(tickmarkr verify --base main --criteria criteria.txt --files shipping.cjs --no-review --json) || exit 1
+printf '%s' "$result" | node -e '
+  const r = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+  const [, head, base] = process.argv;
+  if (r.green !== true || r.head !== head || r.mergeBase !== base ||
+      r.testIntent?.kind !== "configured" || !Array.isArray(r.results)) process.exit(1);
+  for (const gate of ["evidence", "scope", "acceptance", "test"]) {
+    const rows = r.results.filter(x => x.gate === gate);
+    if (rows.length !== 1 || rows[0].pass !== true || rows[0].meta?.skipped) process.exit(1);
+  }
+  const proof = r.results.find(x => x.gate === "test").evidenceReceipt;
+  const end = proof?.termination;
+  if (proof?.availability !== "available" || proof.subject?.gate !== "test" ||
+      proof.subject.subjectCommit !== head || end?.kind !== "exit" ||
+      end.exitCode !== 0 || end.signal !== null || end.timedOut !== false) process.exit(1);
+' "$head" "$base" || exit 1
+```
+
+**Orchestrated run.** Set `RUN_ID` to the exact run in the checkout holding its graph, journal and
+artifacts. Check the preceding `run` or `resume` command too, but exit 0 alone isn't proof. The
+current `status --json` snapshot's `.verdict.green` is the canonical decision, not the historical
+`run-end` row: it includes completion, fatal and tip state and current obligations (including later
+discharges). This policy follows the run's configured coverage, not an extra test or review mandate.
+It doesn't approve, waive or repair anything.
+
+```sh
+# CI: run
+: "${RUN_ID:?set the exact run ID}"
+result=$(tickmarkr status "$RUN_ID" --json) || exit 1
+printf '%s' "$result" | node -e '
+  const r = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+  if (r.version !== 1 || r.runId !== process.argv[1] || !Array.isArray(r.tasks) ||
+      r.verdict?.green !== true) process.exit(1);
+' "$RUN_ID" || exit 1
+```
 
 ## Monitor and supervise
 
@@ -305,23 +490,26 @@ confirmation or `--yes` and can make model calls.
 
 ## Choosing your fleet: `tickmarkr fleet`
 
+Start without making model calls:
+
 ```bash
-tickmarkr doctor          # probe auth + capabilities (after install or credential changes)
-tickmarkr fleet           # your team, and what needs you — one screen (--plain, --json)
-tickmarkr fleet --print   # effective fleet state (repo > global > defaults)
-tickmarkr plan            # lint the resolved routing table against your spec
-tickmarkr run             # dispatch with the fleet you confirmed
+tickmarkr fleet scan                     # record local inventory and changes
+tickmarkr fleet sync                     # preview probes
+tickmarkr fleet recommend balanced       # compare subscription options
+tickmarkr fleet qualify --auto --preview # inspect worker challenges
+tickmarkr fleet policy balanced          # preview a team and its fallbacks
 ```
 
-`tickmarkr fleet` shows what the probe means for a run. **Your team**: the workers by shape, the
-gates in order (`acceptance` has a judge, `review` a reviewer from another vendor) and the consult,
-each line ending in `ok` or in what is wrong, measured through the router a run uses.
-**Needs you**: only what wants a yes or a no — a shape or the consult with no working model,
-a model the last run lost, a new model, shapes below their floor, rules that do nothing. `y` answers
-and redraws the team, `n` leaves it, `d` explains, `r` probes, `e` changes a line by hand (shapes,
-judge, review, consult, mode, deny lists), `Enter` reviews what changes and the
-config lines; nothing is written before `y` there, and only the lines shown change, in the config
-that holds them. `--yes <id>` and `--set <line>=<models>` with `--save` do the same without a terminal.
+`scan` reads the Codex cache, local hints and prior probes. A listing alone cannot replace a worker.
+Review `tickmarkr doctor` probes and qualification budgets separately: both can spend tokens.
+To opt in, repeat a policy preview with `--confirm` and its token. Use `tickmarkr fleet policy`
+for the approved order, then `tickmarkr plan` before `tickmarkr run`.
+
+`tickmarkr fleet` shows the underlying configuration. **Your team** lists workers by shape,
+gates and the consult. **Needs you** asks about gaps, lost models and rules that do nothing.
+Use `y` to accept, `n` to skip, `d` to explain, `r` to probe and `e` to edit. `Enter` previews
+the config diff; `y` there saves it. Without a terminal, use `--yes <id>` or `--set <line>=<models>`
+with `--save`.
 
 `tickmarkr fleet --edit` opens the fleet browser for editing by hand: views **All models**,
 **Shapes**, **Steering** and every agent CLI on the left, a searchable model list on the right.
@@ -330,8 +518,7 @@ router, `m` opens the routing-mode presets, `w` shows the diff of the one overla
 an allow/deny membership edit goes to the layer that holds it, everything else to the user overlay.
 A worker-only deny on a partially excluded adapter takes two presses: out · all seats, then out · workers.
 
-Routing-mode semantics, pin/floor/prefer precedence, review and consult steering syntax,
-provenance rules, and `--quality` / `--mode` flags are documented in
+For routing-mode semantics and steering, see
 **[FLEET.md](https://github.com/alzahrani-khalid/tickmarkr/blob/main/FLEET.md)** (advanced reference).
 
 ## Steering

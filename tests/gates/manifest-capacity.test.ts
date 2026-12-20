@@ -15,6 +15,7 @@ import { validateGraph } from "../../src/graph/schema.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import * as git from "../../src/run/git.js";
 import { Journal } from "../../src/run/journal.js";
+import { nodeVersions, readNodeRuntimes } from "../../src/run/node-runtime.js";
 import { ensureIntegration, integrationBranch } from "../../src/run/merge.js";
 import { COMMIT, makeRepo, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -247,9 +248,10 @@ async function resumeWith(row: GateResult, runId: string) {
   journal.append("task-dispatch", "T1", { assignment: author, attempt: 0, retryMode: "fresh" });
   journal.append("worker-result", "T1", { ok: true, summary: "done", deviations: [], finished: true, exitCode: 0 });
   journal.phaseStart("T1", "gates");
+  const versions = nodeVersions(readNodeRuntimes(wt));
   for (const name of taskOptions.gates) {
     journal.append("gate-result", "T1", { gate: name, pass: true, details: "green", attempt: 0, commit: head,
-      verification: git.verificationProtocol(process.env, wt), ...(name === "test" ? {
+      nodeVersions: versions, verification: git.verificationProtocol(process.env, wt), ...(name === "test" ? {
         fullSuite: true, nonce: row.meta?.nonce, recovery: row.meta?.recovery, capacityStamp: row.capacityStamp, capacity: row.capacity,
       } : {}) });
   }

@@ -2,6 +2,7 @@ import { type Assignment, type BillingChannel, channelKey, channelsFromConfig } 
 import { type TickmarkrConfig, TIER_RANK, type Tier } from "../config/config.js";
 import type { Task } from "../graph/schema.js";
 import { HARD_FROM_DEFAULT, pickByComplexity, retryGroups, SIMILAR_WITHIN_DEFAULT } from "./complexity.js";
+import { fleetOrder, inTeam, orderTeam } from "./fleet-order.js";
 import { disallowedBy, routingModelProvider } from "./preference.js";
 import { cellOf, EXPLORE_CAP, explorationBonus, learnedScore, MIN_SAMPLES, type RoutingProfile } from "./profile.js";
 
@@ -113,7 +114,7 @@ export const poolExhaustion = (task: Task, cfg: TickmarkrConfig): string => {
 };
 
 export const inTaskPool = (task: Task, cfg: TickmarkrConfig, key: string): boolean =>
-  taskPool(task, cfg)?.channels.includes(key) ?? true;
+  inTeam(cfg, task, key) && (taskPool(task, cfg)?.channels.includes(key) ?? true);
 
 export function ladderFor(task: Task, entry?: { escalate?: boolean }): LadderStep[] {
   const escalate = task.routingHints?.escalate ?? entry?.escalate ?? true;
@@ -244,6 +245,8 @@ function selectWorkers(task: Task, cfg: TickmarkrConfig, channels: BillingChanne
     const identity = observed.get(channelKey({ adapter, model }));
     return identity ? { adapter, model, identity } : { adapter, model };
   };
+  const team = fleetOrder(cfg, task);
+  if (team) channels = orderTeam(channels, team);
   const offered = channels; // rows 501, 502: a line by complexity reads its members before the in-run exclusion
   channels = withoutExcluded(channels, exclude);
   const lints: string[] = [];
@@ -381,6 +384,12 @@ function selectWorkers(task: Task, cfg: TickmarkrConfig, channels: BillingChanne
       candidates = [pick.chosen, ...pick.candidates.filter((c) => c !== pick.chosen)];
       said = pick.phrase;
     }
+    // Membership and the complexity ceiling are still authoritative. An
+    // approved order may rank only the surviving members, not insert a seat.
+    if (team) {
+      candidates = orderTeam(candidates, team);
+      said = `adaptive fleet ${channelKey(candidates[0])} in ${pool.mode} pool`;
+    }
     lintMapPinFloor(candidates[0].tier, "pool");
     return selection(candidates, `${degraded}${said} (config routing.map${skippedNote})`);
   }
@@ -406,6 +415,10 @@ function selectWorkers(task: Task, cfg: TickmarkrConfig, channels: BillingChanne
     }
     throw new RoutingError(msg);
   }
+
+  // A frozen line has already been ranked. Apply it only *after* live policy,
+  // pin, closed-pool and floor checks. No exploration beyond the approved order.
+  if (team) return selection(eligibleRaw, `${degraded}adaptive fleet ${channelKey(eligibleRaw[0])}`);
 
   let eligible: BillingChannel[];
   let deviation: RouteDeviation | undefined;
@@ -502,6 +515,8 @@ function selectWorkers(task: Task, cfg: TickmarkrConfig, channels: BillingChanne
 function lineGroups(task: Task, cfg: TickmarkrConfig, channels: BillingChannel[], exclude?: ReadonlySet<string>): BillingChannel[][] | undefined {
   const pool = taskPool(task, cfg);
   if (pool?.mode !== "complexity") return undefined;
+  const team = fleetOrder(cfg, task);
+  if (team) channels = orderTeam(channels, team);
   const taskFloor = task.routingHints?.floor;
   const prefActive = !!(cfg.routing.allow || cfg.routing.deny);
   const members = pool.channels
@@ -560,6 +575,8 @@ function rankFailoverCandidates(
     const order = groups.flatMap((g) => [...g.slice(k % g.length), ...g.slice(0, k % g.length)]).map(channelKey);
     return order.flatMap((key) => pool.filter((c) => channelKey(c) === key));
   }
+  const team = fleetOrder(cfg, task);
+  if (team) return orderTeam(pool, team);
   const scores = new Map(pool.map((c) => [channelKey(c), profile ? learnedScore(profile, task.shape, channelKey(c), c.channel, { availWeight: cfg.routing.learnedTuning?.availWeight }) : 0]));
   const scoreOf = (c: BillingChannel) => scores.get(channelKey(c))!;
   return pool.sort((a, b) => TIER_RANK[a.tier] - TIER_RANK[b.tier] || marginalCostRank(a) - marginalCostRank(b) || scoreOf(b) - scoreOf(a));

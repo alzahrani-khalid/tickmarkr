@@ -60,21 +60,24 @@ function codexSessionDayDirs(sessions: string, sinceMs: number): string[] {
 // upgrade), so a valid dated notice is read from hidden rows too; a hidden row still never lists, and a
 // hidden row without a dated notice records nothing (delisted is not known clean). `hidden` names every
 // visibility "hide" row (D-1526: routing evidence). An unreadable cache returns neither (unknown, never clean).
-export function readCodexModelsCache(path?: string): { models: string[]; fetchedAt?: string; retirements?: Record<string, ModelRetirement | null>; hidden?: string[] } {
+export function readCodexModelsCache(path?: string): { clientVersion?: string; successors?: Record<string, string>; complete?: boolean; models: string[]; fetchedAt?: string; retirements?: Record<string, ModelRetirement | null>; hidden?: string[] } {
   const p = path ?? join(process.env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json");
   try {
     const d = JSON.parse(readFileSync(p, "utf8"));
     const rows = (d.models ?? [])
       .filter((m: any) => typeof m?.slug === "string" && m.slug.length > 0 && MODEL_ID_RE.test(m.slug));
     const listed = rows.filter((m: any) => m.visibility === "list");
+    const successors: Record<string, string> = {};
     const retirements: Record<string, ModelRetirement | null> = {};
     for (const m of rows) {
+      if (typeof m.upgrade?.model === "string" && MODEL_ID_RE.test(m.upgrade.model)) successors[m.slug] = m.upgrade.model;
       const notice = codexRetirement(m.upgrade);
       if (notice === undefined || (notice === null && m.visibility !== "list")) continue;
       retirements[m.slug] = notice;
     }
     const hidden = rows.filter((m: any) => m.visibility === "hide").map((m: any) => m.slug as string);
-    return { models: listed.map((m: any) => m.slug as string), fetchedAt: typeof d.fetched_at === "string" ? d.fetched_at : undefined, retirements, hidden };
+    const complete = rows.length === d.models.length && rows.every((m: any) => m.visibility === "list" || m.visibility === "hide");
+    return { complete, successors, ...(typeof d.client_version === "string" ? { clientVersion: d.client_version } : {}), models: listed.map((m: any) => m.slug as string), fetchedAt: typeof d.fetched_at === "string" ? d.fetched_at : undefined, retirements, hidden };
   } catch {
     return { models: [] };
   }

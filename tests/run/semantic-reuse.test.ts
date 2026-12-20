@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { stringify } from "yaml";
 import { shq } from "../../src/adapters/types.js";
 import { approve } from "../../src/cli/commands/approve.js";
 import { graphDefinitionHash, loadGraph, saveGraph } from "../../src/graph/graph.js";
 import { runDaemon } from "../../src/run/daemon.js";
+import * as gitModule from "../../src/run/git.js";
 import { createWorktree } from "../../src/run/git.js";
 import { Journal, reviewRoundsSinceApproval, type JournalEvent } from "../../src/run/journal.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
@@ -115,8 +116,17 @@ test("test: after approve waives the test gate the resumed round reuses the gree
   expect(reviewRoundsSinceApproval(all, "T1")).toBe(0);
 }, 60_000);
 
-test("test: a forced fresh test round of an unchanged subject reuses both semantic verdicts and journals each reuse", async () => {
+test("test: a forced fresh test round of an unchanged subject reuses both semantic verdicts and journals each reuse", async ({ onTestFinished }) => {
   const f = fixture("run-semantic-live");
+  // A timeout taking twice its baseline earns a separate host-starvation retry.
+  // Run the real commands, but give this fixture's baseline and tests equal durations
+  // so the only extra launch under test is the forced fresh round.
+  const sh = gitModule.sh;
+  const timing = vi.spyOn(gitModule, "sh").mockImplementation(async (...args) => {
+    const result = await sh(...args);
+    return args[0].includes(f.commands.test) ? { ...result, durationMs: 10 } : result;
+  });
+  onTestFinished(() => { timing.mockRestore(); });
   expect((await f.run(false)).done).toEqual(["T1"]);
   const events = f.journal().read();
   const forced = events.findIndex(e => e.taskId === "T1" && e.event === "gate-fresh-forced");
@@ -125,6 +135,7 @@ test("test: a forced fresh test round of an unchanged subject reuses both semant
   const round = events.slice(forced);
   for (const gate of semantics) expectReuse(round, gate, results(events.slice(0, forced), gate).at(-1)!);
   expect(f.calls).toEqual({ acceptance: 1, review: 1 });
+  expect(results(events, "test")[0]!.data.hostStarvedRerun).toBeUndefined();
   expect(f.countTests()).toBe(2);
   expect(results(round, "test").map(e => e.data)).toMatchObject([{ pass: true, testExecution: "executed" }]);
 

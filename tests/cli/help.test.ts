@@ -268,6 +268,14 @@ test("Command help describes every flag accepted by each production parser and t
   for (const [command, file] of registered) {
     const help = COMMAND_HELP[command as keyof typeof COMMAND_HELP];
     const parser = parserOf(file);
+    if (command === "fleet") {
+      // The subcommands own their parsers. Check them against the shipped help too.
+      for (const path of ["src/cli/commands/fleet-policy.ts", "src/fleet/qualification.ts"]) {
+        const sub = parserOf(source(join(ROOT, path)));
+        parser.flags = [...new Set([...parser.flags, ...sub.flags])].sort();
+        Object.assign(parser.options, sub.options);
+      }
+    }
     expect(optionFlags(help), `${command} parser/help drift`).toEqual(parser.flags);
     const result = await dispatch(command, ["--help"]);
     expect(result).toEqual({ out: commandHelp(command), code: 0 });
@@ -309,6 +317,11 @@ test("Command help describes every flag accepted by each production parser and t
   }
   const verify = commandHelp("verify");
   expect(verify).toContain("repeat for multiple globs");
+  expect(verify).toContain("Review is on by default");
+  expect(verify).toContain("Plain text also requests a model");
+  expect(verify).toContain("not sandboxed");
+  expect(verify).toContain("--verbose");
+  expect(USAGE).toMatch(/Check a committed branch: tickmarkr verify.*--no-review[\s\S]*Run one feature:[\s\S]*Coordinate a fleet:/);
   expect(verify).toContain("baseline JSON");
   expect(verify).toContain("Append verification results");
   expect(verify).toContain("independent reviewer");

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterAll, describe, expect, test, vi } from "vitest";
+import { stateDirName } from "../../src/graph/graph.js";
 
 const CHILD_ENV = "TICKMARKR_TMPREPO_CHILD";
 const CHILD_TEST = "child runner: plant one fixture repository and hold it until released";
@@ -39,7 +40,7 @@ const beforeGitEnv = new Map(
 for (const key of beforeGitEnv.keys()) delete process.env[key];
 Object.assign(process.env, gitEnv);
 const {
-  captureRepoSeedInputs, CHILD_REPORT_DEADLINE_MS, fixtureGitCommandCount, makeRepo, makeTestTempDir, quietGitInit,
+  captureRepoSeedInputs, CHILD_REPORT_DEADLINE_MS, fixtureGitCommandCount, makeNoRepoDir, makeRepo, makeTestTempDir, quietGitInit,
   readChildReport, recordTmpdirChild, TEST_TEMP_ROOT, TMPDIR_CHILD_ENV, TMPDIR_CHILD_TEST,
 } = await import("./tmprepo.js");
 captureRepoSeedInputs();
@@ -441,4 +442,14 @@ describe("default repository seed (SCOPE-2290 A8)", () => {
       for (const path of [...paths, repo, root]) expect(existsSync(path), path).toBe(false);
     }
   }, 90_000);
+});
+
+test("test: the no-repository helper fails and names the state folder when an ancestor holds one", () => {
+  const root = makeTestTempDir("no-repo-");
+  const state = join(root, stateDirName(root));
+  const nested = join(root, "a", "b");
+  mkdirSync(nested, { recursive: true });
+  mkdirSync(state);
+  expect(() => makeNoRepoDir(nested)).toThrow(state);
+  expect(readdirSync(nested)).toEqual([]);
 });

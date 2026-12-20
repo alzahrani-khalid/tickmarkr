@@ -67,6 +67,7 @@ test("test: a runner error whose payload exceeds 4096 bytes yields evidence cut 
   // The budget is per failed TEST, not per error: two soft-assertion errors share one 4096-byte entry.
   const soft = await complete([{ message: ELIDED, diff: "a".repeat(4000) }, { message: "second", diff: "b".repeat(4000) }]);
   expect(soft.completion.failures).toHaveLength(2);
+  expect(soft.completion.recordedTests).toEqual([{ project: "", file: FILE, title: NAME, messages: [ELIDED, "second"] }]);
   expect(soft.completion.evidence).toHaveLength(1);
   expect(soft.completion.evidence![0]!.truncated).toBe(true);
   expect(soft.completion.evidence![0]!.text).toContain("b");

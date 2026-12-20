@@ -44,16 +44,35 @@ const deps = ($: Engine, args: readonly string[]) => ({
   args,
 });
 
+async function readPluginVersion($: Engine): Promise<string | undefined> {
+  try {
+    const manifest = await $.fs.read(`${$.plugin.root.replace(/[/\\]+$/, "")}/.claude-plugin/plugin.json`);
+    const parsed = JSON.parse(manifest) as { version?: unknown } | null;
+    const version = parsed?.version;
+    return typeof version === "string" && version.trim() !== "" ? version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Copies the raw command a board press names, only when the current snapshot carries it exactly once. */
 const copyCommand = async ($: Engine, data: unknown, surface: Parameters<Engine["ui"]["copy"]>[0]["surface"]): Promise<void> => {
   const raw = copyTarget((await read($, runBoard)).snapshot, (data as { copy?: unknown } | null)?.copy);
   if (raw !== undefined) await $.ui.copy({ text: raw, ...(surface ? { surface } : {}) });
 };
 
+type ManifestRead = { reading?: Promise<void>; version?: string; started?: boolean };
+
+const loadVersion = ($: Engine, manifest: ManifestRead): void => {
+  manifest.reading ??= readPluginVersion($).then(version => { manifest.version = version; });
+};
+
 export const register: Register = (on, options) => {
   const marks = String(options?.marks ?? "").trim() === "devicons" ? "devicons" : "glyph";
   const args = boardArgs(options);
   let controller: Controller | undefined;
+  // Capture the version of the loaded plugin once, even if the file changes during the session.
+  let manifest: ManifestRead = {};
   /**
    * Row 395 (D-2187 add.23): bumped by every session.start and every session.end. A start whose registration or seat
    * guard is still pending when its session ends or is replaced finds its number stale and never starts the board.
@@ -62,6 +81,9 @@ export const register: Register = (on, options) => {
 
   on("session.start", async ($, e, next) => {
     const mine = ++generation;
+    if (manifest.started) manifest = {};
+    manifest.started = true;
+    loadVersion($, manifest);
     await $.command.register({ name: "tickmarkr-board", description: "Show the tickmarkr run board" });
     if (mine !== generation) return next(e);
     const started = controller = boardController(deps($, args));
@@ -81,11 +103,13 @@ export const register: Register = (on, options) => {
 
   on("session.end", async ($, e, next) => {
     generation += 1;
+    manifest = {};
     controller?.end();
     return next(e);
   });
 
   on("command.run", { command: "tickmarkr-board" }, async $ => {
+    loadVersion($, manifest);
     (controller ??= boardController(deps($, args)));
     await controller.command();
     return { text: "Tickmarkr board opened." };
@@ -98,7 +122,7 @@ export const register: Register = (on, options) => {
   });
 
   on("ui.render", { component: "Pane", requestId: PANE }, async ($, e) => {
-    const drawn = view(await read($, runBoard), marks, e.surface === "desktop" ? 1.5 : undefined);
+    const drawn = view(await read($, runBoard), marks, e.surface === "desktop" ? 1.5 : undefined, manifest.version);
     const elements = $.ui.resolve(e);
     if ("text" in drawn) return <elements.Text color="subtle">{drawn.text}</elements.Text>;
     if (e.surface === "terminal" || e.surface === "desktop") {

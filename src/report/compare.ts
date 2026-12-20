@@ -1,3 +1,4 @@
+import { nodeVersions, readRecordedNodeRuntimes, sameNodeVersions } from "../run/node-runtime.js";
 // v1.70 T3: pure run-to-run comparison for `tickmarkr report --compare <baselineRunId>`.
 // Cost / gate / duration deltas only — no I/O, no network. Comparability reuses the
 // engagementComparable shape (comparable | mismatch+recorded | unbound) over the
@@ -37,10 +38,16 @@ function parseEnvironment(env: unknown): RunEnvironment | undefined {
   if (hasCores !== hasForkCap) return undefined;
   if (hasCores && (typeof o.cores !== "number" || !Number.isFinite(o.cores) || o.cores <= 0
     || typeof o.forkCap !== "number" || !Number.isFinite(o.forkCap) || o.forkCap <= 0)) return undefined;
+  const { tmpdirSet } = o;
+  const runtimes = readRecordedNodeRuntimes(o.nodeRuntimes);
+  if (Object.hasOwn(o, "nodeRuntimes") && !runtimes) return undefined;
+  if (Object.hasOwn(o, "tmpdirSet") && tmpdirSet !== "yes" && tmpdirSet !== "no") return undefined;
   return {
     tickmarkrVersion: o.tickmarkrVersion,
     configHash: o.configHash,
     adapterVersions,
+    ...(runtimes ? { nodeRuntimes: runtimes } : {}),
+    ...(tmpdirSet === "yes" || tmpdirSet === "no" ? { tmpdirSet } : {}),
     ...(hasCores ? { cores: o.cores as number, forkCap: o.forkCap as number } : {}),
   };
 }
@@ -72,7 +79,10 @@ function envFingerprint(env: RunEnvironment): string {
 
 function envEqual(a: RunEnvironment, b: RunEnvironment): boolean {
   if (a.tickmarkrVersion !== b.tickmarkrVersion || a.configHash !== b.configHash
-    || a.cores !== b.cores || a.forkCap !== b.forkCap) return false;
+    || a.cores !== b.cores || a.forkCap !== b.forkCap || a.tmpdirSet !== b.tmpdirSet) return false;
+  if (a.nodeRuntimes && b.nodeRuntimes) {
+    if (!sameNodeVersions(nodeVersions(a.nodeRuntimes), nodeVersions(b.nodeRuntimes))) return false;
+  } else if (a.nodeRuntimes || b.nodeRuntimes) return false;
   const ak = Object.keys(a.adapterVersions).sort();
   const bk = Object.keys(b.adapterVersions).sort();
   if (ak.length !== bk.length) return false;

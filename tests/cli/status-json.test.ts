@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -44,6 +44,20 @@ const read = async (cwd: string, runId?: string) => {
 const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
 afterEach(() => vi.restoreAllMocks());
 
+// Feed the actual command's stdout through the literal README shell step. A valid
+// document with a failed producer must fail too, even without shell pipefail.
+function ciStatus(runId: string, stdout: string, code = 0) {
+  const recipe = readFileSync(join(root, "README.md"), "utf8").split("# CI: run\n")[1]!.split("```")[0];
+  return spawnSync("sh", ["-c", `
+    tickmarkr() {
+      [ "$*" = "status $RUN_ID --json" ] || return 3
+      echo diagnostic >&2
+      cat
+      return ${code}
+    }
+    ${recipe}`], { env: { ...process.env, RUN_ID: runId }, input: stdout, encoding: "utf8" });
+}
+
 test("test: the status json snapshot reads green exactly when the cockpit's lifecycle fold does for each closed green-rule run, parked, owing a waived review check, a legacy waiver of unknown debt, a fatal end, clean, and discharged after its end, so a verdict read from the run-end record fails", async () => {
   const cwd = makeRepo({ "work.txt": "before\n" });
   const g = graph();
@@ -53,7 +67,7 @@ test("test: the status json snapshot reads green exactly when the cockpit's life
   git(cwd, ["add", "work.txt"]);
   git(cwd, ["commit", "--no-gpg-sign", "-m", "work"]);
   const head = git(cwd, ["rev-parse", "HEAD"]);
-  const names = ["parked", "owing", "legacy", "fatal", "clean", "discharged"] as const;
+  const names = ["parked", "owing", "legacy", "fatal", "failed", "incomplete", "clean", "discharged"] as const;
   for (const name of names) {
     const runId = `run-${name}`;
     const obligation: OwedCheck = {
@@ -79,6 +93,10 @@ test("test: the status json snapshot reads green exactly when the cockpit's life
       // Deliberately stale debt: even clean carries debt here; discharged still carries its old 1.
       owedChecks: { known: true, debt: name === "owing" ? 0 : 1 },
     }));
+    if (name === "failed" || name === "incomplete") {
+      rows.splice(2);
+      if (name === "failed") rows.push(event("task-failed", 6, "T1"), end({ failed: ["T1"] }));
+    }
     seed(cwd, runId, rows);
     if (name === "discharged") {
       const proof = Buffer.from(JSON.stringify({
@@ -104,6 +122,17 @@ test("test: the status json snapshot reads green exactly when the cockpit's life
     expect(snapshot.verdict.green, name).toBe(cockpitFold.green);
     expect(snapshot.lifecycle, name).toBe(cockpitFold.lifecycle);
     expect(snapshot.verdict.green, name).toBe(name === "clean" || name === "discharged");
+    const raw = await status([runId, "--json"], cwd);
+    const step = ciStatus(runId, raw);
+    expect(step.status, `${name}: ${step.stderr}`).toBe(snapshot.verdict.green ? 0 : 1);
+    if (name === "clean") {
+      expect(ciStatus(runId, raw, 2).status).toBe(1);
+      for (const invalid of ["", "{", "{}", raw + raw, JSON.stringify({ ...snapshot, runId: "run-other" }),
+        JSON.stringify({ ...snapshot, verdict: { green: "true" } })]) {
+        expect(ciStatus(runId, invalid).status).toBe(1);
+      }
+    }
+    if (name === "failed" || name === "incomplete") continue;
     expect(snapshot.verdict.fatal, name).toBe(name === "fatal");
     expect(snapshot.verdict.outstanding, name).toEqual(name === "legacy" || name === "fatal"
       ? { known: false, reason: expect.any(String) }
@@ -113,6 +142,7 @@ test("test: the status json snapshot reads green exactly when the cockpit's life
       writeFileSync(join(cwd, stateDirName(cwd), "runs", runId, "proof.json"), "{}");
       const changed = await read(cwd, runId);
       expect(changed.verdict.green).toBe(false);
+      expect(ciStatus(runId, await status([runId, "--json"], cwd)).status).toBe(1);
       expect(changed.verdict.outstanding).toMatchObject({ known: false, reason: expect.stringContaining("artifact hash mismatch") });
     }
   }

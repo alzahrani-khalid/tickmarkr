@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import type { AuthHealth, BillingChannel, WorkerAdapter } from "../../src/adapters/types.js";
 import { DEFAULT_CONFIG, loadConfig, type TickmarkrConfig } from "../../src/config/config.js";
@@ -10,7 +10,7 @@ import { runDaemon } from "../../src/run/daemon.js";
 import { verifyIntegrationTip } from "../../src/run/merge.js";
 import { driverEvidence, pickDriver } from "../../src/drivers/index.js";
 import { OrcaDriver } from "../../src/drivers/orca.js";
-import { environmentComparable, recordedEnvironment } from "../../src/report/compare.js";
+import { environmentComparable, recordedEnvironment, recordedEnvironments } from "../../src/report/compare.js";
 import { type RunEnvironment, UNKNOWN_ADAPTER_VERSION, runEnvironment } from "../../src/run/environment.js";
 import { DEFAULT_FORK_CAP, deriveForkCap, FORK_CAP_ENV, runWithForkBudget } from "../../src/run/git.js";
 import { Journal, type JournalEvent } from "../../src/run/journal.js";
@@ -59,6 +59,33 @@ describe("run-start environment identity (fake adapter, zero tokens)", () => {
     expect(resumed.data.mode).toBe(original.data.mode);
     expect(events.find((e) => e.event === "run-start")).toEqual(original);
     expect(events.filter((e) => e.event === "task-dispatch")).toHaveLength(1);
+  });
+
+  test("test: the run environment records whether TMPDIR was set and never its path", async () => {
+    const { repo, fake } = setupRepo([T("T1")], oneTask("T1"));
+    const runId = "run-env-tmpdir";
+    const privateTemp = makeTestTempDir("private-run-temp-");
+    try {
+      vi.stubEnv("TMPDIR", privateTemp);
+      const start = await runAndReadEnvironment(repo, [fake], runId);
+      expect(start.tmpdirSet).toBe("yes");
+      expect(JSON.stringify(start)).not.toContain(privateTemp);
+
+      vi.stubEnv("TMPDIR", "");
+      expect(runEnvironment(DEFAULT_CONFIG, [], {}).tmpdirSet).toBe("no");
+      vi.stubEnv("TMPDIR", undefined);
+      await runDaemon(repo, { adapters: [fake], runId, resume: true });
+
+      const events = Journal.open(repo, runId).read();
+      const sessions = recordedEnvironments(events);
+      expect(sessions.map(({ event, environment }) => [event, environment?.tmpdirSet]))
+        .toEqual([["run-start", "yes"], ["run-resume", "no"]]);
+      const startEvent = events.find(({ event }) => event === "run-start")!;
+      const { tmpdirSet: _presence, ...legacy } = start;
+      expect(recordedEnvironment([{ ...startEvent, data: { environment: legacy } }])).toEqual(legacy);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test("policy snapshots use journal credential redaction without changing executable configuration", async () => {

@@ -2,6 +2,16 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.36.0 — choose a workflow, approve one action, verify the result
+
+- `verify` now consistently refuses unsupported Git ref stores before running checks, including when reusing a baseline.
+- `tkr route` recommends a workflow and eligible model without making a model call. It can also ask for clarification or recommend verifying an existing commit instead of starting a new worker.
+- `tkr do` previews one action in a clean, trusted Git repository. Confirm to get an answer, a prose proposal, an independently checked fix on a separate branch, or a draft spec for larger changes. It never starts a full run or merges. Initial model support is restricted to eligible Codex and Claude Code subscription profiles.
+- For bounded edits, `do` can suggest a uniquely named tracked file and a tracked root `criteria.txt` or `acceptance.txt`. Review the proposed scope and checks. A saved JSON preview can be confirmed once within 15 minutes if the plan still matches.
+- `tkr verify` distinguishes executed, reused, skipped and omitted checks. Local command or test criteria with `--no-review` need no agent login. Plain-text criteria can still use a model. Use `--verbose` for the full evidence.
+- Adaptive Fleet separates model discovery, qualification and approval. Start with `tkr fleet scan`, `tkr fleet sync` and `tkr fleet recommend balanced`. Opt in to a policy for future runs, with qualified successors, fallback and rollback. Discovery alone never promotes a model.
+- FreeHand is available as a worker, not a judge or reviewer. The board now reports unavailable state roots, version mismatches and stale runs, and offers commands appropriate to each parked task.
+
 ## v2.35.0 — pending-decision closure and recovery
 
 - Fixed the known defects from 2.34.0's accepted-risk T7 review. Approval and recheck readers now share the decision fold (T1). A scope grant takes effect when the daemon admits the decision (T2). A recheck without a recoverable worktree keeps the task parked (T4). Run 3948's owed review `5a6958abcbc69361` remains accepted risk pending a separate post-publish discharge (R426).

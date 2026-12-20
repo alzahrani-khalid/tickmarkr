@@ -111,3 +111,10 @@ describe("T7 routing precedence documentation", () => {
     expect(doc).toMatch(/pin > floors > prefer > marginal-cost auto/i);
   });
 });
+
+test("route examples distinguish workflow advice, probe cost and verification by the actual writer", () => {
+  const doc = readFileSync(join(REPO, "README.md"), "utf8");
+  const section = doc.slice(doc.indexOf("## Choose a workflow"), doc.indexOf("## Run one feature"));
+  expect(section.match(/^tkr route /gm)).toHaveLength(4);
+  for (const term of ["--files", "--committed", "actual writer", "not dispatch", "tkr fleet sync", "spend tokens"]) expect(section).toContain(term);
+});

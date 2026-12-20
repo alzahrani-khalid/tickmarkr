@@ -76,7 +76,7 @@ test("each confined profile renders exactly the argv its probe recorded and an u
 
 test("each initial adapter and role resolves to the recorded confined legacy or unavailable state", () => {
   expect(Object.keys(seatPermissionTable)).toEqual([
-    "codex", "claude-code", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "omp", "agy", "prime-agent", "fake",
+    "codex", "claude-code", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "freehand", "omp", "agy", "prime-agent", "fake",
   ]);
   for (const adapter of ["codex", "claude-code", "agy", "fake"]) {
     for (const role of seatRoles) {

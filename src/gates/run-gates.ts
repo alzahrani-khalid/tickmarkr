@@ -1,10 +1,12 @@
+import { enabledByShape, gateSatisfied } from "./satisfaction.js";
+import { checkNodeRuntimes, checkRuntimeReceipt, gateChildCouldNotStart, runtimeCheckedEvidence, withRuntimeCommandCleanup } from "../run/node-runtime.js";
 import { isSilentReviewFailure } from "./verdict-cause.js";
 import { isUnconfiguredProof, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../run/outcome.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { createHash, randomUUID } from "node:crypto";
-import type { CommandReceiptAttribution, ShellReceipt } from "../run/protocol.js";
+import type { CommandReceiptAttribution, GateEvidenceReceipt, ShellReceipt } from "../run/protocol.js";
 import { MASK } from "../run/redact.js";
 import { lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
@@ -608,8 +610,11 @@ async function listFullManifest(cmd: string, worktree: string): Promise<string[]
   const env = manifestChildEnv(worktree);
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-full-manifest-"));
   try {
-    return (await discoverTestManifest(cmd, worktree, { dir, nonce: randomUUID(), env })).files;
-  } catch { return undefined; } finally { rmSync(dir, { recursive: true, force: true }); }
+    return (await withRuntimeCommandCleanup(() => discoverTestManifest(cmd, worktree, { dir, nonce: randomUUID(), env, evidence: runtimeCheckedEvidence() }))).files;
+  } catch (error) {
+    checkNodeRuntimes(error instanceof Error && gateChildCouldNotStart(error as Error & { evidenceReceipt?: GateEvidenceReceipt }));
+    return undefined;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
 /** The manifest-report path for a detected vitest test command — never the stdout-count/file-count path.
@@ -625,28 +630,31 @@ async function runVitestManifestGate(
   baseline: Baseline,
   selected: readonly string[] | undefined,
   artifactDir?: string,
-  retry: RetryOptions & { evidence?: GateEvidenceOptions; changedPaths?: ReadonlySet<string>; retryBaseCommand?: string; onGate?: GateContext["onGate"] } = {},
+  retry: RetryOptions & { evidence?: GateEvidenceOptions; changedPaths?: ReadonlySet<string>; retryBaseCommand?: string; onGate?: GateContext["onGate"]; compareRecordedTests?: boolean } = {},
   retried = false,
 ): Promise<GateResult> {
   const entry = baseline.commands.test;
   const startedAt = performance.now();
-  const outcome = await evaluateManifestedTest(cmd, worktree, {
+  const outcome = await withRuntimeCommandCleanup(() => evaluateManifestedTest(cmd, worktree, {
     changedPaths: retry.changedPaths,
     baselineDurations: classifiedFileDurations(entry),
     longestFile: entry?.longestFile,
     overallCeilingMs: effectiveCeilingMs(entry),
     artifactDir,
-    evidence: retry.evidence,
+    evidence: runtimeCheckedEvidence(retry.evidence),
     retryBaseCommand: retry.retryBaseCommand, // OBS-1166: the un-narrowed command for a selected screen's stranded retry
     allowStrandedRecovery: !retried,
-  });
+    ...(retry.compareRecordedTests && entry && !baseline.refusal
+      ? { forgivenessBaseline: { entry, provenance: baseline.provenance } } : {}),
+  }));
+  checkNodeRuntimes(gateChildCouldNotStart(outcome));
   const wallMs = performance.now() - startedAt;
   const reportPath = outcome.reportPath;
   const capacity = combinePhaseCapacities(outcome.phaseCapacities, outcome.meta.nonce, outcome.meta.recovery);
   const evidence = { evidenceReceipt: outcome.evidenceReceipt, evidenceReceipts: outcome.evidenceReceipts,
     capacityStamp: { phases: outcome.phaseCapacities ?? [], eligible: capacity !== undefined }, ...(capacity ? { capacity } : {}) };
   const result = stampStructuredInfra({ ...evidence, gate: "test", pass: outcome.pass, details: outcome.details,
-    meta: { ...outcome.meta, reportPath } });
+    meta: { ...outcome.meta, reportPath, ...(retry.compareRecordedTests ? { recordedTestComparison: true } : {}) } });
   const disposition = failureDisposition(outcome);
   const shaped = disposition === "behavioral" && timeoutShaped(outcome.details) && RUNNER_INFRA_DIAGNOSTIC_RE.test(outcome.details);
   if (!retried && outcome.meta?.retryable !== false && retry.retryBaseCommand !== REOBSERVATION_RETRY_BASE
@@ -694,8 +702,13 @@ export const REOBSERVATION_RETRY_BASE = "tickmarkr-reobservation-refuses-strande
  * refused, so a diagnostic never buys more. */
 export async function reobserveTestFiles(worktree: string, testCmd: string, baseline: Baseline, files: string[], artifactDir?: string): Promise<GateResult> {
   const cmd = testCommandForFiles(testCmd, files);
-  if (!isVitestTestCommand(testCmd, worktree))
-    return (await compareToBaseline(worktree, { test: cmd }, baseline, ["test"], { selected: files, authorizeRetry: () => false }))[0]!;
+  if (!isVitestTestCommand(testCmd, worktree)) {
+    const [result] = await withRuntimeCommandCleanup(() => compareToBaseline(worktree, { test: cmd }, baseline, ["test"], {
+      selected: files, authorizeRetry: () => false, evidence: runtimeCheckedEvidence(), onReceipt: checkRuntimeReceipt,
+    }));
+    checkNodeRuntimes();
+    return result!;
+  }
   const r = await runVitestManifestGate(worktree, cmd, baseline, files, artifactDir, { retryBaseCommand: REOBSERVATION_RETRY_BASE });
   // fail closed whatever a recovery did: a re-observation never reads a recovered verdict
   return r.meta?.recovery === undefined ? r
@@ -912,14 +925,14 @@ export async function runGates(
   const results: GateResult[] = [];
   const dataFixtures = runStartDataFixtures(ctx);
   const fixtureCfg: TickmarkrConfig = { ...ctx.cfg, gates: { ...ctx.cfg.gates, dataFixtures } };
-  const evidence: GateEvidenceOptions = {
+  const evidence = runtimeCheckedEvidence({
     artifactDir: ctx.artifactDir,
     runId: ctx.buildReceiptIdentity?.runId ?? ctx.artifactDir ?? "standalone",
     taskId: task.id, attempt: ctx.buildReceiptIdentity?.attempt ?? 0,
     // OBS-1140: task and standalone gates honour the configured quota, not the built-in default.
     quotaBytes: ctx.cfg.gates?.evidenceQuotaBytes,
     ...ctx.evidence,
-  };
+  });
   // Receipt identity belongs to this round, never to a cached verdict. Each call from the shell
   // allocates a new invocation, including retries whose local spawn counter starts at one again.
   let currentBuild: CommandReceiptAttribution | undefined;
@@ -987,7 +1000,9 @@ export async function runGates(
     const result = stampStructuredInfra(await withTestTree({ gate, pass: false, details: dependencyRefusal,
       meta: { infra: true, classification: "infra", retryable: false, kind: "workspace-dependency" } }));
     await noBuild("refused", dependencyRefusal);
+    checkNodeRuntimes();
     await ctx.onGate?.({ phase: "end", gate, result });
+    checkNodeRuntimes();
     results.push(result);
     return { results: projectResults(), commits: [] };
   }
@@ -1009,6 +1024,10 @@ export async function runGates(
   // Row 337 (D-2181 D3): a pending fresh force refuses every cached TEST verdict, a green one included.
   const operatorDiscarded = new Set<GateName>();
   const discardCachedRed = async (gate: GateName, hit: GateResult): Promise<boolean> => {
+    // Reds written before R414 never compared the report with the recorded baseline.
+    if (gate === "test" && !hit.pass && ctx.verificationScope !== "standalone" && !ctx.baseline.refusal
+      && ctx.baseline.commands.test?.exitCode && !ctx.baseline.commands.test.infra
+      && hit.meta?.recordedTestComparison !== true && isVitestTestCommand(ctx.commands.test!, ctx.worktree)) return true;
     const forced = gate === "test" && ctx.pendingFreshForce === true;
     const reason = ctx.recheck ? "recheck" : ctx.cachedRedBypass ?? (forced ? "pending-fresh-force" : undefined);
     if (!reason || (hit.pass && !forced)) return false;
@@ -1040,9 +1059,7 @@ export async function runGates(
     cancelled = true;
     for (const slot of semanticSlots) closing.push(via!.driver.close(slot).catch(() => {}));
   };
-  const shapeGates = ctx.cfg.gates.byShape?.[task.shape];
-  const enabled = (g: GateName) =>
-    task.gates.includes(g) && (g !== "acceptance" && g !== "review" || shapeGates?.[g] !== false);
+  const enabled = (g: GateName) => task.gates.includes(g) && enabledByShape(ctx.cfg, task.shape, g);
   const testRuns = enabled("test") && ctx.commands.test !== undefined;
   const semantic = enabled("acceptance") || enabled("review");
   // v2.6.7 T1 (closed order table): after the cheap build/lint/evidence/scope checks, acceptance and
@@ -1104,7 +1121,7 @@ export async function runGates(
   const measure = async <T>(gate: string, run: () => Promise<T>, onSample?: (load: number) => void): Promise<T> => {
     const finish = startMeasurement(onSample);
     try {
-      return await run();
+      return await withRuntimeCommandCleanup(run);
     } finally {
       addMeasurement(gate, finish());
     }
@@ -1147,6 +1164,7 @@ export async function runGates(
   // The stamp lands here, on the ONE object that is both pushed and published, so the round's record
   // and its event stream carry byte-identical results — an invariant the fixtures pin.
   const publish = (stamped: GateResult, afterSettlement?: () => void) => {
+    checkNodeRuntimes();
     results.push(stamped);
     afterSettlement?.();
     return ctx.onGate?.({ phase: "end", gate: stamped.gate as GateName, result: stamped });
@@ -1163,6 +1181,7 @@ export async function runGates(
       row = await withTelemetry({ ...result, meta: { ...result.meta, selectedTests: files,
         ...(inconclusive ? { skipped: true } : {}) } }, tree);
       // A reuse row keeps the cached verdict's scope and receipt. Only launches update this round's selection.
+      checkNodeRuntimes();
       if (!reused) lastSelected = row;
       await ctx.onGate?.({ phase: "end", gate: "test", result: row });
     }
@@ -1234,7 +1253,7 @@ export async function runGates(
     // can never merge over a gate the round never ran. After a decisive rejection the gates it left
     // unrun owe nothing. Selected rows live outside results, so an unrun full test is owed too. Gates the
     // task omits or its shape disables are outside `sequence` and create no debt.
-    const unsatisfied = results.filter((r) => !(r.pass || r.meta?.skipped === true) || r.meta?.infra === true);
+    const unsatisfied = results.filter((r) => !gateSatisfied(r));
     const decisiveSelection = selectedRed() ? lastSelected : undefined;
     if (decisiveSelection) unsatisfied.push(decisiveSelection);
     const recoverable = proofOwed && unsatisfied.length > 0
@@ -1553,9 +1572,9 @@ export async function runGates(
       if (commands.test !== undefined && isVitestTestCommand(commands.test, ctx.worktree)) {
         const changedPaths = selected === undefined ? await candidateChangedPaths(ctx.worktree, ctx.baseRef) : undefined;
         return runVitestManifestGate(ctx.worktree, commands.test, ctx.baseline, selected, ctx.artifactDir,
-          { ...opts, changedPaths, onGate: ctx.onGate, ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
+          { ...opts, changedPaths, onGate: ctx.onGate, compareRecordedTests: ctx.verificationScope !== "standalone", ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
       }
-      return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, onReceipt }))[0]!;
+      return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, onReceipt: receipt => { onReceipt(receipt); checkRuntimeReceipt(receipt); } }))[0]!;
     }, onSample));
 
   const runBattery = async (commands: Record<string, string>, selected?: string[], gates: readonly GateName[] = toolGates): Promise<GateResult | undefined> => {
@@ -1624,7 +1643,9 @@ export async function runGates(
             ({ result: r, samples: ownSamples } = await runTest(commands, identity, selected));
           } else {
             r = (await measure(g, () => compareToBaseline(ctx.worktree, commands, ctx.baseline, [g], {
-              ...retryOptions(identity), evidence, ...(g === "build" ? { onReceipt: buildReceipt, taskBuildAttribution: beginBuild } : {}),
+              ...retryOptions(identity), evidence,
+              onReceipt: receipt => { checkRuntimeReceipt(receipt); if (g === "build") buildReceipt(receipt); },
+              ...(g === "build" ? { taskBuildAttribution: beginBuild } : {}),
             })))[0];
           }
         } finally { await receiptNotes; }
@@ -1654,6 +1675,7 @@ export async function runGates(
         r = staleProof(r!, !ctx.singleExecution);
         rerunFull = !ctx.singleExecution;
       }
+      checkNodeRuntimes();
       const refused = !cached && r ? storeRefusal(r, ownSamples) : undefined;
       if (refused) { r = notReusable(r!, refused); forget(identity, lookedUp); }
       else if (!cached && identity && r && !isInfraResult(r)) {
@@ -1750,10 +1772,12 @@ export async function runGates(
     if (!primary) {
       // Queue row 624(b): preserve deterministic oracles when policy or missing identity blocks the draw.
       const acceptance = task.acceptance.filter((item) => typeof item !== "string" && item.oracle !== "judge");
+      checkNodeRuntimes();
       const deterministic = await acceptanceGate({ ...task, acceptance }, ctx.worktree, ctx.baseRef, {
         model: ctx.cfg.judge.model,
         get adapter(): WorkerAdapter { throw new Error("deterministic acceptance cannot dispatch a judge"); },
       }, undefined, { testCmd: ctx.commands.test });
+      checkNodeRuntimes(gateChildCouldNotStart(deterministic));
       if (!deterministic.pass || acceptance.length === task.acceptance.length) {
         return { result: deterministic, invocations: [] };
       }
@@ -1794,6 +1818,7 @@ export async function runGates(
       via: typeof jvia,
       effort: Effort | undefined,
     ): Promise<GateResult> => {
+      checkNodeRuntimes();
       const captured = await captureLlmDispatches([adapter], ([instrumented]) =>
         acceptanceGate(
           task,
@@ -1809,6 +1834,7 @@ export async function runGates(
         ));
       // The instrumented adapter is reached only by runLlm. Deterministic oracles and diff-cap exits
       // never call headlessCommand, so they produce no clock and cannot manufacture an invocation.
+      checkNodeRuntimes(gateChildCouldNotStart(captured.value));
       invocationSpans.push(...captured.invocations);
       const unparseable = captured.value.meta?.unparseable === true;
       // acceptanceGate has exactly one runLlm call. Keep the map shape so a future deterministic early
@@ -1997,7 +2023,9 @@ export async function runGates(
       let picked: GateResult;
       for (;;) {
         launching = {};
+        checkNodeRuntimes();
         const captured = await withLaunchGuard(refuseRetired, () => captureLlmDispatches(ctx.adapters.map(guarded), (adapters) => run(adapters, withdrawn)));
+        checkNodeRuntimes(gateChildCouldNotStart(captured.value));
         invocations.push(...captured.invocations);
         picked = captured.value;
         if (cancelled || !launching.withdrawn) break;
@@ -2477,6 +2505,7 @@ export async function runGates(
     fullDurationMs = spans.get("test") ? spans.get("test")!.durationMs - (selectedDurationMs ?? 0) : 0;
     const dirt = (!cached && full!.pass) ? await dirtyWorktree() : undefined;
     const stale = !cached && !dirt && full!.pass && !(await answersNow(identity, full!, false, true));
+    checkNodeRuntimes();
     const refused = !cached ? storeRefusal(full!, ownSamples) : undefined;
     if (refused) { full = notReusable(full!, refused); forget(identity, lookedUp); }
     else if (!cached && identity && full && !dirt && !stale && !isInfraResult(full)) {
@@ -2487,6 +2516,7 @@ export async function runGates(
     const outcome = toolOutcome("test", result, identity, stale && spare > 0);
     const merged = await withTelemetry({ ...outcome, meta: { ...outcome.meta, fullSuite: true },
       evidenceReceipts: [...(result.evidenceReceipts ?? [])] }, ctx.commands.test === undefined ? undefined : identity?.tree ?? "");
+    checkNodeRuntimes();
     if (stale && spare-- > 0) {
       await ctx.onGate?.({ phase: "end", gate: "test", result: merged });
       // The superseded job keeps its own interval; the replacement measures from zero.

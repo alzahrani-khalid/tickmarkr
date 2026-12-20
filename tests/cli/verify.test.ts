@@ -16,6 +16,7 @@ import { saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { foldOwedChecks, Journal, owedSubject, rangePatch, rangePatches, type OwedCheck } from "../../src/run/journal.js";
 import { COMMIT, T, authedModels, makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
+import { expectLaunchServicesVerdict } from "./launchservices-verdict.js";
 
 // A branch with one commit beside main, with a real (fast) test command so the baseline capture
 // and the head battery both execute. No LLM seat: --no-review + no criteria = deterministic only.
@@ -238,12 +239,13 @@ describe("tickmarkr verify — standalone gate battery", () => {
     const suiteRuns = () => readFileSync(suites, "utf8").split("\n").filter(Boolean);
 
     // Unchanged subject: one row, one stderr verdict line and one output line per gate; the AND is green.
-    const green = await verify(["--no-review"], repo);
+    const green = await verify(["--no-review", "--verbose"], repo);
     expect(green.code, green.out).toBe(0);
     expect(green.out).toContain("verify GREEN");
-    const outGates = green.out.split("\n").flatMap((l) => /^(?:PASS|FAIL) (\w+)$/.exec(l)?.[1] ?? []);
+    const outGates = green.out.split("\n").flatMap((l) => /^(?:PASS|FAIL|SKIP) (\w+)$/.exec(l)?.[1] ?? []);
+    expect(green.out).toContain("SKIP lint");
     expect(outGates).toEqual(["build", "test", "lint", "evidence"]);
-    for (const gate of outGates) expect(lines().filter((l) => l.startsWith(`verify: ✓ ${gate} `))).toHaveLength(1);
+    for (const gate of outGates) expect(lines().filter((l) => l.startsWith(`verify: ${gate === "lint" ? "·" : "✓"} ${gate} `))).toHaveLength(1);
     expect(suiteRuns()).toEqual(["base", "head"]);
 
     // A refused subject: HEAD moves, or the tree dirties, while the suite waits behind a held lease.
@@ -506,16 +508,14 @@ describe("tickmarkr verify — launchservicesd identity probe (A1)", () => {
     const armed: number[] = [];
     let cleared = 0;
     const clock = (fire: boolean): ProbeTimer => (cb, ms) => { armed.push(ms); if (fire) setImmediate(cb); return () => { cleared += 1; }; };
-    const verdict = (r: { out: string; code: number }) => ({ code: r.code, rows: r.out.split("\n").filter((l) => /^(PASS|FAIL) /.test(l)) });
 
-    const reference = verdict(await verify(["--no-review"], repo)); // seam off: no probe at all
-    expect(reference.code).toBe(0);
+    expectLaunchServicesVerdict(await verify(["--no-review"], repo), "ran", "unprobed");
     expect(spawns).toBe(0);
 
     // 1. never returns: killed at exactly the production ceiling, evidence unknown, prior identity kept.
     expect(LAUNCHSERVICES_PROBE_CEILING_MS).toBe(5000);
     setLaunchServicesProbeForTests({ platform: "darwin", spawn: ps(null), setTimer: clock(true) });
-    expect(verdict(await verify(["--no-review"], repo))).toEqual(reference);
+    expectLaunchServicesVerdict(await verify(["--no-review"], repo), "reused");
     expect(armed).toEqual([5000]);
     expect(kills).toEqual(["SIGKILL"]);
     expect(spawns).toBe(1);
@@ -526,7 +526,7 @@ describe("tickmarkr verify — launchservicesd identity probe (A1)", () => {
     stderr.length = 0;
     const cancel = new AbortController();
     setLaunchServicesProbeForTests({ platform: "darwin", spawn: ps(null, () => setImmediate(() => cancel.abort())), setTimer: clock(false), signal: cancel.signal });
-    expect(verdict(await verify(["--no-review"], repo))).toEqual(reference);
+    expectLaunchServicesVerdict(await verify(["--no-review"], repo), "reused");
     expect(armed).toEqual([5000, 5000]);
     expect(kills).toEqual(["SIGKILL", "SIGKILL"]);
     expect(cleared).toBe(2);
@@ -536,7 +536,7 @@ describe("tickmarkr verify — launchservicesd identity probe (A1)", () => {
     // 3. released with the held identity: completes normally on its one spawn — no kill, no retry, no write.
     stderr.length = 0;
     setLaunchServicesProbeForTests({ platform: "darwin", spawn: ps(`  377 Wed Sep 30 21:54:33 2026     /System/Library/CoreServices/launchservicesd\n`), setTimer: clock(false) });
-    expect(verdict(await verify(["--no-review"], repo))).toEqual(reference);
+    expectLaunchServicesVerdict(await verify(["--no-review"], repo), "reused");
     expect(spawns).toBe(3);
     expect(kills).toHaveLength(2);
     expect(cleared).toBe(3);
@@ -558,11 +558,11 @@ describe("tickmarkr verify — launchservicesd identity probe (A1)", () => {
       setImmediate(() => child.stdout.end("  412 Thu Oct  1 09:12:05 2026     /System/Library/CoreServices/launchservicesd\n"));
       return child;
     }) as unknown as typeof spawn;
-    const verdict = (r: { out: string; code: number }) => ({ code: r.code, rows: r.out.split("\n").filter((l) => /^(PASS|FAIL) /.test(l)) });
-    const reference = verdict(await verify(["--no-review"], repo));
+
+    expectLaunchServicesVerdict(await verify(["--no-review"], repo), "ran", "unprobed");
 
     setLaunchServicesProbeForTests({ platform: "darwin", spawn: ps });
-    expect(verdict(await verify(["--no-review"], repo))).toEqual(reference);
+    expectLaunchServicesVerdict(await verify(["--no-review"], repo), "reused");
     expect(readDoctor(repo)!.fake!.launchServices).toMatchObject({ pid: 412, advisory: expect.stringContaining("launchservicesd restarted") });
     expect(doctorAgeMs(repo)!).toBeGreaterThanOrEqual(2 * 60 * 60 * 1000);
     expect(initDoctorReuse(repo, false).reuse).toBe(false);
@@ -571,9 +571,9 @@ describe("tickmarkr verify — launchservicesd identity probe (A1)", () => {
     writeDoctor(repo, { fake: { installed: false, authed: false, models: [], launchServices: { pid: 377, start: "Wed Sep 30 21:54:33 2026" } } });
     const held = readFileSync(doctorFile, "utf8");
     mkdirSync(`${doctorFile}.tmp`);
-    expect(verdict(await verify(["--no-review"], repo))).toEqual(reference);
+    expectLaunchServicesVerdict(await verify(["--no-review"], repo), "reused");
     const json = await verify(["--no-review", "--json"], repo);
-    expect(json.code).toBe(reference.code);
+    expect(json.code).toBe(0);
     expect(JSON.parse(json.out).green).toBe(true);
     expect(stderr.join("\n")).toContain("launchservicesd evidence not persisted");
     expect(readFileSync(doctorFile, "utf8")).toBe(held);

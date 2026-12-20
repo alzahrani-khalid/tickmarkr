@@ -71,10 +71,14 @@ function runGolden(read: typeof readRunBoard, c: Io): void {
   const got = read(tmp, roots, releases, c.now) as Record<string, unknown>;
   expect(got.version, c.name).toBe(1);
   expect(got.readAt, c.name).toMatch(/^\d\d:\d\d:\d\d$/);
-  const { version: _v, readAt: _r, lastEventEpoch, halted, spec, supersededBy, next, ...rest } = got;
+  const { version: _v, readAt: _r, lastEventEpoch, halted, spec, supersededBy, next, roots: rootInfo, ...rest } = got;
   expect(spec, c.name).toBeNull();
   expect(supersededBy, c.name).toBeNull();
   expect(next, c.name).toBeNull();
+  const missing = roots.find(root => root.endsWith("/missing/.tickmarkr"));
+  expect(rootInfo, c.name).toEqual(missing
+    ? { from: "configured", problems: [{ root: missing, state: "not found" }] }
+    : undefined);
   // Frozen layouts contain legacy claims only. R5 drops their liveness and string PIDs.
   expect(placeholder(rest, tmp), c.name).toStrictEqual({ ...c.expected, alive: null, pid: null });
   const events = selectedJournal(tmp, c, got.runId as string);
@@ -233,7 +237,8 @@ test("readAt equals now formatted in the local zone, globs never cross a separat
   expect(given("~")).toEqual([]); // inside a repository, the home folder is outside every checkout (R11, queue row 394)
   expect(stateRoots(temp(false), ["~"]).slice(1)).toEqual([homedir()]); // a session outside every repository expands it
   const empty = readRunBoard(tmp, [`${tmp}/w/*/.tickmarkr`, `${tmp}/missing/.tickmarkr`], [`${tmp}/rel-*`], now);
-  expect(empty).toStrictEqual({ version: 1, empty: `no tickmarkr run under ${join(tmp, ".tickmarkr")}, ${vis}` });
+  expect(empty).toStrictEqual({ version: 1, empty: `no tickmarkr run under ${join(tmp, ".tickmarkr")}, ${vis}`
+    + `; configured roots: ${tmp}/w/*/.tickmarkr: holds no run, ${tmp}/missing/.tickmarkr: not found` });
   expect(Object.keys(empty)).toEqual(["version", "empty"]);
 });
 

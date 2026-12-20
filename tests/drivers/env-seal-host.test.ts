@@ -14,6 +14,7 @@ import { grok } from "../../src/adapters/grok.js";
 import { kimi } from "../../src/adapters/kimi.js";
 import { opencode } from "../../src/adapters/opencode.js";
 import { pi } from "../../src/adapters/pi.js";
+import { freehand } from "../../src/adapters/freehand.js";
 import { qwen } from "../../src/adapters/qwen.js";
 import { probeHelpText } from "../../src/adapters/registry.js";
 import { codexSandbox } from "../../src/adapters/codex-commit-check.js";
@@ -196,11 +197,14 @@ test("test: the Orca create command unsets the seat marker by exact name after i
   });
 });
 
-test("each bare agent-CLI probe, namely the claude alias probe, the version probe, the cursor-agent, grok, opencode and pi model listings, the pi probe, the qwen probe, the kimi seed launch's help read, the help-text probe and the codex sandbox commit probe, run against a PATH stand-in that records its own environment, records none of the host-session names and every user variable byte-equal, so a probe left on the inherited environment fails", async () => {
+test("each bare agent-CLI probe, namely the claude alias probe, the version probe, the cursor-agent, grok, opencode and pi model listings, the pi probe, the qwen and FreeHand probes, the kimi seed launch's help read, the help-text probe and the codex sandbox commit probe, run against a PATH stand-in that records its own environment, records none of the host-session names and every user variable byte-equal, so a probe left on the inherited environment fails", async () => {
   const rec = recorder();
-  for (const name of ["claude", "cursor-agent", "grok", "opencode", "pi", "qwen", "kimi", "codex", "helpbin"]) {
+  for (const name of ["claude", "cursor-agent", "grok", "opencode", "pi", "qwen", "freehand", "kimi", "codex", "helpbin"]) {
     const bin = join(rec.dir, name);
-    writeFileSync(bin, `#!/bin/sh\n${rec.cmd(name)} "$@"\n[ "$1" = "--version" ] && echo "1.2.3"\nexit 0\n`);
+    const providerHelp = name === "freehand"
+      ? `[ "$1" = "--help" ] && echo 'usage: freehand [--provider {copilot}]'\n`
+      : "";
+    writeFileSync(bin, `#!/bin/sh\n${rec.cmd(name)} "$@"\n[ "$1" = "--version" ] && echo "${name === "freehand" ? "freehand 0.1.5" : "1.2.3"}"\n${providerHelp}exit 0\n`);
     chmodSync(bin, 0o755);
   }
   const worktree = makeTestTempDir("host-env-probe-");
@@ -219,6 +223,7 @@ test("each bare agent-CLI probe, namely the claude alias probe, the version prob
     await pi.listModels!();
     await pi.probe();
     await qwen.probe();
+    await freehand.probe();
     kimi.interactiveSeed!.launch("kimi-k2");
     probeHelpText("helpbin");
     await codexSandbox({
@@ -226,10 +231,14 @@ test("each bare agent-CLI probe, namely the claude alias probe, the version prob
       hostileHook: join(worktree, "h"), hostileRoot: join(worktree, "r"), token: "t",
     });
   });
-  const calls = rec.records().map((r) => `${r.name} ${r.args[0] ?? ""}`);
+  const calls = rec.records().map((r) => r.name === "freehand"
+    ? [r.name, ...r.args].join(" ")
+    : `${r.name} ${r.args[0] ?? ""}`);
   expect(calls).toEqual([
     "claude -p", "claude --version", "cursor-agent --list-models", "grok models", "opencode models",
-    "pi --list-models", "pi --version", "pi --list-models", "qwen --version", "kimi --help", "helpbin --help", "codex sandbox",
+    "pi --list-models", "pi --version", "pi --list-models", "qwen --version",
+    "freehand --version", "freehand status", "freehand --help", "freehand models --provider copilot",
+    "kimi --help", "helpbin --help", "codex sandbox",
   ]);
   for (const r of rec.records()) expectSealed(r.env);
 });

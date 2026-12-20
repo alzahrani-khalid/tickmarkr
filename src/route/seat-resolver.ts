@@ -4,6 +4,7 @@
 // those seats remains at those seams. Pure: it reads the pool, the configuration and the doctor cache it
 // is handed and imports nothing from src/gates, src/run or src/cli. Review preserves its base order
 // when no preference entry matches an eligible seat.
+import { seatRoleRefusal } from "../adapters/seat-permissions.js";
 import { SHIPPED_CLI_CATALOG } from "../adapters/catalog.js";
 import type { Assignment, AuthHealth, BillingChannel, WorkerAdapter } from "../adapters/types.js";
 import { channelKey } from "../adapters/types.js";
@@ -32,6 +33,8 @@ export interface SeatResolution<S> {
   seat?: { seat: number; count: number };
   /** Judge: the configured judge the operator's routing disallows — the base refusal, no pick. */
   disallowed?: Disallowed;
+  /** Judge or consult pin refused by the adapter's role permissions. */
+  pinRefusal?: string;
   /** Judge-only exclusion of the configured seat, including the authored list. */
   judgeRoleDeny?: { channel: string; path: string; entry: string };
 }
@@ -181,7 +184,7 @@ function resolveReview(req: ReviewSeatRequest): SeatResolution<BillingChannel> {
   if (!author) {
     // fleet --pick review at the base: strict preference, no author, no floor.
     const rank = reviewPreferRank(prefer, req.cfg);
-    const ranked = pool.filter((c) => !excludeVendors.has(c.vendor) && (req.eligible?.(c) ?? true) && rank(c) < prefer.length)
+    const ranked = pool.filter((c) => !seatRoleRefusal(c.adapter, "review") && !excludeVendors.has(c.vendor) && (req.eligible?.(c) ?? true) && rank(c) < prefer.length)
       .sort((a, b) => rank(a) - rank(b) || reviewPreferenceTieBreak(a, b));
     const pick = ranked[0] ?? null;
     return {
@@ -220,7 +223,7 @@ export function effectiveReviewPool(req: ReviewSeatRequest, retain?: string): Se
     return { pick: null, ranked: [], skips: skipRows(req, pool, "review", prefer, null, prefer.length, undefined, ineligible) };
   }
   const rank = reviewPreferRank(prefer, req.cfg);
-  const eligible = pool.filter((c) => ineligible(c) === null);
+  const eligible = pool.filter((c) => !seatRoleRefusal(c.adapter, "review") && ineligible(c) === null);
   const listed = (c: BillingChannel) => rank(c) < prefer.length;
   const hasListed = eligible.some(listed);
   // Keep the preference-band numbering used in review pick receipts.
@@ -279,7 +282,8 @@ const strictIneligible = (c: Seat, excludeVendors?: ReadonlySet<string>): Eligib
 function resolveConsult(req: ConsultSeatRequest<Seat>): SeatResolution<Seat> {
   const { cfg } = req;
   const prefer = cfg.consult.prefer ?? [];
-  const allowed = (s: Seat) => disallowedBy(s, cfg.routing, "consult") === null;
+  const pinRefusal = req.pin && seatRoleRefusal(req.pin.adapter, "consult");
+  const allowed = (s: Seat) => !seatRoleRefusal(s.adapter, "consult") && disallowedBy(s, cfg.routing, "consult") === null;
   // Rank only exact live models from the role-scoped pool, strictly by preference.
   const preferred = rankPreferredChannels(
     req.pool.filter((c) => !strictIneligible(c, req.excludeVendors) && (req.eligible?.(c) ?? true) && allowed(c)), prefer,
@@ -290,11 +294,16 @@ function resolveConsult(req: ConsultSeatRequest<Seat>): SeatResolution<Seat> {
   // A pin pick means every preference entry was passed over.
   const fromPrefer = preferred.length ? pick : null;
   const at = fromPrefer ? preferIndex(fromPrefer, prefer) : prefer.length;
-  return { pick, ranked, skips: skipRows(req, req.pool, "consult", prefer, fromPrefer, at, undefined, (c) => strictIneligible(c, req.excludeVendors)) };
+  return {
+    pick, ranked, ...(pinRefusal ? { pinRefusal } : {}),
+    skips: skipRows(req, req.pool, "consult", prefer, fromPrefer, at, undefined, (c) => strictIneligible(c, req.excludeVendors)),
+  };
 }
 
 function resolveJudge(req: JudgeSeatRequest): SeatResolution<BillingChannel | Seat> {
   const { cfg } = req;
+  const pinRefusal = seatRoleRefusal(cfg.judge.adapter, "judge");
+  if (pinRefusal) return { pick: null, ranked: [], skips: [], pinRefusal };
   const judgeKey = channelKey(cfg.judge);
   const judgeSeat = observedSeat(req.health, cfg.judge.adapter, cfg.judge.model);
   const exclusions = exclusionCollector(judgeSeat, cfg.routing, "judge");
@@ -308,7 +317,7 @@ function resolveJudge(req: JudgeSeatRequest): SeatResolution<BillingChannel | Se
   const roleDeny = exclusions.find(isJudgeDeny);
   const receipt = roleDeny ? { judgeRoleDeny: { channel: judgeKey, path: roleDeny.path, entry: roleDeny.entry } } : {};
   // J2/J3: every stage shares the same eligible pool. J3 has no known-vendor replacement.
-  const judgePool = req.pool.filter((c) => c.vendor && c.vendor !== "unknown"
+  const judgePool = req.pool.filter((c) => !seatRoleRefusal(c.adapter, "judge") && c.vendor && c.vendor !== "unknown"
     && !(roleDeny && channelKey(c) === judgeKey)
     && disallowedBy(c.identity ? c : observedSeat(req.health, c.adapter, c.model), cfg.routing, "judge") === null);
   if (roleDeny && !judgePool.length) return { pick: null, ranked: [], skips: [], ...receipt };
@@ -362,7 +371,7 @@ function resolveJudge(req: JudgeSeatRequest): SeatResolution<BillingChannel | Se
 /**
  * Row 367 R1 typed skips: one row per preference entry and configured channel it matches (one row with
  * no channel when it matches none) for every entry ranked before the pick that a closed reason excludes.
- * Entries ranked after the pick are not skips; a channel passed over by rotation alone carries no row.
+ * Adapter role refusals are reported regardless of rank. A channel passed over by rotation alone carries no row.
  */
 function skipRows<C extends Seat>(
   view: ConfiguredView,
@@ -389,14 +398,25 @@ function skipRows<C extends Seat>(
   };
   const rows: SeatSkip[] = [];
   for (const [i, entry] of prefer.entries()) {
-    if (pick && i > pickAt) break;
     const matched = configured.filter((c) => matches(entry, c));
     if (!matched.length) {
+      // An explicit adapter or channel can name a refused seat even before it is configured.
+      const detail = seatRoleRefusal(entry.split(":", 1)[0]!, role);
+      if (detail) {
+        rows.push({ entry, reason: "denied", detail });
+        continue;
+      }
       if (!pick || i < pickAt) rows.push({ entry, reason: "not-configured", detail: `no configured channel matches ${entry}` });
       continue;
     }
-    for (const c of matched.filter((c) => before(c, i))) {
+    for (const c of matched) {
       const key = channelKey(c);
+      const detail = seatRoleRefusal(c.adapter, role);
+      if (detail) {
+        rows.push({ entry, channel: key, reason: "denied", detail });
+        continue;
+      }
+      if (!before(c, i)) continue;
       const live = pool.find((p) => channelKey(p) === key);
       const why = channelSkip(cfg, health, role, c, live !== undefined) ?? (live ? ineligible(live) : null);
       if (why) rows.push({ entry, channel: key, ...why });

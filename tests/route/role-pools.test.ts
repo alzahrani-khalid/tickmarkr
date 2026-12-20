@@ -11,7 +11,9 @@ import { FakeAdapter } from "../../src/adapters/fake.js";
 import { allAdapters, discoverChannels, rolePools, writeDoctor } from "../../src/adapters/registry.js";
 import { plan } from "../../src/cli/commands/plan.js";
 import { type Assignment, type AuthHealth, type BillingChannel, channelKey, channelsFromConfig, shq, type WorkerAdapter } from "../../src/adapters/types.js";
-import { DEFAULT_CONFIG, loadConfig, type TickmarkrConfig } from "../../src/config/config.js";
+import { admitFleet } from "../../src/fleet/admission.js";
+import { inspectFleet } from "../../src/fleet/inventory.js";
+import { DEFAULT_CONFIG, loadConfig, loadConfigWithMode, type TickmarkrConfig } from "../../src/config/config.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import { captureBaseline } from "../../src/gates/baseline.js";
 import { pickReviewer, reviewGate } from "../../src/gates/review.js";
@@ -119,7 +121,13 @@ const runDir = () => mkdtempSync(join(tmpdir(), "tickmarkr-role-consult-"));
 describe("v1.87 T2 role-scoped channel pools", () => {
   test("test: a channel denied only under deny.workers fills the review seat while the worker pool excludes it, proven through the daemon's role-scoped pools rather than the bare predicate", () => {
     const cfg = repoWithOverlay("routing:\n  deny:\n    workers:\n      models: [codex:gpt-6-sol]\n");
-    const pools = rolePools(cfg, adapters, health());
+    // The daemon now enters through fleet admission. With no opt-in, its
+    // per-role pools must still be exactly the registry's, not one worker list.
+    const repo = makeRepo({ "a.txt": "x" });
+    const h = health(), { mode } = loadConfigWithMode(repo);
+    const { inventory } = inspectFleet(repo, cfg, [], null);
+    const { pools } = admitFleet(repo, { cfg, mode }, adapters, h, inventory, [mkTask()]);
+    expect(pools).toEqual(rolePools(cfg, adapters, h));
     const target = { adapter: "codex", model: "gpt-6-sol" };
 
     // the pools disagree, which is the whole point: dispatch is benched, verification is not
@@ -136,7 +144,8 @@ describe("v1.87 T2 role-scoped channel pools", () => {
 
     // proven through the DAEMON's pools: it builds them once and hands each seat its own
     const daemon = SRC("run/daemon.ts");
-    expect(daemon).toContain("rolePools(cfg, adapters, health)");
+    expect(daemon).toContain("const admission = admitFleet(repoRoot, rm, adapters, health, inventory, graph.tasks");
+    expect(daemon).toContain("const pools = admission.pools");
     expect(daemon).toContain("const channels = pools.worker");
     expect(daemon).toContain("channels: pools.review");
     expect(daemon).toContain("judgeChannels: pools.judge");

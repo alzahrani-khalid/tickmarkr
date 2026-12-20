@@ -3,7 +3,7 @@ import { writeBashEnvFixture } from "../helpers/bash-env.js";
 // desired set at every safe point, and the herdr driver closes owned-but-undesired panes plus the
 // tabs those closes emptied. Foreign panes, operator tabs, and other workspaces are never touched.
 import { execSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -25,7 +25,8 @@ import {
 } from "../../src/run/daemon.js";
 import { gitHead } from "../../src/run/git.js";
 import { Journal } from "../../src/run/journal.js";
-import { COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
+import { readWatchBoard } from "../../src/run/supervision.js";
+import { COMMIT, makeRepo, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
 const owned = (role: OwnedName["role"], taskId: string, attempt: number, runId: string) =>
   formatOwnedName({ role, taskId, attempt, runId });
@@ -160,10 +161,20 @@ describe("HerdrDriver.reconcile (stubbed binary)", () => {
     await expect(garbage.reconcile(new Set(), RUN)).resolves.toBeUndefined();
   });
 
-  test("narrator with a runId names the side-by-side watch pane canonically (T2 ownership contract)", async () => {
+  test("test: the narrator case reserves its board inside its own repository and adds nothing to the system temp folder", async () => {
     const { bin, log } = makeReconcileStub([]);
     const d = new HerdrDriver(bin);
-    await d.narrator("/tmp", `tickmarkr status --watch ${RUN}`, RUN);
+    const repo = realpathSync(makeRepo());
+    const tempState = "/tmp/.tickmarkr";
+    const tempBoard = join(tempState, "supervision", `watch-board.${RUN}.json`);
+    const tempEntries = () => [tempState, tempBoard].map((path) =>
+      lstatSync(path, { bigint: true, throwIfNoEntry: false })?.ctimeNs);
+    const before = tempEntries();
+    await d.narrator(repo, `tickmarkr status --watch ${RUN}`, RUN);
+    expect(readWatchBoard(repo, RUN)).toMatchObject({
+      repo, runId: RUN, pane: "w1:p7", name: owned("watch", "run", 0, RUN),
+    });
+    expect(tempEntries()).toEqual(before);
     expect(log()).not.toContain("pane layout --pane wT:pCALLER"); // v1.99 T2: width never picks the arrangement
     // 6c624ab9: the board is split to the RIGHT of the caller, and the swap is GONE — a right split
     // lands the new pane beside the caller in ONE operation, so there is no second call to verify.

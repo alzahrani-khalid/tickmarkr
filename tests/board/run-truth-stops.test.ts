@@ -117,7 +117,8 @@ test("each failed task adds one needs you entry with its retry verb beside the p
     const { board, base } = read(tasks, events);
     const fail = (id: string) => events.findLast((e) => e.event === "task-failed" && e.taskId === id) as Ev;
     const row = (id: string) => board.tasks.find((t) => t.id === id) as Board["tasks"][number];
-    expect(board.needsYou, failed.join()).toStrictEqual([...base.needsYou, ...failed.map((id) => ({
+    const parked = base.needsYou.map(n => ({ ...n, offers: [{ verb: "approve", command: n.cmd }] }));
+    expect(board.needsYou, failed.join()).toStrictEqual([...parked, ...failed.map((id) => ({
       task: id, kind: "failed", reason: row(id).note, since: Date.parse(fail(id).ts) / 1000, blocks: row(id).blocks,
       cmd: `tickmarkr resume ${RUN} --retry-failed`,
     }))]);

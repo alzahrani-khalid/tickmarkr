@@ -261,11 +261,10 @@ describe("KIMI-02 command shapes + trailer parse", () => {
 });
 
 describe("registry + tiers", () => {
-  // v1.89 T2: catalog-driven adapters append after the natives, so omp took the terminal slot from
-  // kimi — kimi stays last among the natives, which is what the historical tie-break order pins.
+  // Catalog-driven adapters append after the native adapters.
   test("prime-agent is the last adapter in the registry order", () => {
     expect(allAdapters().map((a) => a.id)).toEqual([
-      "claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "omp", "agy", "prime-agent",
+      "claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "freehand", "omp", "agy", "prime-agent",
     ]);
   });
 

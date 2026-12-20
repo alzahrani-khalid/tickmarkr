@@ -42,15 +42,8 @@ export const SCOPE_EXAMPLE = `<!-- tickmarkr:spec -->
   - judge: The README export section names the --json flag and shows one example invocation.
 `;
 
-// The last line is a per-call nonce (D-2178 add.174): a seat run through a driver echoes the prompt into its transcript,
-// and extractDraft reads only what follows the LAST copy of this line — a user's intent cannot contain it.
-export const SCOPE_END = "TICKMARKR-SCOPE-END";
-
-export function scopePrompt(intent: string, repair?: { draft: string; error: string }, nonce = randomBytes(8).toString("hex")): string {
-  return `TICKMARKR-SCOPE
-You are drafting a tickmarkr native spec from an answered intent. Return only the Markdown spec, with no commentary or code fence.
-
-The draft must:
+// Shared content requirements, independent of the transport response format.
+export const NATIVE_DRAFT_RULES = `The draft must:
 - start with <!-- tickmarkr:spec -->
 - include a Requirements section whose ids are sequential REQ-01, REQ-02, ...
 - include an Assumptions section that makes every residual uncertainty explicit
@@ -70,7 +63,17 @@ Task block grammar (closed; the compiler rejects every other line):
 
 A complete draft in this format:
 <example>
-${SCOPE_EXAMPLE}</example>
+${SCOPE_EXAMPLE}</example>`;
+
+// The last line is a per-call nonce (D-2178 add.174): a seat run through a driver echoes the prompt into its transcript,
+// and extractDraft reads only what follows the LAST copy of this line — a user's intent cannot contain it.
+export const SCOPE_END = "TICKMARKR-SCOPE-END";
+
+export function scopePrompt(intent: string, repair?: { draft: string; error: string }, nonce = randomBytes(8).toString("hex")): string {
+  return `TICKMARKR-SCOPE
+You are drafting a tickmarkr native spec from an answered intent. Return only the Markdown spec, with no commentary or code fence.
+
+${NATIVE_DRAFT_RULES}
 
 Intent:
 <intent>

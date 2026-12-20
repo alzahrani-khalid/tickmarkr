@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
   DEFAULT_CONFIG, INTEGRITY_FLOOR_SHAPES, loadConfig, ROUTING_MODES, TIER_RANK, type TickmarkrConfig,
 } from "../../src/config/config.js";
@@ -45,12 +45,11 @@ describe("TEST-01 oracle roster — matrix derives all real adapters", () => {
     // v1.89 T2: the registry-order pin is the registry-INDEPENDENT constant — a literal list, so a
     // dropped or renamed adapter bites here rather than shrinking both sides of a derived compare.
     expect(expectedRoster).toEqual([
-      "claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "omp", "agy", "prime-agent",
+      "claude-code", "codex", "cursor-agent", "opencode", "pi", "grok", "kimi", "qwen", "freehand", "omp", "agy", "prime-agent",
     ]);
-    // OBS-871 seeds qwen, omp and prime-agent; agy remains discovery-only. Still deep-equal,
-    // never a subset check — the channel set keeps its exact membership.
+    // OBS-871 seeds qwen, omp and prime-agent. agy and freehand have no default channels.
     const channelled = expectedRoster.filter((id) => channelsFromConfig(id, cfg).length > 0);
-    expect(channelled).toEqual(expectedRoster.filter((id) => id !== "agy"));
+    expect(channelled).toEqual(expectedRoster.filter((id) => id !== "agy" && id !== "freehand"));
     expect(seen).toEqual([...channelled].sort());
   });
 
@@ -260,10 +259,13 @@ describe("v2.6.4 T3 ruled Codex seeds through plan", () => {
   ] as const;
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-  test("plan using loadConfig defaults with isolated empty user and repo overlays preserves the ordered Codex roster gpt-6-astra frontier gpt-6-sol frontier gpt-6-luna cheap gpt-5.6-sol frontier gpt-5.6-terra mid gpt-5.6-luna cheap; its production channels match all six literal tiers and plan admits eligible seeds but refuses a denied seed or gpt-6-luna at a frontier floor", async () => {
+  test("plan using loadConfig defaults with isolated empty user and repo overlays preserves the ordered Codex roster gpt-6-astra frontier gpt-6-sol frontier gpt-6-luna cheap gpt-5.6-sol frontier gpt-5.6-terra mid gpt-5.6-luna cheap; its production channels match all six literal tiers and plan admits eligible seeds but refuses a denied seed or gpt-6-luna at a frontier floor", async ({ onTestFinished }) => {
     const prevXdg = process.env.XDG_CONFIG_HOME;
     // plan resolves the user layer through globalConfigDir(): point it at a fresh empty dir
     const userDir = mkdtempSync(join(tmpdir(), "tickmarkr-b1b-user-"));
+    // The synthetic doctor owns this roster, not the operator’s live Codex inventory.
+    vi.stubEnv("CODEX_HOME", userDir);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     process.env.XDG_CONFIG_HOME = userDir;
     try {
       const repo = makeRepo({ "keep.txt": "x\n" });

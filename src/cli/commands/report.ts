@@ -1,3 +1,5 @@
+import { recordedSleep, sleepText } from "../../run/keep-awake.js";
+import { currentRuntimeStop } from "../../run/node-runtime.js";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -274,8 +276,10 @@ const timeLead = (events: readonly JournalEvent[]): string => {
 export function leadLines(events: readonly JournalEvent[], owed: OwedFold, finished: { tally: string; tip: string; notes?: string[] }, waiting?: WaitingCounts): [string, string, string] {
   // A fatal run-end leads with its crash: no tally after it may read as a finished run.
   const crash = fatalRunEndCause(events);
+  const stop = currentRuntimeStop(events);
   return [
-    `finished ${[...(crash ? [`run crashed — ${crash}`] : []), finished.tally, finished.tip, firstPassText(endToEndFirstPass(events)), ...(finished.notes ?? [])].join(" · ")}`,
+    [stop ?? `finished ${crash ? `run crashed — ${crash} · ` : ""}${finished.tally}`,
+      ...(stop ? [finished.tally] : []), finished.tip, firstPassText(endToEndFirstPass(events)), ...(finished.notes ?? [])].join(" · "),
     timeLead(events),
     needsYouText(events, owed, waiting),
   ];
@@ -303,7 +307,10 @@ const LEAD_LABELS = ["finished", "time", "needs you"] as const;
  * lines, and every continuation follows them, naming the lead it continues.
  */
 export const leadRows = (lead: readonly string[], columns: number): string[] => {
-  const wrapped = lead.map((line, i) => wrapFacts(line, columns, `  ${LEAD_LABELS[i]}: `));
+  const wrapped = lead.map((line, i) => {
+    const label = i === 0 && line.startsWith("run stopped") ? "run stopped" : LEAD_LABELS[i];
+    return wrapFacts(line, columns, `  ${label}: `);
+  });
   return [...wrapped.map((rows) => rows[0]!), ...wrapped.flatMap((rows) => rows.slice(1))];
 };
 
@@ -628,6 +635,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
     "",
     ...usageLines,
     `- **wall-clock:** ${wallClock(runStart, runEnd)}`,
+    ...recordedSleep(events).map(total => `- ${sleepText(total)}`),
     `- **end-to-end first pass:** ${firstPassText(endToEndFirstPass(events)).replace("end-to-end first pass ", "")} — this journal's dispatch, park, approval and merge lineage`,
     `- **first-attempt rate (engagement-local telemetry):** ${firstAttemptRate} — attempts restart at every resume`,
     `- **gate failures:** ${[...gateFailures.entries()].map(([gate, failures]) => `${gate}: ${failures}`).join(", ") || "none recorded"}`,
@@ -827,6 +835,7 @@ function textReport(runId: string, events: JournalEvent[], rows: TelemetryRow[],
     `escalations: ${escalations} · National Office consults: ${consults} · quota failovers: ${failovers}`,
     ...(gateOutcomes.length ? ["", "Gate outcomes", ...gateOutcomes.map(line => `  ${line}`)] : []),
     "",
+    ...recordedSleep(events).map(sleepText),
     "wall budget — exposed wall, disjoint:",
     ...wallFacts(events).map(([label, fact]) => `  ${label.padEnd(14)} ${fact}`),
     `  ${"suite".padEnd(14)} ${suiteTelemetry(suite)}`,

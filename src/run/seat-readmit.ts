@@ -7,7 +7,7 @@
 // unreadable probe leaves the seat retired. A plain resume or a recheck without review probes nothing (the caller).
 import { configuredEndpoints, probeEndpoint } from "../adapters/provider-endpoint.js";
 import { probeModels, readDoctor, writeDoctor } from "../adapters/registry.js";
-import type { AuthHealth, ModelAuth, WorkerAdapter } from "../adapters/types.js";
+import { INVENTORY_BLOCKS, type AuthHealth, type ModelAuth, type WorkerAdapter } from "../adapters/types.js";
 import type { TickmarkrConfig } from "../config/config.js";
 import type { JournalEvent } from "./journal.js";
 
@@ -73,7 +73,10 @@ export function recordReadmitVerdict(repoRoot: string, live: Record<string, Auth
   writeDoctor(repoRoot, { [adapter]: record }, [{ adapter, model }]);
   const merged = readDoctor(repoRoot)?.[adapter];
   if (merged?.modelAuth?.[model]?.authed !== true) throw new Error(`doctor.json did not record ${seat}'s fresh verdict`);
-  return merged;
+  // This scoped recheck cannot lift the run's inventory exclusions on sibling
+  // seats. The exclusions are deliberately absent from the on-disk doctor.
+  const blocked = live[adapter]?.[INVENTORY_BLOCKS];
+  return blocked ? { ...merged, [INVENTORY_BLOCKS]: blocked } : merged;
 }
 
 /**

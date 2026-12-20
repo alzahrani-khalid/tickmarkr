@@ -179,33 +179,78 @@ if (args.includes("--stand-down")) {
   };
 }
 
-const live: ChildProcess[] = [];
-afterEach(() => {
-  for (const p of live.splice(0)) if (p.exitCode === null) p.kill("SIGKILL");
+const live: Watcher[] = [];
+afterEach(async () => {
+  const watchers = live.splice(0);
+  for (const { proc } of watchers) proc.kill("SIGKILL");
+  await Promise.all(watchers.map(({ closed }) => closed));
 });
 interface Watcher {
   proc: ChildProcess;
   out: () => string;
-  exited: Promise<number | null>;
+  closed: Promise<number | null>;
 }
 
 const AMBIENT_WATCH_ENV = /^(HERDR_|HC_|REX_|TKR_|ORCA_)/;
 
 /** args: role target warn act handoff poll cap */
-function watch(stub: Stub, repo: string, args: string[], env: NodeJS.ProcessEnv = {}): Watcher {
+function watch(stub: Stub, repo: string, args: string[], env: NodeJS.ProcessEnv = {}, script = SCRIPT): Watcher {
   // Queue row 636: keep the watcher's home and terminal configuration local to the fixture.
   const ambient = Object.fromEntries(Object.entries(process.env).filter(([name]) => !AMBIENT_WATCH_ENV.test(name)));
-  const proc = spawn("bash", [SCRIPT, ...args], {
+  const proc = spawn("bash", [script, ...args], {
     cwd: repo,
     env: { ...ambient, HOME: stub.dir, ...env, PATH: `${stub.dir}:${process.env.PATH}` },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  live.push(proc);
   let out = "";
   proc.stdout?.on("data", (c) => { out += String(c); });
   proc.stderr?.on("data", (c) => { out += String(c); });
-  const exited = new Promise<number | null>((res) => proc.on("exit", (code) => res(code)));
-  return { proc, out: () => out, exited };
+  const closed = new Promise<number | null>((res) => proc.once("close", res));
+  const watcher = { proc, out: () => out, closed };
+  live.push(watcher);
+  return watcher;
+}
+
+const output = (...watchers: Watcher[]): string => watchers.map((w) => w.out()).join("\n");
+
+async function waitFor(check: () => void, watchers: Watcher[], timeout = 20_000, interval = 100) {
+  try {
+    await vi.waitFor(check, { timeout, interval });
+  } catch (error) {
+    throw new Error(`${String(error)}\nWatcher output:\n${output(...watchers)}`, { cause: error });
+  }
+}
+
+function waitForLine(w: Watcher, text: string, timeout = 20_000) {
+  return waitFor(() => {
+    const lines = w.out().split("\n").slice(0, -1);
+    expect(lines.some((line) => line.includes(text)), `Missing watcher line containing ${text}`).toBe(true);
+  }, [w], timeout);
+}
+
+async function expectClosed(w: Watcher, line?: string) {
+  expect(await w.closed, w.out()).toBe(0);
+  if (line) expect(w.out(), w.out()).toContain(line);
+}
+
+function copyScript(repo: string, anchor: string, replacement: string): string {
+  const source = readFileSync(SCRIPT, "utf8");
+  expect(source.split(anchor)).toHaveLength(2);
+  const script = join(repo, "watch-context-fixture.sh");
+  writeFileSync(script, source.replace(anchor, () => replacement));
+  return script;
+}
+
+function receiptScript(repo: string): string {
+  const receipt = '    [ "$waited" -lt "$SETTLE" ] || return 1';
+  return copyScript(repo, receipt, `    echo "fixture: banner has not dropped (attempt $waited)" >&2\n${receipt}`);
+}
+
+async function expectUnreadablePass(w: Watcher) {
+  await waitForLine(w, "CONTEXT_UNREADABLE ");
+  await expectClosed(w, "WATCH_CAP_REACHED");
+  expect(w.out()).not.toContain("CONTEXT_WARN");
+  expect(w.out()).not.toContain("CONTEXT_ACT");
 }
 
 const calls = (stub: Stub): string[] => readFileSync(stub.log, "utf8").split("\n").filter(Boolean);
@@ -230,15 +275,15 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const ovsr = watch(stub, repo, ["overseer", "OVSR-w1:p2", "60", "75", "", "1", "600"]);
 
     // both seats' context is watched, and each tier is armed by ITS OWN watcher naming ITS OWN seat
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(supervisionStatus(repo, "orchestrator-context").state).toBe("ARMED");
       expect(supervisionStatus(repo, "overseer-context").state).toBe("ARMED");
-    }, { timeout: 15_000, interval: 100 });
+    }, [orch, ovsr], 15_000);
 
     // EXACTLY ONE of the two watchers dies, the way a seat's watcher actually dies: no stand-down, no
     // notice, nothing recorded — the survivor keeps beating right through it.
     orch.proc.kill("SIGKILL");
-    await orch.exited;
+    await orch.closed;
     const dead = supervisionBeatPath(repo, "orchestrator-context");
     expect(existsSync(supervisionStandDownPath(repo, "orchestrator-context")))
       .toBe(false); // a killed watcher records nothing — STALE, never DISARMED
@@ -255,8 +300,8 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     // and the survivor keeps beating without ever touching the dead seat's record: two beats later the
     // dead row is byte-for-byte where it was, which is what a per-seat tier buys and a shared one cannot.
     const before = beats(stub, "overseer-context").length;
-    await vi.waitFor(() => expect(beats(stub, "overseer-context").length).toBeGreaterThan(before + 1),
-      { timeout: 15_000, interval: 100 });
+    await waitFor(() => expect(beats(stub, "overseer-context").length).toBeGreaterThan(before + 1),
+      [ovsr], 15_000);
     expect(statSync(dead).mtimeMs).toBe(frozen);
     expect(supervisionStatus(repo, "orchestrator-context").state).toBe("STALE");
     expect(supervisionStatus(repo, "overseer-context").state).toBe("ARMED");
@@ -270,8 +315,8 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     // poll would leave this tier STALE for 110 of every 120 seconds while the watcher was perfectly
     // healthy — the reading that sends a supervisor after a watcher that never stopped.
     const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "60", "75", "", "120", "600"]);
-    await vi.waitFor(() => expect(beats(stub, "overseer-context").length).toBeGreaterThanOrEqual(3),
-      { timeout: 45_000, interval: 200 });
+    await waitFor(() => expect(beats(stub, "overseer-context").length).toBeGreaterThanOrEqual(3),
+      [w], 45_000, 200);
     w.proc.kill("SIGKILL");
 
     const stamps = beats(stub, "overseer-context");
@@ -290,11 +335,9 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "600"]);
 
     // The whole defect was reporting UNREADABLE on a line a human reads at a glance.
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_ACT"), { timeout: 20_000, interval: 100 });
+    await waitForLine(w, "CONTEXT_ACT OVSR-w1:p2 35%");
+    await expectClosed(w);
     expect(w.out()).not.toContain("CONTEXT_UNREADABLE");
-    // 35 is the gauge, not the 1.2M spend total and not the 9/9 fleet counter beside it.
-    expect(w.out()).toContain("35%");
-    w.proc.kill("SIGKILL");
   }, 30_000);
 
   test("test: a pane whose statusline carries no percentage field reports unreadable and orders nothing", async () => {
@@ -302,15 +345,12 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const handoff = join(repo, "HANDOFF.md");
     writeFileSync(handoff, "safe state\n");
     const stub = makeStub(repo, NO_PCT);
-    const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "600"],
+    const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "1"],
       { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "0" });
 
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_UNREADABLE"), { timeout: 20_000, interval: 100 });
-    expect(w.out()).not.toContain("CONTEXT_WARN");
-    expect(w.out()).not.toContain("CONTEXT_ACT");
+    await expectUnreadablePass(w);
     expect(calls(stub).filter((line) => line.includes("agent prompt"))).toEqual([]);
     expect(beats(stub, "overseer-context").length).toBeGreaterThan(0);
-    w.proc.kill("SIGKILL");
   }, 30_000);
 
   test("test: a pane whose statusline carries no percentage field but whose scrollback contains an earlier percentage still reports unreadable, so a borrowed number cannot become a crossing", async () => {
@@ -318,14 +358,11 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const handoff = join(repo, "HANDOFF.md");
     writeFileSync(handoff, "safe state\n");
     const stub = makeStub(repo, `earlier progress report: 91%\n${NO_PCT}`);
-    const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "600"],
+    const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "1"],
       { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "0" });
 
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_UNREADABLE"), { timeout: 20_000, interval: 100 });
-    expect(w.out()).not.toContain("CONTEXT_WARN");
-    expect(w.out()).not.toContain("CONTEXT_ACT");
+    await expectUnreadablePass(w);
     expect(calls(stub).filter((line) => line.includes("agent prompt"))).toEqual([]);
-    w.proc.kill("SIGKILL");
   }, 30_000);
 
   test("test: a statusline carrying a long live-run segment that pushes the percentage past the visible width reports unreadable rather than declining to beat, so the tier stops ageing to stale during exactly the work the watcher exists to cover", async () => {
@@ -333,29 +370,43 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const stub = makeStub(repo, TRUNCATED_LIVE_RUN);
     const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "60", "75", "", "1", "600"]);
 
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_UNREADABLE"), { timeout: 20_000, interval: 100 });
+    await waitForLine(w, "CONTEXT_UNREADABLE ");
     expect(beats(stub, "overseer-context").length).toBeGreaterThan(0);
     expect(supervisionStatus(repo, "overseer-context").state).toBe("ARMED");
+    stub.render(MARKED(20));
+    await waitForLine(w, "CONTEXT_UNREADABLE_CLEARED ");
     expect(w.out()).not.toContain("CONTEXT_ACT");
     w.proc.kill("SIGKILL");
   }, 30_000);
 
-  test("test: a percentage sequence rising through the warn threshold to the act threshold emits a warn line naming the file it will re-brief from and afterwards performs the act; a watcher exiting at warn never reaches the act and fails", async () => {
+  test("test: the rising percentage case keeps waiting after the warning alone and passes when the re-brief line follows", async () => {
     const repo = seedRepo();
     const handoff = join(repo, "HANDOFF.md");
     writeFileSync(handoff, "everything this seat holds, on disk\n");
     const stub = makeStub(repo, MARKED(40));
+    const release = join(repo, "release-warning");
+    const rebrief = '    echo "  re-brief target when it acts: ${REBRIEF:-none}"';
+    const script = copyScript(repo, rebrief,
+      `    until [ -f "${release}" ]; do sleep 0.05; done\n${rebrief}`);
     const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "60", "75", handoff, "1", "600"],
-      { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "0" });
+      { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "0" }, script);
 
-    stub.render(MARKED(65)); // through the warn threshold
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_WARN"), { timeout: 20_000, interval: 100 });
-    expect(w.out()).toContain(handoff); // the warn names the file the act will re-brief from
-    expect(w.proc.exitCode).toBeNull(); // the exit at warn is the defect: the act is on the far side
+    stub.render(MARKED(65));
+    let received = false;
+    const warning = waitForLine(w, `re-brief target when it acts: ${handoff}`)
+      .then(() => { received = true; });
+    try {
+      await waitForLine(w, "CONTEXT_WARN OVSR-w1:p2 65%");
+      expect(received, w.out()).toBe(false);
+      expect(w.out()).not.toContain(handoff);
+      expect(w.proc.exitCode).toBeNull();
+    } finally {
+      writeFileSync(release, "");
+      await warning;
+    }
 
-    stub.render(MARKED(80)); // on to the act threshold, which the shipped watcher never reached
-    expect(await w.exited).toBe(0);
-    expect(w.out()).toContain("CONTEXT_CLEARED");
+    stub.render(MARKED(80));
+    await expectClosed(w, "CONTEXT_CLEARED");
     const prompts = calls(stub).filter((l) => l.includes("agent prompt"));
     expect(prompts.some((l) => l.includes("/clear"))).toBe(true);
     expect(prompts.some((l) => l.includes(handoff))).toBe(true); // re-briefed, not merely cleared
@@ -370,17 +421,13 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const working = watch(
       workingStub,
       workingRepo,
-      ["overseer", "working-seat", "60", "75", workingHandoff, "1", "600"],
+      ["overseer", "working-seat", "60", "75", workingHandoff, "1", "1"],
       { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "2" },
     );
 
-    await vi.waitFor(() => expect(working.out()).toContain("CONTEXT_ACT_DEFERRED"), {
-      timeout: 20_000,
-      interval: 100,
-    });
+    await waitForLine(working, "CONTEXT_ACT_DEFERRED ");
+    await expectClosed(working, "WATCH_CAP_REACHED");
     expect(calls(workingStub).filter((line) => line.includes("agent prompt"))).toEqual([]);
-    working.proc.kill("SIGKILL");
-    await working.exited;
 
     const idleRepo = seedRepo();
     const idleHandoff = join(idleRepo, "HANDOFF.md");
@@ -395,17 +442,16 @@ describe("watch-context.sh supervision (SUP-05)", () => {
       idleRepo,
       ["overseer", "idle-seat", "60", "75", idleHandoff, "1", "600"],
       { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "10" },
+      receiptScript(idleRepo),
     );
 
-    await vi.waitFor(() => {
-      expect(calls(idleStub).some((line) => line.includes("agent prompt idle-seat /clear"))).toBe(true);
-    }, { timeout: 20_000, interval: 100 });
+    await waitForLine(idle, "fixture: banner has not dropped");
+    expect(calls(idleStub).some((line) => line.includes("agent prompt idle-seat /clear"))).toBe(true);
     expect(idle.out()).not.toContain("CONTEXT_CLEARED");
     expect(calls(idleStub).filter((line) => line.includes(idleHandoff))).toEqual([]);
 
     idleStub.render(MARKED(5));
-    expect(await idle.exited).toBe(0);
-    expect(idle.out()).toContain("CONTEXT_CLEARED idle-seat 80% -> 5%");
+    await expectClosed(idle, "CONTEXT_CLEARED idle-seat 80% -> 5%");
     const idlePrompts = calls(idleStub).filter((line) => line.includes("agent prompt"));
     expect(idlePrompts.some((line) => line.includes("/clear"))).toBe(true);
     expect(idlePrompts.some((line) => line.includes(idleHandoff))).toBe(true);
@@ -423,7 +469,7 @@ describe("watch-context.sh supervision (SUP-05)", () => {
       const repo = seedRepo();
       const stub = makeStub(repo, REAL_CAPTURED_STATUSLINE, { agentSession: { target, session } });
       const watcher = watch(stub, repo, ["overseer", target, "1", "1", "", "1", "600"]);
-      expect(await watcher.exited).toBe(0);
+      await expectClosed(watcher);
       return watcher.out().split("\n").filter((line) => /^CONTEXT_(SOURCE|ACT_UNSAFE) /.test(line));
     };
 
@@ -474,22 +520,17 @@ describe("watch-context.sh supervision (SUP-05)", () => {
         TKR_CLEAR_SETTLE_S: "10",
         TKR_CONTEXT_WINDOW: "1000",
       },
+      receiptScript(repo),
     );
 
-    await vi.waitFor(() => {
-      const entries = calls(stub);
-      const clear = entries.findIndex((line) => line.includes("agent prompt jsonl-seat /clear"));
-      expect(clear).toBeGreaterThanOrEqual(0);
-      const postClearReads = entries.slice(clear + 1).filter((line) => line.includes("agent read")).length;
-      expect(watcher.out().includes("CONTEXT_CLEARED") || postClearReads >= 2).toBe(true);
-    }, { timeout: 20_000, interval: 100 });
+    await waitForLine(watcher, "fixture: banner has not dropped (attempt 1)");
     expect(watcher.out()).toContain("CONTEXT_SOURCE jsonl jsonl-seat");
+    expect(calls(stub).some((line) => line.includes("agent prompt jsonl-seat /clear"))).toBe(true);
     expect(watcher.out()).not.toContain("CONTEXT_CLEARED");
     expect(calls(stub).filter((line) => line.includes(handoff))).toEqual([]);
 
     stub.render(MARKED(5));
-    expect(await watcher.exited).toBe(0);
-    expect(watcher.out()).toContain("CONTEXT_CLEARED jsonl-seat 80% -> 5%");
+    await expectClosed(watcher, "CONTEXT_CLEARED jsonl-seat 80% -> 5%");
     expect(calls(stub).some((line) => line.includes(handoff))).toBe(true);
   }, 60_000);
 
@@ -505,22 +546,19 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const actRepo = fresh();
     const actStub = makeStub(actRepo, MARKED(80));
     const act = watch(actStub, actRepo, ["overseer", "OVSR-w1:p2", "60", "75", join(actRepo, "HANDOFF.md"), "1", "600"]);
-    expect(await act.exited).toBe(0);
-    expect(act.out()).toContain("CONTEXT_ACT ");
+    await expectClosed(act, "CONTEXT_ACT ");
 
     // EXIT 2 — the act with NO fresh handoff: it refuses to clear, and it is still leaving.
     const unsafeRepo = fresh();
     const unsafeStub = makeStub(unsafeRepo, MARKED(80));
     const unsafe = watch(unsafeStub, unsafeRepo, ["orchestrator", "ORCH-w1:p1", "60", "75", "", "1", "600"]);
-    expect(await unsafe.exited).toBe(0);
-    expect(unsafe.out()).toContain("CONTEXT_ACT_UNSAFE");
+    await expectClosed(unsafe, "CONTEXT_ACT_UNSAFE");
 
     // EXIT 3 — the cap: nothing crossed, the watch simply ran out.
     const capRepo = fresh();
     const capStub = makeStub(capRepo, MARKED(10));
     const cap = watch(capStub, capRepo, ["overseer", "OVSR-w1:p2", "60", "75", "", "1", "0"]);
-    expect(await cap.exited).toBe(0);
-    expect(cap.out()).toContain("WATCH_CAP_REACHED");
+    await expectClosed(cap, "WATCH_CAP_REACHED");
 
     for (const [repo, tier] of [
       [actRepo, "overseer-context"], [unsafeRepo, "orchestrator-context"], [capRepo, "overseer-context"],
@@ -542,7 +580,7 @@ describe("watch-context.sh supervision (SUP-05)", () => {
       const stub = makeStub(repo, MARKED(80));
       const watcher = watch(stub, repo, [role, `${role}-seat`, "60", "75", handoff, "1", "600"],
         { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "0" });
-      expect(await watcher.exited).toBe(0);
+      await expectClosed(watcher);
       return { output: watcher.out(), prompts: calls(stub).filter((line) => line.includes("agent prompt")) };
     };
 
@@ -563,10 +601,9 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const stub = makeStub(repo, FABLE_CAPTURED_STATUSLINE);
     const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "600"]);
 
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_ACT"), { timeout: 20_000, interval: 100 });
+    await waitForLine(w, "CONTEXT_ACT OVSR-w1:p2 27%");
+    await expectClosed(w);
     expect(w.out()).not.toContain("CONTEXT_UNREADABLE");
-    expect(w.out()).toContain("27%");
-    w.proc.kill("SIGKILL");
   }, 30_000);
 
   test("test: a Tip row naming Claude ABOVE the input rule does not displace the Fable banner below it, so the row a human reads as the statusline is the row the watcher reads", async () => {
@@ -582,10 +619,9 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const stub = makeStub(repo, screen, { raw: true });
     const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "600"]);
 
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_ACT"), { timeout: 20_000, interval: 100 });
+    await waitForLine(w, "CONTEXT_ACT OVSR-w1:p2 27%");
+    await expectClosed(w);
     expect(w.out()).not.toContain("CONTEXT_UNREADABLE");
-    expect(w.out()).toContain("27%");
-    w.proc.kill("SIGKILL");
   }, 30_000);
 
   test("test: a decoy percentage quoted ABOVE the input rule is never read as this seat's fill; the banner below the rule decides, so a quoted number can neither fire a clear nor mask a crossing", async () => {
@@ -601,10 +637,9 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const stub = makeStub(repo, screen, { raw: true });
     const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "600"]);
 
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_ACT"), { timeout: 20_000, interval: 100 });
-    expect(w.out()).toContain("57%");
+    await waitForLine(w, "CONTEXT_ACT OVSR-w1:p2 57%");
+    await expectClosed(w);
     expect(w.out()).not.toContain("12%");
-    w.proc.kill("SIGKILL");
   }, 30_000);
 
   test("test: a window carrying no input rule at all reports unreadable rather than guessing at a banner, which is also the control proving the other fixtures are read BECAUSE of the rule and not in spite of it", async () => {
@@ -612,15 +647,73 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     const handoff = join(repo, "HANDOFF.md");
     writeFileSync(handoff, "safe state\n");
     const stub = makeStub(repo, MARKED(80), { raw: true });
-    const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "600"],
+    const w = watch(stub, repo, ["overseer", "OVSR-w1:p2", "1", "1", handoff, "1", "1"],
       { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "0" });
 
-    await vi.waitFor(() => expect(w.out()).toContain("CONTEXT_UNREADABLE"), { timeout: 20_000, interval: 100 });
-    expect(w.out()).not.toContain("CONTEXT_ACT");
+    await expectUnreadablePass(w);
     expect(calls(stub).filter((line) => line.includes("agent prompt"))).toEqual([]);
     expect(beats(stub, "overseer-context").length).toBeGreaterThan(0);
-    w.proc.kill("SIGKILL");
   }, 30_000);
+
+  test("test: output asserted after the watcher ends is read after its streams close", async () => {
+    const repo = seedRepo();
+    const stub = makeStub(repo, MARKED(10));
+    const w = watch(stub, repo, ["overseer", "close-seat", "60", "75", "", "1", "0"]);
+
+    // Leave stdout buffered until the process exits, then allow its data events to run.
+    w.proc.stdout!.pause();
+    const atExit = new Promise<string>((resolve) => w.proc.once("exit", () => {
+      resolve(w.out());
+      w.proc.stdout!.resume();
+    }));
+    expect(await atExit).not.toContain("WATCH_CAP_REACHED");
+    await expectClosed(w, "WATCH_CAP_REACHED close-seat");
+  });
+
+  test("test: no host seat variable of any known family reaches the watcher script", async () => {
+    const repo = seedRepo();
+    const stub = makeStub(repo, MARKED(10));
+    const envFile = join(repo, "watcher-env");
+    const script = copyScript(repo, "set -u", `set -u\nexport -p > "${envFile}"`);
+    const families = ["HERDR", "HC", "REX", "TKR", "ORCA"];
+    try {
+      for (const family of families) vi.stubEnv(`${family}_SESSION_ID`, `host-marker-${family}`);
+      const w = watch(stub, repo, ["overseer", "env-seat", "60", "75", "", "1", "0"],
+        { TKR_CONTEXT_WINDOW: "1000" }, script);
+      await expectClosed(w, "WATCH_CAP_REACHED");
+      const received = readFileSync(envFile, "utf8");
+      expect(received).toContain('TKR_CONTEXT_WINDOW="1000"');
+      for (const family of families) expect(received).not.toContain(`host-marker-${family}`);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("test: a forbidden line printed late in the same pass is caught by the case that forbids it", async () => {
+    const repo = seedRepo();
+    const stub = makeStub(repo, NO_PCT);
+    const endOfPass = '    sleep "$TICK"; elapsed=$((elapsed + TICK)); continue\n  fi\n\n  if [ "$unreadable_reported"';
+    const lateLine = "CONTEXT_ACT unreadable-seat — injected after the unreadable report";
+    const script = copyScript(repo, endOfPass, endOfPass.replace(
+      'sleep "$TICK";', `sleep "$TICK"; echo "${lateLine}";`,
+    ));
+    const w = watch(stub, repo, ["overseer", "unreadable-seat", "1", "1", "", "1", "1"], {}, script);
+
+    await expect(expectUnreadablePass(w)).rejects.toThrow(/expected .* not to contain 'CONTEXT_ACT'/s);
+    expect(w.out().indexOf(lateLine)).toBeGreaterThan(w.out().indexOf("CONTEXT_UNREADABLE"));
+    expect(w.out().indexOf("WATCH_CAP_REACHED")).toBeGreaterThan(w.out().indexOf(lateLine));
+  });
+
+  test("test: a wait that ends without its line fails and prints the whole watcher output", async () => {
+    const repo = seedRepo();
+    const stub = makeStub(repo, MARKED(10));
+    const w = watch(stub, repo, ["overseer", "missing-line-seat", "60", "75", "", "1", "0"]);
+    await expectClosed(w, "WATCH_CAP_REACHED");
+
+    await expect(waitForLine(w, "CONTEXT_WARN", 100)).rejects.toThrow(
+      `Watcher output:\n${w.out()}`,
+    );
+  });
 
   test("the diff anchors the percentage read to the model banner rather than widening a bare numeric pattern, and leaves both copies of the script byte-identical", () => {
     const shipped = readFileSync(SCRIPT);

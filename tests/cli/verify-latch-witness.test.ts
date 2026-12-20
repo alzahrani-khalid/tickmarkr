@@ -1,4 +1,4 @@
-import { execSync, spawnSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -46,22 +46,12 @@ function refStorage(repo: string): string {
   try { return git(repo, "config --get extensions.refStorage"); } catch { return "files"; }
 }
 
-function reftableRepo(): string {
+function reftableRepo(source: string): string {
   const repo = makeTestTempDir("tickmarkr-reftable-");
-  const run = (command: string) => execSync(`git ${command}`, { cwd: repo, encoding: "utf8" });
-  run("init -q --ref-format=reftable -b main");
-  run("config gc.auto 0");
-  run("config maintenance.auto false");
-  run("config user.email tickmarkr@test.local");
-  run("config user.name tickmarkr-test");
-  writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "fixture", version: "1.0.0", scripts: { test: "true" } }));
-  writeFileSync(join(repo, "src.txt"), "base\n");
-  run("add -A");
-  run("commit -q -m init --no-gpg-sign");
-  run("checkout -q -b feature");
-  writeFileSync(join(repo, "src.txt"), "base\nfeature\n");
-  run("add -A");
-  run("commit -q -m feature --no-gpg-sign");
+  // Same history, different ref store. Recreating commits only shared the warm
+  // baseline when both fixtures happened to be created in the same second.
+  execFileSync("git", ["clone", "-q", "--no-local", "--ref-format=reftable", "-b", "main", "--", source, repo]);
+  git(repo, "checkout -q -b feature origin/feature");
   return repo;
 }
 
@@ -140,13 +130,16 @@ describe("tickmarkr verify — HEAD reflog witness latch", () => {
     expect(git(moved, "rev-parse HEAD")).toBe(movedHead);
     expect(restored.out).not.toContain("verify GREEN");
 
-    const table = reftableRepo();
+    const table = reftableRepo(still);
+    expect(git(table, "rev-parse main HEAD")).toBe(git(still, "rev-parse main HEAD"));
     expect(refStorage(table)).toBe("reftable");
     const refused = await verify(["--no-review"], table).then(() => undefined, (error: unknown) => error);
     expect(refused).toBeInstanceOf(Error);
     expect((refused as Error).message).toMatch(/git trust refusal/);
     expect((refused as Error).message).toMatch(/reftable/);
     expect((refused as Error).message).not.toMatch(/PASS|verify GREEN|verdict/);
+    expect(existsSync(verifyStateDir(table))).toBe(false);
+    expect(stampedSubjects(table)).toEqual([]);
 
     const disabled = filesRepo();
     const disabledHead = git(disabled, "rev-parse HEAD");

@@ -26,6 +26,9 @@ export function selectWorkerLaunch(
 }
 
 const requirements = { worker: "W", review: "R", judge: "R", consult: "R" } as const;
+const freehandReadOnlyRefusal = "freehand has no read-only mode, so it can only be a worker";
+const freehandWorkerPermissions = "freehand has no sandbox: it runs with this user's rights; codex workers run workspace-write";
+
 export const seatPermissionTable = {
   codex: requirements,
   "claude-code": requirements,
@@ -35,11 +38,19 @@ export const seatPermissionTable = {
   grok: requirements,
   kimi: requirements,
   qwen: requirements,
+  // A future read-only mode needs a verified probe and a role requirement here.
+  freehand: { worker: "W", review: freehandReadOnlyRefusal, judge: freehandReadOnlyRefusal, consult: freehandReadOnlyRefusal },
   omp: requirements,
   agy: requirements,
   "prime-agent": requirements,
   fake: requirements,
 } as const;
+
+export function seatRoleRefusal(adapter: string, role: SeatRole): string | undefined {
+  if (!Object.hasOwn(seatPermissionTable, adapter)) return undefined;
+  const rule = seatPermissionTable[adapter as keyof typeof seatPermissionTable][role];
+  return rule === "W" || rule === "R" ? undefined : rule;
+}
 
 const text = z.string().min(1);
 const row = z.strictObject({
@@ -490,6 +501,9 @@ const inactiveReason = `launch confinement not active (opt in with ${SEAT_CONFIN
 
 export function resolveSeatPermission(request: SeatPermissionRequest, rows: readonly unknown[] = embedded.rows,
   fault: string | undefined = embedded.fault, active: ReadonlySet<SeatRole> = activeSeatConfinement()): SeatPermission {
+  // Role refusals are intrinsic to the adapter and apply independently of probe activation.
+  const refusal = refusedSeatPermission(request);
+  if (refusal) return refusal;
   let probed = resolveProbedSeatPermission(request, rows, fault);
   // A visible agy review hosts the buffered headless print command when no pane-specific row exists, so dispatch,
   // doctor and plan all resolve that seat from its headless probe.
@@ -504,13 +518,23 @@ export function resolveSeatPermission(request: SeatPermissionRequest, rows: read
     reason: `${inactiveReason} (probed ${probed.state === "unavailable" ? `unavailable: ${probed.reason}` : probed.state})` };
 }
 
-/** What the recorded probe alone decides for this seat, before activation. */
+function refusedSeatPermission({ adapter, role }: SeatPermissionRequest): SeatPermission | undefined {
+  const reason = seatRoleRefusal(adapter, role);
+  return reason ? { state: "unavailable", requirement: requirements[role], reason } : undefined;
+}
+
+/** What the role table and recorded probe decide for this seat, before activation. */
 export function resolveProbedSeatPermission(request: SeatPermissionRequest, rows: readonly unknown[] = embedded.rows,
   fault: string | undefined = embedded.fault): SeatPermission {
   const { adapter, role, launchMode, installedRelease, output } = request;
   const requirement = requirements[role];
   const legacy = (reason: string): SeatPermission => ({ state: "legacy", requirement, reason });
   if (!Object.hasOwn(seatPermissionTable, adapter)) return legacy("adapter has no shipped permission profile");
+  const refusal = refusedSeatPermission(request);
+  if (refusal) return refusal;
+  if (role === "worker" && adapter === "freehand" && seatRoleRefusal(adapter, "review")) {
+    return legacy(freehandWorkerPermissions);
+  }
   if (fault) return legacy(fault);
   if (output === "stream") return legacy("no probe for the streaming invocation");
   const candidates = rows.filter((raw) => {
@@ -593,6 +617,8 @@ export interface SeatCommandContext {
 
 /** Keep the existing builder signatures so forwarding adapters can wrap or replace the command. */
 export function withSeatPermission<T>(context: SeatCommandContext, build: () => T): T {
+  const refusal = seatRoleRefusal(context.adapter, context.role);
+  if (refusal) throw new SeatPermissionLaunchError(refusal);
   if (context.profile.state === "unavailable") throw new SeatPermissionLaunchError(context.profile.reason);
   return seatCommandContext.run({
     context,

@@ -1,3 +1,4 @@
+import { makeNoRepoDir } from "../helpers/tmprepo.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -191,7 +192,7 @@ describe("SUP-04 tickmarkr beat", () => {
     expect(existsSync(supervisionBeatPath(repo, "overseer"))).toBe(true);
     expect(existsSync(join(nested, ".tickmarkr", "supervision"))).toBe(false);
 
-    const outside = mkRepo();
+    const outside = makeNoRepoDir();
     const outsideChild = join(outside, "some", "directory");
     mkdirSync(outsideChild, { recursive: true });
     const refused = await dispatch("beat", ["overseer", "--seat", "OVSR-w1:p2"], {
@@ -528,7 +529,7 @@ test("test: production beat status and legacy status preserve byte and mtime sna
   await check(absentTree, "overseer", "s", 0, /^overseer ABSENT — no state directory$/);
   expect(existsSync(join(absentTree, ".tickmarkr"))).toBe(false);
   // A nonrepository: refused without mutation.
-  const outside = realpathSync(mkdtempSync(join(tmpdir(), "tickmarkr-beat-none-")));
+  const outside = makeNoRepoDir();
   await check(outside, "overseer", undefined, 1, /no tickmarkr repository found/);
   expect(existsSync(join(outside, ".tickmarkr"))).toBe(false);
 

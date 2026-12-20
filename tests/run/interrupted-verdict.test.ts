@@ -704,7 +704,7 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
     // Nor a FRESH approval over a malformed reservation, before any claim exists: every unprovable cell parks at
     // the task boundary, before claim lookup, executing nothing ---------------------------------------------
     for (const cut of ["after-claim", "after-launch", "after-enactment-infra", "after-enactment-green", "after-enactment-green-capacity",
-      "after-enactment-green-provisioning", "torn-claim", "unowned-claim", "empty-claim", "blank-claim", "numeric-claim",
+      "after-enactment-green-provisioning", "after-enactment-green-legacy-runtime", "torn-claim", "unowned-claim", "empty-claim", "blank-claim", "numeric-claim",
       "torn-history-claim", "after-enactment-green-torn-claim", "torn-history-unowned-claim", "after-enactment-infra-torn-history-numeric-claim",
       "after-enactment-infra-torn-history-torn-claim", "after-enactment-green-subjectless-history", "after-enactment-green-malformed-reservation",
       "after-enactment-green-interrupted-pass", "approved-malformed-reservation", "approved-negative-attempt-reservation"] as const) {
@@ -748,6 +748,10 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
       if (cut === "after-enactment-green-subjectless-history") parsed.forEach((e, i) => {
         if (i < approvedAt && testRows([e]).length && e.data.pass === false) kept[i] = JSON.stringify({ ...e, data: { ...e.data, commit: 42 } });
       });
+      if (cut === "after-enactment-green-legacy-runtime") {
+        const { nodeVersions: _nodeVersions, ...legacy } = parsed[testAt]!.data;
+        kept[testAt] = JSON.stringify({ ...parsed[testAt], data: legacy });
+      }
       if (cut === "after-enactment-green-interrupted-pass") {
         const { infra: _infra, ...green } = parsed[testAt]!.data;
         kept[testAt] = JSON.stringify({ ...parsed[testAt], data: { ...green, pass: true, disposition: "interrupted" } });
@@ -789,6 +793,7 @@ describe("row 337 (D-2181 D2): one reserved test-only retry, then an infra park"
       expect([of(after, "task-done"), of(after, "merge")], cut).toEqual([[], []]);
       expect(park.data.reason, cut).toMatch(cut === "after-enactment-infra" ? /^test: infra; /
         : cut === "after-enactment-green-capacity" ? /^test: the operator recheck's persisted result was measured under another capacity or verification protocol than this session's; its one execution is consumed/
+        : cut === "after-enactment-green-legacy-runtime" ? /^test: the operator recheck's persisted result has no matching recorded Node runtime pair; its one execution is consumed/
         : cut === "after-enactment-green-provisioning" ? /^test: the operator recheck's persisted result cannot stand: this session's build provisioning failed; its one execution is consumed/
         : cut === "after-enactment-green-interrupted-pass" ? /^test: interrupted, inconclusive infrastructure and not a worker defect: the operator-funded fresh full test job was interrupted/
         : cut !== "after-claim" && /claim|history|reservation/.test(cut)

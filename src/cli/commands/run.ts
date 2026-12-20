@@ -1,7 +1,9 @@
+import { admitFleet } from "../../fleet/admission.js";
+import { routingEvidence } from "../../fleet/inventory.js";
 import { parseArgs } from "node:util";
 import { ARTIFICIAL_ANALYSIS_KEY_NAME } from "../../adapters/catalog-remote.js";
 import { downEndpoints, type EndpointSeam } from "../../adapters/provider-endpoint.js";
-import { allAdapters, discoverChannels, probeAll, readDoctor } from "../../adapters/registry.js";
+import { allAdapters } from "../../adapters/registry.js";
 import { ROUTING_MODES, type RoutingMode } from "../../config/config.js";
 import { captureHost, parseDriverOverride, pickDriver, preflightHostDriver } from "../../drivers/index.js";
 import type { ExecutorDriver } from "../../drivers/types.js";
@@ -613,7 +615,7 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
       + `the graph's recorded spec hash ${graph.spec.hash}. Recompile with \`tickmarkr compile <src>\` before running.`,
     );
   }
-  const { cfg, conflict } = resolveRunMode(cwd, { flag: flagMode, spec: graph.mode });
+  const { cfg, conflict, mode: resolvedMode } = resolveRunMode(cwd, { flag: flagMode, spec: graph.mode });
   if (conflict) {
     // Loud, never silent: live intent (the flag) may override compiled intent (the spec) — strict refuses.
     if (values["route-strict"]) throw new Error(`--route-strict: refusing to dispatch — ${conflict}`);
@@ -636,8 +638,8 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
   try {
     if (values["route-strict"]) {
       const adapters = allAdapters();
-      const health = readDoctor(cwd) ?? (await probeAll(adapters));
-      const channels = discoverChannels(cfg, adapters, health);
+      const { health, inventory } = await routingEvidence(cwd, cfg, adapters);
+      const channels = admitFleet(cwd, { cfg, mode: resolvedMode }, adapters, health, inventory, graph.tasks).pools.worker;
       // no preview: the strict pre-flight routes through exactly what the daemon will use (honors the switch)
       const profile = loadRoutingProfile(cwd, cfg);
       const lints = graph.tasks.flatMap((t) => route(t, cfg, channels, profile, undefined, undefined, exploreCtx, graph.tasks).lints);

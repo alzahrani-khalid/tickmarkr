@@ -91,7 +91,10 @@ const SNAPSHOT = shape({
     done: strs, failed: strs, human: strs, blocked: strs, pending: strs, tipVerify: nullable(str), owed: nullable(num),
   })),
   tasks: list(TASK),
-  needsYou: list(shape({ task: str, kind: str, reason: str, since: num, blocks: strs, cmd: str })),
+  needsYou: list(shape({ task: str, kind: str, reason: str, since: num, blocks: strs, cmd: str }, {
+    offers: list(shape({ verb: oneOf("approve", "waive", "uphold", "recheck"), command: str })),
+    noDecision: str,
+  })),
   approvalWindow: nullable(shape({ closesAt: num, parked: strs })),
   // queue row 398 (D-2187 add.24): cannotFinish is optional, so a snapshot from an older CLI still draws
   eta: nullable(shape({ cleanMin: num, oneRepairMin: num, criticalPath: strs, stoppedBy: strs }, { cannotFinish: bool })),
@@ -128,6 +131,14 @@ const SNAPSHOT = shape({
     return undefined;
   },
   from: oneOf("local", "remote"),
+  cli: matches(value => typeof value === "string" && value.trim().length > 0),
+  roots: shape({
+    problems: list(shape({
+      root: str,
+      state: oneOf("holds no run", "not found", "not a directory", "cannot be read", "matches nothing"),
+    })),
+    from: oneOf("configured", "session"),
+  }),
 });
 
 /** The closed code table in R15, in first-failure order. */

@@ -7,6 +7,8 @@ alias identity unknown: claude-code:fable, opus, sonnet, haiku — doctor persis
 
 model auth: 2 channel(s) unauthed — claude-code:fable (HTTP 403: forbidden — probed 2026-07-13), claude-code:opus (insufficient credit — probed 2026-07-13)
 
+Fleet: 4 paths need a check — tkr fleet sync lists them (no model calls)
+
 seat pools:
   worker: claude-code:sonnet, claude-code:haiku
   judge: claude-code:fable, claude-code:sonnet, claude-code:haiku

@@ -1,3 +1,4 @@
+import { inspectFleet } from "../../fleet/inventory.js";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -377,7 +378,8 @@ function pickSeat(values: PickValues, cwd: string, adapters: WorkerAdapter[], gl
     return { out: "", code: 2 };
   }
   const { cfg } = resolveRunMode(cwd, { globalDir });
-  const health = readDoctor(cwd);
+  const raw = readDoctor(cwd);
+  const health = raw && inspectFleet(cwd, cfg, adapters, raw).health;
   const excludeVendors = new Set(values["exclude-vendor"] ?? []);
   const missing = "probe data missing — run tickmarkr doctor first";
   const sayAll = (skips: SeatSkip[]) => {
@@ -605,7 +607,7 @@ export async function assembleFleetEditor(
   }
 
   const cfg = rm.cfg;
-  const health = cached;
+  const health = inspectFleet(cwd, cfg, adapters, cached).health;
   // v1.92: the discovered fleet universe — every channel the adapters actually SERVE, discovered
   // blind to both membership scopes (deny and allow). Membership is an allow-complement, which is
   // only computable against the served universe: cfg.tiers alone would drop served-but-unclassified

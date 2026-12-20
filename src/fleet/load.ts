@@ -6,9 +6,12 @@ import { dirname, join, relative } from "node:path";
 import { readCachedCatalog } from "../adapters/catalog-remote.js";
 import { artificialAnalysisFacts, MODEL_FACT_EFFORT as EFFORT } from "../adapters/model-facts.js";
 import { readDoctor, readModelsFirstSeen } from "../adapters/registry.js";
-import type { AuthHealth, WorkerAdapter } from "../adapters/types.js";
+import { INVENTORY_BLOCKS, type AuthHealth, type WorkerAdapter } from "../adapters/types.js";
 import { globalConfigDir, loadConfigWithMode, ownRepoOverlayPath, repoOverlayPath, type TickmarkrConfig } from "../config/config.js";
-import { stateDirName } from "../graph/graph.js";
+import { inspectFleet } from "./inventory.js";
+import type { Activity } from "./succession.js";
+import { latestWorkerUsage } from "./usage.js";
+import { loadGraph, stateDirName } from "../graph/graph.js";
 import { SHAPES, type Shape } from "../graph/schema.js";
 import { BENCHMARK_BANDS } from "../route/benchmark-tier.js";
 import { modelProvider } from "../route/preference.js";
@@ -147,7 +150,7 @@ export function newModels(repoRoot: string, cfg: TickmarkrConfig, health: Record
   const groups = new Map<string, NewModel>();
   for (const [adapter, model, at] of seen) {
     if (!at || now - Date.parse(at) > NEW_FOR_DAYS * 86_400_000) continue;
-    if (cfg.tiers[adapter]?.models[model] || !health[adapter]?.models.includes(model)) continue;
+    if (cfg.tiers[adapter]?.models[model] || health[adapter]?.[INVENTORY_BLOCKS]?.has(model) || !health[adapter]?.models.includes(model)) continue;
     const bare = model.slice(model.lastIndexOf("/") + 1);
     const eff = EFFORT.exec(bare);
     const id = eff ? bare.slice(0, eff.index) : bare;
@@ -166,17 +169,33 @@ export function newModels(repoRoot: string, cfg: TickmarkrConfig, health: Record
   }).filter((g) => g.tier !== "cheap" && g.paths.length).sort((a, b) => b.score - a.score);
 }
 
-export interface FleetSourceOptions { globalDir?: string; adapters: WorkerAdapter[]; now?: number }
+// Negative usage claims require a complete, recent journal with attributable launches.
+function activity(repo: string, now: number): Activity {
+  const out: Activity = { pins: [] };
+  try {
+    for (const t of loadGraph(repo).tasks) {
+      const pin = t.routingHints?.pin;
+      if (pin && /^[\w.-]+$/.test(t.id)) out.pins.push({ task: t.id, key: `${pin.via}:${pin.model}` });
+    }
+  } catch { /* no current graph */ }
+  out.workers = latestWorkerUsage(join(repo, stateDirName(repo), "runs"), now);
+  return out;
+}
+
+export interface FleetSourceOptions { scan?: boolean; globalDir?: string; adapters: WorkerAdapter[]; now?: number }
 export function loadFleetSource(repoRoot: string, opts: FleetSourceOptions): ScreenSource {
   const globalDir = opts.globalDir ?? globalConfigDir();
   const now = opts.now ?? Date.now();
   const userPath = join(globalDir, "config.yaml");
   const own = ownRepoOverlayPath(repoRoot), read = repoOverlayPath(repoRoot);
   const userText = configText(userPath), repoText = configText(read);
-  const health = cleanHealth(readDoctor(repoRoot));
+  const raw = cleanHealth(readDoctor(repoRoot));
   let cfg: TickmarkrConfig | undefined;
   try { cfg = loadConfigWithMode(repoRoot, { userOverlayText: userText, repoOverlayText: repoText }).cfg; } catch { cfg = undefined; }
+  const evidence = cfg && inspectFleet(repoRoot, cfg, opts.adapters, raw, now, opts.scan);
+  const health = raw && evidence ? evidence.health : raw;
   return {
+    inventory: evidence?.inventory, activity: activity(repoRoot, now),
     inputs: { userText, repoText, health, adapters: opts.adapters, now },
     ctx: { dismissed: readDismissed(repoRoot), lastRun: lastRunDeaths(repoRoot), newModels: cfg ? newModels(repoRoot, cfg, health, now) : [] },
     paths: { user: userPath, repo: own },

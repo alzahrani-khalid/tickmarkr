@@ -1,3 +1,4 @@
+import { checkNodeRuntimes, childCouldNotStart, gateChildCouldNotStart, runtimeCheckedEvidence } from "./node-runtime.js";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -316,15 +317,20 @@ export async function verifyIntegrationTip(
   runDir: string,
   baseline?: Baseline,
   evidenceOptions: GateEvidenceOptions = {},
-  { deferVerdicts = false, candidate = false, proceed }: {
+  { deferVerdicts = false, candidate = false, proceed, checkRuntime: requestRuntimeCheck }: {
     deferVerdicts?: boolean;
     candidate?: boolean;
     proceed?: (previous: TipVerifyResult) => Promise<boolean>;
+    checkRuntime?: (launchFailed?: boolean) => void | Promise<void>;
   } = {},
 ): Promise<TipVerifyResult[]> {
+  const checkRuntime = requestRuntimeCheck ?? checkNodeRuntimes;
   if (candidate && !evidenceOptions.invocationHook?.requireQuiescence) throw new Error("candidate invocation witness required");
   const results: TipVerifyResult[] = [];
-  const record = (row: TipVerifyResult) => results.push(stampStructuredInfra(row));
+  const record = async (row: TipVerifyResult) => {
+    await checkRuntime();
+    results.push(stampStructuredInfra(row));
+  };
   const logPrefix = candidate ? `candidate-verify-${randomUUID()}` : "tip-verify";
   const logPath = (gate: string) => join(runDir, `${logPrefix}-${gate}.log`);
   const commandRecord = readVerificationCommandRecord(runDir);
@@ -347,7 +353,7 @@ export async function verifyIntegrationTip(
     for (const [gate, cmd] of gatesToRun.length ? gatesToRun : [["build", ""]]) {
       const artifact = logPath(gate);
       writeTipLog(artifact, dependencyRefusal + "\n");
-      record({ gate, cmd, pass: false, exitCode: 1, fingerprints: [],
+      await record({ gate, cmd, pass: false, exitCode: 1, fingerprints: [],
         cause: "infra", details: dependencyRefusal, evidenceAbsence: "not-started", artifact });
     }
     return results;
@@ -358,7 +364,7 @@ export async function verifyIntegrationTip(
       const artifact = logPath(gate);
       const details = `tip verify could not establish command provenance: run-start evidence missing or malformed in journal`;
       writeTipLog(artifact, details + "\n");
-      record({
+      await record({
         gate,
         cmd,
         pass: false,
@@ -390,7 +396,7 @@ export async function verifyIntegrationTip(
         const artifact = logPath(gate);
         const details = `tip verify command "${cmd}" for gate "${gate}" was not named in run-start row`;
         writeTipLog(artifact, details + "\n");
-        record({
+        await record({
           gate,
           cmd,
           pass: false,
@@ -435,7 +441,7 @@ export async function verifyIntegrationTip(
     // S19m4: a forgiven test green written before the tip read kill text never proves the suite completed.
     const killTextUnread = gate === "test" && hit?.meta?.forgiven === true && hit.meta.killTextRead !== true;
     if (hit && id && hit.pass && !isInfraResult(hit) && !killTextUnread) {
-      record({
+      await record({
         gate,
         cmd,
         pass: hit.pass,
@@ -456,7 +462,7 @@ export async function verifyIntegrationTip(
     // a detected vitest test command never reaches the stdout-count/file-count path below (this
     // gate's own manifest is always the FULL suite; verify has no selected screen to hold). A
     // scripted test command that is not the detected runner falls through unchanged.
-    const evidenceSetup: GateEvidenceOptions = { artifactDir: runDir, runId: runDir, ...evidenceOptions };
+    const evidenceSetup = runtimeCheckedEvidence({ artifactDir: runDir, runId: runDir, ...evidenceOptions }, requestRuntimeCheck);
     if (gate === "test" && isVitestTestCommand(cmd, intWt)) {
       // D-267 (1): stamp the root the evidence setup returned, then give that exact root to every
       // manifested invocation. Do not reconstruct it from the caller's options: the receipt's
@@ -466,6 +472,7 @@ export async function verifyIntegrationTip(
       evidenceRoots.set(gate, evidence.root);
       const changedPaths = await candidateChangedPaths(intWt, commandRecord.runStartBaseRef,
         candidate ? evidenceOptions.subjectCommit : undefined);
+      await checkRuntime();
       const outcome = await evaluateManifestedTest(cmd, intWt, {
         changedPaths,
         baselineDurations: classifiedFileDurations(entry),
@@ -473,15 +480,26 @@ export async function verifyIntegrationTip(
         overallCeilingMs: effectiveCeilingMs(entry),
         artifactDir: runDir,
         evidence: manifestedEvidence,
+        forgivenessBaseline: entry && !baseline?.refusal ? { entry, provenance: baseline?.provenance } : undefined,
+        candidate,
       });
+      await checkRuntime(gateChildCouldNotStart(outcome));
       const artifact = logPath(gate);
+      const compared = outcome.meta.killTextRead === true;
+      const forgiven = outcome.pass && compared;
       if (!outcome.pass) writeTipLog(artifact, outcome.details);
-      record({
+      await record({
         gate,
         cmd,
         pass: outcome.pass,
         // A measured interruption retains its raw regression classification beside its infra disposition.
-        ...(outcome.meta.infra === true ? { meta: { infra: true, disposition: outcome.meta.disposition } } : {}),
+        ...(outcome.meta.infra === true || outcome.meta.interruptions || compared ? { meta: {
+          ...(outcome.meta.infra === true ? { infra: true, disposition: outcome.meta.disposition } : {}),
+          ...(outcome.meta.interruptions ? { interruptions: outcome.meta.interruptions } : {}),
+          ...(compared ? { killTextRead: true, forgivenFingerprints: outcome.meta.forgivenFingerprints,
+            freshFingerprints: outcome.meta.freshFingerprints, failingTests: outcome.meta.failingTests,
+            failingFiles: outcome.meta.failingFiles, failureEvidence: outcome.meta.failureEvidence } : {}),
+        } } : {}),
         evidenceReceipt: outcome.evidenceReceipt,
         evidenceReceipts: outcome.evidenceReceipts,
         ...(!outcome.evidenceReceipt ? { evidenceAbsence: "not-started" as const } : {}),
@@ -492,7 +510,8 @@ export async function verifyIntegrationTip(
         ...(candidate ? { capacity: outcome.phaseCapacities.at(-1)?.capacity } : {}),
         reportPath: outcome.reportPath,
         spawnedCommand: outcome.meta.spawnedCommand as string,
-        fingerprints: (outcome.meta as Record<string, unknown>).failingTests as string[] | undefined ?? [],
+        fingerprints: ((forgiven ? outcome.meta.forgivenFingerprints : outcome.meta.failingTests) as string[] | undefined) ?? [],
+        ...(forgiven ? { forgiven: true, ...(baseline?.provenance ? { baselineProvenance: baseline.provenance } : {}) } : {}),
         details: outcome.details,
         ...(outcome.classification ? { cause: outcome.classification } : {}),
         ...(outcome.pass ? {} : { artifact }),
@@ -508,18 +527,23 @@ export async function verifyIntegrationTip(
     const execute = async () => {
       const evidence = beginGateEvidence(intWt, gate, cmd, evidenceSetup, candidate ? randomUUID() : undefined);
       evidenceRoots.set(gate, evidence.root);
-      try {
-        const result = await sh(cmd, intWt, ceilingMs, { env: evidenceOptions.env,
-          gateInvocation: evidence.invocation("scripted"), onReceipt: receipt => evidence.observe(receipt) });
-        evidenceReceipts.push(...evidence.history, evidence.finish(result.stdout, result.stderr));
-        return result;
-      } catch (error) {
-        if (error instanceof GateInvocationRefusal) throw error;
-        const receipt = evidence.finish();
-        if (receipt.termination.kind !== "not-started" || executionSignal()?.aborted) throw error;
-        evidenceReceipts.push(...evidence.history, receipt);
-        return { code: -1, stdout: "", stderr: String(error) };
-      }
+      await checkRuntime();
+      const result = await (async () => {
+        try {
+          const result = await sh(cmd, intWt, ceilingMs, { env: evidenceOptions.env,
+            gateInvocation: evidence.invocation("scripted"), onReceipt: receipt => evidence.observe(receipt) });
+          evidenceReceipts.push(...evidence.history, evidence.finish(result.stdout, result.stderr));
+          return result;
+        } catch (error) {
+          if (error instanceof GateInvocationRefusal) throw error;
+          const receipt = evidence.finish();
+          if (receipt.termination.kind !== "not-started" || executionSignal()?.aborted) throw error;
+          evidenceReceipts.push(...evidence.history, receipt);
+          return { code: -1, stdout: "", stderr: String(error) };
+        }
+      })();
+      await checkRuntime(evidenceReceipts.at(-1)?.termination.kind === "not-started" || childCouldNotStart(result));
+      return result;
     };
     let r;
     try { r = await execute(); }
@@ -528,7 +552,7 @@ export async function verifyIntegrationTip(
       const artifact = logPath(gate);
       const details = `${error.message}${error.cause ? `: ${String(error.cause)}` : ""}`;
       writeTipLog(artifact, details);
-      record({ gate, cmd, pass: false, exitCode: -1, fingerprints: [], cause: "infra",
+      await record({ gate, cmd, pass: false, exitCode: -1, fingerprints: [], cause: "infra",
         ...(error.step === "closing" ? {} : { evidenceAbsence: "not-started" as const }), details, artifact });
       break;
     }
@@ -545,7 +569,7 @@ export async function verifyIntegrationTip(
     }
     const evidenceReceipt = evidenceReceipts.at(-1)!;
     if (evidenceReceipt.termination.kind === "not-started") {
-      record({ gate, cmd, pass: false, exitCode: r.code, fingerprints: [],
+      await record({ gate, cmd, pass: false, exitCode: r.code, fingerprints: [],
         details: `infra; command failed to launch: ${r.stderr}`, cause: "infra",
         evidenceReceipt, evidenceReceipts, evidenceAbsence: "not-started" });
       continue;
@@ -558,7 +582,7 @@ export async function verifyIntegrationTip(
     const killed = ceilingKillResult(gate, r, ceilingMs);
     if (killed) {
       writeTipLog(artifact, raw);
-      record({
+      await record({
         gate,
         cmd,
         pass: false,
@@ -582,7 +606,7 @@ export async function verifyIntegrationTip(
     const signalled = !greenTeardown && signalExitResult(gate, r, verdict, cause);
     if (signalled) {
       writeTipLog(artifact, raw);
-      record({ ...signalled, cmd, evidenceReceipt, evidenceReceipts, exitCode: r.code, fingerprints: fingerprint(stripped),
+      await record({ ...signalled, cmd, evidenceReceipt, evidenceReceipts, exitCode: r.code, fingerprints: fingerprint(stripped),
         details: signalled.details + (refusal ? `; ${refusal}` : ""), cause: "infra", artifact });
       continue;
     }
@@ -639,11 +663,12 @@ export async function verifyIntegrationTip(
       ...(rowCause ? { cause: rowCause } : {}),
       ...(pass ? {} : { artifact }),
     };
-    record(tipResult);
+    await record(tipResult);
   }
   // Recheck through the Git runner before publishing: cancellation disables further
   // spawns in the daemon child, and a command that changed the tree invalidates reuse.
   const completedTree = pending.size ? await getWorktreeTree(intWt) : undefined;
+  await checkRuntime();
   for (const result of results) {
     if (!result.reused && result.evidenceReceipt) {
       const evidenceRoot = evidenceRoots.get(result.gate);

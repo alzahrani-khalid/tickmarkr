@@ -112,3 +112,24 @@ test("doctor's locale row warns for no locale variable, for an empty one, for C,
     expect(locale[0], named).toMatch(new RegExp(`^  ✓ locale\\s+${named.replace(/\./g, "\\.")}$`));
   }
 });
+
+test("test: doctor notes an absent TMPDIR on a Mac host and nowhere else", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const temp = process.env.TMPDIR;
+  try {
+    for (const [host, value, expected] of [
+      ["darwin", undefined, 1],
+      ["darwin", "", 1],
+      ["darwin", temp, 0],
+      ["linux", undefined, 0],
+    ] as const) {
+      Object.defineProperty(process, "platform", { ...platform, value: host });
+      vi.stubEnv("TMPDIR", value);
+      const rows = rowsOf(await doctorUnder(UTF8), "TMPDIR");
+      expect(rows, `${host} with TMPDIR ${value ? "set" : "absent"}`).toHaveLength(expected);
+      if (expected) expect(rows[0]).toMatch(/unset on macOS.*shared \/tmp/);
+    }
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});

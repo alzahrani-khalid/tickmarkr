@@ -1,9 +1,11 @@
+import { admitFleet } from "../../fleet/admission.js";
+import { routingEvidence } from "../../fleet/inventory.js";
 import { buildTaskPrompt } from "../../adapters/prompt.js";
 import { seatPermissionLine, selectWorkerLaunch, type SeatRole } from "../../adapters/seat-permissions.js";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { allAdapters, discoverChannelIdentities, doctorAgeMs, modelAuthExclusions, probeAll, readDoctor, rolePools, servableExclusions, servabilityLine } from "../../adapters/registry.js";
+import { allAdapters, discoverChannelIdentities, doctorAgeMs, modelAuthExclusions, servableExclusions, servabilityLine } from "../../adapters/registry.js";
 import { aliasIdentityHeadlines } from "../../adapters/model-discovery-check.js";
 import { formatModelAuthLine, contextWindowLints, modelLints, preferEntryLints, ttyVisual, type RoutedAssignment } from "../../adapters/model-lints.js";
 import { GLYPHS, dim, rule, title, warn } from "../../brand.js";
@@ -220,8 +222,7 @@ export async function plan(
   opts: PlanOpts = {},
   gateway: string | undefined = claudeGatewayHost(),
 ): Promise<string> {
-  // ponytail: hardcoded 24h TTL — promote to config when an operator asks. mtime is the signal because
-  // doctor.json has no probe timestamp and a schema field would break the existing-files compat invariant.
+  // Legacy file-age diagnostic only; never used to date individual observations.
   const DOCTOR_STALE_MS = 24 * 60 * 60 * 1000;
   // v1.51 T2: plan previews any mode without a config edit — same source precedence as run
   // (flag > spec front-matter > repo > global > default), same preset compiler.
@@ -297,10 +298,8 @@ export async function plan(
   }
   const { cfg, mode, source } = resolveRunMode(cwd, { flag: values.mode as RoutingMode | undefined, spec: g.mode });
   const selectedDriver = pickDriver(cfg, values.driver);
-  // readDoctor cache path: staleness line only fires here (probeAll fallback is fresh by construction).
-  const cached = readDoctor(cwd);
-  const health = cached ?? (await probeAll(adapters));
-  const pools = rolePools(cfg, adapters, health);
+  const { cached, health, inventory } = await routingEvidence(cwd, cfg, adapters);
+  const { pools, snapshot: team } = admitFleet(cwd, { cfg, mode }, adapters, health, inventory, g.tasks, matchingEvents);
   const authorChannels = discoverChannelIdentities(cfg, adapters, health);
   const channels = pools.worker;
   const workerExcluded = channelExclusion(channels, demotedWorkers);
@@ -368,6 +367,13 @@ export async function plan(
   if (modelUnauthed.length) lines.push(formatModelAuthLine(modelUnauthed, ttyVisual()), "");
   const unauthed = adapters.filter((a) => health[a.id]?.installed && !health[a.id]?.authed).map((a) => a.id);
   if (unauthed.length) lines.push(`installed but unauthed: ${unauthed.join(", ")} — channels excluded from routing`, "");
+  const blocked = inventory.adapters.flatMap(a => a.models.filter(m => m.tier && m.blocked).map(m => `${a.adapter}:${m.model}`));
+  if (blocked.length) lines.push(`Fleet: unavailable or context changed: ${blocked.join(", ")} — tkr fleet scan for evidence`, "");
+  if (team) lines.push(`Adaptive fleet: ${team.team.preference} · ${team.team.paid ? "paid paths permitted" : "subscriptions only"} · ${matchingEvents ? "frozen" : "preview"} ${team.team.revision.slice(0, 12)}`, "");
+  if (inventory.listingRefresh) lines.push(`Fleet: stale listing conflicts with newer probe evidence. ${inventory.listingRefresh}`, "");
+  const checks = inventory.probes.length;
+  if (checks) lines.push(`Fleet: ${checks} ${checks === 1 ? "path needs" : "paths need"} a check — tkr fleet sync lists them (no model calls)`, "");
+  if (!cached && !channels.length) lines.push("No doctor evidence — tkr fleet scan, then tkr fleet sync (no model calls).", "");
   if (cached) {
     const age = doctorAgeMs(cwd);
     if (age !== null && age > DOCTOR_STALE_MS) {
@@ -468,7 +474,8 @@ export async function plan(
     if (!task.gates.includes("acceptance") || shapeGates?.acceptance === false) return { line: "none — acceptance gate disabled", cost: 0 };
     if (!judgeOracle(task)) return { line: "none — no judge oracle", cost: 0 };
     const authors = [channelKey(author)];
-    const { pick, disallowed, judgeRoleDeny } = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorChannels, health, authors });
+    const { pick, disallowed, judgeRoleDeny, pinRefusal } = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorChannels, health, authors });
+    if (pinRefusal) return { line: `none — ${channelKey(cfg.judge)}: ${pinRefusal}`, cost: 0 };
     if (disallowed) return { line: `none — ${channelKey(cfg.judge)} is disallowed by routing.${disallowed.by} (${disallowed.entry})`, cost: 0 };
     if (!pick) return {
       line: `none — no judge with a known vendor is available${judgeRoleDeny ? ` after ${judgeRoleDeny.path} excluded ${judgeRoleDeny.channel}` : ""}`,
@@ -585,11 +592,13 @@ export async function plan(
   lines.push(
     "seat pools:",
     `  worker: ${seatList(resolveSeats({ role: "worker", pool: pools.worker }).ranked)}`,
-    `  judge: ${judgePool.disallowed ? `none — ${channelKey(cfg.judge)} is disallowed by routing.${judgePool.disallowed.by} (${judgePool.disallowed.entry})` : seatList(judgePool.ranked)}`,
+    `  judge: ${judgePool.pinRefusal ? `none — pin ${channelKey(cfg.judge)}: ${judgePool.pinRefusal}`
+      : judgePool.disallowed ? `none — ${channelKey(cfg.judge)} is disallowed by routing.${judgePool.disallowed.by} (${judgePool.disallowed.entry})` : seatList(judgePool.ranked)}`,
     `  review: ${prefer.length ? reviewMembers.join(", ") || "none" : "none preferred — each task's review line names its author's reviewer"}`,
     ...beneath("review", reviewPool.skips),
     `  consult: ${seatList(consultPool.ranked)}`,
     ...beneath("consult", consultPool.skips),
+    ...(consultPool.pinRefusal ? [`    skipped pin ${channelKey(cfg.consult)} — ${consultPool.pinRefusal}`] : []),
     "",
   );
   const routed: RoutedAssignment[] = [];

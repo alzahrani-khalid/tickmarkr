@@ -173,13 +173,29 @@ test("test: verify without record, and a record whose verdict is red or whose di
   writeFileSync(journalPath, unresolved.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const greenRefused = await verify(recordArgs, repo);
   expect(greenRefused.code, greenRefused.out).toBe(2);
-  expect(JSON.parse(greenRefused.out)).toMatchObject({ green: true, owed: { refused: expect.stringContaining("unresolved reviewer") } });
+  const report = JSON.parse(greenRefused.out);
+  expect(report).toMatchObject({ green: true, owed: { debt: 1, discharged: [], refused: expect.stringContaining("unresolved reviewer") } });
+  const humanArgs = recordArgs.filter(arg => arg !== "--json");
+  const range = `${obligation.base.slice(0, 12)}..${obligation.head.slice(0, 12)}`;
+  for (const extra of [[], ["--verbose"]]) {
+    const human = await verify([...humanArgs, ...extra], repo);
+    expect(human.code, human.out).toBe(2);
+    expect(human.out.split("\n").slice(0, 3)).toEqual([
+      `verify --record refused discharge: ${report.owed.refused}`,
+      `owed checks for ${journal.runId}: debt 1 — outstanding T1/review ${obligation.id}`,
+      `battery GREEN — ${range} (no merge)`,
+    ]);
+    expect(human.out).not.toMatch(/^verify GREEN/m);
+    expect(foldOwedChecks(journal.read(), repo)).toMatchObject({ known: true, debt: 1, outstanding: [{ id: obligation.id }] });
+  }
   expect(existsSync(join(journal.dir, "discharges"))).toBe(false);
   expect(journal.read().filter((row) => row.event === "owed-check-discharged")).toEqual([]);
   writeFileSync(journalPath, original);
 
-  const green = await verify(recordArgs, repo);
+  const green = await verify(humanArgs, repo);
   expect(green.code, green.out).toBe(0);
+  expect(green.out.split("\n")[0]).toBe(`verify GREEN — ${range} (no merge)`);
+  expect(green.out.split("\n").at(-1)).toBe(`owed checks for ${journal.runId}: debt 0`);
   const events = journal.read();
   const discharge = events.find((row) => row.event === "owed-check-discharged")!;
   const leg2 = events.filter((row) => row.event === "review-leg2").at(-1)!;

@@ -14,6 +14,7 @@ import type { GateName } from "../../src/graph/schema.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { gitHead, shGitOk, VERIFICATION_PROTOCOL, verificationProtocol } from "../../src/run/git.js";
 import { Journal, pendingRepairFindings, repairReachSinceApproval, repairsSinceApproval, reviewRoundsSinceApproval, type JournalEvent } from "../../src/run/journal.js";
+import { nodeVersions, readNodeRuntimes } from "../../src/run/node-runtime.js";
 import { ensureIntegration, integrationBranch } from "../../src/run/merge.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -119,6 +120,7 @@ async function seedResume(
         details: result.details ?? (result.pass ? "exit 0" : "exit 1"),
         // R41: a daemon-written row carries the verification protocol of the session that wrote it.
         ...(result.verification === null ? {} : { verification: result.verification ?? verificationProtocol() }),
+        nodeVersions: nodeVersions(readNodeRuntimes(taskWorktree)),
         commit, attempt, ...(result.gate === "test" && result.pass ? { fullSuite: true } : {}),
       });
     }
