@@ -239,8 +239,8 @@ describe("init's non-interactive readiness card", () => {
     const run = init(["--global-dir", makeTestTempDir("init-ready-global-")], repo, {
       input: io.input as unknown as NodeJS.ReadStream, output: io.output as unknown as NodeJS.WriteStream,
     });
-    // act 3 is the fleet screen (YOUR TEAM, NEEDS YOU), no longer the 2.24.0 editor
-    await io.whenFrame("NEEDS YOU");
+    // act 3 is the guided team screen, no longer the 2.24.0 editor
+    await io.whenFrame("Your AI team");
     io.input.write("q");
     const out = await run;
     io.input.destroy();

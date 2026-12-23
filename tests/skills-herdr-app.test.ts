@@ -46,8 +46,8 @@ function visibleSeatFindings(name: string, markdown: string, overseer: string): 
   }
   // Row 4: the seat launch table, held once in the canonical guidance.
   for (const need of [
-    "tickmarkr fleet --pick <purpose>", "returned `adapter` and `model`", "`--no-daemon`", "--permission-mode bypassPermissions",
-    "--dangerously-bypass-approvals-and-sandbox", "The first task travels IN the launch argv", "seat ledger",
+    "tickmarkr fleet --pick <role>", "#seat-spawn-and-leg-2-recipes", "returned `adapter` and `model`", "`--no-daemon`", "--permission-mode dontAsk",
+    "-a never --sandbox workspace-write", "The first task travels IN the launch argv", "seat ledger",
     "`hc get <address> --json` returns that same address, both labels, the checkout as `cwd` and `parent` null",
     "`hc read <address> --json --lines 0` shows the model banner", "No headless `-p` or `exec` auxiliary seat and no in-process subagent",
   ]) if (!guidance.includes(need)) findings.push(`canonical: lacks ${need}`);

@@ -339,7 +339,7 @@ describe("the save", () => {
     const src = loadFleetSource(w.cwd, { globalDir: w.globalDir, adapters });
     const item = derive(src, initialScreen()).items[0];
     const t = terminal();
-    const done = w.run([], { input: t.input as never, output: t.output as never });
+    const done = w.run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("NEEDS YOU");
     let checked = 0;
     // every key, one at a time, each its own chunk: after each one both files hold the bytes they had; the last
@@ -358,23 +358,23 @@ describe("the save", () => {
     let total = 0;
     const top = "\x1b[A".repeat(60), to = (is: (id: string) => boolean) => top + arrowsTo(src, is);
     await step("?", "this help");
-    await step("\x1b", "Enter change the line");
+    await step("\x1b", "Enter open");
     await step(`${to((id) => id.startsWith("shapes:") && id.slice(7).split(",").includes("implement"))}\r`, "How are the tasks given out?");
     await step("\x1b[B\x1b[B\x1b[Bx", "My order");
-    await step("\x1b", "Enter change the line");
+    await step("\x1b", "Enter open");
     await step(`${to((id) => id === "kept:routing.deny.adapters")}\r`, "x remove this rule");
-    await step("\x1b", "Enter change the line");
+    await step("\x1b", "Enter open");
     await step(`${to((id) => id === "kept+")}\r`, "keep it out");
     await step("x", "keep it out");
     await step("\x1b", "keep it out");
-    await step("\x1b", "Enter change the line");
+    await step("\x1b", "Enter open");
     await step(`${to((id) => id === `item:${item.id}`)}\r`, item.title.slice(0, 30));
-    await step("\x1b", "Enter change the line");
+    await step("\x1b", "Enter open");
     await step("s", "YOU ARE SAVING");
     await step("\x1b[B", "YOU ARE SAVING");
     await step("d", "TO BE SAVED IN");
     await step("d", "YOU ARE SAVING");
-    await step("\x1b", "Enter change the line");
+    await step("\x1b", "Enter open");
     await step("s", "YOU ARE SAVING");
     // the save's Enter is the one write
     const saved = t.frame("Saved to .tickmarkr/config.yaml.");

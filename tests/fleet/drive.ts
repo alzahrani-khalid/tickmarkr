@@ -29,3 +29,6 @@ export function arrowsTo(src: ScreenSource, is: (target: string) => boolean, siz
   if (to < 0) throw new Error("no place of the cursor");
   return "\x1b[B".repeat(to);
 }
+
+/** The live check is always a preview, followed by its own confirmation. */
+export const confirmProbe = (src: ScreenSource, from: ScreenState) => press(src, press(src, from, "r").state, "enter");

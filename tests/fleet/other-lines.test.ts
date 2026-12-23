@@ -44,11 +44,11 @@ describe("the other lines opened (rows 499, 500)", () => {
     expect(shown).toMatch(/1 +judges +fable/);
     expect(shown).not.toContain("+ add a model");
     expect(shown).toMatch(/RESULT +fable judges/);
-    expect(shown.split("\n").at(-1)!.trim()).toBe("↑↓ move · Enter pick the model · Esc back");
+    expect(shown.split("\n").at(-1)!.trim()).toBe("↑↓ move · Enter pick the model · s Save changes · Esc back");
     // the consult in order: the first is asked first, the second is its backup; [ moves a row, Esc keeps it as a pending change
     let c = open(src, "consult");
     expect(text(src, c, 100, 40).join("\n")).toMatch(/1 +asked first +gpt-6-astra[\s\S]*2 +backup +opus[\s\S]*3 +backup +\+ add a model/);
-    expect(text(src, c, 100, 40).at(-1)!.trim()).toBe("↑↓ move · Enter pick the model for a row · [ ] move the row · x remove · Esc back");
+    expect(text(src, c, 100, 40).at(-1)!.trim()).toBe("↑↓ move · Enter pick · [ ] reorder · x remove · s Save changes · Esc back");
     c = keysFrom(src, c, "down", "[");
     expect(c.line!.chosen).toEqual(["claude-code:opus", "codex:gpt-6-astra"]);
     c = press(src, c, "esc").state;

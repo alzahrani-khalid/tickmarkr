@@ -108,7 +108,7 @@ export const parsedLayers = (inputs: { userText: string; repoText: string }): { 
  * written where the tombstone is lifted. A null beside the path, or a root null (an empty or
  * comment-only file), says nothing about it.
  */
-const holds = (doc: unknown, path: readonly string[]): boolean =>
+export const holds = (doc: unknown, path: readonly string[]): boolean =>
   valueAt(doc, path) !== undefined || path.slice(0, -1).some((_, i) => valueAt(doc, path.slice(0, i + 1)) === null);
 /**
  * An edit goes to the layer that holds what it changes, the product's rule for membership edits

@@ -109,7 +109,7 @@ const driveInit = async (repo: string, wizardBytes: string, ...args: string[]) =
     { input: io.input as unknown as NodeJS.ReadStream, output: io.output as unknown as NodeJS.WriteStream },
   );
   if (wizardBytes) io.input.write(wizardBytes);
-  await io.whenFrame("NEEDS YOU");
+  await io.whenFrame("Your AI team");
   io.input.write("q");
   return { out: await p, io };
 };
@@ -210,7 +210,7 @@ describe("tickmarkr init doctor.json reuse (T1)", () => {
     let opened = false;
     vi.spyOn(io.output, "write").mockImplementation((chunk) => {
       const result = write(chunk);
-      if (!opened && strip(chunk).includes("NEEDS YOU")) {
+      if (!opened && strip(chunk).includes("Your AI team")) {
         opened = true;
         io.input.write("q");
       }
@@ -585,11 +585,11 @@ describe("tickmarkr init wizard (T4)", () => {
       { input: io.input as unknown as NodeJS.ReadStream, output: io.output as unknown as NodeJS.WriteStream },
     );
     io.input.write(KEY.down.repeat(9) + KEY.enter); // act 1: accept every default → act 3
-    await io.whenFrame("NEEDS YOU");
+    await io.whenFrame("Your AI team");
     const frames = io.writes.map(strip).join("\n");
-    expect(frames).toContain("WORKERS");
-    expect(frames).toContain("acceptance (judge)");
-    expect(frames).toContain("CONSULT");
+    expect(frames).toContain("Show me how to start");
+    expect(frames).toContain("Advanced");
+    expect(frames).not.toContain("[1 Overview]");
     // the 2.24.0 browser and its preset overlay are not part of a first run any more
     expect(frames).not.toContain("All models");
     expect(frames).not.toContain("routing preset");
@@ -1071,7 +1071,7 @@ describe("T3 brand banner (TTY gate)", () => {
           { input: io.input as unknown as NodeJS.ReadStream, output: io.output as unknown as NodeJS.WriteStream },
         );
         io.input.write(KEY.down.repeat(9) + KEY.enter);
-        await io.whenFrame("NEEDS YOU"); // act 3 is the fleet screen
+        await io.whenFrame("Your AI team"); // act 3 is the fleet screen
         io.input.write("q");
         await p;
       });

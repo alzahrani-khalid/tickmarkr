@@ -21,6 +21,20 @@ const trackedFiles = [
   "scripts/watch-context.sh",
 ];
 
+// Check the delivered instructions (including references), not a release or a
+// closed list of current providers. Examples may explain flags, not set policy.
+test.each(["loop", "auto", "overseer"])("%s uses live model choices and binds every approval", name => {
+  const text = skillCorpus(resolve(`skills/tickmarkr-${name}`));
+  expect(text).not.toMatch(/--(?:model|effort)(?:=|[ \t]+)["']?[a-zA-Z0-9]/);
+  const approvals = [...text.matchAll(/`tickmarkr approve\s+([^`]+)`/g)];
+  expect(approvals.length).toBeGreaterThan(0);
+  for (const [, args] of approvals) expect(args).toContain("--park <line>@<ts>");
+  if (name === "overseer") {
+    expect(text).toContain("--require-current claude-code:opus");
+    expect(text).toContain("Never reuse a prior pick at respawn");
+  } else expect(text).toContain("../tickmarkr-overseer/SKILL.md#seat-spawn-and-leg-2-recipes");
+});
+
 // The installed `.claude/skills` copy is private — the public export excludes `.claude/` — so the
 // twin-bytes check skips there BY NAME, exactly as tests/repo/skills-single-source.test.ts does; the
 // canonical `skills/` copy ships and its law text is asserted in every context (OBS-878).

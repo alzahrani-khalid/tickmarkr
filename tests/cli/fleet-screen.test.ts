@@ -633,18 +633,71 @@ describe("what the screen reads from disk", () => {
     expect((out as { out: string }).out).toContain("claude-code:opus is kept from plan by the deny rule claude-code, which covers the whole claude-code CLI — --set removes no KEPT OUT rule");
     expect(wide.overlay()).toBe("routing:\n  deny:\n    adapters: [claude-code]\nreview:\n  required: true\n");
   });
+  test("the live preview uses the saved doctor scope and expires if only an alias identity changes", async () => {
+    const repo = "routing:\n  deny:\n    models: [claude-code:claude-opus-5]\n";
+    const { run, cwd, overlay } = setup({ repo });
+    let previews = 0, calls = 0;
+    await run([], { ...tty, doctor: (async () => { calls++; return "probed"; }) as never,
+      runScreen: async ({ source, note }) => {
+        if (!previews++) {
+          expect(source.doctorTargets).toContain("claude-code:opus");
+          const cached = readDoctor(cwd)!;
+          cached["claude-code"].modelAuth!.opus.identity = "claude-opus-5";
+          writeDoctor(cwd, cached);
+          return { kind: "probe" };
+        }
+        expect(source.doctorTargets).not.toContain("claude-code:opus");
+        expect(note).toContain("Checks cancelled");
+        return { kind: "quit", unsaved: 0 };
+      } });
+    expect(previews).toBe(2);
+    expect(calls).toBe(0);
+    expect(overlay()).toBe(repo);
+  });
+  test("r plus Enter in one input never spends quota, and approval expires if the saved config changes", async () => {
+    const { run, cwd, overlay } = setup();
+    const t = terminal();
+    let calls = 0;
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never, doctor: (async () => { calls++; return "probed"; }) as never });
+    await t.frame("NEEDS YOU");
+    let next = t.frame("LIVE CHECKS");
+    t.burst("r\r");
+    await next;
+    expect(calls).toBe(0);
+    next = t.frame("NEEDS YOU");
+    t.input.write("\x1b");
+    await next;
+    expect(calls).toBe(0);
+    next = t.frame("LIVE CHECKS");
+    t.input.write("r");
+    await next;
+    const changed = "routing:\n  mode: partner-led\n";
+    writeFileSync(join(cwd, ".tickmarkr", "config.yaml"), changed);
+    next = t.frame("Checks cancelled");
+    t.input.write("\r");
+    await next;
+    t.input.write("q");
+    expect(await done).toBe("fleet: nothing changed");
+    expect(calls).toBe(0);
+    expect(overlay()).toBe(changed);
+  });
   test("r with a yes not yet saved probes and comes back with the yes still there, through the Ink screen", async () => {
     const { run, cwd, globalDir } = setup();
     const t = terminal();
     let probes = 0;
-    const done = run([], { input: t.input as never, output: t.output as never, doctor: (async () => { probes++; return "probed"; }) as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never, doctor: (async () => { probes++; return "probed"; }) as never });
     await t.frame("NEEDS YOU");
     let next = t.frame("NOT SAVED");
     t.input.write(`${arrowsTo(loadFleetSource(cwd, { globalDir, adapters }), (x) => x.startsWith("item:"))}y`);
     await next;
     // the probe leaves the screen and opens it again: the answer is carried, said, and still counted
-    next = t.frame("kept through the probe, not saved yet");
+    next = t.frame("LIVE CHECKS");
     t.input.write("r");
+    await next;
+    expect(probes).toBe(0);
+    expect(t.text()).toContain("Uses model quota");
+    next = t.frame("kept through the probe, not saved yet");
+    t.input.write("\r");
     await next;
     expect(probes).toBe(1);
     expect(t.text()).toContain("Probed. 1 answered yes: kept through the probe, not saved yet.");
@@ -658,7 +711,7 @@ describe("what the screen reads from disk", () => {
   test("a line changed by hand runs through the Ink screen to the file: Enter opens it, a choice, Esc keeps it, the save writes it", async () => {
     const { run, overlay, cwd, globalDir } = setup({ repo: "review:\n  required: true\n", dead: [] });
     const t = terminal();
-    const done = run([], { input: t.input as never, output: t.output as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("NEEDS YOU");
     // plan's row of WORKERS, reached with real arrows; Enter opens it (a row of several shapes asks which first, and plan is its first)
     const row = (x: string) => x.startsWith("shapes:") && x.slice(7).split(",").includes("plan");

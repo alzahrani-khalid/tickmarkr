@@ -61,6 +61,21 @@ describe("watch-launch.sh (a GO has a deadline)", () => {
     expect(delivered).toMatch(/^notification show LAUNCH OVERDUE /m);
   }, 20_000);
 
+  test("a live PID in a compiler, foreign-host or malformed lock never means a run started", () => {
+    const { bin } = fakeHerdr(), path = join(bin, "graph.lock"), pid = process.pid;
+    for (const lock of [{ pid, runId: "compile" }, { pid, runId: "compile-refusal" }, { pid },
+      { pid, runId: "run-x", host: { name: "not-this-machine.invalid" } }, { pid, runId: "run-x/other" },
+      { nested: { pid, runId: "run-x" } }, { pid, runId: 42 }, { pid: String(pid), runId: "run-x" }]) {
+      writeFileSync(path, JSON.stringify(lock));
+      const r = run([path, "0", "wZ:pTEST", "1"], bin);
+      expect(r.status).toBe(3);
+      expect(r.stdout).not.toContain("LAUNCH_OK");
+    }
+    writeFileSync(path, `{"pid":${pid},"runId":"run-foo"`);
+    expect(run([path, "0", "wZ:pTEST", "1"], bin).status).toBe(3);
+    expect(run([path, "3", "wZ:pTEST", "0"], bin).status).toBe(64);
+  });
+
   test("missing arguments exit 64 with the usage line, so an unarmed watcher can never look armed", () => {
     const { bin } = fakeHerdr();
     const r = run(["only-one-arg"], bin);

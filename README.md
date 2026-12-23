@@ -159,6 +159,16 @@ tkr fleet recommend balanced
 tkr fleet
 ```
 
+Start on **Your AI team**. Use `↑↓` to choose, `Enter` to open and `Esc` to go back.
+**Check model access** previews the checks suggested by `fleet sync`. **See new models**
+lets you check a single listed Claude Code release. Browsing is free; confirming a live
+check can use quota. To share saved job choices or inspect local overrides, choose
+[**Team across projects**](FLEET.md#where-a-fleet-save-lands).
+
+Choose **Advanced** or run `tkr fleet --advanced` for the five-section editor. Press `Tab`
+to switch between Overview, Models, Team, Updates and Settings. Try `/astra` in Models,
+`Enter` for details or `s` to review staged changes. Advanced `r` previews all default checks.
+
 **When models change:** run `tkr fleet sync` again. `tkr fleet qualify --auto --preview`
 shows possible worker challenges without launching them. Check `tkr fleet policy` for the
 approved order and fallbacks. New generations do not inherit permissions or replace a pinned
@@ -280,6 +290,13 @@ tickmarkr init --agent            # installs host skills, offers CLAUDE.md/AGENT
 tickmarkr init --agent --force    # also overwrite skill files that already exist
 tickmarkr init --agent --docs     # also append the agent-docs section without an interactive prompt
 ```
+
+**Direct agent permissions.** The three slash skills default to limited launches. If you need an
+exception, request it explicitly, e.g. `/tickmarkr-overseer --bypass-permissions=orchestrator <mission>`.
+Confirm the exact agent and checkout first. This skips Claude permission checks or removes Codex
+approvals **and** its sandbox for that session. It is a one-launch skill instruction, not a `tkr`
+flag, persistent option, or permission for a retry. It does not change `tkr do`, verification gates,
+or daemon-managed role profiles (which can include unconfined legacy adapters).
 
 Consent rules (queue row 244; D-2141; D-2152):
 
@@ -534,33 +551,31 @@ confirmation or `--yes` and can make model calls.
 
 ## Choosing your fleet: `tickmarkr fleet`
 
-Start without making model calls:
+Run **`tkr fleet`** in your project (terminal: 80×20 or larger). Use `↑↓` to choose,
+`Enter` to open and `Esc` to go back. Browsing makes no model calls.
 
-```bash
-tickmarkr fleet scan                     # record local inventory and changes
-tickmarkr fleet sync                     # preview probes
-tickmarkr fleet recommend balanced       # compare subscription options
-tickmarkr fleet qualify --auto --preview # inspect worker challenges
-tickmarkr fleet policy balanced          # preview a team and its fallbacks
-```
+- **First time?** Sign in to your coding tools. **Check model access** previews the checks
+  suggested by `tkr fleet sync`. Running them can use quota or incur charges.
+- **Want a suggestion?** Choose **Recommend a team → Balanced**. Review each job.
+  **Not now** keeps your team unchanged. Saving applies to new work here.
+- **Prefer to pick?** Open **Choose who does each job**. Review or undo the draft.
+  Check the file shown before saving; it can affect other projects.
+- **Share a team:** choose **Team across projects → Make this my default team**.
+  Project choices still win. **Use my defaults here** previews which jobs can follow
+  future changes. [How saves work](FLEET.md#where-a-fleet-save-lands).
+- **See new models** compares versions. Select a Claude Code release and **Check access**
+  to preview one call. The default is **Not now**. **Try** previews a separate coding test
+  that can use quota. Neither check replaces your current model.
 
-`scan` reads the Codex cache, local hints and prior probes. A listing alone cannot replace a worker.
-Review `tickmarkr doctor` probes and qualification budgets separately: both can spend tokens.
-To opt in, repeat a policy preview with `--confirm` and its token. Use `tickmarkr fleet policy`
-for the approved order, then `tickmarkr plan` before `tickmarkr run`.
+Use `tickmarkr fleet scan` for local discovery. `tickmarkr fleet sync` previews suggested
+`tickmarkr doctor` checks. For reports use `--plain` or `--json`. Check `tkr fleet policy`
+and `tickmarkr plan` before `tickmarkr run`. **Advanced** (`tkr fleet --advanced`) opens
+Overview, Models, Team, Updates and Settings. Press `?` on Overview for shortcuts.
 
-`tickmarkr fleet` shows the underlying configuration. **Your team** lists workers by shape,
-gates and the consult. **Needs you** asks about gaps, lost models and rules that do nothing.
-Use `y` to accept, `n` to skip, `d` to explain, `r` to probe and `e` to edit. `Enter` previews
-the config diff; `y` there saves it. Without a terminal, use `--yes <id>` or `--set <line>=<models>`
-with `--save`.
-
-`tickmarkr fleet --edit` opens the fleet browser for editing by hand: views **All models**,
-**Shapes**, **Steering** and every agent CLI on the left, a searchable model list on the right.
-`Space` allows/denies, `Enter` classifies or pins from a candidate picker ranked by the production
-router, `m` opens the routing-mode presets, `w` shows the diff of the one overlay the save lands in:
-an allow/deny membership edit goes to the layer that holds it, everything else to the user overlay.
-A worker-only deny on a partially excluded adapter takes two presses: out · all seats, then out · workers.
+The advanced browser (`tickmarkr fleet --edit`) has **All models**, **Shapes** and **Steering**.
+`Space` allows/denies, `Enter` opens the candidate picker, `m` shows presets and `w` reviews the diff.
+A membership edit goes to the layer that holds it. A worker-only deny on a partially excluded
+adapter takes two presses: out · all seats, then out · workers.
 
 For routing-mode semantics and steering, see
 **[FLEET.md](https://github.com/alzahrani-khalid/tickmarkr/blob/main/FLEET.md)** (advanced reference).

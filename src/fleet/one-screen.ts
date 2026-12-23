@@ -1,12 +1,12 @@
 // The one screen of `tickmarkr fleet` (queue row 499; D-2187 add.363; contract 5.1, 5.2, 5.6), as the
-// design Main draws it: the header, WORKERS in two columns by how complex the task is, GATES, CONSULT,
-// KEPT OUT with its reasons, NEEDS YOU, NOT SAVED and the keys. Pure: lines of styled segments from the
+// terminal overview leads with decisions; the plain report keeps the full team and rule reasons first.
+// Both follow the same stops as the cursor. Pure: lines of styled segments from the
 // fleet's model, the items, the KEPT OUT data, the pending changes and a cursor. Nothing here reads a
 // key or a file; press() in screen.ts moves the cursor over cursorTargets() (row 499; D-2187 add.363).
 import { channelKey } from "../adapters/types.js";
 import { SHAPES, type Shape } from "../graph/schema.js";
 import { resolveSeats } from "../route/seat-resolver.js";
-import { head, pct, S, type Seg, type Style, width, windowFrom, wrap } from "./draw.js";
+import { clip, head, pct, S, shortcuts, type Seg, type Style, width, windowFrom, wrap } from "./draw.js";
 import { namesOf } from "./hand.js";
 import type { KeptRule } from "./kept.js";
 import { type Line as LineModel, lineOf } from "./lines.js";
@@ -31,8 +31,10 @@ export type Pending =
 export interface OneScreenInput {
   M: FleetModel; project: string; items: readonly Need[]; yes?: readonly string[];
   kept: readonly KeptRule[]; pending: readonly Pending[];
-  /** over the mode, each WORKERS row, judge, review, consult, each KEPT OUT row and its + row, then each item; on a window too short, a page of a taller row and the lines below the last item take places too */
+  /** A stop in display order; pages of long rows and trailing notes can take places too. */
   cursor: number;
+  /** The terminal puts decisions first. The plain report keeps the expanded explanations. */
+  home?: { navigation?: OneLine; installed?: number; checks?: number; policy?: string; upgrades?: number; inventory?: number; choosing?: boolean; undo?: boolean };
   /** one message, drawn on the row above the keys */
   note?: string;
 }
@@ -95,27 +97,27 @@ const workerRoute = (l: LineModel): unknown => [l.givenOut, l.givenOut === "comp
     ? [l.order?.works ?? null, l.order?.backups ?? []]
     : [(l.order?.gets ?? []).map((m) => m.key), (l.order?.none ?? []).map((m) => m.key)]];
 /** A line of WORKERS as the contract says (5.2): its two columns, or one sentence across both. */
-function workersText(nm: Names, l: LineModel): { col1?: OneSeg[]; rest: OneSeg[] } {
+function workersText(nm: Names, l: LineModel, compact = false): { col1?: OneSeg[]; rest: OneSeg[] } {
   if (l.givenOut === "complexity") {
     const g = (l.groups ?? []).filter((x) => x.models.length);
     if (!g.length) return { rest: [S("nobody", "fail")] };
     const names = (i: number) => nm(g[i].models.map((m) => m.key));
-    if (g.length === 1) return { rest: [V(names(0)), S(g[0].models.length > 1 ? " share every task" : " does every task")] };
+    if (g.length === 1) return { rest: [V(names(0)), S(compact ? "" : g[0].models.length > 1 ? " share every task" : " does every task")] };
     // three or more groups: the other groups joined ` / `, strongest first
     return { col1: [V(names(0))], rest: [V(g.slice(1).map((_, i) => names(i + 1)).join(" / "))] };
   }
   if (l.givenOut === "order") {
     const works = l.order?.works ?? null, backups = l.order?.backups ?? [];
-    return { rest: [...(works ? [V(nm([works])), S(" does every task")] : [S("nobody", "fail")]),
+    return { rest: [...(works ? [V(nm([works])), S(compact ? "" : " does every task")] : [S("nobody", "fail")]),
       ...(backups.length ? [S("   backup ", "dim"), V(nm(backups, ", "), "dim")] : [])] };
   }
   if (l.givenOut === "any") {
     // saved before 2.27: shown as it routes, beside the models that get no tasks (as ruled), never as by complexity
     const gets = (l.order?.gets ?? []).map((x) => x.key), none = (l.order?.none ?? []).map((x) => x.key);
-    return { rest: [...(gets.length ? [V(nm(gets)), S(gets.length > 1 ? " share every task" : " does every task")] : [S("nobody", "fail")]),
+    return { rest: [...(gets.length ? [V(nm(gets)), S(compact ? "" : gets.length > 1 ? " share every task" : " does every task")] : [S("nobody", "fail")]),
       ...(none.length ? [S("   no tasks: ", "warn"), V(nm(none, ", "), "warn")] : [])] };
   }
-  return { rest: [S("the cheapest model at the bar takes each task", "dim")] };
+  return { rest: [S(compact ? "lowest-cost eligible model" : "the cheapest model at the bar takes each task", "dim")] };
 }
 const plain = (segs: readonly OneSeg[]): string => segs.map((s) => s.text).join("").trim();
 
@@ -164,8 +166,48 @@ export function judgesOf(M: FleetModel): { judges: string[]; when: (k: string) =
   return { judges, when };
 }
 
+// Keep the stored question and dismissal signature unchanged in both interactive views.
+export function decisionTitle(n: Need): string {
+  return n.id === "judge" ? n.title.replace(/^The judge \(acceptance\) does not answer: (.+), (?:not probed|CLI never checked)\.$/, "Acceptance judge not checked: $1.") : n.title;
+}
+
+function decisions(inp: OneScreenInput): Row[] {
+  const rows: Row[] = [];
+  // NEEDS YOU: its head is drawn when there is none too
+  const yes = new Set(inp.yes ?? []);
+  rows.push({ segs: [S(`NEEDS YOU (${inp.items.length})`, inp.home && inp.items.length ? "warn" : "head")] });
+  if (!inp.items.length) rows.push({ indent: 2, segs: [S(inp.home ? "  No pending questions." : "  Nothing. Every shape, gate and the consult has a working model.", "dim")] });
+  inp.items.forEach((n, i) => {
+    // Presentation only: the original title and question still identify a remembered answer.
+    const title = inp.home && n.id === "probe" ? `${inp.home.installed === 0 ? "Install and sign in to" : "Sign in to"} a coding CLI, then press r to preview checks.`
+      : inp.home && n.id === "stale" ? "Refresh old results. Press r to preview live checks."
+      : inp.home ? decisionTitle(n) : n.title;
+    const answered = yes.has(n.id);
+    rows.push({ stop: true, id: `item:${n.id}`, indent: 5, segs: [S("  "), S(answered ? "✓" : " ", "ok"), S(pad(String(i + 1), 3)), S(title),
+      ...(inp.home && answered ? [S("   n withdraws this yes", "dim")] : [])] });
+  });
+  return rows;
+}
+
+function overview(inp: OneScreenInput, age: number | undefined, mark: OneSeg[]): Row[] {
+  const { M, home } = inp;
+  const stale = age !== undefined && age > STALE_DAYS;
+  const ageText = age === undefined || !Number.isFinite(age) || age < 0 ? "dates unavailable"
+    : age < 1 ? "oldest check < 1 day" : `oldest check ${Math.floor(age)} day${age < 2 ? "" : "s"} ago`;
+  const cached = `${M.working} worker model${M.working === 1 ? "" : "s"}`;
+  const count = home?.installed;
+  const prefix = count === undefined ? "" : `${count} CLI${count === 1 ? "" : "s"} found  ·  `;
+  return [
+    { stop: true, id: "mode", indent: 2, segs: [S("  "), S("tickmarkr fleet", "bold"), S("   "), V(inp.project), S("   mode ", "dim"), V(M.mode.mode, "accent"), S(` (${M.mode.mode === "risk-based" ? "by type of work" : MODE_WORDS[M.mode.mode] ?? ""})`, "dim"), ...mark] },
+    { segs: [S(`  ${prefix}`, "dim"), ...(!M.hasProbe ? [S("Models not checked yet", "warn")] : [S(stale ? "Stale cache" : inp.pending.length ? "Preview" : "Cached", stale ? "warn" : "dim"), S(`: ${cached}  ·  `, "dim"), S(ageText, stale ? "warn" : "dim")])] },
+    { segs: !M.hasProbe ? [S("  g ", "accent"), S("Start guided setup", "bold"), S("  ·  No model calls to preview", "dim")]
+      : home?.policy ? [S("  Policy  ", "dim"), S(home.policy)]
+      : home?.inventory !== undefined ? [S("  g ", "accent"), S("Compare teams", "bold"), S("  ·  Manual assignments · automatic updates off", "dim")] : [] }, ...decisions(inp), { segs: [] },
+  ];
+}
+
 function body(inp: OneScreenInput): Row[] {
-  const { M, pending } = inp;
+  const { M, pending, home } = inp;
   const marked = new Set(pending.flatMap((p) => (p.kind === "line" ? [p.after.shape] : p.kind === "setting" ? (p.marks ? [p.marks] : [])
     : [...(p.item.edits ?? []).flatMap((e) => rowOfPath(e.path)), ...(p.item.removes ?? []).flatMap((r) => r.from)])));
   const mark = (ids: readonly string[]): OneSeg[] => (ids.some((x) => marked.has(x)) ? [S("   ●", "accent")] : []);
@@ -176,7 +218,8 @@ function body(inp: OneScreenInput): Row[] {
   const age = evidenceAgeDays(M);
   const checked = age === undefined ? "not checked yet" : age < 1 ? "checked today" : `checked ${Math.floor(age)} day${Math.floor(age) === 1 ? "" : "s"} ago`;
   // the cursor's place ("  ", "▸ " when on it) leads the header as it leads every row it stops on
-  rows.push({ stop: true, id: "mode", indent: 2, segs: [S("  "), S("tickmarkr fleet", "bold"), S("  "), V(inp.project, "dim"),
+  if (home) rows.push(...overview(inp, age, mark(["mode"])));
+  else rows.push({ stop: true, id: "mode", indent: 2, segs: [S("  "), S("tickmarkr fleet", "bold"), S("  "), V(inp.project, "dim"),
     // old evidence warns from the day it is stale, as the 2.26 header did
     S(` · ${M.working} model${M.working === 1 ? " works" : "s work"} · `, "dim"), S(checked, age !== undefined && age > STALE_DAYS ? "warn" : "dim"), S(" · mode ", "dim"), V(M.mode.mode, "accent"),
     S(` (${MODE_WORDS[M.mode.mode] ?? ""})`, "dim"), ...mark(["mode"])] }, { segs: [] });
@@ -198,25 +241,28 @@ function body(inp: OneScreenInput): Row[] {
   const consultOthers = (M.cfg.consult.prefer ?? []).filter((k) => k !== M.consult);
   const nm = nameIn(M, [...allWorkers, judge, ...judges, ...reviewers, ...(M.consult ? [M.consult] : []), ...consultOthers,
     ...pending.flatMap((p) => (p.kind === "line" ? [...workerKeys(p.after), ...workerKeys(p.before)] : []))]);
-  const groups = grouped.map((g) => ({ ...g, text: workersText(nm, g.line) }));
+  const groups = grouped.map((g) => ({ ...g, text: workersText(nm, g.line, !!home) }));
   const labelOf = (shapes: Shape[]): string => {
     const rest = SHAPES.filter((x) => !shapes.includes(x)), named = shapes.join(", ");
-    return !rest.length ? "every shape" : named.length > 24 && rest.join(", ").length + 8 < named.length ? `all but ${rest.join(", ")}` : named;
+    return !rest.length ? home ? "All work" : "every shape" : named.length > 24 && rest.join(", ").length + 8 < named.length ? `all but ${rest.join(", ")}` : named;
   };
   const lw = Math.max(LABEL, ...groups.map((g) => width(labelOf(g.shapes)) + 4));
   const c1 = Math.max(22, ...groups.map((g) => (g.text.col1 ? width(plain(g.text.col1)) + 2 : 0)));
-  rows.push(titled("WORKERS", "who does each shape of work, by how complex the task is"),
-    { segs: [S(" ".repeat(lw)), S(pad(`VERY COMPLEX ${hard}-10`, c1), "dim"), S(`THE REST 1-${hard - 1}`, "dim")] });
+  rows.push(home ? { segs: [S("WORKERS", "head")] } : titled("WORKERS", "who does each shape of work, by how complex the task is"));
+  if (!home || (M.hasProbe && groups.some(g => g.text.col1))) rows.push({ segs: [S(" ".repeat(lw)), S(pad(`VERY COMPLEX ${hard}-10`, c1), "dim"), S(`THE REST 1-${hard - 1}`, "dim")] });
   for (const g of groups) {
     const first = g.text.col1 ? [...g.text.col1, S(" ".repeat(Math.max(1, c1 - width(plain(g.text.col1)))))] : [];
-    rows.push({ stop: true, id: `shapes:${g.shapes.join(",")}`, indent: lw, segs: [S("  "), S(pad(labelOf(g.shapes), lw - 2)), ...first, ...g.text.rest, ...status(g.st), ...mark(g.shapes)] });
+    const values = home && !M.hasProbe ? [S("not checked", "dim")]
+      : home && g.st?.[0] === "NO MODEL" ? [S("No eligible model", "warn")] : [...first, ...g.text.rest, ...status(g.st)];
+    rows.push({ stop: true, id: `shapes:${g.shapes.join(",")}`, indent: lw, segs: [S("  "), S(pad(labelOf(g.shapes), lw - 2)), ...values, ...mark(g.shapes)] });
   }
 
   // GATES and CONSULT keep their rows
   const routed = Math.max(1, sim.routed);
   // the configured judge's own state; drawn beside the judges resolution uses when it is not one of them
   const cfgSeat = M.seat(judge);
-  const cfgWord = cfgSeat?.denied.judge ? "kept out" : !cfgSeat?.live.judge ? "does not answer" : null;
+  const cfgWord = cfgSeat?.denied.judge ? "kept out" : home && cfgSeat?.verdict.state === "never" ? "not checked"
+    : !cfgSeat?.live.judge ? "does not answer" : null;
   const judgeSt: [string, Style] | null = !judges.length ? ["NO MODEL", "fail"]
     : cfgWord ? [judges.includes(judge) ? cfgWord : `${nm([judge])} ${cfgWord}`, "fail"]
     : sim.ownVendor ? [`${pct((100 * sim.ownVendor) / routed)} own vendor`, "warn"] : null;
@@ -225,7 +271,15 @@ function body(inp: OneScreenInput): Row[] {
     ({ ...(id ? { stop: true as const, id } : {}), indent: lw, segs: [S("  "), S(pad(label, lw - 2)), ...segs, ...status(st), ...mark(id ? [id] : [])] });
   const judgeSegs: OneSeg[] = !judges.length ? [S("nobody", "fail")] : [V(judges.length > 1 ? pad(nm([judges[0]]), c1) : nm([judges[0]])),
     ...judges.slice(1).flatMap((k, i) => [...(i ? [S("; ", "dim")] : []), V(nm([k]), "dim"), S(when(k), "dim")])];
-  rows.push(titled("GATES", "in order; the first five need no model"),
+  if (home) {
+    const unchecked = [S("not checked", "dim")];
+    const missing = [S("No eligible model", "warn")];
+    rows.push({ segs: [] }, { segs: [S("CHECKS & SUPPORT", "head")] },
+      gate("acceptance (judge)", !M.hasProbe ? unchecked : judges.length ? [...judgeSegs, ...status(judgeSt)] : missing, "judge"),
+      gate("review (another vendor)", !M.hasProbe ? unchecked : reviewers.length ? [V(nm(reviewers)), ...status(reviewSt)] : missing, "review"),
+      gate("consult", !M.hasProbe ? unchecked : M.consult ? [V(nm([M.consult, ...consultOthers], ", "))]
+        : [S("Unavailable", "warn"), S("   required for overseer", "dim")], "consult"), { segs: [] });
+  } else rows.push(titled("GATES", "in order; the first five need no model"),
     gate("build, test, lint", [S("your commands", "dim")]), gate("evidence, scope", [S("built in", "dim")]),
     gate("acceptance (judge)", judgeSegs, "judge", judgeSt),
     gate("review (another vendor)", reviewers.length ? [V(nm(reviewers))] : [S("nobody", "fail")], "review", reviewSt),
@@ -234,29 +288,24 @@ function body(inp: OneScreenInput): Row[] {
       "consult", M.consult ? null : ["NO MODEL", "fail"]),
     gate("overseer skill", [S(M.consult ? "uses consult and review" : "needs the consult", M.consult ? "dim" : undefined)], undefined, M.consult ? null : ["CANNOT START", "fail"]));
 
-  // KEPT OUT: every rule beside its reason, as written; then its + row
-  rows.push(titled("KEPT OUT", "never used, whatever is ticked; no yes/no item removes these"));
+  // KEPT OUT: every rule, with reasons expanded in --plain or on Enter.
+  rows.push(home ? titled(`KEPT OUT (${inp.kept.length})`, "Enter for rule details") : titled("KEPT OUT", "never used, whatever is ticked; no yes/no item removes these"));
   // a rule's place names its list and, after the first rule of that list, its place in it: `kept:<list>#<n>` (row 500)
   const nth = new Map<string, number>();
   for (const r of inp.kept) {
     const n = nth.get(r.list) ?? 0;
     nth.set(r.list, n + 1);
-    const reason: OneSeg[] = r.reason === null ? (r.says ? [S(r.says, "dim")] : []) : [V(r.reason, "dim"), ...(r.workersOnly ? [S(" · workers only", "dim")] : [])];
+    const reason: OneSeg[] = home ? [S(r.workersOnly ? "workers only" : "all roles", "dim")] : r.reason === null ? (r.says ? [S(r.says, "dim")] : []) : [V(r.reason, "dim"), ...(r.workersOnly ? [S(" · workers only", "dim")] : [])];
     rows.push({ stop: true, id: `kept:${r.list}${n ? `#${n}` : ""}`, indent: lw, segs: [S("  "), V(pad(r.rule, lw - 2)), ...reason, ...mark([r.rule])] });
   }
   rows.push({ stop: true, id: "kept+", indent: lw, segs: [S("  "), S("+ keep a model or a CLI out", "accent")] }, { segs: [] });
 
-  // NEEDS YOU: its head is drawn when there is none too
-  const yes = new Set(inp.yes ?? []);
-  rows.push({ segs: [S(`NEEDS YOU (${inp.items.length})`, "head")] });
-  if (!inp.items.length) rows.push({ indent: 2, segs: [S("  Nothing. Every shape, gate and the consult has a working model.")] });
-  // Items own their wording (D-2187 add.386): draw it whole, without recognizing ids inside it.
-  inp.items.forEach((n, i) => rows.push({ stop: true, id: `item:${n.id}`, indent: 5, segs: [S("  "), S(yes.has(n.id) ? "✓" : " ", "ok"), S(pad(String(i + 1), 3)), S(n.title)] }));
+  if (!home) rows.push(...decisions(inp));
 
   // NOT SAVED: every pending change in words, after and saved now; absent when nothing is pending
   if (pending.length) {
     rows.push({ segs: [] }, { segs: [S("NOT SAVED", "head"), S(`  ${pending.length} change${pending.length === 1 ? "" : "s"}`, "accent"),
-      S("  ● marks the line · nothing is written until you press s", "dim")] });
+      S(home ? "  ● changed · s to review, then Enter to save" : "  ● marks the line · nothing is written until you press s", "dim")] });
     const sub = (label: string, segs: OneSeg[], style?: Style): Row => ({ indent: lw + SUB, segs: [S(" ".repeat(lw)), S(pad(label, SUB), style), ...segs] });
     pending.forEach((p, i) => {
       const num = pending.length > 1 ? `${i + 1}  ` : "";
@@ -306,28 +355,63 @@ export function savedNow(nm: Names, l: LineModel): OneSeg[] {
 export const tooSmall = (cols: number, rows: number): string =>
   `tickmarkr fleet needs a window of at least ${MIN_COLS} columns by ${MIN_ROWS} rows; this one is ${cols} by ${rows}.`;
 
+/** Fixed footer height: a warning or grouped-shape prompt cannot move a target. */
+function homeKeys(inp: OneScreenInput, w: number, note: OneLine[]): OneLine[] {
+  const hints = (...pairs: string[]): OneLine => clip(shortcuts(pairs), w);
+  const checks = inp.home?.checks, upgrades = inp.home?.upgrades;
+  const info = inp.pending.length ? [S(`  NOT SAVED  ${inp.pending.length} change${inp.pending.length === 1 ? "" : "s"}`, "warn"), S("   s review   u undo", "bold")]
+    : !inp.M.hasProbe ? [S("  Setup", "bold"), S("   Check the target list before using model quota.", "dim")]
+    : upgrades ? [S("  4 Updates", "bold"), S(`   ${upgrades} newer model${upgrades === 1 ? "" : "s"} to inspect · review before approving`, "dim")]
+    : checks ? [S("  tkr fleet sync", "bold"), S(`   preview ${checks} suggested check${checks === 1 ? "" : "s"} without model calls`, "dim")]
+    : [S("  tkr fleet scan", "bold"), S("   discover local models without model calls", "dim")];
+  const action = inp.home?.choosing ? hints("↑↓ select", "Enter open", "Esc back", "q quit")
+    : hints("↑↓ move", "Enter open", ...(inp.note && inp.pending.length ? ["s review"] : []), ...(inp.note && inp.home?.undo ? ["u undo"] : []), "r preview checks", "? help", "q quit");
+  const answer = inp.items.some(item => item.edits) ? "y/n answer" : "n dismiss";
+  const jump = hints("g setup", "/ find", "a actions", "w workers", "b blocked", ...(inp.items.length ? [answer] : []), ...(inp.home?.undo && !inp.pending.length ? ["u undo"] : []));
+  return [...(inp.note ? note : [flow(info, w)[0], jump]), action];
+}
+
 /**
  * Where the cursor can stand, in order: each stop, and on a window too short for the whole screen also
  * each page of a stop taller than the window and each step over lines no stop reaches (a gap, the NOT
  * SAVED block at the end), so every line is on some frame. `places` is null when the whole screen fits:
  * then the cursor moves over the stops alone.
  */
-function layout(inp: OneScreenInput, w: number, h: number) {
+function layout(inp: OneScreenInput, cols: number, h: number) {
+  // The position map and the frame must measure the same left column. No
+  // dashboard rail when embedded in init or on the machine-readable report.
+  const side = inp.home?.inventory !== undefined && cols >= 120 ? Math.min(52, Math.floor(cols * 0.30)) : 0;
+  const w = side ? cols - side - 4 : cols;
   const all = body(inp);
   const stops = all.flatMap((r, i) => (r.stop ? [i] : []));
-  const draw = (at: number): OneLine[][] => all.map((r, i) => {
-    const segs = i !== at ? r.segs : r.segs.map((s, k): OneSeg => ({ ...s, selected: true, ...(k === 0 && s.text === "  " ? { text: "▸ ", style: "accent" as Style } : {}) }));
-    return flow(segs, w, r.indent ?? 2);
+  // Measure each row once. The headings' rules fill known spare cells, not
+  // text to run through grapheme segmentation on every keypress.
+  const plainRows = all.map((r): OneLine[] => {
+    if (inp.home && !r.stop && /^(NEEDS YOU|WORKERS|CHECKS & SUPPORT|KEPT OUT)/.test(r.segs[0]?.text ?? "")) {
+      const room = w - width(plain(r.segs)) - 6;
+      if (room > 0) return [[S("  "), ...r.segs, S(`  ${"─".repeat(room)}  `, "dim")]];
+    }
+    return flow(r.segs, w, r.indent ?? 2);
   });
+  // Only the selected row needs a second pass for the marker and styling.
+  const draw = (at: number): OneLine[][] => {
+    const row = all[at];
+    if (!row) return plainRows;
+    const marked = row.segs.map((s, k): OneSeg => ({ ...s, selected: true,
+      ...(k === 0 && s.text === "  " ? { text: "▸ ", style: "accent" } : {}) }));
+    const rows = plainRows.slice();
+    rows[at] = flow(marked, w, row.indent ?? 2);
+    return rows;
+  };
   // Two rows above the keys are the message's, blank or not, so no message ever moves the cursor's
   // places: what Enter opens is what the frame on screen shows (row 499; D-2187 add.363). A message
   // longer than two rows ends its second in " …", as the 2.26 frame did.
-  const said = inp.note ? wrap(inp.note, w - 6) : [];
-  const note = [0, 1].map((k): OneLine => (said[k] === undefined ? [S(" ".repeat(w))]
-    : flow([S(k ? "   " : " ▌ ", "accent"), S(k && said.length > 2 ? `${said[1]} …` : said[k], "bold")], w, 3)[0]));
-  const keys = [...note, ...flow([S(KEYS, "dim")], w, 0)];
-  const plainRows = draw(-1), total = plainRows.reduce((n, d) => n + d.length, 0), avail = h - keys.length;
-  if (total <= avail) return { all, stops, draw, keys, avail, total, plainRows, places: null };
+  const said = inp.note ? wrap(inp.note, cols - 6) : [];
+  const note = [0, 1].map((k): OneLine => (said[k] === undefined ? [S(" ".repeat(cols))]
+    : flow([S(k ? "   " : " ▌ ", "accent"), S(k && said.length > 2 ? `${said[1]} …` : said[k], "bold")], cols, 3)[0]));
+  const keys = inp.home ? homeKeys(inp, cols, note) : [...note, ...flow([S(KEYS, "dim")], w, 0)];
+  const total = plainRows.reduce((n, d) => n + d.length, 0), avail = h - keys.length - (inp.home?.navigation ? 1 : 0);
+  if (total <= avail) return { all, stops, draw, keys, avail, total, plainRows, side, places: null };
   const inner = avail - 2, top = total - inner;
   const start: number[] = [];
   plainRows.reduce((n, d, i) => ((start[i] = n), n + d.length), 0);
@@ -344,7 +428,7 @@ function layout(inp: OneScreenInput, w: number, h: number) {
   }
   const last = stops.length ? stops[stops.length - 1] : -1;
   while (seen < total) { places.push({ row: last, from: Math.min(seen, top) }); seen = Math.min(seen, top) + inner; }
-  return { all, stops, draw, keys, avail, total, plainRows, places, inner, start };
+  return { all, stops, draw, keys, avail, total, plainRows, side, places, inner, start };
 }
 
 /** Below 80 columns or 20 rows, read from the terminal's real size: the frame of the one screen and of every view it opens (5.2). */
@@ -369,12 +453,36 @@ export function cursorTargets(inp: OneScreenInput, cols: number, rows: number): 
   return l.places.map((p) => (l.start[p.row] >= p.from && l.start[p.row] < p.from + l.inner ? l.all[p.row]?.id ?? "" : ""));
 }
 
+/** Saved counts and a next action only. This is not a second cursor or an
+ * assertion that a cached worker will be available for the next task. */
+function summary(inp: OneScreenInput, side: number): OneLine[] {
+  const home = inp.home!;
+  const next = inp.pending.length ? ["s  Review changes", "u undoes the last edit."]
+    : !inp.M.hasProbe ? ["g  Guided setup", "Connect your tools and check access."]
+    : inp.items.length ? ["a  Review decisions", "Enter opens the question."]
+    : home.upgrades ? ["4  Review updates", "Check a newer model before switching."]
+    : ["3  Inspect your team", "Choose a role to see its options."];
+  const fact = (title: string, value: number): OneLine => [S(title.padEnd(24), "dim"), S(String(value), "bold")];
+  const lines: OneLine[] = [[S("AT A GLANCE", "bold")], [], fact("Inventory entries", home.inventory!),
+    fact("Newer models listed", home.upgrades ?? 0), fact("Checks suggested", home.checks ?? 0), [],
+    [S("NEXT STEP", "bold")], [S(next[0], "accent")], ...wrap(next[1], side - 1).map(t => [S(t, "dim")]),
+    [], [S("BROWSING IS FREE", "bold")], ...wrap("Live checks and challenges can use quota. Review the list first.", side - 1).map(t => [S(t, "dim")])];
+  return lines;
+}
+
 /** The one screen: exactly `rows` rows of exactly `cols` cells. */
 export function oneScreen(inp: OneScreenInput, cols: number, rows: number): OneLine[] {
-  const w = Math.max(1, cols), h = Math.max(0, rows);
-  const fill = (ls: OneLine[]): OneLine[] => [...ls, ...Array.from({ length: Math.max(0, h - ls.length) }, () => [S(" ".repeat(w))])].slice(0, h);
   if (tiny(cols, rows)) return smallScreen(cols, rows);
-  const { stops, draw, keys, avail, total, places, inner = 0 } = layout(inp, w, h);
+  const { stops, draw, keys, avail, total, places, inner = 0, side } = layout(inp, cols, rows);
+  const w = side ? cols - side - 4 : cols;
+  const fill = (ls: OneLine[]): OneLine[] => {
+    if (!inp.home?.navigation) return ls;
+    if (side) {
+      const rail = summary(inp, side);
+      for (let i = 0; i < avail; i++) ls[i] = [...ls[i], S(" │  ", "dim"), ...clip(rail[i] ?? [], side)];
+    }
+    return [inp.home.navigation, ...ls];
+  };
   if (!places) {
     const flat = draw(stops.length ? stops[Math.max(0, Math.min(inp.cursor, stops.length - 1))] : -1).flat();
     return fill([...flat, ...Array.from({ length: avail - flat.length }, () => [S(" ".repeat(w))]), ...keys]);
@@ -385,5 +493,9 @@ export function oneScreen(inp: OneScreenInput, cols: number, rows: number): OneL
   const flat = draw(place.row).flat(), from = place.from;
   const above = from, below = total - from - inner;
   const note = (t: string): OneLine => flow([S(t, "dim")], w, 0)[0];
-  return fill([note(above ? `↑ ${above} more above` : ""), ...flat.slice(from, from + inner), note(below > 0 ? `↓ ${below} more below` : ""), ...keys]);
+  // Keep the first actionable row just below the tabs even in a scrolling window.
+  const body = flat.slice(from, from + inner);
+  if (!above && inp.home?.navigation) body.push(note(""));
+  else body.unshift(note(above ? `↑ ${above} more above` : ""));
+  return fill([...body, note(below > 0 ? `↓ ${below} more below` : ""), ...keys]);
 }

@@ -68,6 +68,8 @@ describe("consumer preflight and seat hygiene (queue rows 210, 221; D-2118)", ()
         const role = skillSection(installed, "Two-tier by default — role check before the loop");
         for (const label of ["**Orchestrator:**", "**Supervisor with a live orchestrator:**", "**Primary session without an orchestrator:**"]) expect(role).toContain(label);
         expect(role).toContain(SEAT);
+        expect(role).toContain("[Fleet picks](../tickmarkr-overseer/SKILL.md#seat-spawn-and-leg-2-recipes)");
+        expect(installed).toContain("tickmarkr approve <runId> <taskId> --park <line>@<ts>");
         const preflight = skillSection(installed, "Binary preflight (before compile or run)");
         expect(preflight).toContain("Run `tickmarkr version --check` and **stop immediately on a non-zero exit**");
         expect(preflight).toContain("agree on the entire version");
@@ -168,16 +170,23 @@ describe("tickmarkr init --agent supervision skill mandates (SK-1)", () => {
     expect(installed).toMatch(/brief absent from the transcript was not sent/);
     expect(installed).toMatch(/sandbox denies writes under `\.git`[\s\S]*report.*overseer[\s\S]*stop/);
     expect(installed).toMatch(/overseer launches the daemon itself/);
-    expect(installed).toMatch(/daemon host is never sandboxed/);
+    expect(installed).toContain("Only with explicit operator authorization for this daemon launch");
+    expect(installed).toContain("--bypass-permissions=<seat>");
+    expect(installed).not.toContain("daemon host is never sandboxed");
   });
 
-  test("test: the installed overseer skill requires the effort flag and a banner read on every claude seat, full suite logs for inventories and no checkout in a clone while its suite runs, and every mention of agent prompt in it sits inside a sentence forbidding it as mission delivery, so an installed skill carrying a delivery mention outside a forbid fails", async () => {
+  test("test: the installed overseer skill requires live effort and a banner read on every Claude seat, full suite logs for inventories and no checkout in a clone while its suite runs, and every mention of agent prompt in it sits inside a sentence forbidding it as mission delivery, so an installed skill carrying a delivery mention outside a forbid fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
     await runInit(repo, "--agent", "--docs");
     const installed = skillCorpus(join(repo, ".agents/skills/tickmarkr-overseer"));
 
-    expect(installed).toMatch(/Every Claude[\s\S]*--effort high[\s\S]*banner read/);
+    expect(installed).toMatch(/Every Claude seat must have its banner read[\s\S]*current default effort/);
+    expect(installed).not.toMatch(/--effort (?:low|medium|high|xhigh|max)\b/);
+    expect(installed).toContain("tickmarkr fleet --pick consult --require-current claude-code:opus");
+    expect(installed).toContain("tickmarkr fleet --pick judge --author <adapter:model> --require-current claude-code:opus");
+    expect(installed).toContain("`current.family`, `current.identity`, `current.catalogAt` and `current.probedAt`");
+    expect(installed).not.toMatch(/--model (?:claude-|gpt-)|\bOpus \d+\.\d+/i);
     expect(installed).toMatch(/Inventories retain the \*\*full suite log\*\*/);
     expect(installed).toMatch(/no one runs `git checkout` in a clone while that clone's suite is running/);
     for (const line of installed.split("\n")) {
@@ -391,6 +400,9 @@ describe("tickmarkr init --agent preflight authority (T3)", () => {
       expect(lock).toBeGreaterThanOrEqual(0);
       expect(machineWideProbe).toBeGreaterThan(lock);
       expect(preflight).toMatch(/Read its recorded holder pid/);
+      expect(preflight).toContain("tickmarkr-run.claim");
+      expect(preflight).toContain("git rev-parse --path-format=absolute --git-common-dir");
+      expect(preflight).toContain("never remove a lock or claim");
       expect(preflight).toContain("kill -0 <pid>");
       expect(preflight).toMatch(/lawful run in another repository/);
       expect(preflight).toMatch(/probing shell's own argv/);

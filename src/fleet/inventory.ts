@@ -5,9 +5,10 @@ import { seatRoleRefusal } from "../adapters/seat-permissions.js";
 import { type AuthHealth, INVENTORY_BLOCKS, type WorkerAdapter } from "../adapters/types.js";
 import type { TickmarkrConfig } from "../config/config.js";
 import { disallowedBy, observedIdentity, observedSeat } from "../route/preference.js";
+import { claudeCatalog, claudeRestriction } from "./claude-catalog.js";
 import { capabilities, recovery } from "./discovery-report.js";
 import { inventoryId as valid, localMetadata } from "./discovery-sources.js";
-import { cliObservation, codexObservation, executable, observationContext } from "./observations.js";
+import { accessReceiptFor, cliObservation, codexObservation, executable, observationContext } from "./observations.js";
 
 type Health = Record<string, AuthHealth>;
 export const STALE_DAYS = 3;
@@ -76,17 +77,26 @@ export function inspectFleet(repo: string, cfg: TickmarkrConfig, adapters: Worke
     const doctorGood = doctor ?? previous;
     const metadata = localMetadata(adapter, now);
     const contract = capabilities(a, metadata.map(s => s.source));
+    const catalog = adapter === "claude-code" && bin === "claude" ? claudeCatalog(now, !!cfg.cliproxy?.baseUrl) : undefined;
+    const picker = catalog?.status === "current" ? catalog : undefined;
     const cache = local?.good;
     const useCache = cache && (!doctorGood || Date.parse(cache.at) >= Date.parse(doctorGood.at));
     const lastGood = useCache ? cache : doctorGood;
-    const status = local ? local.current && useCache ? "listed" : "failed"
+    const status = picker ? "listed" : local ? local.current && useCache ? "listed" : "failed"
       : changed ? "context-changed" : doctor ? "listed" : h?.modelListing || h?.modelsDetectedAt || previous ? "failed"
         : contract.doctorListing || adapter === "freehand" ? "not-checked" : "unsupported";
     const listed = new Set(ids(lastGood?.models));
+    // A Claude picker is not a complete list. It has its own clock. Do not
+    // turn omissions into absences, or carry older positives onto this clock.
+    if (picker) {
+      listed.clear();
+      for (const [model, item] of picker.models) if (!item.disabled && item.section !== "deprecated") listed.add(model);
+    }
     const baseline = useCache ? doctorGood : previous;
     const before = new Set(ids(baseline?.models));
     const known = new Set([...ids(doctorGood?.models), ...before, ...Object.keys(local?.seen ?? {})]);
     const hidden = new Set(ids(useCache ? cache.hidden : !changed ? h?.modelsHidden : undefined));
+    if (picker) for (const item of picker.models.values()) if (!listed.has(item.id)) hidden.add(item.id);
     const configured = cfg.tiers[adapter]?.models ?? {};
     const paths = new Set([...listed, ...hidden, ...known, ...Object.keys(configured), ...Object.keys(h?.modelAuth ?? {})]);
     // Merge for display only, after computing every authoritative set. Neither
@@ -98,10 +108,10 @@ export function inspectFleet(repo: string, cfg: TickmarkrConfig, adapters: Worke
     if (!changed && !doctor) hint("doctor-undated-or-partial", ids(h?.models));
     if (!changed) hint("doctor-servable", ids(h?.servable));
     for (const s of metadata) hint(s.source, s.models);
-    const all = new Set([...paths, ...hints.keys()]);
+    const all = new Set([...paths, ...hints.keys(), ...(catalog?.aliases.keys() ?? [])]);
     const cliVersion = version(h?.version), previousVersion = version(h?.observation?.previousVersion);
-    const source = useCache ? "codex-cache" : lastGood ? "doctor" : undefined;
-    const at = time(lastGood?.at), age = freshness(at, now);
+    const source = picker ? "claude-catalog" : useCache ? "codex-cache" : lastGood ? "doctor" : undefined;
+    const at = time(picker?.at ?? lastGood?.at), age = freshness(at, now);
     const veto = new Set(h?.[INVENTORY_BLOCKS]);
     // A path rejected by the display grammar must not bypass a context veto.
     for (const id of Object.keys(configured)) if (!valid(id) && (changed || (h?.modelAuth?.[id]?.context && h.modelAuth[id].context !== key))) veto.add(id);
@@ -111,12 +121,14 @@ export function inspectFleet(repo: string, cfg: TickmarkrConfig, adapters: Worke
     const models = [...all].filter(valid).map(model => {
       const verdict = h?.modelAuth?.[model], probedAt = time(verdict?.probedAt);
       const mismatch = changed || (!!verdict?.context && verdict.context !== key);
-      const auth = mismatch ? "context-changed" : !verdict ? "unprobed" : verdict.probeError ? "inconclusive" : verdict.authed === true ? "passed" : "failed";
+      const entry = picker?.models.get(model), advertised = catalog?.aliases.get(model);
+      const restricted = entry ? claudeRestriction(cfg, model) : undefined;
+      const auth = mismatch && verdict ? "context-changed" : !verdict ? "unprobed" : verdict.probeError ? "inconclusive" : verdict.authed === true ? "passed" : "failed";
       const probeAge = mismatch ? "unknown" : freshness(probedAt, now);
       const inList = listed.has(model);
       // FreeHand may have succeeded for one provider and failed for another.
       const namespace = adapter !== "freehand" || providers.has(model.split("/")[0]);
-      const listing = !paths.has(model) || status !== "listed" ? "unknown" : inList ? "listed" : hidden.has(model) ? "hidden" : namespace ? "missing" : "unknown";
+      const listing = !paths.has(model) || status !== "listed" ? "unknown" : inList ? "listed" : hidden.has(model) ? "hidden" : namespace && !picker ? "missing" : "unknown";
       const cacheNotice = useCache && Object.hasOwn(cache.retirements, model);
       const notice = cacheNotice ? cache.retirements[model] : !changed ? h?.modelRetirements?.[model] : undefined;
       const noticeAt = time(notice?.retiresAt);
@@ -129,9 +141,19 @@ export function inspectFleet(repo: string, cfg: TickmarkrConfig, adapters: Worke
       const retired = !!noticeAt && Date.parse(noticeAt) <= now;
       const identity = observedIdentity(raw, adapter, model);
       const was = h?.observation?.previousAliases?.[model] ?? (adapter === "claude-code" ? CLAUDE_ALIAS_IDENTITY_STAMPS[model as keyof typeof CLAUDE_ALIAS_IDENTITY_STAMPS] : undefined);
-      const drift = valid(was) && valid(identity) && was !== identity ? { from: was, to: identity } : undefined;
+      const moved = advertised && valid(identity) && identity !== advertised;
+      // An advertised target is not a new observed identity. Keep the previous
+      // doctor's historical drift separate from current release information.
+      const drift = !advertised && valid(was) && valid(identity) && was !== identity ? { from: was, to: identity } : undefined;
       const path = `${adapter}:${model}`;
-      const relevant = /^[a-z0-9-]+$/.test(adapter) && scope.has(path) && PREFERENCE_ROLES.some(role => !seatRoleRefusal(adapter, role) && !disallowedBy(observedSeat(raw, adapter, model), cfg.routing, role));
+      const aliasBlocked = picker && advertised && (!listed.has(advertised) || PREFERENCE_ROLES.every(role =>
+        !!disallowedBy({ adapter, model, identity: advertised }, cfg.routing, role)));
+      const relevant = !aliasBlocked && /^[a-z0-9-]+$/.test(adapter) && scope.has(path) && PREFERENCE_ROLES.some(role => {
+        if (seatRoleRefusal(adapter, role) || disallowedBy(observedSeat(raw, adapter, model), cfg.routing, role)) return false;
+        if (advertised && disallowedBy({ adapter, model, identity: advertised }, cfg.routing, role)) return false;
+        if (entry && disallowedBy({ adapter, model: model.split("-")[1], identity: model }, cfg.routing, role)?.by === "deny") return false;
+        return true;
+      });
       // A stale Codex omission cannot countermand a strictly newer direct success.
       // Withhold only this inventory veto; never add to the doctor's list or role pools.
       const conflict = listing === "missing" && useCache && age === "stale" && local?.fetchedAt && probedAt
@@ -146,26 +168,38 @@ export function inspectFleet(repo: string, cfg: TickmarkrConfig, adapters: Worke
         && (useCache || (!!probedAt && !!at && Date.parse(at) >= Date.parse(probedAt)));
       const undatedOmission = !lastGood && !!local?.undated && !local.undated.has(model);
       const unavailable = available === "hidden" || available === "missing" || retainedAbsence || undatedOmission;
-      const blocked = veto.has(model) || (paths.has(model) && (mismatch || retired || (unavailable && (known.has(model) || hidden.has(model) || verdict?.authed === true))));
+      // One role's exclusion must not become a global veto. A catalog also
+      // cannot revive a previously configured channel in a changed context.
+      const obsolete = mismatch && (!entry || !!verdict || Object.hasOwn(configured, model));
+      const aliasConflict = !!aliasBlocked || !!(advertised && (moved || verdict?.authed && !identity));
+      const unavailablePath = unavailable && (known.has(model) || hidden.has(model) || verdict?.authed === true);
+      const blocked = aliasConflict || veto.has(model) || (paths.has(model) && (obsolete || retired || unavailablePath));
       if (blocked) veto.add(model);
       if (mismatch && verdict) {
         const current = health[adapter];
         health[adapter] = { ...current, modelAuth: { ...current.modelAuth, [model]: { authed: false, probedAt: probedAt ?? "", reason: "context changed" } } };
       }
       if (relevant && !retired && !unavailable && (cli?.fingerprint || h?.installed) &&
-          (probeAge !== "fresh" || auth === "unprobed" || auth === "inconclusive" || drift || (cli?.state === "changed" && !verdict?.context))) probes.push(path);
+          (probeAge !== "fresh" || auth === "unprobed" || auth === "inconclusive" || drift || moved || (advertised && !identity) || (cli?.state === "changed" && !verdict?.context))) probes.push(path);
       const fact = mismatch || !paths.has(model) ? undefined : h?.modelFacts?.[model];
       const canRetry = contract.scopedProbe && relevant && !blocked && !unavailable && !doctorExcluded.has(model) && !!(cli?.fingerprint || h?.installed);
       const retry = mismatch ? undefined : recovery(verdict, path, canRetry);
       const firstSeen = time(local?.seen[model]);
-      return { model, available, hints: hints.get(model) ?? [], recovery: retry, lastListed: inList, firstSeen, newlyListed: status === "listed" && inList && (!!firstSeen && now - Date.parse(firstSeen) <= 30 * 86_400_000 || (!!baseline && !before.has(model))),
+      const check = entry && inList ? accessReceiptFor(key, model).prior : undefined;
+      const access = check && freshness(check.at, now) === "fresh" && (!probedAt || Date.parse(probedAt) < Date.parse(check.at)) ? check.state : undefined;
+      return { model, available,
+        ...(entry && { picker: { section: entry.section, disabled: !inList, restriction: restricted, access, checkedAt: check?.at,
+          effort: entry.runtime?.default_effort, levels: entry.runtime?.effort_levels,
+          maxInput: entry.runtime?.max_input_tokens, minVersion: entry.min_claude_code_version } }),
+        ...(advertised && { advertised, aliasMoved: !mismatch && !!moved }), hints: hints.get(model) ?? [], recovery: retry, lastListed: inList, firstSeen, newlyListed: !picker && status === "listed" && inList && (!!firstSeen && now - Date.parse(firstSeen) <= 30 * 86_400_000 || (!!baseline && !before.has(model))),
         auth, authSource: verdict ? "doctor" : undefined, probedAt, probeAge, identity: !mismatch && valid(identity) ? identity : undefined, drift: mismatch ? undefined : drift, blocked,
         tier: configured[model] ?? null, score: fact?.as === (identity ?? model) && Number.isFinite(fact?.score) ? fact.score : null,
         qualification: "unknown", usage: "unknown", retirement: retiresAt ? retired ? "provider-retired" : "scheduled" : reliable && notice === null ? "none recorded" : "unknown",
         retiresAt, successor: valid(successor) ? successor : undefined };
     });
     if (h && veto.size) health[adapter] = { ...health[adapter], [INVENTORY_BLOCKS]: veto };
-    return { adapter, capabilities: contract, metadata: metadata.map(({ models, ...s }) => ({ ...s, age: freshness(s.at, now), count: models.length })),
+    return { adapter, ...(catalog && { picker: { status: catalog.status, reason: catalog.reason, at: catalog.at, provider: catalog.provider } }),
+      capabilities: contract, metadata: metadata.map(({ models, ...s }) => ({ ...s, age: freshness(s.at, now), count: models.length })),
       cli: cli?.state, cliSource: "PATH", lastCliChangeAt: cli?.priorAt,
       recovery: !changed && h?.installed && h.authed === false ? "Check this CLI's account and provider access before any scoped doctor retry." : undefined,
       adapterAuth: changed || !h ? "unknown" : h.authed ? "reported" : "not authenticated", cliVersion, previousVersion: cliVersion !== previousVersion ? previousVersion : undefined,

@@ -1,3 +1,7 @@
+import { fleetCommand } from "../../src/cli/commands/fleet-screen.js";
+import { terminal } from "../cli/fleet-screen-world.js";
+import { fleetAction } from "../../src/cli/commands/fleet-actions.js";
+import { loadFleetSource } from "../../src/fleet/load.js";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -273,4 +277,58 @@ test("an insecure receipt directory stops before spend; a corrupt doctor cannot 
   writeFileSync(f.doctor, "{");
   expect(await f.run(...targeted)).toMatchObject({ code: 1, out: expect.stringContaining("after 0") });
   expect(f.calls()).toEqual([]);
+});
+
+test("one selected worker: review uses no quota; replay, expiry, account drift and API billing are refused", async () => {
+  const f = fixture(), q = { kind: "challenge", key } as const;
+  const context = () => ({ repo: f.repo, adapters: f.adapters, now, src: loadFleetSource(f.repo, { adapters: f.adapters, now }) });
+  const preview = await fleetAction(context(), q);
+  expect(preview.approval).toBeDefined();
+  expect(preview.body.join(" ")).toContain("at most 1 launch");
+  expect(f.calls()).toEqual([]);
+  expect((await fleetAction({ ...context(), now: now + 300_000 }, q, preview.approval)).blocked).toBe(true);
+  vi.stubEnv("TICKMARKR_FLEET_ACCOUNT", "different");
+  expect((await fleetAction(context(), q, preview.approval)).blocked).toBe(true);
+  vi.stubEnv("TICKMARKR_FLEET_ACCOUNT", "synthetic-private");
+  vi.stubEnv("OPENAI_API_KEY", "would-bill");
+  expect((await fleetAction(context(), q)).approval).toBeUndefined();
+  vi.stubEnv("OPENAI_API_KEY", undefined);
+  expect(f.calls()).toEqual([]);
+  vi.stubEnv("QUAL_REPLY", "bad-span");
+  expect((await fleetAction(context(), q, preview.approval)).blocked).toBe(true);
+  expect(f.calls()).toHaveLength(1);
+  vi.stubEnv("QUAL_REPLY", undefined);
+  expect((await fleetAction(context(), q, preview.approval)).blocked).toBe(true);
+  expect(f.calls()).toHaveLength(1);
+  const retry = await fleetAction(context(), q);
+  expect(retry.approval).toBeDefined();
+  expect((await fleetAction(context(), q, retry.approval)).title).toBe("Worker challenge passed");
+  expect((await fleetAction(context(), q)).approval).toBeUndefined();
+  expect(f.calls()).toHaveLength(2);
+  expect(f.never).not.toHaveBeenCalled();
+});
+
+test("mounted Fleet: pasted approval and cancellation spend nothing; only a separate Enter qualifies the exact model", async () => {
+  const f = fixture(), t = terminal();
+  f.observed("codex", old);
+  t.output.columns = 80; t.output.rows = 20;
+  const done = fleetCommand(["--advanced"], f.repo, f.adapters, { now, input: t.input as never, output: t.output as never, doctor: f.never });
+  const send = (chunk: string, label: string) => { const shown = t.frame(label); t.burst(chunk); return shown; };
+  try {
+    await t.frame("[1 Overview]");
+    await send(`/${next}\r`, "v qualify");
+    await send("v\r", "Enter use 1 launch");
+    t.burst("\r\r");
+    await send("\x1b", "v qualify");
+    expect(f.calls()).toEqual([]);
+    await send("v", "Enter use 1 launch");
+    await send("\r", "Worker challenge passed");
+    expect(f.calls()).toHaveLength(1);
+    expect(f.calls()[0].args).toContain(next);
+    await send("\x1b", "Worker challenge passed; not approval");
+    await send("v", "Worker challenge already passed");
+    expect(f.calls()).toHaveLength(1);
+    expect(f.never).not.toHaveBeenCalled();
+    expect(readFileSync(f.config, "utf8")).toBe(overlay);
+  } finally { t.burst("q"); await done; }
 });

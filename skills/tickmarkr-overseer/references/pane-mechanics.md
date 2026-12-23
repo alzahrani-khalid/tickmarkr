@@ -45,10 +45,8 @@
   **Law 50 applies to every handoff, including `/clear`: a seat-send to a WORKING seat leaves a DRAFT.**
   Send only when the seat is idle and the ANSI prompt line is empty or dim-only (the Esc/SGR discriminator
   separates an autosuggest ghost from typed input), then read back activity or an ACK; presence is not
-  delivery. If a stale draft must be replaced, supersede it explicitly with
-   **On herdr (`HERDR_ENV=1`)**, use `herdr pane run <pane> "<-- disregard … ACTUAL: …"` instead of
-   stacking another instruction behind it. On Orca, send the replacement through the verified
-   terminal-send branch above.
+  delivery. Never append a replacement to a live draft: even a message asking the agent to
+  disregard it can submit both. Wait for the owner to resolve it and check again before sending.
 - **A MESSAGE TO A WORKING SEAT IS A QUEUED MESSAGE, AND THE QUEUE DRAINS ONLY AT TURN BOUNDARIES.**
   Delivery is not arrival: a message sent to a `working` claude seat lands in its queue (`Press up to
   edit queued messages` on the seat's prompt line is the tell) and is READ only when the current turn
@@ -111,9 +109,8 @@
   name-keyed poll script exits with `agent_not_running` — an exit shaped exactly like a real wake.
   Re-arm name-keyed watchers in the same act as the rename; file-keyed artifact watchers are
   unaffected (one more reason to prefer them).
-- **On herdr (`HERDR_ENV=1`)**, stale typed input is unclearable via CLI — supersede it:
-  `herdr pane run <pane> "<-- disregard everything before this arrow (stale draft). ACTUAL: <message>"`.
-  **But DISCRIMINATE before you supersede or file it: text on an idle seat's prompt line has FOUR
+- **On herdr (`HERDR_ENV=1`)**, do not send into an occupied editor. Ask its owner to resolve
+  the draft and confirm the editor is empty before dispatch. Text on an idle seat's prompt line has **four
   authors** — the seat's own draft, an operator, another agent's `agent send` (writes WITHOUT Enter),
   and claude-code's AUTOSUGGEST, which renders context-plausible ghost text BYTE-IDENTICAL to a typed
   draft in text-format reads (OBS-482). The check is mechanical and only works at observation time:

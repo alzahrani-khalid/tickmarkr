@@ -24,6 +24,8 @@ export const SEARCHES = /^[A-Za-z0-9./:-]$/u;
 export interface ModelsState {
   /** the CLI under the cursor, by its place in the left column; the model under it, by its place in that CLI's rows as filtered */
   cli: number; at: number; query: string;
+  /** Where this search began. Clearing it (or no results) restores that CLI. */
+  searchFrom?: number;
   /** the model under the cursor by its key: it stays selected whatever re-sorts the rows (a level moved, a probe); `at` is used only when it is gone */
   key?: string;
   /** opened from a row of a line in my order: Enter puts the model in that row instead of after the last */
@@ -165,14 +167,30 @@ export const levelOf = (cfg: FleetModel["cfg"], cli: string, model: string) => {
 const ownOverride = (t: FleetModel["cfg"]["tiers"][string] | undefined, model: string) =>
   t?.modelOverrides && Object.hasOwn(t.modelOverrides, model) ? t.modelOverrides[model] : undefined;
 
+const usable = (r: ModelRow): boolean => r.state === STATE_WORDS[5] || r.state === STATE_WORDS[6];
+// Only the last open line per model, never a cache per search term. A probe, tier or rule
+// change replaces M; moving a cursor or narrowing the search does not change eligibility.
+const lastLine = new WeakMap<FleetModel, { shape: string; chosen: string[]; cols: CliColumn[] }>();
 export function modelColumns(M: FleetModel, shape: string, chosen: readonly string[], query = ""): CliColumn[] {
+  const line = lastLine.get(M);
+  const same = line?.shape === shape && line.chosen.length === chosen.length && chosen.every((k, i) => line.chosen[i] === k);
+  const cols = same ? line.cols : buildColumns(M, shape, chosen);
+  if (!same) lastLine.set(M, { shape, chosen: [...chosen], cols });
+  if (!query) return cols;
+  const q = query.toLowerCase();
+  return cols.map(c => {
+    const rows = c.rows.filter(r => r.model.toLowerCase().includes(q));
+    return { ...c, rows, count: rows.filter(usable).length };
+  });
+}
+function buildColumns(M: FleetModel, shape: string, chosen: readonly string[]): CliColumn[] {
   const clis = [...new Set([...Object.keys(M.cfg.tiers), ...Object.keys(drawn(M) ?? {}).filter((id) => cliHealth(M, id))])];
-  const bar = M.cfg.routing.floors[shape as Shape], q = query.toLowerCase(), pool = answering(M), role = roleOf(shape);
+  const bar = M.cfg.routing.floors[shape as Shape], pool = answering(M), role = roleOf(shape);
   return clis.map((cli): CliColumn => {
     // the CLI's mark reads the probe's record, never the stand-in a pending yes draws for an unrecorded CLI (row 515; D-2187 add.444)
     const t = tierOf(M.cfg, cli), h = cliHealth(M, cli), r = recordedCli(M, cli);
     const ids = [...new Set([...Object.keys(t?.models ?? {}), ...(Array.isArray(h?.models) ? h.models : []).filter((m): m is string => typeof m === "string")])];
-    const all = ids.map((model): ModelRow => {
+    const rows = ids.map((model): ModelRow => {
       // own keys only: a probe may list a model named like an Object property (constructor, toString) (row 515; D-2187 add.437)
       const key = `${cli}:${model}`, f = factsOf(M, cli, model), level = levelOf(M.cfg, cli, model);
       const d = disallowedBy(seen(M, cli, model), M.cfg.routing, role);
@@ -180,11 +198,10 @@ export function modelColumns(M: FleetModel, shape: string, chosen: readonly stri
       const below = !!level && !!bar && TIER_RANK[level] < TIER_RANK[bar], notAllowed = allowLacks(M, cli, model, role);
       // the closed order (contract 5.5): "on this line" and "can be used" only for a model in the worker pool after discovery (row 498)
       const state = d && d.by === "deny" ? STATE_WORDS[0] : !level ? STATE_WORDS[1]
-        : !pool.has(key) ? `${STATE_WORDS[2]}: ${v.state === "fail" || v.state === "missing" ? v.text : v.state === "never" ? "not checked yet" : `${cli} does not offer it`}`
+        : !pool.has(key) ? v.state === "never" ? "not checked yet" : `${STATE_WORDS[2]}: ${v.state === "pass" ? `${cli} does not offer it` : v.text}`
         : below ? STATE_WORDS[3] : notAllowed ? STATE_WORDS[4] : chosen.includes(key) ? STATE_WORDS[5] : STATE_WORDS[6];
       return { key, cli, model, level, ...f, state, ...(d?.by === "deny" ? { rule: d.entry } : {}), below, notAllowed };
     }).sort((a, b) => (a.score === null ? (b.score === null ? 0 : 1) : b.score === null ? -1 : b.score - a.score) || a.model.localeCompare(b.model));
-    const rows = q ? all.filter((r) => r.model.toLowerCase().includes(q)) : all;
     // the vendor reads the identity the probe recorded, configured model or not; the config's vendor is only the fallback (row 498; D-2187 add.409)
     // a qualified identity (vendor/model) is read before the config's vendor (D-2187 add.410)
     const vendors = [...new Set(ids.map((m) => recordedVendor(M, cli, m)
@@ -192,7 +209,7 @@ export function modelColumns(M: FleetModel, shape: string, chosen: readonly stri
     // billing is per model: a model override's channel wins over the CLI's, so a CLI whose models bill both ways says so (row 515)
     const kinds = t ? [...new Set(ids.map((m) => ownOverride(t, m)?.channel ?? t.channel))] : [];
     return { id: cli, mark: keptCli(M, cli, role) ? "✕" : r?.installed && r.authed ? "●" : "○", rows,
-      count: rows.filter((r) => r.state === STATE_WORDS[5] || r.state === STATE_WORDS[6]).length, vendors,
+      count: rows.filter(usable).length, vendors,
       // the sign-in kind is how the config bills the route; whose sign-in it is, is not known (row 497)
       ...(t ? { signIn: kinds.length > 1 ? "subscription for some models, API key for others" : (kinds[0] ?? t.channel) === "sub" ? "subscription" : "API key, paid per use" } : {}) };
   });
@@ -240,7 +257,7 @@ const price = (i: number | null, o: number | null): string => (i === null && o =
 export interface ModelsParts { head: OneLine[]; left: OneLine[]; rightHead: OneLine[]; rows: Array<{ lines: OneLine[]; sel: boolean }>; detail: OneLine[]; legend: OneLine[];
   /** the message of the last key, kept whole at the foot; the keys, and the keys when the detail and legend scroll */
   note: OneLine[]; keys: OneLine[]; keysMore: OneLine[]; leftAt: number }
-export function modelsParts(inp: ModelsViewInput, w = 100): ModelsParts {
+export function modelsParts(inp: ModelsViewInput, w = 100, height = Infinity): ModelsParts {
   const { M, shape, chosen, state } = inp;
   const cols = modelColumns(M, shape, chosen, state.query);
   const ci = cliAt(cols, state), cli = cols[ci];
@@ -249,7 +266,9 @@ export function modelsParts(inp: ModelsViewInput, w = 100): ModelsParts {
   const IW = Math.min(18, Math.max(8, ...cols.map((c) => width(c.id)))), iw = IW + 2, LEFT = iw + 3 + 8, rw = Math.max(20, w - LEFT - 3);
   const idOf = (id: string): string => (width(id) <= IW ? id : `${sliceCells(id, IW - 1).head}…`);
   // every text is wrapped, never cut: a long search, header, model id or message takes more rows (row 498; D-2187 add.408)
-  const head: OneLine[] = [...pack([state.keep ? "KEPT OUT · keep a model or a CLI out" : `${shape} · allow a model`, state.query ? `      search: ${state.query}` : "      type to search"], w)
+  const found = cols.reduce((sum, c) => sum + c.rows.length, 0);
+  const matches = `   ${found} ${found === 1 ? "match" : "matches"} · ${cols.reduce((sum, c) => sum + c.count, 0)} usable`;
+  const head: OneLine[] = [...pack([state.keep ? "KEPT OUT · keep a model or a CLI out" : `${shape} · allow a model`, ...(state.query ? [`    search: ${state.query}`, matches] : ["      type to search"])], w)
     .map((t, i): OneLine => [S(t, i ? "accent" : "head")]), [S(" ")]];
   const vendorWords = !cli ? "" : cli.vendors.length === 1 ? `${cap(cli.vendors[0] === "openai" ? "OpenAI" : cli.vendors[0])} models` : "models of several vendors";
   const rightHead: OneLine[] = [], right: ModelsParts["rows"] = [];
@@ -258,19 +277,24 @@ export function modelsParts(inp: ModelsViewInput, w = 100): ModelsParts {
     // the model column narrows on a narrow window so a row's facts and state word take as few lines as they can (row 498)
     const mw = Math.min(40, Math.max(12, ...rows.map((r) => width(r.model) + 2)), Math.max(12, rw - 37));
     rightHead.push(...pack([pad("  MODEL", mw + 2), pad("LEVEL", 10), pad("SCORE", 7), pad("$ IN / OUT", 13), "TOK/S"], rw, 4).map((t): OneLine => [S(t, "dim")]));
-    rows.forEach((r, i) => {
+    // bodyOf starts at the top until the selection reaches the bottom. Each model
+    // occupies at least one row, so no other models can enter this viewport. Keep
+    // column widths based on the full result so the table never jumps on movement.
+    const start = Math.max(0, at - height + 1), end = Math.min(rows.length, Math.max(height, at + 1));
+    for (let i = start; i < end; i++) {
+      const r = rows[i];
       const style: Style | undefined = r.state === STATE_WORDS[6] || r.state === STATE_WORDS[5] ? "ok" : r.state === STATE_WORDS[0] ? "fail" : "warn";
       const lines = pack([`${i === at ? "▸ " : "  "}${pad(r.model, mw)}`, pad(r.level ?? "—", 10), pad(r.score === null ? "—" : r.score.toFixed(1), 7),
         pad(price(r.priceIn, r.priceOut), 13), pad(r.speed === null ? "—" : String(Math.round(r.speed)), 7), r.state], rw, 4)
         .map((t): OneLine => [i === at ? { ...S(t, style), selected: true } : S(t, style)]);
       right.push({ lines, sel: i === at });
-    });
+    }
     // the search itself is drawn whole in the head: the sentence does not repeat it, so it is never longer than its room
     if (!rows.length) right.push({ lines: pack((state.query ? `  no model of ${cli.id} has the search in its id` : `  ${cli.id} lists no model`).split(/(?<= )/u), rw, 2)
       .map((t): OneLine => [S(t, "dim")]), sel: false });
   }
-  const left: OneLine[] = [[S(fill("CLIS", LEFT), "head")], ...cols.map((c, i): OneLine =>
-    [S(fill(`${i === ci ? "▸" : " "}${c.mark} ${pad(idOf(c.id), iw)}${c.mark === "✕" ? "kept out" : c.count}`, LEFT), c.mark === "✕" ? "fail" : c.mark === "○" ? "dim" : undefined)])];
+  const left: OneLine[] = [[S(fill(state.query ? `${fill("CLIS", iw + 3)}FOUND` : "CLIS", LEFT), "head")], ...cols.map((c, i): OneLine =>
+    [S(fill(`${i === ci ? "▸" : " "}${c.mark} ${pad(idOf(c.id), iw)}${state.query ? c.rows.length : c.mark === "✕" ? "kept out" : c.count}`, LEFT), c.mark === "✕" ? "fail" : c.mark === "○" ? "dim" : undefined)])];
   const detail: OneLine[] = [];
   if (under) {
     const lines = usesOf(M, under.key);
@@ -325,9 +349,22 @@ export function modelsKey(inp: { M: FleetModel; shape: string; chosen: readonly 
   if (key === "up") return put({ at: Math.max(0, at - 1) });
   if (key === "down") return put({ at: Math.min(Math.max(0, rows.length - 1), at + 1) });
   if (key === "left" || key === "right") return put({ cli: Math.max(0, Math.min(cols.length - 1, ci + (key === "left" ? -1 : 1))), at: 0 });
-  if (key === "backspace") return put({ query: state.query.slice(0, -1), at: 0, key: undefined });
-  if (key === "esc") return state.query ? put({ query: "", at: 0, key: undefined }) : { models: null, msg: "" };
-  if (SEARCHES.test(key)) return put({ query: state.query + key, at: 0, key: undefined });
+  if (key === "esc" && !state.query) return { models: null, msg: "" };
+  if (key === "backspace" || key === "esc" || SEARCHES.test(key)) {
+    const query = key === "esc" ? "" : key === "backspace" ? state.query.slice(0, -1) : state.query + key;
+    const searchFrom = state.searchFrom ?? ci;
+    // Never move the target of a whole-CLI or model exclusion while typing.
+    let cli = ci;
+    if (!state.keep) {
+      const next = modelColumns(M, shape, chosen, query);
+      if (!query) cli = searchFrom;
+      else if (!next[ci]?.rows.length) {
+        const hit = next.findIndex(c => c.rows.length);
+        cli = hit < 0 ? searchFrom : hit;
+      }
+    }
+    return put({ query, cli, searchFrom: query ? searchFrom : undefined, at: 0, key: undefined });
+  }
   if (!r || (key !== "enter" && key !== "tab")) return put({});
   if (key === "tab") {
     // Tab starts from the level the model has without a Tab of this sitting: as saved, or as a pending yes gave it, so the
@@ -366,7 +403,7 @@ export function modelsKey(inp: { M: FleetModel; shape: string; chosen: readonly 
  */
 export function modelsLayout(M: FleetModel, st: ScreenState, lv: LineState, ms: ModelsState, cols: number, rows: number): { lines: Line[]; footMax: number } {
   const levelled = st.hand.flatMap((c) => (c.line.startsWith(TIER_LINE) ? [c.line.slice(TIER_LINE.length)] : []));
-  const p = modelsParts({ M, shape: lv.shape, chosen: lv.chosen, state: ms, levelled, note: st.msg || undefined }, cols);
+  const p = modelsParts({ M, shape: lv.shape, chosen: lv.chosen, state: ms, levelled, note: st.msg || undefined }, cols, rows);
   // the selected row's lines; with no row, the sentence that says why: either is kept whole (row 498; D-2187 add.409)
   const sel = p.rows.find((r) => r.sel)?.lines.length ?? Math.max(1, p.rows.reduce((n, r) => n + r.lines.length, 0));
   // the note of the last key leads the foot: it, the detail and the legend scroll together with PgUp and PgDn, so none is

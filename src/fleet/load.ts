@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { readCachedCatalog } from "../adapters/catalog-remote.js";
 import { artificialAnalysisFacts, MODEL_FACT_EFFORT as EFFORT } from "../adapters/model-facts.js";
-import { readDoctor, readModelsFirstSeen } from "../adapters/registry.js";
+import { probeScope, readDoctor, readModelsFirstSeen } from "../adapters/registry.js";
 import { INVENTORY_BLOCKS, type AuthHealth, type WorkerAdapter } from "../adapters/types.js";
 import { globalConfigDir, loadConfigWithMode, ownRepoOverlayPath, repoOverlayPath, type TickmarkrConfig } from "../config/config.js";
 import { inspectFleet } from "./inventory.js";
@@ -189,12 +189,15 @@ export function loadFleetSource(repoRoot: string, opts: FleetSourceOptions): Scr
   const userPath = join(globalDir, "config.yaml");
   const own = ownRepoOverlayPath(repoRoot), read = repoOverlayPath(repoRoot);
   const userText = configText(userPath), repoText = configText(read);
-  const raw = cleanHealth(readDoctor(repoRoot));
+  const saved = readDoctor(repoRoot), raw = cleanHealth(saved);
   let cfg: TickmarkrConfig | undefined;
   try { cfg = loadConfigWithMode(repoRoot, { userOverlayText: userText, repoOverlayText: repoText }).cfg; } catch { cfg = undefined; }
   const evidence = cfg && inspectFleet(repoRoot, cfg, opts.adapters, raw, now, opts.scan);
   const health = raw && evidence ? evidence.health : raw;
   return {
+    // Doctor resolves its scope against the saved identities, before inventory can mask
+    // a verdict from a different account. Neither staged edits nor sync suggestions apply.
+    doctorTargets: cfg && probeScope(cfg, {}, saved).filter(c => opts.adapters.some(a => a.id === c.adapter)).map(c => `${c.adapter}:${c.model}`),
     inventory: evidence?.inventory, activity: activity(repoRoot, now),
     inputs: { userText, repoText, health, adapters: opts.adapters, now },
     ctx: { dismissed: readDismissed(repoRoot), lastRun: lastRunDeaths(repoRoot), newModels: cfg ? newModels(repoRoot, cfg, health, now) : [] },

@@ -15,27 +15,35 @@
 #                    never hours; 900 is a generous default for a 7-task spec)
 #   <overseer-pane>  the pane that must hear about it (herdr pane id), e.g. wZ:p18S
 #   [poll-s]         poll interval, default 15
-# exit 0 LAUNCH_OK (a lock held by a LIVE pid; prints its contents) · exit 3 LAUNCH_OVERDUE (delivered) · exit 64 usage
+# exit 0 LAUNCH_OK (a run lock held by a LIVE pid) · exit 3 LAUNCH_OVERDUE (delivered) · exit 64 usage
 #
 # A lock is a launch only while its holder lives: a lock left by a crashed daemon (dead pid, or no pid
 # at all) is stale, proves nothing about the new GO, and the watch keeps waiting for a live holder.
-# `ps -p` answers for another user's process too, so EPERM never reads as death (lock.ts isPidLive).
+# Signal 0 probes liveness without sending a signal; EPERM is not proof of death.
 set -u
 LOCK="${1:-}"; DEADLINE="${2:-}"; PANE="${3:-}"; POLL="${4:-15}"
 [ -n "$LOCK" ] && [ -n "$DEADLINE" ] && [ -n "$PANE" ] || { echo "usage: watch-launch.sh <lock-path> <deadline-s> <overseer-pane> [poll-s]" >&2; exit 64; }
+[[ "$DEADLINE" =~ ^(0|[1-9][0-9]{0,8})$ && "$POLL" =~ ^[1-9][0-9]{0,8}$ ]] || { echo 'watch-launch.sh: expected a nonnegative deadline and positive poll seconds' >&2; exit 64; }
 start=$(date +%s)
 while :; do
-  if [ -f "$LOCK" ]; then
-    body=$(tr -d '\n' < "$LOCK" 2>/dev/null)
-    pid=$(printf '%s' "$body" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')
-    if [ -n "$pid" ] && ps -p "$pid" >/dev/null 2>&1; then
-      printf 'LAUNCH_OK %s %s\n' "$(date -u +%H:%M:%SZ)" "$body"
-      exit 0
-    fi
+  # compile and compile-refusal use this same file. Validate top-level fields
+  # together, not a PID substring (or a PID on another machine). A lock wake
+  # still needs the matching claim, journal and daemon ancestry check.
+  if [ -f "$LOCK" ] && body=$(node -e '
+    const lock = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    if (!Number.isSafeInteger(lock.pid) || lock.pid <= 0 || lock.pid > 0x7fffffff ||
+        typeof lock.runId !== "string" || !/^run-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(lock.runId) ||
+        (lock.host !== undefined && lock.host?.name !== require("os").hostname()) ||
+        (lock.startedAt !== undefined && !Number.isSafeInteger(lock.startedAt))) process.exit(1);
+    try { process.kill(lock.pid, 0); } catch (e) { if (e.code !== "EPERM") process.exit(1); }
+    process.stdout.write(JSON.stringify(lock));
+  ' "$LOCK" 2>/dev/null); then
+    printf 'LAUNCH_OK %s %s\n' "$(date -u +%H:%M:%SZ)" "$body"
+    exit 0
   fi
   now=$(date +%s)
   if [ $((now - start)) -ge "$DEADLINE" ]; then
-    msg="LAUNCH OVERDUE $(date -u +%H:%M:%SZ): no lock at $LOCK after ${DEADLINE}s — read the orchestrator pane NOW (sandbox denial? preflight refusal? unsubmitted GO?)"
+    msg="LAUNCH OVERDUE $(date -u +%H:%M:%SZ): no lock at $LOCK after ${DEADLINE}s meeting the live run checks — read the orchestrator pane NOW (sandbox denial? preflight refusal? unsubmitted GO?)"
     echo "LAUNCH_OVERDUE $msg"
     # Both deliveries, always: a pane the overseer reads AND a notification the operator sees.
     herdr pane run "$PANE" "$msg" >/dev/null 2>&1 || echo "  (pane delivery failed — the notification is the only path)"

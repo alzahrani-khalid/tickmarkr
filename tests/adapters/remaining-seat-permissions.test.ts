@@ -187,7 +187,11 @@ test("the auto and loop recipes describe confined and legacy role launches accur
     expect(skill).toContain("Legacy seats keep the released argv and report why they are unconfined");
     expect(skill).toContain("Confinement is opt-in (`TICKMARKR_SEAT_CONFINEMENT`): an opted-in probe that prompts or fails blocks launch.");
     expect(skill).not.toContain("A probe that prompts or fails to start makes that launch unavailable");
-    expect(skill).toContain("--permission-mode bypassPermissions"); // Direct ORCH launch recipe.
+    // Direct ORCH launches are restricted. Only the linked, single-seat exception can widen them.
+    expect(skill).toMatch(/agent start orchestrator --kind claude [^`\n]*--permission-mode dontAsk/);
+    expect(skill).not.toContain("--permission-mode bypassPermissions");
+    expect(skill).toContain("--bypass-permissions=<seat>");
+    expect(skill).toContain("../tickmarkr-overseer/SKILL.md#direct-agent-permissions");
     expect(skill).toContain("Optional Claude plugin");
   }
 });

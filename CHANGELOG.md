@@ -2,6 +2,15 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.37.0 — Smarter Fleet, safer automation
+
+- `tkr fleet` opens on your team. Compare recommendations, review changes before saving and see which jobs use a model. Saved choices stay visible when access checks go stale. Browse inventory and edit individual roles in **Advanced** (`tkr fleet --advanced`).
+- **Team across projects** lets you share saved job choices, see local exceptions and decide which projects should follow your defaults. It does not copy credentials or silently overwrite project restrictions.
+- **See new models** reads the signed-in Claude Code account's current local catalog. Preview a single version with **Check access** before configuring it. Confirmation can spend subscription quota. Discovery and access checks do not grant routing permission or replace pinned models.
+- For a direct seat, `tkr fleet --pick consult --require-current claude-code:opus` checks the actual pick against current provider and identity evidence. It refuses stale evidence and conflicting picks rather than silently changing the team.
+- Direct launches from Loop, Auto and Overseer use restricted permissions by default. An explicitly requested bypass needs confirmation for that named launch only. This does not alter daemon or `tkr do` permissions.
+- **Behavior change:** the pending-input watcher only alerts; it no longer submits drafts, even when automatic supersession was enabled. Supervisors now check live run ownership, approval tokens, journal endings and terminal delivery more carefully. Handoff limits count UTF-8 bytes.
+
 ## v2.36.0 — choose a workflow, approve one action, verify the result
 
 - `verify` now consistently refuses unsupported Git ref stores before running checks, including when reusing a baseline.

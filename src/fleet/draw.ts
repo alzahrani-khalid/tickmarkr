@@ -11,7 +11,9 @@ export type Line = Seg[];
 export const clean = (t: string): string => t.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]/g, "").replace(/\t/g, "  ").replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
 export const S = (text: string, style?: Style): Seg => (style ? { text: clean(text), style } : { text: clean(text) });
 // Cells, not characters: a wide character takes two and a combining mark none (the cockpit's own measure).
-export const width = cellWidth;
+// Plain printable ASCII (most table cells) occupies exactly one cell per code unit.
+// Anything else, including controls and joined emoji, still uses the cockpit's full measure.
+export const width = (t: string): number => /^[ -~]*$/u.test(t) ? t.length : cellWidth(t);
 /** The longest head of `t` that fits `w` cells; never a cluster cut in half, never more than `w`. */
 export const head = (t: string, w: number): string => { const cut = sliceCells(t, w); return cut.cells > w ? "" : cut.head; };
 export const fit = (t: string, w: number): string => { const shown = width(t) > w ? `${head(t, Math.max(0, w - 1))}…` : t; return shown + " ".repeat(Math.max(0, w - width(shown))); };
@@ -50,3 +52,18 @@ export const pct = (share: number): string => (share > 0 && share < 1 ? "<1%" : 
 export const windowFrom = (at: number, total: number, room: number): number => Math.max(0, Math.min(at - room + 1, total - room));
 
 export const cap = (t: string): string => (t ? t[0].toUpperCase() + t.slice(1) : t);
+
+/** One visual vocabulary for Fleet controls. Keep the words, not just the color,
+ * so hints are just as useful on a monochrome terminal. */
+export function shortcuts(pairs: string[]): Line {
+  return pairs.flatMap(pair => {
+    const at = pair.indexOf(" ");
+    return at < 0 ? [S(`  ${pair}`, "accent")] : [S(`  ${pair.slice(0, at)}`, "accent"), S(pair.slice(at), "dim")];
+  });
+}
+
+/** The right label never crowds the title. Both sides use terminal cells. */
+export function caption(title: string, right: string, cols: number, style: Style = "bold", rightStyle: Style = "dim"): Line {
+  return [S(`  ${fit(clean(title), cols - width(right) - 5)}`, style), S(` ${right}  `, rightStyle)];
+}
+export const divider = (cols: number): Line => [S(`  ${"─".repeat(cols - 4)}  `, "dim")];

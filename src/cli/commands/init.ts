@@ -929,11 +929,12 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
     output.write(`${doc}\n`);
     doc = "discovery shown above — full matrix any time with `tickmarkr doctor`";
     // The first run ends where every later `tickmarkr fleet` begins: your team, and what needs you.
-    // On a first install its first item is the team built from the models that just answered.
+    // This shares the guided entry point, not the separate advanced editor.
     const fleetAdapters = allAdapters();
     notes.push(await fleetScreenLoop(cwd, {
+      simple: true,
       load: () => loadFleetSource(cwd, { globalDir: gdir, adapters: fleetAdapters }),
-      probe: async () => { output.write(`${await doctor([], cwd, fleetAdapters, { banner: false, compact: true, globalDir: gdir })}\n`); },
+      probe: async (args = []) => { output.write(`${await doctor(args, cwd, fleetAdapters, { banner: false, compact: true, globalDir: gdir })}\n`); },
       input, output,
     }));
   }

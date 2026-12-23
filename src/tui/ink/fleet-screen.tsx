@@ -8,7 +8,7 @@ import { tiny } from "../../fleet/one-screen.js";
 import { derive, frame, initialScreen, press, type ScreenAction, type ScreenSource, type ScreenState, type Seg, type Style } from "../../fleet/screen.js";
 import { enterAltScreen, INK, inkInput, inkOutput } from "./frame.js";
 
-export type FleetScreenExit = Exclude<ScreenAction, { kind: "dismiss" | "restore" }>;
+export type FleetScreenExit = Exclude<ScreenAction, { kind: "dismiss" | "restore" }> & { simple?: ScreenState["simple"] };
 export interface FleetScreenProps {
   source: ScreenSource;
   /** one line shown on the first frame: what the last probe or save did */
@@ -23,10 +23,10 @@ export interface FleetScreenProps {
 }
 
 const STYLE: Record<Style, { bold?: boolean; dimColor?: boolean; color?: string; inverse?: boolean }> = {
-  bold: { bold: true }, dim: { dimColor: true }, head: { bold: true, dimColor: true }, key: { inverse: true },
+  bold: { bold: true }, dim: { dimColor: true }, head: { bold: true, color: INK.brand }, key: { inverse: true },
   ok: { color: INK.brand }, warn: { color: INK.warn }, fail: { color: INK.fail }, accent: { color: INK.brandBright },
 };
-const Cell = ({ seg }: { seg: Seg }) => <Text {...(seg.style ? STYLE[seg.style] : {})}>{seg.text}</Text>;
+const Cell = ({ seg }: { seg: Seg }) => <Text {...(seg.style ? STYLE[seg.style] : {})} {...(seg.selected ? { bold: true, dimColor: false } : {})}>{seg.text}</Text>;
 
 /** Runs a write that remembers an answer; false when it failed. */
 const remembered = (write: () => void): boolean => { try { write(); return true; } catch { return false; } };
@@ -97,12 +97,17 @@ function FleetScreen({ source: first, note, resume, onDismiss, onRestore, column
       // Between a resize and its repaint no key acts: the frame shown is not the window's any more.
       if (shown.cols !== currentSize.cols || shown.rows !== currentSize.rows) continue;
       const visible = shown.state === state && shown.source === source;
+      if (name === "esc" && leaving) {
+        // Escape dismisses only the quit question, not the page beneath it.
+        live.current = { source, state: { ...state, msg: "" }, leaving: false };
+        continue;
+      }
       const { state: next, action } = press(source, state, name, currentSize);
       if (action?.kind === "quit" && action.unsaved) {
         if (leaving && visible && shown.leaving) return exit(action);
         // Close every view/chooser first, so the question and its s action are both available.
         // A repeated q before this frame is drawn cannot confirm an unseen question (add.397).
-        if (!leaving) live.current = { source, leaving: true, state: { ...next, view: "home", choose: null, pick: null, item: null, scroll: 0,
+        if (!leaving) live.current = { source, leaving: true, state: { ...next, view: "home", panel: undefined, choose: null, pick: null, item: null, scroll: 0,
           msg: `${action.unsaved} ${action.unsaved === 1 ? "change is" : "changes are"} not saved. q again quits without saving; s reviews.` } };
       } else if (action?.kind === "dismiss") {
         const need = derive(source, state).items.find((n) => n.id === action.id);
@@ -115,11 +120,14 @@ function FleetScreen({ source: first, note, resume, onDismiss, onRestore, column
         const kept = remembered(() => onRestore?.(action.signature));
         live.current = { leaving: false, state: kept ? next : { ...next, msg: "Asked again for now. The change could not be written down." },
           source: { ...source, ctx: { ...source.ctx, dismissed: new Set([...(source.ctx.dismissed ?? [])].filter((s) => s !== action.signature)) } } };
+      } else if ((action?.kind === "probe" || action?.kind === "approve" || action?.kind === "advanced" || action?.kind === "projects") && (names.length !== 1 || !visible)) {
+        // A paste or a queued Enter cannot approve a live call before its scope is shown.
+        break;
       } else if (action?.kind === "save" && (names.length > 1 || !visible)) {
         live.current = { source, leaving: false, state: { ...state, msg: "Press Enter to save." } };
         break;
       } else if (action) {
-        return exit(action);
+        return exit(state.simple && action.kind !== "quit" ? { ...action, simple: state.simple } : action);
       } else {
         live.current = { source, state: next, leaving: false };
       }

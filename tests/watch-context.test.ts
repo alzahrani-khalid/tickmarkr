@@ -642,6 +642,45 @@ describe("watch-context.sh supervision (SUP-05)", () => {
     expect(w.out()).not.toContain("12%");
   }, 30_000);
 
+  test.each([
+    ["transcript ctx label", ["other worker: ctx 95%", INPUT_RULE, "❯", MARKED(10)], false],
+    ["quoted Codex footer", ["Context 99% used", "›", "  gpt-next · Context 17% used · weekly 96% left"], false],
+    ["quoted size and no status", ["Context 99% used", INPUT_RULE, "❯", NO_PCT], true],
+    ["ambiguous reading", [INPUT_RULE, "❯", "ctx 25% │ ctx 95%"], true],
+    ["two status rows", [INPUT_RULE, "❯", "ctx 25%", "Context 95% used"], true],
+    ["impossible percentage", [INPUT_RULE, "❯", "ctx 187%"], true],
+    ["quota alone", ["›", "gpt-future weekly 96% left"], true],
+  ] as const)("%s never authorizes a destructive send", async (_case, lines, unreadable) => {
+    const repo = seedRepo(), handoff = join(repo, "HANDOFF.md");
+    writeFileSync(handoff, "fresh\n");
+    const stub = makeStub(repo, lines.join("\n"), { raw: true });
+    const w = watch(stub, repo, ["overseer", "watch-seat", "60", "75", handoff, "1", "1"],
+      { TKR_AUTO_CLEAR: "1", TKR_CLEAR_SETTLE_S: "0" });
+    await expectClosed(w, "WATCH_CAP_REACHED");
+    expect(w.out().includes("CONTEXT_UNREADABLE ")).toBe(unreadable);
+    expect(calls(stub).filter(l => l.includes("agent prompt"))).toEqual([]);
+  });
+
+  test.each(["ctx 84%", "UnknownCLI · Context 84% used · weekly 96% left", "NewModel │ ███── 84%"])(
+    "a current status field needs no fixed version: %s", async line => {
+      const repo = seedRepo();
+      const stub = makeStub(repo, `›\n${line}`, { raw: true });
+      const w = watch(stub, repo, ["consult", "fresh-seat", "60", "75", "", "1", "1"]);
+      await expectClosed(w, "CONTEXT_ACT_UNSAFE fresh-seat 84%");
+    });
+
+  test.each([[false, false], [true, false], [true, true]])("a failed clear or re-brief send never claims a successful handoff (rebrief=%s, zero=%s)", async (rebrief, zero) => {
+    const repo = seedRepo(), handoff = join(repo, "HANDOFF.md");
+    writeFileSync(handoff, "fresh\n");
+    const stub = makeStub(repo, MARKED(80));
+    const host = join(stub.dir, "herdr");
+    writeFileSync(host, readFileSync(host, "utf8").replace('"agent prompt")', `"agent prompt")\n    if [ "$4" ${rebrief ? "!=" : "="} "/clear" ]; then echo '{"error":{"code":"pane_not_found"}}'; exit ${zero ? 0 : 1}; fi`));
+    const w = watch(stub, repo, ["overseer", "send-seat", "60", "75", handoff, "1", "1"], { TKR_AUTO_CLEAR: "1" });
+    await expectClosed(w, rebrief ? "CONTEXT_REBRIEF_FAILED" : "CONTEXT_CLEAR_UNVERIFIED");
+    expect(w.out()).not.toContain("CONTEXT_CLEARED");
+    expect(calls(stub).filter(l => l.includes("agent prompt"))).toHaveLength(rebrief ? 2 : 1);
+  });
+
   test("test: a window carrying no input rule at all reports unreadable rather than guessing at a banner, which is also the control proving the other fixtures are read BECAUSE of the rule and not in spite of it", async () => {
     const repo = seedRepo();
     const handoff = join(repo, "HANDOFF.md");

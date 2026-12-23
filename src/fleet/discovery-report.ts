@@ -7,7 +7,7 @@ export function probePreview(paths: string[]) {
 
 export function capabilities(a: WorkerAdapter, sources: string[]) {
   return {
-    offlineListing: a.id === "codex" ? "codex-cache" : null,
+    offlineListing: a.id === "codex" ? "codex-cache" : a.id === "claude-code" ? "claude-catalog" : null,
     offlineHints: sources,
     doctorFallback: true,
     doctorListing: !!(a.listModels || a.listModelsResult || a.probeListsModels),

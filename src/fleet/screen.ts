@@ -1,6 +1,6 @@
 // The fleet screen, as pure functions: frame() draws it as lines of styled segments, press() turns
-// a key into the next state and at most one action for the caller. Home is the one screen of
-// one-screen.ts (row 499; D-2187 add.363); `fleet --plain` prints it too (plainOne), every section and every item.
+// a key into the next state and at most one action for the caller. The guided home opens the
+// advanced workspace on request. `fleet --plain` keeps the full one-screen report.
 // The Ink mount, `fleet --plain` and the tests all drive these two functions.
 import { basename, dirname } from "node:path";
 import { loadConfigWithMode } from "../config/config.js";
@@ -17,15 +17,20 @@ import { ruleList } from "./rules.js";
 import { keptOut } from "./kept.js";
 import { lineOf } from "./lines.js";
 import { itemLayout, type ItemViewInput } from "./item-view.js";
-import { cursorTargets, oneScreen, type OneScreenInput, type Pending, smallScreen, tiny } from "./one-screen.js";
+import { cursorTargets, flow, oneScreen, type OneScreenInput, type Pending, smallScreen, tiny } from "./one-screen.js";
 import { SAMPLE, STALE_DAYS, buildFleetModel, splitKey, evidenceAgeDays, type FleetInputs, type FleetModel } from "./model.js";
 import { type Need, needs, type NeedsContext, needSignature } from "./needs.js";
+import { actionFrame, actionKey, chooseLevel, closeDialog, type Dialog, type FleetAction, guide, requestPreview, shortRole, showDialog } from "./action-view.js";
+import { jobs, simpleFrame, simpleKey, start, type Simple } from "./simple.js";
+import { navigate, panelEntry, panelFrame, tabBar, type Panel, type WorkspaceData } from "./workspace.js";
 
 export type { Line, Seg, Style } from "./draw.js";
 /** `paths` are where the two layers are written; `labels` are how the screen names them. */
 export interface ScreenSource {
   inventory?: import("./inventory.js").Inventory;
   activity?: import("./succession.js").Activity;
+  doctorTargets?: readonly string[];
+  workspace?: WorkspaceData;
   inputs: FleetInputs; ctx: NeedsContext; paths: Record<Layer, string>; labels?: Record<Layer, string>;
   /** Set in a linked worktree with no config of its own: the main checkout's file the repo layer was read from. A save never writes there. */
   inherited?: string;
@@ -34,8 +39,8 @@ export interface ScreenSource {
 export const readFrom = (src: ScreenSource, layer: Layer): string => (layer === "repo" && src.inherited) || src.paths[layer];
 const readLabel = (src: ScreenSource, layer: Layer): string => (layer === "repo" && src.inherited) || label(src, layer);
 /**
- * `sel` is the one cursor of the one screen: a place of cursorTargets(), over the mode, every WORKERS
- * row, judge, review, consult, every KEPT OUT row and its + row, then every item (row 499; D-2187
+ * `sel` is the one cursor of the one screen: a place of cursorTargets(), over the mode, every item,
+ * every WORKERS row, judge, review, consult, every KEPT OUT row and its + row (row 499; D-2187
  * add.363). `log` is what was done, in order, for `u`: "y:<id>", "n:<the signature a no is remembered
  * by>" or "h:<the line changed by hand>". `hand` holds the lines changed by hand, one choice a line, in
  * the order they were made; `item` the item opened; `rule` the KEPT OUT rule opened; `choose` the one-row
@@ -44,8 +49,12 @@ const readLabel = (src: ScreenSource, layer: Layer): string => (layer === "repo"
  * models view in its keep-out form (rows 499, 500; D-2187 add.363); the 2.26.1 tick lists are gone.
  */
 export interface ScreenState {
-  sel: number; yes: string[]; view: "home" | "item" | "save" | "rule" | "line" | "models" | "help"; scroll: number; msg: string; log: string[];
+  sel: number; yes: string[]; view: "home" | "action" | "item" | "probe" | "save" | "rule" | "line" | "models" | "help"; scroll: number; msg: string; log: string[];
   hand: HandChoice[];
+  panel?: Panel;
+  simple?: Simple;
+  confirmed?: boolean;
+  dialog?: Dialog;
   /** a KEPT OUT rule opened: its list (as KEPT OUT names it) and the entry (row 500) */
   rule?: { list: string; rule: string; at?: number } | null;
   /** the 2.26.1 tick list is gone (row 499); kept only so a caller that clears it (the Ink mount's q) still compiles */
@@ -77,7 +86,7 @@ const WAY: Record<string, Way | undefined> = { complexity: "complexity", order: 
 /** What was answered and changed by hand and not yet saved: carried through a probe, which reopens the screen. */
 /** `staged`: the yes each opened item staged, carried whole so a probe keeps the very edits answered (row 500; D-2187 add.421). */
 export interface Kept { yes: string[]; hand: HandChoice[]; staged?: Record<string, Need>; order?: string[] }
-export type ScreenAction =
+export type ScreenAction = FleetAction
   | { kind: "quit"; unsaved: number } | { kind: "probe"; keep?: Kept } | { kind: "dismiss"; id: string } | { kind: "restore"; signature: string }
   | { kind: "save"; texts: Texts; touched: Layer[] };
 export const initialScreen = (): ScreenState => ({ sel: 0, yes: [], view: "home", scroll: 0, msg: "", log: [], hand: [], line: null, item: null, choose: null });
@@ -385,9 +394,14 @@ const chooseRow = (c: NonNullable<ScreenState["choose"]>): string =>
   `open which? ${c.ids.map((id, i) => (i === c.at ? `▸ ${id}` : `  ${id}`)).join("  ")}   ↑↓ Enter · Esc back`;
 /** `?`: every key of the one screen with its sentence (contract 5.2), and the three legend rows of 5.3. */
 const HELP: Array<[string, string]> = [
-  ["↑↓ k j", "move the cursor over the mode, the lines, KEPT OUT and the items"], ["Enter", "opens what the cursor is on: a line, or an item"],
-  ["y n", "answer the item under the cursor: a yes joins NOT SAVED, a no is not asked again"], ["s", "opens the save; with nothing pending, Nothing to save."],
-  ["u", "undoes the last answer or change"], ["r", "checks every model again, keeping what is not saved"], ["?", "this help"], ["q", "quits, saying what is not saved"],
+  ["g", "guided setup: preview a subscription team before approving it"],
+  ["v l p", "in details: qualify one worker, set its level, or preview an upgrade"],
+  ["e", "Team: full role editor. Settings: advanced membership and steering"],
+  ["Tab ←→", "switch sections; 1–5 jump directly; / searches models or updates"],
+  ["↑↓ k j", "move between the mode, questions, team and rules"], ["a w b", "jump to actions, workers or blocked models"],
+  ["Enter", "open a question, edit a line or inspect a rule"],
+  ["y n", "stage a yes or remember a no; Esc leaves the question for later"], ["s", "review staged changes; Enter confirms the save"],
+  ["u", "undoes the last answer or change"], ["r", "preview live checks; Enter spends quota, Esc cancels"], ["?", "this help"], ["q", "quits, saying what is not saved"],
 ];
 const LEGEND = ["complexity = the 1-10 number a task gets when its spec is compiled", "score = Artificial Analysis Intelligence · price = list price per million tokens, in / out",
   `share = counted over ${SAMPLE} sample tasks, ${SAMPLE / 10} at each complexity`];
@@ -517,17 +531,23 @@ export function frame(src: ScreenSource, st: ScreenState, cols = 80, rows = 24, 
   // below 80 by 20 the one screen and every view it opens are one sentence (5.2); `--plain` is unchanged
   if (!plain && tiny(cols, rows)) return smallScreen(cols, rows);
   // home is the one screen; `plain` is the 2.26 text of plainScreen (the command prints plainOne: the one screen)
+  if (d.base && st.view === "action" && st.dialog && !plain) return actionFrame(st.dialog, cols, rows, st.scroll);
   if (d.base && st.view === "models" && st.line && st.models && !plain) return modelsFrame(lineInput(src, st, st.line).inp.M, st, st.line, st.models, cols, rows);
   if (d.base && st.view === "line" && st.line && !plain) return lineFrame(src, st, st.line, cols, rows);
   if (d.base && st.view === "rule" && st.rule && !plain) {
     const win = ruleWindow(d, st, cols, rows);
     if (win) return win.lines;
   }
+  if (d.base && st.view === "probe" && !plain) return probeWindow(src, st, cols, rows).lines;
   if (d.base && st.view === "save" && !plain) return saveFrame(src, st, d, cols, rows).lines;
   // an item opened with Enter (5.8; row 500; D-2187 add.363): the 2.26.1 details view is gone
   const opened = st.view === "item" && !plain ? itemInput(src, st, d) : undefined;
   if (opened) return itemLayout(opened, cols, rows).lines;
-  if (d.base && (st.view === "home" || st.view === "item") && !plain) return oneScreen(oneInput(src, st, d, st.choose ? chooseRow(st.choose) : st.msg || (src.inventory ? `Inventory: tkr fleet scan · ${src.inventory.probes.length} paths to check (tkr fleet sync)` : "")), cols, rows);
+  if (d.base && (st.view === "home" || st.view === "item") && !plain) {
+    if (st.simple) return simpleFrame(src, d, st.simple, cols, rows, st.msg, projectOf(src));
+    if (st.panel) return panelFrame(src, d.base, M ?? d.base, st.panel, cols, rows, { pending: d.said.length + d.changed.length, refused: d.refused, msg: st.msg });
+    return oneScreen(homeInput(src, st, d, cols), cols, rows);
+  }
   // a message too long for one row takes a second one from the body, so its end is never cut off
   const said = st.msg ? wrap(st.msg, cols - 4) : [];
   const note = said.length > 2 ? [said[0], `${said[1]} …`] : said;
@@ -543,12 +563,13 @@ export function frame(src: ScreenSource, st: ScreenState, cols = 80, rows = 24, 
   } else {
     const age = evidenceAgeDays(d.base);
     // a narrow terminal says the same in fewer words: the age of the probe is what a team rests on, and is never cut off
-    out.push([S(cols < 80 ? " fleet" : " tickmarkr fleet", "bold"), S("  mode ", "dim"), S(M.mode.mode, "accent"),
+    if (st.view === "help") out.push([S(" tickmarkr fleet", "bold"), S("   Keyboard shortcuts", "accent")]);
+    else out.push([S(cols < 80 ? " fleet" : " tickmarkr fleet", "bold"), S("  mode ", "dim"), S(M.mode.mode, "accent"),
       ...(d.base.hasProbe ? [S(cols < 80 ? `  ${M.working} working` : `  ${M.working} ${M.working === 1 ? "model" : "models"} working`, M.working ? undefined : "fail"),
         ...(age === undefined ? [] : [S(age < 1 ? " · probed today" : ` · probed ${Math.floor(age)} ${Math.floor(age) === 1 ? "day" : "days"} ago`, age > STALE_DAYS ? "warn" : "dim")])] : [S("  not probed yet", "warn")])]);
     if (st.view === "help") {
       // each key's sentence wraps beside its key, whole at 80 columns
-      body = [[S(" KEYS", "bold")], ...HELP.flatMap(([k, t]) => wrap(t, cols - 12).map((r, i): Line => [S(`  ${fit(i ? "" : k, 8)}`, "bold"), S(r)])), [S("")], ...LEGEND.flatMap((t) => wrap(t, cols - 4).map((r): Line => [S("  "), S(r, "dim")]))];
+      body = [[S("")], ...HELP.flatMap(([k, t]) => wrap(t, cols - 12).map((r, i): Line => [S(`  ${fit(i ? "" : k, 8)}`, "bold"), S(r)])), [S("")], ...LEGEND.flatMap((t) => wrap(t, cols - 4).map((r): Line => [S("  "), S(r, "dim")]))];
       keys = [["Esc", "back"]];
     } else {
       const sel = Math.min(st.sel, Math.max(0, d.items.length - 1));
@@ -685,18 +706,89 @@ function keepKey(src: ScreenSource, st: ScreenState, ms: ModelsState, d: Derived
   return { ...stageList(src, st, work, [...listOf(M, work), t]), msg: `${t} kept out of all work, not saved yet.` };
 }
 
+// Keep the exact review (including scope and consequences). Guided users must
+// reach its end and select a positive choice; another Enter alone cancels.
+function decisionWindow(body: Line[], label: string, st: ScreenState, cols: number, rows: number, extra = "") {
+  const room = rows - 4, max = Math.max(0, body.length - room), top = Math.min(max, st.scroll);
+  const lines = body.slice(top, top + room);
+  while (lines.length < room) lines.push([]);
+  const yes = st.confirmed && top === max;
+  if (top < max) lines.push([], [S("  Review the remaining details before deciding.", "dim")], [], [S("  ↓ scroll  Enter next page  Esc cancel")]);
+  else lines.push([S(`  ${yes ? " " : "▸"} Not now`, yes ? "dim" : "key")], [S(`  ${yes ? "▸" : " "} ${label}`, yes ? "key" : "dim")],
+    [S(st.msg ? `  ${st.msg}` : "", "warn")], [S(`  ↑↓ choose  Enter ${yes ? "confirm" : "cancel"}  Esc back${extra}`)]);
+  return { lines: lines.map(l => clip(l, cols)), max };
+}
+
+function decisionKey(st: ScreenState, key: string, max: number, rows: number): ScreenState | undefined {
+  const top = Math.min(st.scroll, max);
+  if (key === "enter" && top < max) return { ...st, scroll: Math.min(max, top + rows - 4), confirmed: false };
+  if (key === "esc" || (key === "enter" && !st.confirmed)) return { ...st, view: "home", scroll: 0, confirmed: false, lines: false };
+  if (key === "enter") return; // the original writer or doctor receives the approved action
+  if (key === "down" && top === max) return { ...st, confirmed: true };
+  if (key === "up" && st.confirmed) return { ...st, confirmed: false };
+  const step = key === "up" ? -1 : key === "down" ? 1 : 0;
+  return { ...st, confirmed: false, scroll: Math.max(0, Math.min(max, top + step)) };
+}
+
 /** The save opened (5.7; row 499 (h); D-2187 add.363): its body, or with `d` the file lines, at a size; nothing here writes. */
 function saveFrame(src: ScreenSource, st: ScreenState, d: Derived, cols: number, rows: number) {
   const refused = !!d.refused || !d.texts, lines = !!st.lines && !refused;
   const body = lines ? [[S("tickmarkr fleet", "bold"), S("  the file lines, as they are written", "dim")], [S("")], ...fileLines(src, d, cols)]
-    : saveBody(src, d, oneInput(src, st, d).pending, projectOf(src), cols);
+    : saveBody(src, d, oneInput(src, st, d).pending, projectOf(src), cols, !!st.simple);
+  if (st.simple && !refused && !lines) return decisionWindow(body, "Save these settings", st, cols, rows, "  d file changes");
+  if (st.simple && lines) return saveWindow(body, "↑↓ scroll · d or Esc back to review", "", cols, rows, st.scroll);
   return saveWindow(body, saveKeys(refused, lines), st.msg, cols, rows, st.scroll);
+}
+
+/** The overview and the cursor share one layout; the plain report still expands every rule. */
+function homeInput(src: ScreenSource, st: ScreenState, d: Derived, cols: number): OneScreenInput {
+  const installed = src.inventory?.adapters.filter(a => a.cli && a.cli !== "absent").length;
+  const note = st.choose ? chooseRow(st.choose) : st.msg;
+  const saved = src.workspace?.policy;
+  const policy = saved === "unreadable" ? "Unavailable · check Settings" : saved
+    ? `${saved.preference} · ${saved.updates} · ${saved.paid ? "paid APIs permitted" : "subscriptions only"}` : undefined;
+  const view = src.workspace?.inventory;
+  const upgrades = view && new Set(view.succession.filter(s => s.available === "listed" && src.workspace?.savedWorkers?.get(s.from) !== s.to).map(s => s.to)).size;
+  const inventory = view?.adapters.reduce((total, a) => total + a.models.length, 0);
+  return { ...oneInput(src, st, d, note), home: { navigation: tabBar("Overview", cols), installed, policy, upgrades, inventory,
+    checks: src.inventory?.probes.length, choosing: !!st.choose, undo: !!st.log.length } };
+}
+
+// Guided refresh is exactly the sync delta. Never pass an empty selection
+// through to doctor: no --model flags would mean the entire default scope.
+export function guidedChecks(src: ScreenSource): readonly string[] {
+  return src.inventory?.probes ?? src.doctorTargets ?? [];
+}
+function probeWindow(src: ScreenSource, st: ScreenState, cols: number, rows: number) {
+  const targets = st.simple ? guidedChecks(src) : src.doctorTargets ?? [];
+  if (st.simple && !targets.length) return { max: 0, lines: saveWindow([
+    [S("  No suggested checks right now.", "bold")], [S("  To review the full configured list, open Advanced and press r.")],
+  ], "Enter back · Esc back", "No model calls.", cols, rows, st.scroll).lines };
+  if (st.simple) {
+    const body: Line[] = [
+      [S("  Check model access?", "bold")], [],
+      [S("  ! Uses model quota and may incur API charges. Failed calls can retry.", "warn")],
+      [S("  Only the models suggested by fleet sync. This updates saved checks.")], [],
+      [S(`  Models to check (${targets.length})`, "head")],
+      ...targets.flatMap(id => flow([S("    "), S(id)], cols, 4)),
+    ];
+    return decisionWindow(body, "Run these checks", st, cols, rows);
+  }
+  const body: Line[] = [
+    [S("  LIVE CHECKS", "bold"), S("   tkr doctor  ·  saved configuration", "dim")], [],
+    [S("  Uses model quota and may incur API charges.", "warn")],
+    [S("  Checks installed CLIs and models. Failed calls may be retried.")],
+    [S("  Updates local health and catalog data. Does not save your edits.")], [],
+    [S(`  DEFAULT SCOPE (${targets.length})`, "head"), S("   not limited to fleet sync suggestions", "dim")],
+    ...targets.flatMap(id => flow([S("    "), S(id)], cols, 4)),
+  ];
+  return saveWindow(body, "↑↓ scroll · Esc cancel · Enter run doctor", "Confirm only if you approve these live checks.", cols, rows, st.scroll);
 }
 
 /** What each place of the home cursor is on, at this size: the one screen's cursorTargets (row 499; D-2187 add.363). */
 export function homeTargets(src: ScreenSource, st: ScreenState, size: { cols: number; rows: number } = { cols: 80, rows: 24 }): string[] {
   const d = derive(src, st);
-  return d.base ? cursorTargets(oneInput(src, st, d, st.msg), size.cols, size.rows) : [];
+  return d.base && !st.panel && !st.simple ? cursorTargets(homeInput(src, st, d, size.cols), size.cols, size.rows) : [];
 }
 
 /** A key name: "up", "down", "enter", "esc", or one character. */
@@ -719,7 +811,7 @@ export function press(src: ScreenSource, st0: ScreenState, key: string, size: { 
     if (next.models?.foot) next.models.foot = Math.min(next.models.foot, modelsLayout(lineInput(src, next, next.line!).inp.M, next, next.line!, next.models, size.cols, size.rows).footMax);
     return { state: next };
   }
-  if (key === "q" || key === "ctrl-c") return { state: st, action: { kind: "quit", unsaved: d.said.length + d.changed.length } };
+  if ((key === "q" && !(st.view === "home" && st.panel?.typing && !tiny(size.cols, size.rows))) || key === "ctrl-c") return { state: st, action: { kind: "quit", unsaved: d.said.length + d.changed.length } };
   // below 80 by 20, in every view, no key but q does anything; what is pending is kept for the larger window
   if (tiny(size.cols, size.rows)) return { state: st0 };
   if (!d.base) {
@@ -744,7 +836,45 @@ export function press(src: ScreenSource, st0: ScreenState, key: string, size: { 
     return { state: { ...unordered(st, item.id), ...next, yes: st.yes.filter((x) => x !== item.id), log: [...st.log.filter((e) => e !== `y:${item.id}`), `n:${needSignature(item)}`],
       msg: "Left as it is: not asked again until something changes. u undoes." }, action: { kind: "dismiss", id: item.id } };
   };
+  if (st.view === "action" && st.dialog) {
+    if (st.dialog.kind === "role" && key === "e") {
+      if (st.simple?.page === "jobs") {
+        const selection = simpleKey(src, d, st.simple, "enter");
+        if (selection && typeof selection === "object" && "role" in selection) {
+          const ids = [...SHAPES, "judge", "review", "consult"];
+          return press(src, { ...closeDialog(st), simple: undefined, panel: { tab: "Team", at: ids.indexOf(selection.role), query: "" } }, "e", size);
+        }
+      }
+      return press(src, closeDialog(st), "e", size);
+    }
+    const result = actionKey(st, d, st.dialog, key, size.cols, size.rows);
+    // A staged change switches to a different menu. Never carry the old index
+    // onto Undo or Advanced when the next Enter should open the review.
+    if (st.simple && result.state.hand !== st.hand) result.state = { ...result.state, msg: "", simple: start() };
+    return result;
+  }
+  if (st.view === "probe") {
+    if (st.simple) {
+      if (!guidedChecks(src).length) return { state: { ...st, view: "home", scroll: 0, confirmed: false } };
+      const { max } = probeWindow(src, st, size.cols, size.rows);
+      const next = decisionKey(st, key, max, size.rows);
+      if (next) return { state: next };
+    }
+    if (key === "esc") return { state: { ...st, view: st.item ? "item" : "home", scroll: 0 } };
+    if (key === "enter") return { state: st, action: { kind: "probe", keep: { yes: st.yes, hand: st.hand, ...(st.staged ? { staged: st.staged } : {}), ...(d.said.length > 1 ? { order: d.said.map((i) => i.id) } : {}) } } };
+    const step = key === "up" || key === "k" ? -1 : key === "down" || key === "j" ? 1 : 0;
+    const { max } = probeWindow(src, st, size.cols, size.rows);
+    return { state: { ...st, scroll: Math.max(0, Math.min(max, Math.min(max, st.scroll) + step)) } };
+  }
   if (st.view === "save") {
+    if (st.simple && d.texts && !d.refused) {
+      if (key === "d" || (key === "esc" && st.lines)) return { state: { ...st, lines: !st.lines, scroll: 0, confirmed: false } };
+      if (st.lines && key === "enter") return { state: st };
+      if (!st.lines) {
+        const next = decisionKey(st, key, saveFrame(src, st, d, size.cols, size.rows).max, size.rows);
+        if (next) return { state: next };
+      }
+    }
     if (key === "esc") return { state: { ...st, view: "home", scroll: 0, lines: false } };
     const max = saveFrame(src, st, d, size.cols, size.rows).max;
     if (key === "up" || key === "k") return { state: { ...st, scroll: Math.max(0, Math.min(st.scroll, max) - 1) } };
@@ -762,6 +892,7 @@ export function press(src: ScreenSource, st0: ScreenState, key: string, size: { 
     // the scroll limit is read from the frame drawn, its message included (row 500; D-2187 add.420)
     const item = d.items.find((i) => i.id === st.item), inp = itemInput(src, { ...st, msg: st0.msg }, d);
     if (!item || !inp || key === "esc") return { state: { ...st, view: "home", item: null, scroll: 0 } };
+    if (key === "r") return { state: { ...st, view: "probe", scroll: 0 } };
     // ↑↓ PgUp PgDn reach every row that does not fit: nothing of the item is cut (row 500; D-2187 add.363)
     const step = ({ up: -1, down: 1, k: -1, j: 1, pgup: -(size.rows - 4), pgdown: size.rows - 4 } as Record<string, number>)[key];
     if (step) {
@@ -793,6 +924,29 @@ export function press(src: ScreenSource, st0: ScreenState, key: string, size: { 
     }
     return { ...st, choose: null };
   };
+  if (st.simple) {
+    const intent = simpleKey(src, d, st.simple, key);
+    if (intent === "projects") return { state: st, action: { kind: "projects" } };
+    if (intent === "check") return { state: { ...st, view: "probe", scroll: 0, confirmed: false } };
+    if (intent === "save") return { state: { ...st, view: "save", scroll: 0, lines: false, confirmed: false } };
+    if (intent === "undo" || key === "u" || key === "s") {
+      const result = press(src, { ...st, simple: undefined }, intent === "undo" ? "u" : key, size);
+      return { ...result, state: { ...result.state, simple: start() } };
+    }
+    if (intent === "advanced") return { state: { ...st, simple: undefined, msg: "Esc returns to your team." } };
+    if (intent && typeof intent === "object") {
+      if ("role" in intent) return { state: showDialog(st, shortRole(M, intent.role, src.workspace, jobs[intent.role])) };
+      if ("level" in intent) return { state: showDialog(st, chooseLevel(M, intent.level, true)) };
+      if ("preview" in intent) return requestPreview(st, intent.preview, d);
+      return { state: { ...st, simple: intent } };
+    }
+    // Preserve quick jumps into the advanced workspace, never interpret an
+    // unrecognized key as an action against a hidden advanced row.
+    if (key === "r" && !d.said.length && !d.changed.length) return { state: { ...st, view: "probe", scroll: 0, confirmed: false } };
+    if (["1", "2", "3", "4", "5", "tab", "/", "g", "?"].includes(key))
+      return press(src, { ...st, simple: undefined }, key, size);
+    return { state: st };
+  }
   if (st.choose) {
     const c = st.choose, end = c.ids.length - 1;
     if (key === "esc") return { state: { ...st, choose: null } };
@@ -800,17 +954,42 @@ export function press(src: ScreenSource, st0: ScreenState, key: string, size: { 
     if (key === "down" || key === "j" || key === "right") return { state: { ...st, choose: { ...c, at: Math.min(end, c.at + 1) } } };
     return key === "enter" ? { state: open(c.ids[c.at]) } : { state: st };
   }
-  // The one screen (row 499; D-2187 add.363): ONE cursor over one list, the mode, every WORKERS row,
-  // judge, review, consult, every KEPT OUT row and its + row, then every item. There is no second
-  // list of lines to move over, and no key here writes: a change waits in NOT SAVED for the save.
-  const targets = homeTargets(src, st, size);
-  // below 80 by 20 no key but q (and a resize) does anything; what is pending is kept
-  if (!targets.length) return { state: st0 };
-  const at = Math.max(0, Math.min(st.sel, targets.length - 1)), on = targets[at];
+  if (!st.panel && key === "esc") return { state: { ...st, simple: start() } };
+  if (!st.panel?.typing) {
+    const busy = d.said.length > 0 || d.changed.length > 0;
+    const blocked = { state: { ...st, msg: "Review (s) or undo (u) pending changes first." } };
+    if (key === "g") return busy ? blocked : { state: showDialog(st, guide(M, src.workspace)) };
+    if (st.panel?.tab === "Settings" && key === "e" && st.panel.detail === undefined)
+      return busy ? blocked : { state: st, action: { kind: "advanced" } };
+    if (st.panel?.tab === "Team" && (key === "e" || key === "enter")) {
+      const id = panelEntry(src, d.base, M, st.panel)?.edit;
+      if (id) return { state: key === "e" ? open(id) : showDialog(st, shortRole(M, id, src.workspace)) };
+    }
+    if (st.panel?.detail !== undefined && ["v", "l", "p", "c"].includes(key)) {
+      const row = panelEntry(src, d.base, M, st.panel), target = row?.modelKey;
+      if (!target) return { state: st };
+      if (key === "l" && row.listed) return { state: showDialog(st, chooseLevel(M, target)) };
+      if (busy) return blocked;
+      if (key === "c" && row.access) return requestPreview(st, { kind: "access", key: target }, d);
+      if (key === "v" && row.challenge) return requestPreview(st, { kind: "challenge", key: target }, d);
+      if (key === "p" && row.listed && row.from) return requestPreview(st, { kind: "upgrade", from: row.from, to: target }, d);
+    }
+  }
+  // A panel owns its cursor. Never let a key fall through to an obscured Overview row.
+  const nav = navigate(src, d.base, M, st.panel, key, size.cols, size.rows);
+  if (nav && !nav.edit) return { state: { ...st, panel: nav.panel } };
+  if (st.panel && !nav?.edit && !["r", "?", "s", "u", "a", "w", "b"].includes(key)) return { state: st };
+  const jump = key === "a" || key === "w" || key === "b";
+  const targets = st.panel && !jump ? [] : homeTargets(src, jump ? { ...st, panel: undefined } : st, size);
+  const at = Math.max(0, Math.min(st.sel, targets.length - 1)), on = nav?.edit ?? targets[at] ?? "";
   if (key === "up" || key === "k") return { state: { ...st, sel: Math.max(0, at - 1) } };
   if (key === "down" || key === "j") return { state: { ...st, sel: Math.min(targets.length - 1, at + 1) } };
-  // a probe reopens the screen: what is answered and changed and not yet saved goes with it
-  if (key === "r") return { state: st, action: { kind: "probe", keep: { yes: st.yes, hand: st.hand, ...(st.staged ? { staged: st.staged } : {}), ...(d.said.length > 1 ? { order: d.said.map((i) => i.id) } : {}) } } };
+  if (key === "r") return { state: { ...st, view: "probe", scroll: 0 } };
+  if (jump) {
+    const prefix = key === "a" ? "item:" : key === "w" ? "shapes:" : "kept";
+    const sel = targets.findIndex(t => t.startsWith(prefix));
+    return { state: { ...st, panel: undefined, sel: Math.max(0, sel), msg: sel < 0 ? "No pending questions." : "" } };
+  }
   if (key === "?") return { state: { ...st, view: "help" } };
   if (key === "s") return d.said.length || d.changed.length ? { state: { ...st, view: "save", scroll: 0, lines: false } } : { state: { ...st, msg: "Nothing to save." } };
   if (key === "u") {
@@ -824,7 +1003,7 @@ export function press(src: ScreenSource, st0: ScreenState, key: string, size: { 
   }
   const item = on.startsWith("item:") ? d.items.find((i) => i.id === on.slice(5)) : undefined;
   if (key === "y" || key === "n") {
-    if (!item) return { state: { ...st, msg: "y and n answer an item: move the cursor down to NEEDS YOU." } };
+    if (!item) return { state: { ...st, msg: "y and n answer an item: press a to jump to NEEDS YOU." } };
     // a yes moves on to the next item; a no takes its item off the list, so the cursor is on the next already
     const next = key === "y" ? targets.find((t, i) => i > at && t.startsWith("item:")) : undefined;
     return key === "y" ? stay(answer(item), next ?? on) : answer(item);
@@ -855,6 +1034,14 @@ export function press(src: ScreenSource, st0: ScreenState, key: string, size: { 
  * change of the line; a line left as it was is none. No key here writes a file.
  */
 function lineKey(src: ScreenSource, st: ScreenState, lv: LineState, key: string, d: Derived, size: { cols: number; rows: number }, shown: string): { state: ScreenState; action?: ScreenAction } {
+  // Save from the role editor means the same draft as Esc, then the same
+  // review as s from the team. Never write a partial row on a shortcut.
+  if (key === "s") {
+    const staged = lineKey(src, st, lv, "esc", d, size, shown).state;
+    const draft = derive(src, staged);
+    if (!draft.said.length && !draft.changed.length) return { state: { ...st, msg: "No changes to save." } };
+    return { state: { ...staged, view: "save", lines: false, confirmed: false, scroll: 0, msg: "" } };
+  }
   const { inp } = lineInput(src, st, lv);
   const targets = isShape(lv.shape) ? lineSlots(inp) : otherSlots({ id: lv.shape as Other, chosen: lv.chosen }), way = isShape(lv.shape) ? inp.line.givenOut : undefined;
   const at = Math.max(0, Math.min(lv.at, targets.length - 1)), on = targets[at];

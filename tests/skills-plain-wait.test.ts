@@ -125,10 +125,12 @@ test("Cite the replaced watcher line in each of the three plain-host sections, v
   // v2.34.0 T11: loop and auto describe the effective role profile and the legacy launch.
   // BOARD-HOST: loop shortens the operator status instruction to fit its shipped size cap, keeping the status --watch --plain token.
   // SEAT-PROFILES-ACTIVATE (2.34.0 hotfix): loop and auto say launch confinement is opt-in; moves the loop and auto pins.
+  // OVERSEER-SKILL-BYPASS-TEXT: one opt-in rule and new limited defaults in each launch recipe.
+  // DYNAMIC-SKILLS: reviewed current-model picks, park token binding and shared claim checks.
   const baseline = {
-    loop: "1c5a4a289c2250df90e38d12066c3aec0a9439b1e2187992a3ebd3cc91104acc",
-    auto: "331ee2de284674d9770ef4a35d60576d1ff095f4ba6ab3fe3f5ffc061734df65",
-    overseer: "4deb17b3f4c80be93d3b03c7b26154ae1fe9879d7a0f1a7270d9fdaad4c30a20",
+    loop: "acf0e9bd5d208105796e32ed1a5f1c42175ffeb7c4e8de929ad4174de8749fc2",
+    auto: "4be5660b9df916c6eda3e05cb6e886630b656378d75de6bd02760b1a535d0377",
+    overseer: "c507381512182304fdb427ecf8b20b7532169043ec8298242d5b563f78e621a9",
   };
   for (const name of SKILLS) {
     const markdown = readSkill(name);

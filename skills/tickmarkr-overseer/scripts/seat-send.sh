@@ -42,8 +42,10 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # PTY input front-truncates around 1KB and a truncated brief silently drops policy — the drop is at
 # the FRONT, so what survives still reads as a complete message. Long content goes in a FILE; the
 # pane gets one line pointing at it.
-if [ "${#MSG}" -gt 900 ]; then
-  echo "REFUSED_SIZE ${#MSG} bytes — write a brief file and send a one-line pointer instead"; exit 2
+# Count encoded bytes, not Unicode characters; preserve the caller's locale for banner parsing.
+MSG_BYTES=$(LC_ALL=C; printf '%s' "${#MSG}")
+if [ "$MSG_BYTES" -gt 900 ]; then
+  echo "REFUSED_SIZE $MSG_BYTES bytes — write a brief file and send a one-line pointer instead"; exit 2
 fi
 
 status_of() {
@@ -236,12 +238,33 @@ fi
 # the silence that follows. Measured 2026-08-19 against a live seat: `herdr agent prompt` refuses a
 # detected-but-undrivable occupant with `agent_not_ready` and never touches the input box, while
 # `pane run` delivers to that same pane. A send receipt that cannot fail is not a receipt.
-PROMPT_ERR=$(herdr agent prompt "$TARGET" "$MSG" 2>&1 >/dev/null)
+# An error envelope can arrive on stdout with exit 0. Only an exact,
+# structured pre-write refusal permits a second transport, not a substring
+# in a timeout or a quoted diagnostic. Submission still needs the pane read.
+send_outcome() {
+  local reply rc
+  reply=$(herdr "$@" 2>&1); rc=$?
+  printf '%s' "$reply" | python3 -c '
+import json, sys
+text = sys.stdin.read().strip()
+try: obj = json.loads(text) if text else {}
+except ValueError:
+    print(repr(text[:200]))
+    sys.exit(1)
+if not isinstance(obj, dict): sys.exit(1)
+err = obj.get("error")
+if err or obj.get("ok") is False or int(sys.argv[1]) != 0:
+    code = err.get("code") if isinstance(err, dict) else None
+    print(repr(code or "host refused the request"))
+    sys.exit(2 if code == "agent_not_ready" and "result" not in obj else 1)
+' "$rc"
+}
+PROMPT_ERR=$(send_outcome agent prompt "$TARGET" "$MSG")
 PROMPT_RC=$?
 VIA=""
 if [ "$PROMPT_RC" -ne 0 ]; then
-  case "$PROMPT_ERR" in
-    *agent_not_ready*)
+  case "$PROMPT_RC" in
+    2)
       # UNEQUIVOCALLY PRE-WRITE: herdr rejected the target before typing anything, so a second
       # delivery cannot duplicate. This is the ONLY class that earns a fallback.
       PANE=$(pane_of)
@@ -249,10 +272,10 @@ if [ "$PROMPT_RC" -ne 0 ]; then
         echo "SEND_REFUSED $TARGET — agent prompt refused pre-write and no pane id resolved: $PROMPT_ERR"
         exit 1
       fi
-      PANE_ERR=$(herdr pane run "$PANE" "$MSG" 2>&1 >/dev/null)
+      PANE_ERR=$(send_outcome pane run "$PANE" "$MSG")
       PANE_RC=$?
       if [ "$PANE_RC" -ne 0 ]; then
-        echo "SEND_FAILED $TARGET — both delivery surfaces refused; nothing was typed."
+        echo "SEND_FAILED $TARGET — fallback delivery unverified; inspect the pane before any retry."
         echo "  agent prompt: $PROMPT_ERR"
         echo "  pane run ($PANE): $PANE_ERR"
         exit 1
@@ -263,7 +286,7 @@ if [ "$PROMPT_RC" -ne 0 ]; then
       # AMBIGUOUS: this class cannot prove the write did not land, and a second delivery APPENDS to
       # whatever did. So it never retries — it surfaces the cause and stops, which is the one outcome
       # the discarded stderr made impossible.
-      echo "SEND_UNVERIFIED $TARGET — agent prompt exited $PROMPT_RC with an ambiguous outcome: $PROMPT_ERR"
+      echo "SEND_UNVERIFIED $TARGET — ambiguous agent prompt outcome: $PROMPT_ERR"
       echo "  NOT retrying (a second send appends to anything that landed). Read the pane, then decide."
       exit 1
       ;;

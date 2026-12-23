@@ -1,74 +1,47 @@
-<!-- refreshed: 2026-09-07 -->
+<!-- refreshed: 2026-12-20 -->
 # Architecture
 
-**Analysis Date:** 2026-09-07 (cockpit and gate execution refresh)
+**2.36.0:** entry paths, execution boundaries and Adaptive Fleet, updated 2026-12-20. The detailed cockpit and gate walkthrough dates from 2026-09-07.
 
 ## System Overview
 
-```text
-┌───────────────────────────────────────────────────────────────────┐
-│                    CLI  —  `src/cli/index.ts`                      │
-│   init · doctor · compile · plan · run · status · resume · report  │
-└──────────────────────────────┬──────────────────────────────────────┘
-                                │
-                                ▼
-┌───────────────────────────────────────────────────────────────────┐
-│              COMPILE — spec front-end → RunGraph                    │
-├──────────────┬──────────────┬──────────────┬───────────────────────┤
-│ native (primary)│  Spec Kit    │  bare PRD    │  GSD .planning/       │
-│ `native.ts`   │ `speckit.ts` │  `prd.ts`    │  `gsd.ts`             │
-│ + `collateral.ts` (advisory plan-time scope-lint scan only)       │
-└──────────────┴──────────────┴──────────────┴───────────────────────┘
-                                │  validated RunGraph (acceptance[] required)
-                                ▼
-┌───────────────────────────────────────────────────────────────────┐
-│      GRAPH STORE — `.tickmarkr/graph.json`  (zod schema + CRUD)      │
-│      `src/graph/schema.ts`, `src/graph/graph.ts`                    │
-└──────────────────────────────┬──────────────────────────────────────┘
-                                │  readyTasks(graph)
-                                ▼
-┌───────────────────────────────────────────────────────────────────┐
-│   ROUTER — pin > map > floors > marginal-cost auto + learned scores │
-│   `src/route/router.ts` · `profile.ts` · `preference.ts` ·        │
-│   `candidates.ts` (ranked picker reuses production `route()`)       │
-└──────────────────────────────┬──────────────────────────────────────┘
-                                │  Assignment {adapter, model, channel, tier} + ladder
-                                ▼
-┌───────────────────────────────────────────────────────────────────┐
-│         DAEMON LOOP (the brain) — `src/run/daemon.ts`                │
-│   dispatch → wait → gate → merge  |  escalate(ladder) → consult      │
-├───────────────────────────────┬───────────────────────────────────────┤
-│   DRIVERS (execution surface) │   ADAPTERS (per-CLI contract)         │
-│   herdr (visible panes)       │   claude-code · codex · cursor-agent ·│
-│   subprocess (child proc)     │   opencode · fake — `src/adapters/`   │
-│   `src/drivers/`              │                                        │
-└───────────────────────────────┴───────────────────────────────────────┘
-                                │  TICKMARKR_RESULT trailer + git commits
-                                ▼
-┌───────────────────────────────────────────────────────────────────┐
-│  GATES (never trust the worker) — `src/gates/`                       │
-│  cheap build/lint/evidence/scope checks                             │
-│  → optional acceptance(judge) ‖ cross-vendor review → one full test │
-└──────────────────────────────┬──────────────────────────────────────┘
-                                │  every gate passes
-                                ▼
-┌───────────────────────────────────────────────────────────────────┐
-│  MERGE → integration branch `tickmarkr/<runId>` (never main)         │
-│  `src/run/merge.ts` · ledger: `.tickmarkr/runs/<id>/journal.jsonl`   │
-└───────────────────────────────────────────────────────────────────┘
+Choose the entry point by what the caller needs. These are **alternatives**, not steps every task must follow. Only full orchestration requires compiling a RunGraph.
 
-Side modules (CLI-facing, not in the dispatch loop):
-  PLAN — `src/plan/` (scope/intent LLM helpers for `tickmarkr scope` / `plan`)
-  REPORT — `src/report/cost.ts` (pure telemetry → cost estimates for `tickmarkr report`)
-  EVAL — `src/eval/` (checked-in fixture harness for `tickmarkr eval`)
-  TUI — `src/tui/` (Ink 6 / React 19 cockpit plus existing Fleet/init apps)
+| Entry | What happens | What the caller gets |
+| --- | --- | --- |
+| `tkr route` | Classify intent and consequences locally. For new work, simulate an eligible assignment using available evidence. | Advice, a blocker, a verification handoff or a question. No dispatch or model call. |
+| `tkr do` | Preview one action. Recompute its inputs and require confirmation before execution. | An answer, an **unverified** editorial proposal, a checked edit on a separate branch, a verdict on committed work, or a draft spec. A draft starts no run. |
+| `tkr verify` | Check a committed change against its base, scope and criteria, without assigning another worker. | A verdict for that subject and the checks actually obtained. Local command/test criteria with review omitted need no model login. |
+| `tkr compile` → `plan` → `run` | Translate a spec into tasks, plan assignments and let the daemon coordinate workers and gates. | Integration history, evidence and resumable run state. |
+
+A model recommendation is not an execution grant. [Fleet](../../FLEET.md) supplies eligible choices where a model is needed. Approval binds an action; the verifier establishes evidence; the daemon alone coordinates a full run. A trusted checkout matters: Git worktrees separate changes but do not sandbox project commands.
+
+### How the paths connect
+
+```text
+route ── intent + optional model selection ── advice only
+                  │ shared planning logic
+   do ── preview + confirmation ─┬─ answer / proposal / draft → stop
+                                 └─ bounded edit or existing commit ─┐
+verify ─────────────────────────────────────────────────────────────┴─ verifier ── verdict
+                                                                          │
+                                                                    shared gates
+                                                                          │
+spec ── compile ── RunGraph ── plan ── run / resume ── worker tasks ──────┘
+                                        └─ journal + integration branch
 ```
+
+`route` does not invoke `do`. A user can enter at `do` or `verify` directly. A reviewed draft may later become input to `compile`; there is no automatic transition from an approved action to a run.
 
 ## Component Responsibilities
 
 | Component | Responsibility | File |
 |-----------|----------------|------|
-| CLI dispatcher | Maps `argv[2]` to command handlers (init, doctor, fleet, compile, scope, plan, eval, run, status, resume, report, profile, unlock, approve, version) | `src/cli/index.ts` |
+| CLI dispatcher | Resolves both binary names through the same `COMMANDS` map | `src/cli/index.ts` |
+| Workflow advice | Classifies intent, then uses the production router for eligible new work | `src/route/intake.ts`, `src/cli/commands/route.ts` |
+| Single action | Resolves tracked suggestions, binds approval and validates restricted model responses | `src/cli/do-suggestions.ts`, `src/cli/do-plan.ts`, `src/cli/do-approval.ts`, `src/cli/do-model.ts`, `src/cli/commands/do.ts` |
+| Standalone verification | Watches the candidate, stages verdicts and checks required results; `do` validates the returned evidence | `src/cli/commands/verify.ts`, `src/cli/verify-subject.ts`, `src/cli/verify-summary.ts`, `src/gates/satisfaction.ts`, `src/cli/do-proof.ts` |
+| Adaptive Fleet | Separates availability, qualification, approved policy and run admission | `src/fleet/inventory.ts`, `src/fleet/qualification.ts`, `src/fleet/policy.ts`, `src/fleet/admission.ts` |
 | Compile front-ends | Turn a spec artifact into a validated RunGraph; fail loudly if `acceptance[]` would be empty | `src/compile/index.ts`, `src/compile/native.ts` (primary), `src/compile/speckit.ts`, `src/compile/prd.ts`, `src/compile/gsd.ts`, `src/compile/collateral.ts` (advisory scope-lint only) |
 | RunGraph schema + ops | Single source-of-truth data model: zod validation, duplicate-id/unknown-dep/cycle checks, pure CRUD | `src/graph/schema.ts`, `src/graph/graph.ts` |
 | Config loader | Layered YAML config (built-in defaults < global < repo overlay) with null-tombstone deep merge | `src/config/config.ts` |
@@ -80,8 +53,8 @@ Side modules (CLI-facing, not in the dispatch loop):
 | Frame / state | Measured shell, shared bounded store and pure lifecycle fold | `src/tui/cockpit/shell.tsx`, `src/tui/cockpit/layout.ts`, `src/tui/cockpit/live-store.ts`, `src/run/operator-state.ts` |
 | Existing Fleet / init UI | Separate Ink apps pending Fleet/Bootstrap follow-on | `src/tui/ink/fleet-app.tsx`, `src/tui/ink/init-app.tsx`, `src/tui/ink/frame.tsx`, `src/tui/ink/components.tsx` |
 | Adapter registry | Discovers installed/authed CLIs (`probe()`), builds the available `BillingChannel[]` | `src/adapters/registry.ts` |
-| Worker adapters | One per agent CLI: headless/interactive command strings + output parsing | `src/adapters/claude-code.ts`, `src/adapters/codex.ts`, `src/adapters/cursor-agent.ts`, `src/adapters/opencode.ts`, `src/adapters/fake.ts` |
-| Executor drivers | Slot lifecycle (pane, hc terminal or subprocess), wait/read/notify primitives, worktree creation | `src/drivers/herdr.ts`, `src/drivers/herdr-app.ts`, `src/drivers/hc-client.ts`, `src/drivers/subprocess.ts`, `src/drivers/types.ts` |
+| Worker adapters | Translate model requests, role restrictions and results for each CLI | `src/adapters/registry.ts`, `src/adapters/seat-permissions.ts`, `src/adapters/claude-code.ts`, `src/adapters/codex.ts`, `src/adapters/freehand.ts`, `src/adapters/fake.ts` |
+| Executor drivers | Manage execution slots on a supported host or in a subprocess | `src/drivers/index.ts`, `src/drivers/herdr.ts`, `src/drivers/herdr-app.ts`, `src/drivers/hc-client.ts`, `src/drivers/orca.ts`, `src/drivers/subprocess.ts`, `src/drivers/types.ts` |
 | Daemon | Main dispatch loop: ready-task selection, concurrency cap, escalation, journaling | `src/run/daemon.ts` |
 | Journal / ledger | Append-only event log + telemetry log; resumable status replay | `src/run/journal.ts` |
 | Git worktree ops | `git worktree add/remove`, HEAD lookup, shell helper | `src/run/git.ts` |
@@ -95,15 +68,15 @@ Side modules (CLI-facing, not in the dispatch loop):
 
 ## Pattern Overview
 
-**Overall:** Pipeline orchestrator with a stateful daemon event loop at its center — closer to a CI/CD orchestrator or workflow engine than a layered web app. There is no request/response server; the "requests" are tasks flowing through compile → route → dispatch → gate → merge.
+**Overall:** A local CLI with shared routing and verification. `route` and `do` share workflow advice. `do` calls the standalone verifier for actions that require checks. Standalone verification and the daemon both use the gate engine, but they own different results: a verdict for a committed change versus publication to an integration branch.
 
 **Key Characteristics:**
 - Files + git are the only state store — no database, no long-running services (tickmarkr invariant, `CLAUDE.md`)
-- Every subsystem revolves around one JSON artifact: the RunGraph (`.tickmarkr/graph.json`)
-- An append-only event log (`journal.jsonl`) is the resumable source of truth, not the graph file itself
-- Two swappable-implementation interfaces carry all the polymorphism: `WorkerAdapter` (one per agent CLI) and `ExecutorDriver` (herdr vs subprocess) — both are plain object/class contracts, no DI framework
+- A RunGraph (`.tickmarkr/graph.json`) describes the tasks for a full run. Advice, an action preview and a standalone verdict are not graph tasks.
+- For orchestration, `journal.jsonl` is the append-only record of execution and recovery. A standalone verdict does not change an existing run by default; recording against a run requires an explicit `verify --record` request.
+- `WorkerAdapter` describes how to use a CLI. `ExecutorDriver` describes where a full-run command executes. FreeHand is a worker-only adapter, not a driver.
 - Fail-closed by default: gates never trust worker claims; unparseable LLM output becomes a failure or a "human" verdict, never a silent pass
-- Routing is priority-ordered config resolution (pin > map > floor > auto) with telemetry-learned scores from `src/route/profile.ts` as the final tie-breaker within a tier — not a separate ML service, but not config-only either
+- The router applies configuration, capability floors and eligibility before ranking. Historical routing profiles (`src/route/profile.ts`) and verified worker outcomes (`src/fleet/outcomes.ts`) are separate inputs, not grants.
 
 ## Layers
 
@@ -148,7 +121,7 @@ Side modules (CLI-facing, not in the dispatch loop):
 - Used by: nearly every other layer (router, adapters/registry, daemon, gates, CLI commands)
 
 **Route (`src/route/`):**
-- Purpose: pure routing-resolution logic — resolve a task to an `Assignment` plus its escalation ladder, rank alternatives for the plan picker, and fold telemetry into learned scores
+- Purpose: classify a request with `src/route/intake.ts`; separately resolve assignments, rank alternatives and compute escalation ladders. The intake decision alone does not choose a channel.
 - Location: `src/route/router.ts` (`route()`, `nextChannel()`, `marginalCostRank()`), `profile.ts` (telemetry-learned scores + exploration), `preference.ts` (doctor-derived prefer/exclude ranks), `candidates.ts` (`rankCandidates()` for plan output — each rank is a production `route()` call)
 - Contains: pin > map-tier > floor > auto by marginal cost, then learned-score tie-break within tier; escalation/failover via growing exclusion sets
 - Depends on: `adapters/types.ts` (`BillingChannel`, `Assignment`), `config/config.ts` (`TIER_RANK`), `run/journal.ts` (`TelemetryRow` type for profile ingest)
@@ -162,7 +135,7 @@ Side modules (CLI-facing, not in the dispatch loop):
 
 **Drivers (`src/drivers/`):**
 - Purpose: abstract "where does a command actually run and how do we watch it" behind one interface
-- Location: `src/drivers/types.ts` (`ExecutorDriver`, `Slot`), `herdr.ts` (visible-pane implementation), `herdr-app.ts` (Herdr-app hc-terminal implementation over the `hc-client.ts` JSON client), `subprocess.ts` (child-process implementation), `index.ts` (`pickDriver()` auto-selection)
+- Location: `src/drivers/types.ts` (`ExecutorDriver`, `Slot`), `herdr.ts` (visible panes), `herdr-app.ts` (hc terminals via `hc-client.ts`), `orca.ts`, `subprocess.ts` and `index.ts` (`pickDriver()`). Detecting a Rex environment does not make Rex a driver; automatic selection there uses a subprocess when no supported host matches.
 - Herdr app (queue row 340; D-2180): `HerdrAppDriver` creates one hc terminal per slot on its first run (`hc run --bg --json --no-parent --no-notify --cwd` with `tickmarkr.owner`/`tickmarkr.repo` labels), whose argv is `bash -lc` of a payload that saves the terminal's own fresh `HC_SCOPE`, applies `herdrSealShellPrefix()`, restores that scope, then explicit exports and the command — the core supplies the terminal's environment, never the client's. Every later call re-verifies owner label, repo label (canonical git common dir), canonical checkout and core identity at the pinned address; later runs/nudges are readiness-gated `hc send` (never `--force`) confirmed only by evidence attributable to that send (a new echo, or a working transition from the last pre-send observation — a get after the readiness read and the status the send met); `sendKey` is the closed set Enter/Down/Up/Esc/ctrl+c; transport closure and a negative `waitOutput` need a finished terminal plus a screen-only read answering complete with how screen (a history answer or an incomplete one never proves drain); close is kill → rm → proven absence, and absence is proven only by an exhaustive listing (`hidden_finished` 0), a receipt-bound but unconfirmed creation is re-verified at its receipt address before that, and an issued creation with no receipt closes as a reported unresolved failure (never success, never a guessed kill). `hc-client.ts` is the only JSON seam: argv (no shell), deadline, output cap, closed consumed fields per response family, fail-closed with bounded diagnostics
 - Contains: slot lifecycle (`slot`/`run`/`waitOutput`/`waitAgentStatus`/`status`/`read`/`notify`/`close`), worktree creation delegated to `run/git.ts`
 - Depends on: `run/git.ts` (`createWorktree`), `adapters/types.ts` (`shq` shell-quoting)
@@ -187,8 +160,12 @@ Side modules (CLI-facing, not in the dispatch loop):
 - Used by: `src/cli/commands/eval.ts`
 
 **Fleet (`src/fleet/`):**
-- Purpose: the model behind `tickmarkr fleet`'s one screen: who takes each shape of work and who runs each gate, and the closed list of things that need a yes or a no
-- Location, one line per file:
+- **Observe:** `src/fleet/observations.ts` and `src/fleet/inventory.ts` distinguish a binary, a listing and a context-bound doctor result. `fleet scan` can store local observations; `sync` previews probes. Neither launches models. A missing listing is not retirement.
+- **Qualify:** `src/fleet/qualification.ts` and `src/fleet/qualification-receipts.ts` record scoped worker evidence. The explicit budget caps launch attempts, not dollars. A pass neither authenticates nor authorizes a model.
+- **Approve:** `src/fleet/recommend.ts` proposes choices. `src/fleet/policy-store.ts` stores reversible, checkout-specific policy revisions. Automatic succession considers only permitted, qualified workers in explicitly followed families. It does not expand checker permissions. Comparable verified outcomes may break ties; sparse evidence stays neutral.
+- **Admit:** `src/fleet/admission.ts` provides a preview snapshot for a decision. A new policy-backed run records its team and task orders at `run-start`. Resume intersects that frozen roster with current eligibility: it may lose a seat but cannot add a new successor. A run without a policy retains standard routing.
+- **Edit:** the interactive screen below edits the underlying configuration, not a running team's snapshot.
+- Screen components:
   - `src/fleet/model.ts` (`buildFleetModel()`, `consequence()`: 400 sample tasks per shape through `route()` and the seat resolver)
   - `src/fleet/edits.ts` (`applyEdits()`, `combineEdits()`, `layerDiff()`: YAML edits that keep comments and order)
   - `src/fleet/rules.ts` (`freeSeat()`, `ruleEdits()`: the deny and allow lists; a lift takes away a model's own rule, never a wider one)
@@ -199,7 +176,7 @@ Side modules (CLI-facing, not in the dispatch loop):
   - `src/fleet/hand-view.ts` (`linesView()`, `pickView()`: the two views of a change by hand)
   - `src/fleet/screen.ts` (`frame()`, `press()`, `plainScreen()`: the screen as pure functions)
   - `src/fleet/load.ts` (`loadFleetSource()`: every file the screen reads; answers of no)
-- Contains: no model call and no write. Only the loader reads files; the model, the items and the screen are pure
+- Screen rendering is pure. The loader reads its inputs. Explicit probes, policy and configuration changes have separate effects from drawing the screen.
 - Depends on: `src/config/config.ts`, `src/route/`, `src/gates/review.ts` (`gateReviewerFloor`), `src/adapters/registry.ts`
 - Used by: `src/adapters/registry.ts` (`writeDoctor` records when a model was first listed)
 - Used by: `src/cli/commands/fleet-screen.ts` (the command and its one guarded write)
@@ -325,21 +302,27 @@ instead of introducing another help skill or independent instructions.
 
 ## Data Flow
 
-### Primary Request Path (a `tickmarkr run`)
+### Advice and one approved action
 
-1. `tickmarkr run` parses flags and calls `runDaemon(cwd, opts)` (`src/cli/commands/run.ts:26`, `src/run/daemon.ts:37`)
-2. Daemon loads config, discovers adapters/health/channels, picks a driver, loads the RunGraph, opens/creates the journal, captures (or replays) the pre-run baseline (`src/run/daemon.ts:38-67`)
+1. `route` can ask for clarification or direct an existing commit to verification without finding a worker. A prospective assignment uses `advise()` and the production router without exploration. It is not the identity of an existing change's author.
+2. `do` resolves file and criteria suggestions before planning. `prepare()` uses one Fleet snapshot for that decision, restricting model calls to supported Codex and Claude Code subscription profiles. A request for orchestration becomes a planning action, not an implementation dispatch. Local verification of a human commit with command/test criteria and explicit `--no-review` needs no snapshot.
+3. A saved preview carries inputs, not standing consent. The CLI rechecks the plan, including the commit, criteria, configuration and grants. It reserves the single-use confirmation under the run lock; the token expires after 15 minutes. A changed plan requires a new preview, not a substitute model.
+4. A restricted model returns data. The CLI validates the response and, for edits, creates the proposal commit in a separate worktree. Only the bounded edit and committed-work actions invoke `verify`. `evaluateVerification()` checks the subject, required rows and approved checker identities before reporting success.
+
+### Standalone verification
+
+`verify` checks the repository's Git ref store before choosing a baseline, including on reuse. `runGates()` checks the requested subject; `watchSubject()` and `stageVerdicts()` protect against publishing evidence for a changed candidate. `phaseSatisfied()` checks completeness, not just the absence of failures in the rows returned. Executed, reused, skipped and omitted checks have different meanings. A declared absence of tests is not passing suite evidence.
+
+### Full run (`tickmarkr run`)
+
+1. `tickmarkr run` parses flags and calls `runDaemon()` (`src/cli/commands/run.ts`, `src/run/daemon.ts`).
+2. The daemon loads the graph, resolves configuration, admits the fleet through `admitFleet()`, and prepares the journal and pre-run baseline. Resume uses the original admission when present.
 3. Daemon creates the integration branch create-only at `baseRef` and keeps its published tip E in memory (`ensureIntegration`, `src/run/merge.ts`); 2.8.1 T2 (ANL-023 §7.2): no checkout of the integration branch exists — a resume takes E from the regular ref, recreates a missing one at `baseRef` only when the journal holds no merge row, and otherwise refuses before journaling anything
-4. Loop: `readyTasks(graph)` selects tasks whose deps are `done` and are not already in flight, up to `concurrency` (`src/graph/graph.ts:62-65`, `src/run/daemon.ts:319-336`)
-5. Per task, `execTask()` resolves routing via `route(task, cfg, channels)` (`src/route/router.ts:44-70`) and records any floor lints
-6. A per-task worktree + branch is created off the current integration HEAD (dependencies are already merged in) (`src/run/daemon.ts:154-156`, `src/run/git.ts:31-36`)
-7. The task prompt is written to disk (`writePrompt`, `src/adapters/prompt.ts:27-32`) and dispatched into a named slot via `driver.slot()` + `driver.run()` — interactive TUI by default, print-mode fallback otherwise (`src/run/daemon.ts:168-218`)
-8. Daemon waits for the `TICKMARKR_RESULT` trailer (regex-anchored to avoid matching the prompt's own template text) or the `TICKMARKR_EXIT:` fast-fail marker, paging the operator once if the pane goes `blocked`/`idle` (`src/run/daemon.ts:181-211`, `src/adapters/prompt.ts:37`)
-9. Output is parsed by the adapter (`adapter.parse()` → `parseWorkerResult`, `src/adapters/prompt.ts:39-73`); a quota-exhaustion signal triggers channel failover without consuming the escalation ladder (`src/run/daemon.ts:224-238`)
-10. `runGates()` runs the cheap build/lint/evidence/scope checks, then — after an admitted attributed test-red diagnostic, if any — enabled acceptance and review concurrently, then the one full test job; see the closed order table and the full-proof rules above (`src/gates/run-gates.ts`).
-11. All gates pass → `mergeTask()` merges the task branch into the integration branch through a serialized merge queue (`mergeSerial`, `src/run/daemon.ts:80-84`, `src/run/merge.ts:28-41`); task status becomes `done`
-12. Any gate fails → escalation ladder step (`retry` → `escalate` channel → `consult` → `human`); a `consult()` call can also fire directly on stall or merge conflict (`src/run/daemon.ts:294-315`, `src/run/consult.ts:52-81`)
-13. Every state transition is appended to `journal.jsonl` (`src/run/journal.ts:58-61`); on run end, kept panes close, an operator notification fires, and a `RunSummary` is returned (`src/run/daemon.ts:338-350`)
+4. `readyTasks()` finds dependency-ready work. The daemon schedules up to its concurrency limit; `execTask()` resolves the assignment from the eligible pool via `src/route/router.ts`.
+5. The driver runs the worker in a task worktree. The adapter parses the `TICKMARKR_RESULT` trailer. The daemon handles stalls, quota failures and missing results separately from code defects.
+6. `runGates()` evaluates the candidate (`src/gates/run-gates.ts`, order and recovery rules above). A failed check can lead to repair, escalation or a human decision; an infrastructure interruption is not proof of a behavioral defect.
+7. The daemon serializes integration updates through `mergeSerial()` and `mergeTask()` (`src/run/merge.ts`). Starting a gate, recording a worker result or producing a standalone verdict does not itself advance the integration ref.
+8. The journal (`src/run/journal.ts`) records progress for recovery. Inspect final-tip verification and outstanding checks as well as task completion when interpreting the result.
 
 ### Compile Flow
 
@@ -397,10 +380,10 @@ instead of introducing another help skill or independent instructions.
 
 **CLI binary:**
 - Location: `src/cli/index.ts`
-- Triggers: `tickmarkr <command>` (package.json `bin.tickmarkr` → `dist/cli/index.js` after `npm run build`)
+- Triggers: `tickmarkr <command>` or `tkr <command>` (both point to `dist/cli/index.js` after `npm run build`)
 - Responsibilities: parse `argv[2]` against the `COMMANDS` table, print usage on no/unknown command, print the resolved promise or a `tickmarkr <cmd>: <message>` error and exit 1
 
-**`runDaemon()` (`src/run/daemon.ts:37`):**
+**`runDaemon()` (`src/run/daemon.ts`):**
 - Location: `src/run/daemon.ts`
 - Triggers: `src/cli/commands/run.ts` (fresh run) and `src/cli/commands/resume.ts` (`resume: true`)
 - Responsibilities: the actual reusable orchestration engine — everything downstream of "I have a graph and a driver" lives here; also the seam used by integration tests (`tests/run/daemon.test.ts`, `tests/run/daemon-interactive.test.ts`) with the fake adapter and a fake/subprocess driver

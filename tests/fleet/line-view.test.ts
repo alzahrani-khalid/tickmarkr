@@ -402,7 +402,7 @@ describe("a shape's line opened", () => {
       "  complexity = the 1-10 number a task gets when its spec is compiled",
       "  score = Artificial Analysis Intelligence · price = list price per million tokens, in / out",
       "  share = counted over 400 sample tasks, 40 at each complexity",
-      "↑↓ move · Enter allow or remove a model · c what counts as very complex · f bar · Esc back",
+      "↑↓ move · Enter toggle · c complexity · f level · s Save changes · Esc back",
     ]);
     // a share is words, never a percentage
     expect(text.some((t) => t.includes("%"))).toBe(false);
@@ -429,7 +429,7 @@ describe("a shape's line opened", () => {
       "              If it stops working, claude-opus-5-5 takes over.",
       "  APPLIES TO  every project with no implement line of its own; my-project has none",
       "",
-      "↑↓ move · Enter pick the model for a row · [ ] move the row · x remove · Esc back",
+      "↑↓ move · Enter pick · [ ] reorder · x remove · s Save changes · Esc back",
     ]);
     expect(writtenBanned(rows)).toEqual([]);
     // one model: no backup; a line the project holds applies to this project only
@@ -457,7 +457,7 @@ describe("a shape's line opened", () => {
       "              gpt-6.1-sol gets no tasks: gpt-6-astra, of the same vendor, is written before it.",
       "  APPLIES TO  every project with no implement line of its own; my-project has none",
       "",
-      "↑↓ move · Enter choose · Esc back",
+      "↑↓ move · Enter choose · s Save changes · Esc back",
     ]);
     // never drawn as by complexity: no table of ranges, no share column
     expect(text.some((t) => /very complex|SHARE|about a third/.test(t))).toBe(false);

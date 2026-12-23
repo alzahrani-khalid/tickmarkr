@@ -238,9 +238,9 @@ export function lineParts(given: LineViewInput, w = 100): { body: OneLine[]; foo
 
   if (inp.refusal) out.push(...said("", 2, [[V(inp.refusal, "warn")]]), blank);
   const footer = inp.note ? said("", 2, [[S(inp.note, "accent")]]) : [];
-  footer.push(...flow([S(line.givenOut === "complexity" ? "↑↓ move · Enter allow or remove a model · c what counts as very complex · f bar · Esc back"
-    : line.givenOut === "order" ? "↑↓ move · Enter pick the model for a row · [ ] move the row · x remove · Esc back"
-    : "↑↓ move · Enter choose · Esc back", "dim")], w, 0));
+  footer.push(...flow([S(line.givenOut === "complexity" ? "↑↓ move · Enter toggle · c complexity · f level · s Save changes · Esc back"
+    : line.givenOut === "order" ? "↑↓ move · Enter pick · [ ] reorder · x remove · s Save changes · Esc back"
+    : "↑↓ move · Enter choose · s Save changes · Esc back", "dim")], w, 0));
   return { body: out, footer };
 }
 

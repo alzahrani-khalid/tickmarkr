@@ -87,7 +87,7 @@ describe("the real mount", () => {
 
   test("q after a real resize from 100 by 30 to 30 by 8 exits at once and reports the unsaved change", async () => {
     const w = setup(), t = resizingTerminal(), before = configBytes(w.cwd, w.globalDir);
-    const done = w.run([], { input: t.input as never, output: t.output as never });
+    const done = w.run(["--advanced"], { input: t.input as never, output: t.output as never });
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       await t.frame("NEEDS YOU");
@@ -424,7 +424,7 @@ describe("the real mount", () => {
   test("arrow keys, Enter, yes, no, the review and the save run through the Ink screen to the file", async () => {
     const { run, overlay, cwd, globalDir } = setup();
     const t = terminal();
-    const done = run([], { input: t.input as never, output: t.output as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("NEEDS YOU");
     // the first item, reached with real arrow-key sequences, opened with Enter
     let next = t.frame("A YES NEVER TOUCHES");
@@ -433,7 +433,8 @@ describe("the real mount", () => {
     next = t.frame("NOT SAVED");
     t.input.write("y");
     await next;
-    // the next item is the model that did not answer: not now
+    // An opened item stays selected. Move down before dismissing the next one.
+    expect(t.text()).toContain("n withdraws this yes");
     next = t.frame("not asked again");
     t.input.write("\x1b[Bn");
     await next;
@@ -458,7 +459,7 @@ describe("the real mount", () => {
   test("a no is remembered at once and u forgets it at once: the item is asked again", async () => {
     const { run, cwd, globalDir } = setup();
     const t = terminal();
-    const done = run([], { input: t.input as never, output: t.output as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("NEEDS YOU (2)");
     let next = t.frame("NEEDS YOU (1)");
     t.input.write(`${toFirstItem(cwd, globalDir)}n`);
@@ -475,7 +476,7 @@ describe("the real mount", () => {
     const { run, cwd, globalDir } = setup();
     const dir = join(cwd, ".tickmarkr");
     const t = terminal();
-    const done = run([], { input: t.input as never, output: t.output as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("NEEDS YOU (2)");
     chmodSync(dir, 0o555);
     try {
@@ -526,7 +527,7 @@ describe("the real mount", () => {
   test("a save that arrives inside a chunk of several keys is held; the screen says Press Enter to save", async () => {
     const { run, cwd, globalDir } = setup();
     const t = terminal();
-    const done = run([], { input: t.input as never, output: t.output as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("NEEDS YOU");
     // to the first item, yes to it, open the save with s, and an Enter that would save: all in one chunk; the keys before it apply in order
     const next = t.frame("Press Enter to save.");
@@ -544,7 +545,7 @@ describe("the real mount", () => {
   test("q with a yes not yet saved warns once and quits on the second q, writing nothing", async () => {
     const { run, cwd, globalDir } = setup();
     const t = terminal();
-    const done = run([], { input: t.input as never, output: t.output as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("NEEDS YOU");
     let next = t.frame("NOT SAVED");
     t.input.write(`${toFirstItem(cwd, globalDir)}y`);
@@ -564,7 +565,7 @@ describe("the real mount", () => {
     const frames: string[] = [];
     const write = t.output.write;
     t.output.write = (chunk: string) => { frames.push(chunk); return write(chunk); };
-    const done = run([], { input: t.input as never, output: t.output as never });
+    const done = run(["--advanced"], { input: t.input as never, output: t.output as never });
     await t.frame("q quit");
     const words = (f: string) => strip(f).replace(/\s+/g, " ").trim();
     expect(words(frames.filter((f) => strip(f).includes("q quit")).at(-1)!)).toBe(`${tooSmall(30, 8)} q quit`);

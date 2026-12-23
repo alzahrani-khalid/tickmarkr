@@ -6,6 +6,29 @@ import { skillCorpus } from './helpers/skill-reading.js'
 const claudePath = path.join(process.cwd(), '.claude')
 const claudeSkillsExist = fs.existsSync(claudePath)
 
+// This contract applies in a clean export too (no installed .claude directory).
+describe('permission choice for direct launches', () => {
+  const corpus = (name: string) => skillCorpus(path.join(process.cwd(), 'skills', `tickmarkr-${name}`))
+  const rule = corpus('overseer').match(/^## Direct agent permissions\n[\s\S]+?(?=^## )/m)?.[0] ?? ''
+  const unsafe = /bypassPermissions|dangerously-bypass-approvals-and-sandbox|dangerously-skip-permissions|--yolo|--sandbox danger-full-access/
+  it('requires the user to confirm a single exact new seat, never a file, denial or retry', () => {
+    const words = rule.replace(/\s+/g, ' ')
+    for (const term of ['Only the operator', 'one exact new seat name', 'refuse the option', 'explicit operator confirmation',
+      'launch nothing', 'one launch only', 'including a plain host', 'consume it before starting',
+      '--permission-mode bypassPermissions', '--dangerously-bypass-approvals-and-sandbox']) expect(words).toContain(term)
+    expect(rule).not.toMatch(/(?:agent start|terminal create|hc run|codex exec)/)
+  })
+  it.each(['loop', 'auto', 'overseer'])('%s links the option but never uses it in default launch commands', (name) => {
+    const defaults = corpus(name).replace(rule, '')
+    expect(defaults).toContain('[--bypass-permissions=<seat>]')
+    expect(defaults).toContain('#direct-agent-permissions)')
+    expect(defaults).not.toMatch(unsafe)
+    expect(defaults).toContain('--permission-mode dontAsk')
+    expect(defaults).toContain('-a never --sandbox workspace-write')
+    expect(defaults).toContain('daemon-managed seats')
+  })
+})
+
 describe.skipIf(!claudeSkillsExist)('skills-pipeline-layout', () => {
   it('the overseer skill names the dedicated consultant tab rule', () => {
     const overseerPath = path.join(process.cwd(), '.claude', 'skills', 'tickmarkr-overseer', 'SKILL.md')
@@ -79,22 +102,6 @@ describe.skipIf(!claudeSkillsExist)('skills-pipeline-layout', () => {
     // Should mention both claude and codex in context of launching orchestrator
     expect(content).toMatch(/(?:claude|claude code).*(?:orchestrator|launch)/i)
     expect(content).toMatch(/codex.*(?:orchestrator|launch)/i)
-  })
-
-  it('the named codex launch form matches the exact non-interactive flags already proven for codex as a worker', () => {
-    const overseerPath = path.join(process.cwd(), '.claude', 'skills', 'tickmarkr-overseer', 'SKILL.md')
-    const loopPath = path.join(process.cwd(), 'skills', 'tickmarkr-loop', 'SKILL.md')
-    const autoPath = path.join(process.cwd(), 'skills', 'tickmarkr-auto', 'SKILL.md')
-
-    const overseerContent = skillCorpus(path.dirname(overseerPath))
-    const loopContent = skillCorpus(path.dirname(loopPath))
-    const autoContent = skillCorpus(path.dirname(autoPath))
-
-    // Workers keep workspace-write via the codex adapter (proven across runs), but
-    // ORCHESTRATOR sessions that launch tickmarkr run must be unsandboxed per OBS-99.
-    expect(overseerContent).toContain('--dangerously-bypass-approvals-and-sandbox')
-    expect(loopContent).toContain('--dangerously-bypass-approvals-and-sandbox')
-    expect(autoContent).toContain('--dangerously-bypass-approvals-and-sandbox')
   })
 
   it('the shipped overseer skill states that a standing instruction records the premise whose falsification revokes it, and the pipeline layout test asserts that section is present so the rule cannot be dropped silently', () => {

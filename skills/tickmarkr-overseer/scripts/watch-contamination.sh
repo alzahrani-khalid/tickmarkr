@@ -1,5 +1,5 @@
 #!/bin/bash
-# watch-contamination.sh â wake the AUTHORITY seat when a gate VERDICT may be contaminated.
+# watch-contamination.sh — wake the AUTHORITY seat when a gate VERDICT may be contaminated.
 #
 # Operator, 2026-08-07: "that is the kind of job I need overseer to be vigilant about."
 #
@@ -36,9 +36,9 @@ trap clear_pid EXIT
 # assertion failure must NOT match, or the watcher launders real defects into "infra".
 INFRA_RE='vitest-worker|Timeout calling|JS heap out of memory|ENOMEM|EAGAIN|spawn ENOENT|Killed|SIGKILL'
 
-load1() { uptime | sed 's/.*load averages*: *//' | awk '{print $1}' | tr -d ','; }
+load1() { uptime | sed 's/.*load averages*: *//' | awk '{print $1}' | sed 's/,$//'; }
 # Count real vitest runners only. `pgrep -f vitest` over-counts by an order: it matches the WORD
-# in any argv â worker prompts, VITEST_MAX_FORKS in shell strings (measured 7 vs 2 real, 2026-08-10).
+# in any argv — worker prompts, VITEST_MAX_FORKS in shell strings (measured 7 vs 2 real, 2026-08-10).
 # [v] keeps the pattern from matching its own grep. Forked workers retitle to "node (vitest N)" (comm).
 vitest_n() { ps -axo comm,command 2>/dev/null | grep -Ec 'node_modules/(\.bin/)?[v]itest|[v]itest/dist/|\([v]itest [0-9]+\)'; }
 
@@ -88,7 +88,7 @@ for raw in sys.stdin:
         task=$(printf '%s' "$hit" | cut -f1)
         gate=$(printf '%s' "$hit" | cut -f2)
         echo "CONTAMINATED_VERDICT task=$task gate=$gate load=$L vitest=$V"
-        echo "  an infra fingerprint appeared in a FAILED gate â this red is not evidence about the diff"
+        echo "  an infra fingerprint appeared in a FAILED gate — this red is not evidence about the diff"
         echo "  ruling owed: is the attempt chargeable? (OBS-426: infra failures are not)"
         exit 0
       fi
@@ -102,4 +102,4 @@ for raw in sys.stdin:
   fi
 done
 
-echo "WATCH_CAP_REACHED load=$(load1) vitest=$(vitest_n) â no contaminated verdict seen in ${CAP}s"
+echo "WATCH_CAP_REACHED load=$(load1) vitest=$(vitest_n) — no contaminated verdict seen in ${CAP}s"

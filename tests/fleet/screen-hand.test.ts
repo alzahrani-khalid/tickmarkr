@@ -33,11 +33,11 @@ describe("answers and the one write path", () => {
   test("Enter on a line changes it by hand: the models that may take one, the ticks in order, and the same review and save", () => {
     const src = source({ repoText: `${POOL}consult:\n  prefer: [codex:gpt-6-astra]\n` });
     // the one screen names Enter for a line; e and its list of lines are gone
-    expect(text(src, initialScreen(), 100, 30).at(-1)).toMatch(/Enter change the line/);
+    expect(text(src, initialScreen(), 100, 30).at(-1)).toMatch(/Enter open/);
     expect(press(src, initialScreen(), "e").state).toMatchObject({ view: "home", line: null });
     const quiet = source({ repoText: "consult:\n  prefer: [codex:gpt-6-astra]\nreview:\n  required: true\n" });
     expect(derive(quiet, initialScreen()).items).toEqual([]);
-    expect(text(quiet, initialScreen(), 100, 30).join("\n")).toContain("Nothing. Every shape, gate and the consult has a working model.");
+    expect(text(quiet, initialScreen(), 100, 30).join("\n")).toContain("No pending questions.");
     // the cursor on implement's row, Enter opens its line (row 499): its models in the order written
     let st = open(src, "implement");
     expect(st).toMatchObject({ view: "line", line: { shape: "implement", chosen: ["codex:gpt-6-astra", "codex:gpt-5.6-terra"], mode: "any" } });
@@ -106,8 +106,10 @@ describe("answers and the one write path", () => {
     expect(line.candidates).toContain("claude-code:fable");
     expect(lines.find((l) => l.id === "deny.adapters")!.candidates).toContain("codex");
     // the list shows the entries as written, and the opened line says what the list covers: plan and spec too
-    // KEPT OUT shows each entry as written beside its comment; Enter on one opens its list
-    expect(text(src, initialScreen(), 100, 60).join("\n")).toMatch(/codex:gpt-5\.6-terra +# too slow · workers only/);
+    // KEPT OUT keeps its scope on the overview; Enter still shows the full reason.
+    const home = text(src, initialScreen(), 100, 60).join("\n");
+    expect(home).toMatch(/codex:gpt-5\.6-terra +workers only/);
+    expect(home).not.toContain("# too slow");
     // a rule opened from its own row of KEPT OUT: its list's reach, and x removes it alone (rows 499, 500)
     const rule = (from: ScreenState, r: string) => press(src, moveTo(src, (t) => t.startsWith("kept:routing.deny.workers.models") && keptAt(src, from, t) === r, from), "enter").state;
     let st = rule(initialScreen(), "codex:gpt-5.6-terra");
@@ -233,7 +235,7 @@ describe("answers and the one write path", () => {
     expect(press(src, st, "]").state.line!.chosen).toEqual(st.line!.chosen);
     expect(rows(first)).toMatch(/1 +does the work +gpt-5\.6-terra/);
     // the keys are named, whole, on an 80-column terminal (wrapped, never cut)
-    expect(text(src, st, 80, 24).slice(-2).map((l) => l.trim()).join(" ")).toBe("↑↓ move · Enter pick the model for a row · [ ] move the row · x remove · Esc back");
+    expect(text(src, st, 80, 24).at(-1)!.trim()).toBe("↑↓ move · Enter pick · [ ] reorder · x remove · s Save changes · Esc back");
     // Esc: the choice carries the way, the edit writes it, the label says it
     const done = press(src, first, "esc").state;
     expect(done.hand).toEqual([{ line: "implement", chosen: ["codex:gpt-5.6-terra", "codex:gpt-6-astra"], mode: "ordered" }]);
@@ -250,7 +252,7 @@ describe("answers and the one write path", () => {
     const judge = open(src, "judge");
     expect(press(src, judge, "o").state.line).toEqual(judge.line);
     expect(press(src, judge, "[").state.line).toEqual(judge.line);
-    expect(text(src, judge, 100, 30).at(-1)!.trim()).toBe("↑↓ move · Enter pick the model · Esc back");
+    expect(text(src, judge, 100, 30).at(-1)!.trim()).toBe("↑↓ move · Enter pick the model · s Save changes · Esc back");
   });
   test("the routing mode is a line: one of three, each saying what it does, and the review shows what the floors then do", () => {
     const src = source({ repoText: `${POOL}consult:\n  prefer: [codex:gpt-6-astra]\n` });
@@ -259,7 +261,7 @@ describe("answers and the one write path", () => {
     // after the team's lines, before the deny lists
     expect(lines.map((l) => l.id).slice(11, 14)).toEqual(["consult", "mode", "deny.adapters"]);
     // the mode is the first place of the one cursor: the header names it, and Enter opens it
-    expect(text(src, initialScreen(), 100, 30)[0]).toContain("mode partner-led (frontier models only)");
+    expect(text(src, initialScreen(), 100, 30)[1]).toContain("mode partner-led (frontier models only)");
     let st = open(src, mode.id);
     const opened = text(src, st, 100, 30).join("\n");
     expect(opened).toMatch(/^mode  the bar every shape keeps/m);
@@ -275,7 +277,7 @@ describe("answers and the one write path", () => {
     // no way of giving out tasks, no order, no level and no "not a configured model" on a setting
     expect(opened).not.toContain("How are the tasks given out?");
     expect(opened).not.toContain("not a configured model");
-    expect(text(src, st, 100, 30).at(-1)!.trim()).toBe("↑↓ move · Enter choose · Esc back");
+    expect(text(src, st, 100, 30).at(-1)!.trim()).toBe("↑↓ move · Enter choose · s Save changes · Esc back");
     // one is chosen: Enter replaces the one before, Esc keeps it as a pending change
     st = keysFrom(src, st, "down", "enter");
     expect(st.line!.chosen).toEqual(["risk-based"]);
@@ -286,7 +288,7 @@ describe("answers and the one write path", () => {
     expect(d.full!.mode.mode).toBe("risk-based");
     expect(d.texts!.repoText).toContain("routing:\n  mode: risk-based\n");
     // the header names the mode before anything is saved. What the floors then do is in the review, and only on its floor rows.
-    const header = text(src, st, 100, 30)[0];
+    const header = text(src, st, 100, 30)[1];
     expect(header).toContain("mode risk-based");
     expect(header).not.toContain("the floor moved");
     const review = press(src, st, "s").state;
@@ -368,7 +370,7 @@ describe("answers and the one write path", () => {
     // (YOUR TEAM is what `--plain` prints; the one screen names a status only where a line is not ok)
     const team = (cols: number, rows: number) => frame(src, done, cols, rows, true).map((l) => l.map((x) => x.text).join("")).join("\n");
     expect(team(100, 30)).toMatch(/implement +gpt-5\.6-terra +ok, floor mid/);
-    expect(text(src, done, 100, 30)[0]).toContain("mode partner-led");
+    expect(text(src, done, 100, 30)[1]).toContain("mode partner-led");
     expect(text(src, done, 100, 60).join("\n")).not.toMatch(/implement +gpt-5\.6-terra +\d+% below/);
     // on a short terminal such a line is not listed among the lines that are not ok
     expect(team(60, 16)).not.toMatch(/these are not:[\s\S]*implement/);

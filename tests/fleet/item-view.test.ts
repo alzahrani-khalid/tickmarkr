@@ -5,7 +5,7 @@ import { keptOut } from "../../src/fleet/kept.js";
 import { needs, needSignature } from "../../src/fleet/needs.js";
 import { derive, initialScreen, press, resumeScreen, type ScreenSource, type ScreenState } from "../../src/fleet/screen.js";
 import { whoWorks } from "../../src/fleet/item-view.js";
-import { keysFrom, moveTo, open, text, toItem } from "./drive.js";
+import { confirmProbe, keysFrom, moveTo, open, text, toItem } from "./drive.js";
 import { health, source } from "./world.js";
 import type { NewModel } from "../../src/fleet/needs.js";
 
@@ -442,7 +442,7 @@ describe("an item opened (5.8)", () => {
     const src = source({ repoText: CODEX }), gone = removeRule(src, "kept:routing.deny.adapters");
     const worker = source({ repoText: WORKER }), wgone = removeRule(worker, "kept:routing.deny.workers");
     for (const [s, from, id] of [[src, gone, "consult"], [src, gone, "judge"], [src, gone, "noseat"], [worker, wgone, "tidy"]] as const) {
-      const yes = press(s, openId(s, from, id), "y").state, r = press(s, yes, "r");
+      const yes = press(s, openId(s, from, id), "y").state, r = confirmProbe(s, yes);
       expect(r.action?.kind, id).toBe("probe");
       const back = resumeScreen(s, (r.action as { keep?: Parameters<typeof resumeScreen>[1] }).keep).state;
       expect(back.yes, id).toContain(id);
@@ -529,7 +529,7 @@ describe("an item opened (5.8)", () => {
   test("r after a yes answered again keeps every pending change byte for byte", () => {
     const src = source({ repoText: TWO("mode: ordered, channels: [codex:gpt-6-luna, codex:gpt-6-astra, nosuch:gone]") });
     const { two } = twice(src, ASTRA_OFF(true), "floor");
-    const r = press(src, two, "r");
+    const r = confirmProbe(src, two);
     const back = resumeScreen(src, (r.action as { keep?: Parameters<typeof resumeScreen>[1] }).keep).state;
     expect(derive(src, back).texts).toEqual(derive(src, two).texts);
   });
@@ -597,7 +597,7 @@ describe("an item opened (5.8)", () => {
     for (const [repoText, id, deads] of cases) {
       const src = source({ repoText });
       if (!derive(src, initialScreen()).items.find((i) => i.id === id)?.edits) continue;
-      const yes = press(src, openId(src, initialScreen(), id), "y").state, r = press(src, yes, "r");
+      const yes = press(src, openId(src, initialScreen(), id), "y").state, r = confirmProbe(src, yes);
       const keep = (r.action as { keep?: Parameters<typeof resumeScreen>[1] }).keep;
       for (const dead of deads) {
         n++;
@@ -620,7 +620,7 @@ describe("r keeps every answer through changed probe results (row 518; D-2187 ad
     return press(src, toItem(src, n, from), "enter").state;
   };
   const homeYes = (src: ScreenSource, from: ScreenState, id: string) => press(src, moveTo(src, (t) => t === `item:${id}`, from), "y").state;
-  const probe = (src: ScreenSource, st: ScreenState) => (press(src, st, "r").action as { keep?: Parameters<typeof resumeScreen>[1] }).keep;
+  const probe = (src: ScreenSource, st: ScreenState) => (confirmProbe(src, st).action as { keep?: Parameters<typeof resumeScreen>[1] }).keep;
   test("a yes given on the home row is kept with its own edits when the new probe results no longer ask it", () => {
     const cases: Array<[string, string, string[][]]> = [
       [PL("mode: any, channels: [codex:gpt-6-luna, codex:gpt-6-astra]"), "floor", [["codex:gpt-6-luna"], ["codex:gpt-6-astra"]]],
@@ -652,7 +652,8 @@ describe("r keeps every answer through changed probe results (row 518; D-2187 ad
       const src = source({ repoText }), items = derive(src, initialScreen()).items;
       if (!items.find((i) => i.id === first)?.edits || !items.find((i) => i.id === "complexity")?.edits) continue;
       const a = press(src, openId(src, initialScreen(), first), "y").state;
-      const home = press(src, a, "esc").state, b = press(src, openId(src, home, "complexity"), "y").state;
+      expect(a.view).toBe("home"); // y already returned to Overview; Esc would now leave Advanced
+      const b = press(src, openId(src, a, "complexity"), "y").state;
       const keep = probe(src, b);
       for (const dead of deads) {
         n++;

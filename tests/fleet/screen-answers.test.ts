@@ -11,7 +11,7 @@ import { derive, frame, initialScreen, plainReview, plainScreen, press, resumeSc
 import { withFirstSeen } from "../../src/fleet/seen.js";
 import { cellWidth } from "../../src/tui/cockpit/width.js";
 import { health, NOW, POOL, source } from "./world.js";
-import { keysFrom, open, text, toItem } from "./drive.js";
+import { confirmProbe, keysFrom, open, text, toItem } from "./drive.js";
 
 const otherTiers = () => `tiers:\n${Object.keys(DEFAULT_CONFIG.tiers).filter((a) => !["claude-code", "codex"].includes(a)).map((a) => `  ${a}: null\n`).join("")}`;
 
@@ -70,8 +70,8 @@ describe("answers and the one write path", () => {
     }
     // the one screen names every key whole, on a second row when one is not enough
     for (const cols of [80, 100, 120]) {
-      const keyRows = text(src, yes, cols, 30).slice(-2).join(" ");
-      expect(keyRows, String(cols)).toMatch(/y n answer.*s save.*u undo.*r check again.*\? help.*q quit/);
+      const keyRows = text(src, yes, cols, 30).slice(-3).join(" ");
+      expect(keyRows, String(cols)).toMatch(/s review.*u undo.*y\/n answer.*r preview checks.*\? help.*q quit/);
       expect(keyRows, String(cols)).not.toContain("…");
     }
   });
@@ -482,7 +482,7 @@ describe("answers and the one write path", () => {
     expect(saved.action).toMatchObject({ kind: "save", touched: ["repo"] });
     expect(saved.state).toEqual(initialScreen());
     expect(press(src, on, "n").action).toEqual({ kind: "dismiss", id: "setup" });
-    expect(press(src, initialScreen(), "r").action).toEqual({ kind: "probe", keep: { yes: [], hand: [] } });
+    expect(confirmProbe(src, initialScreen()).action).toEqual({ kind: "probe", keep: { yes: [], hand: [] } });
   });
   test("u undoes the last answer, a no as well as a yes, newest first", () => {
     const src = source({ health: health(["claude-code:fable"]) });
@@ -654,12 +654,12 @@ describe("answers and the one write path", () => {
     const floor = items.find((n) => n.id === "floor")!;
     // one yes and one line changed by hand, then r: the action carries both
     const st = { ...initialScreen(), sel: items.indexOf(floor), yes: ["floor"], hand: [{ line: "judge", chosen: ["codex:gpt-6-astra"] }], log: ["y:floor", "h:judge"] };
-    const pressed = press(src, st, "r");
+    const pressed = confirmProbe(src, st);
     expect(pressed.action).toEqual({ kind: "probe", keep: { yes: ["floor"], hand: [{ line: "judge", chosen: ["codex:gpt-6-astra"] }] } });
     // inside an opened line r does nothing; the one screen names it
     const opened = open(src, "implement");
     expect(press(src, opened, "r")).toEqual({ state: opened });
-    expect(text(src, initialScreen(), 80, 24).slice(-2).join(" ")).toMatch(/r check again/);
+    expect(text(src, initialScreen(), 80, 24).slice(-2).join(" ")).toMatch(/r preview checks/);
     // the screen reopens on the same source: both are still there, counted, undoable, and not saved
     const same = resumeScreen(src, pressed.action!.kind === "probe" ? pressed.action.keep : undefined);
     expect(same.state).toMatchObject({ view: "home", yes: ["floor"], hand: [{ line: "judge", chosen: ["codex:gpt-6-astra"] }], log: ["y:floor", "h:judge"] });

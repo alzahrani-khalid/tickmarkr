@@ -1,7 +1,7 @@
 ---
 name: tickmarkr-auto
 description: 'Run a repository’s requested specs autonomously with tickmarkr. Triggers: "/tickmarkr-auto", "run these specs with tickmarkr", "autonomous tickmarkr run".'
-argument-hint: "[spec-or-directory ...]"
+argument-hint: "[--bypass-permissions=<seat>] [spec-or-directory ...]"
 metadata:
   installed-by: tickmarkr
 ---
@@ -24,6 +24,9 @@ Keep `name: tickmarkr-auto` and its sibling loop link intact.
 
 ## Two-tier by default — role check before the loop
 
+Before every launch or respawn follow [Fleet picks](../tickmarkr-overseer/SKILL.md#seat-spawn-and-leg-2-recipes) and [Direct agent permissions](../tickmarkr-overseer/SKILL.md#direct-agent-permissions).
+Only a leading operator `--bypass-permissions=<seat>` can request one confirmed exception. Strip it; never relay it. If the rule is missing, refuse the option.
+
 `<label>` means the version only in the tickmarkr source repository (`package.json` named `tickmarkr`); elsewhere it means the mission or run, never the installed binary version.
 
 When working in a multi-agent terminal environment (herdr, the Herdr app or Orca), decide your role before starting:
@@ -32,9 +35,9 @@ When working in a multi-agent terminal environment (herdr, the Herdr app or Orca
 - **Supervisor with a live orchestrator:** do not start a second run. Relay the mission to the existing orchestrator with a [verified handoff](#verified-handoffs-agent-to-agent-messaging), then supervise it as OVERSEER.
 - **Primary session without an orchestrator:** rename your own tab `OVERSEER · <label>` and your agent `overseer`, spawn one child orchestration session with your host's launch form, label its tab `ORCH · <label>` and name its agent, give it the mission and these rules verbatim, then supervise it. Do not drive a duplicate single-tier run yourself. Before spawning, retire any PREVIOUS orchestrator through [mission-end teardown](#mission-end-teardown-queue-row-240-d-2138-add1-r3-add4).
   Follow [Tabs and waiting watchers](../tickmarkr-overseer/SKILL.md#tabs-and-waiting-watchers).
-  - **On herdr (`HERDR_ENV=1`)**: **spawning on current herdr is two-step** — the one-shot `agent start --cwd/--tab/--no-focus` form was removed in the herdr CLI redesign and now fails with `unknown option` (OBS-138). First create the pane: `herdr tab create --workspace <ws> --cwd <repo> --label "ORCH · <label>"` (tab create does not steal focus unless `--focus` is passed; parse `result.root_pane.pane_id` from its JSON), then start the agent in it:
-    - **Claude Code:** `herdr agent start orchestrator --kind claude --pane <root-pane-id> -- --permission-mode bypassPermissions`
-    - **Codex:** `herdr agent start orchestrator --kind codex --pane <root-pane-id> -- --dangerously-bypass-approvals-and-sandbox` — the unsandboxed flag is REQUIRED, not optional: codex's `workspace-write` sandbox keeps `.git` refs read-only, so a sandboxed orchestrator's `tickmarkr run` dies at integration-branch creation (`git worktree add` cannot lock the ref). Do not downgrade this flag; the herdr pane and repo scope are the containment.
+  - **On herdr (`HERDR_ENV=1`)**: **spawning on current herdr is two-step**. First create the pane: `herdr tab create --workspace <ws> --cwd <repo> --label "ORCH · <label>"` (tab create does not steal focus unless `--focus` is passed; parse `result.root_pane.pane_id` from its JSON), then start the agent in it:
+    - **Claude Code:** `herdr agent start orchestrator --kind claude --pane <root-pane-id> -- --model <picked-model> --permission-mode dontAsk --settings '{"promptSuggestionEnabled":false}'`
+    - **Codex:** `herdr agent start orchestrator --kind codex --pane <root-pane-id> -- --no-daemon --model <picked-model> -a never --sandbox workspace-write`
     - **Auxiliary seats run as the CLI's interactive TUI in their visible pane — never headless** (`claude -p` / `codex exec`): headless buffers output until exit so the pane renders idle for the entire run, is blind to SessionStart hook errors (a broken and a fixed hook both return green), and gives a stall watcher no midpoint — silent-time equals lifetime. Headless is for exit-code probes only (a quota check that wants `rc`), never for work anyone must watch.
   - **On Orca (`TERM_PROGRAM=Orca` and non-empty `ORCA_TERMINAL_HANDLE`)**: spawn it with `orca terminal create --worktree path:<repo> --title "ORCH · <label>" --command "<agent-cmd>" --json` and parse `result.terminal.handle` from the create receipt. **Auxiliary seats run as the CLI's interactive TUI in their visible terminal — never headless**, for the reasons the herdr branch gives.
   - **On the Herdr app (HC pair, no classic marker)**: the same two visible tiers through `hc`, never single-tier and never a classic herdr command: consume the Fleet pick, then launch the ORCH with `hc run --bg --json --no-parent --no-notify --name "orch-<label-slug>" --cwd "<repo>"` plus its `tickmarkr.owner`/`tickmarkr.repo` labels, the launcher's verified `herdr.space` label and its first task in the launch argv; record its address and socket, and verify the `hc get <address> --json` / `hc read <address> --json --lines 0` read-back. The canonical recipe is [On the Herdr app](../tickmarkr-overseer/SKILL.md#on-the-herdr-app-hc-pair-no-classic-marker). **Auxiliary seats run as the CLI's interactive TUI in their visible terminal — never headless.**
@@ -176,29 +179,22 @@ Before starting, on every host including a plain one (herdr, Orca or neither), r
 
 Before `tickmarkr compile` or `tickmarkr run`:
 
-1. Run `tickmarkr version --check` and **stop immediately on a non-zero exit**.
+1. Run `tickmarkr version --check` and **stop immediately on a non-zero exit**. Report the mismatch; never proceed-and-hope.
 2. In a consumer repository, it compares installed agent guidance with this binary's packaged block and skills, never the app's manifest version. Refresh drifted guidance with `tickmarkr init --agent --force`.
 3. Only in the tickmarkr source repository (`package.json` named `tickmarkr`), the check compares its version with the binary. If the binary and repository do not **agree on the entire version** (including the patch; e.g. binary `2.1.0` vs repo `2.1.1`), **stop immediately** and tell the operator to update the global install (`npm i -g tickmarkr@latest`), or to install this repository's build as a REAL COPY — `npm pack`, then `npm i -g ./<tarball>`. Do not compile, plan, or run on hope.
-   > ⚠ **Never `npm i -g .` on the repository directory, and never link it.** npm SYMLINKS a directory install, which makes the working tree itself the machine-wide binary: every later build — including a gate's own `npm run build` — silently hot-swaps the CLI for every repository on the machine, with no version change to notice it by. Measured 2026-08-29: a verify build gate rewrote the shared binary while another repository's daemon was mid-run against it, and a positive control that rebuilds at a pre-fix ref would have installed the very defect it was proving fixed, machine-wide (OBS-771). Verify an install by comparing the global and repo **inodes** — they must DIFFER — never by `tickmarkr version`, which cannot go red when nothing is bumped.
-
-A stale binary silently skips daemon gates shipped in newer releases — the v1.38 run exposed this when a global `1.36.0` binary missed the daemon tip-verify gate entirely (OBS-38). Preflight failure is always stop-and-report; never proceed-and-hope.
+   > **Never `npm i -g .` or link the checkout.** A later build can replace the binary during a run. Compare the resolved global and repository files, not version strings alone.
 
 ### No run may be live in THIS repository
 
-The version check above is only half the preflight. Before `compile` or `run`, confirm no run is already
-live **in this repository**:
-
 1. Lead with this repository's own `.tickmarkr/graph.lock`. Read its recorded holder pid.
-2. Treat the lock as held by a LIVE run until `kill -0 <pid>` proves that holder dead.
-3. **Never require a machine-wide process pattern to be empty.** A lawful run in another repository — or
-   the probing shell's own argv — matches such a pattern, so an empty result is not evidence of safety
-   and a non-empty one is not evidence of danger.
-4. If you use a process probe as secondary evidence, exclude the probing process itself, resolve every
-   candidate's own working directory (for example `lsof -a -p <pid> -d cwd`), and count only candidates
-   whose cwd is **this repository root**.
-
-The invariant this protects is per-repository — *never run two tickmarkr runs in the same repository
-concurrently* — so a machine-wide check answers a question nobody asked and blocks work that is lawful.
+   Also check `tickmarkr-run.claim` under `git rev-parse --path-format=absolute --git-common-dir`:
+   a linked checkout can own the run. Compile holders are not runs; wait for them too.
+2. `kill -0 <pid>` is local evidence only. Stop for a live, unreadable, foreign or uncertain owner;
+   never remove a lock or claim. Recheck before run or resume; the CLI's refusal is authoritative.
+3. **Never require a machine-wide process pattern to be empty.** A lawful run in another repository
+   or the probing shell's own argv can match. For a secondary probe, exclude yourself, resolve every
+   candidate's own working directory and compare Git common directories. Processes
+   whose cwd is **this repository root** are not the only possible owners.
 
 ## Verified handoffs (agent-to-agent messaging)
 
@@ -218,10 +214,10 @@ Never report "briefed" or "relayed" without the confirmation your host gives:
 1. **Prepare** — confirm the target list. Run the [binary preflight](#binary-preflight-before-compile-or-run). Check `git status`, confirm no tickmarkr run is active, and work from a non-main branch.
 2. **Compile** — run `tickmarkr compile <spec-or-directory>`. Fix source-spec defects instead of editing the generated graph.
 3. **Plan** — run `tickmarkr plan`. Review routes, capability-floor warnings, and human gates before execution.
-   - `tickmarkr approve <runId> <taskId>` — release a human gate
-4. **Run** — launch `tickmarkr run` using the [detached launch](#host-owned-daemon-and-detached-beats), and start detached beats with their run-end stop items. A watch ending the seat's turn is no watch: keep a **blocking journal consumer** alive for the run's terminal events, and never rely on a `Monitor`-only wake. Watch the run journal rather than polling agents: the consumer takes a line baseline at arm time, then wakes ONCE on `run-end`, `task-human`, `task-failed` or `consult-verdict`. A run-end record is history, never green; the debt clause is yours — read CURRENT `tickmarkr status <runId>` (step 5). Re-arm after every wake. ⛔ Never `tail -F | grep -m1` (run-end is the journal's last line, so tail never notices the broken pipe and the watcher hangs forever) and never a pane-level done wait (it fires on every agent turn end, not mission end). ⚠ A bare whole-file `grep -q '"event":"run-end"'` is the trap the watcher exists to avoid: on a resume it matches the PREVIOUS run's run-end and returns instantly, so a re-armed watcher reads as coverage that does not exist. Resolve blocked interactions in the relevant agent session. The consumer is host-specific; with no host (no herdr, no HC pair, no Orca) it is the background wait of [On a plain host (neither herdr nor Orca)](#on-a-plain-host-neither-herdr-nor-orca).
-   - **On herdr (`HERDR_ENV=1`)**: the consumer is the shipped watcher — `<skills-dir>/tickmarkr-overseer/scripts/watch-journal.sh <state-dir>/runs 20 28800`, which grades the run-end summary's execution clauses for you, `EXECUTION COMPLETE` or `NOT GREEN`, never green — or a foreground `until grep` on the run's terminal events; ensure it is re-armed at most every twenty minutes.
-   - **On Orca (`TERM_PROGRAM=Orca` and non-empty `ORCA_TERMINAL_HANDLE`)**: the consumer is that same shipped journal watcher or a foreground `until grep` on the run's terminal events; ensure it is re-armed at most every twenty minutes.
+   - `tickmarkr approve <runId> <taskId> --park <line>@<ts>` — only after reviewing that exact gate in current status. A new token needs a new decision; approval does not dispatch.
+4. **Run** — launch `tickmarkr run` using the [detached launch](#host-owned-daemon-and-detached-beats), and start detached beats with their run-end stop items. A watch ending the seat's turn is no watch: keep a **blocking journal consumer** alive for the run's terminal events, and never rely on a `Monitor`-only wake. Watch the run journal rather than polling agents: the consumer takes a line baseline at arm time, then wakes ONCE on `run-end`, `task-human`, `task-failed` or `consult-verdict`. A run-end record is history, never green; the debt clause is yours — read CURRENT `tickmarkr status <runId>` (step 5). Re-arm after every wake and reconcile current status for intervening events. ⛔ Never `tail -F | grep -m1` (run-end is the journal's last line, so tail never notices the broken pipe and the watcher hangs forever) and never a pane-level done wait (it fires on every agent turn end, not mission end). ⚠ A bare whole-file `grep -q '"event":"run-end"'` is the trap the watcher exists to avoid: on a resume it matches the PREVIOUS run's run-end and returns instantly, so a re-armed watcher reads as coverage that does not exist. Resolve blocked interactions in the relevant agent session. The consumer is host-specific; with no host (no herdr, no HC pair, no Orca) it is the background wait of [On a plain host (neither herdr nor Orca)](#on-a-plain-host-neither-herdr-nor-orca).
+   - **On herdr (`HERDR_ENV=1`)**: the consumer is the shipped watcher — `<skills-dir>/tickmarkr-overseer/scripts/watch-journal.sh <state-dir>/runs 20 28800`, which grades the run-end summary's execution clauses for you, `EXECUTION COMPLETE` or `NOT GREEN`, never green — or a scoped `tickmarkr wait <runId> --after <line>`; ensure it is re-armed at most every twenty minutes.
+   - **On Orca (`TERM_PROGRAM=Orca` and non-empty `ORCA_TERMINAL_HANDLE`)**: the consumer is that same shipped journal watcher or a scoped `tickmarkr wait <runId> --after <line>`; ensure it is re-armed at most every twenty minutes.
    - **On the Herdr app (HC pair, no classic marker)**: the consumer is `tickmarkr wait <runId>`, re-armed with `--after <line>` after every wake and supervised with `hc wait <ORCH address> --timeout <seconds> --json` at the recorded detached address — never a `--children` census of a `--no-parent` seat, never a sleep watcher and never agent-idle as mission completion; on every run-end or park wake read CURRENT `tickmarkr status <runId>` and re-arm.
 5. **Verify and consolidate** — continue only after a green run. A run is green only when ALL of these hold: the run-end event exists in the journal and is not fatal, tip verify is not "failed", the run-end summary's `failed`, `human`, `blocked` and `pending` buckets are every one of them empty, AND the owed checks in CURRENT `tickmarkr status <runId>` are outstanding empty AND known (`outstanding 0`; `outstanding unknown` is never empty). The shorter "run-end plus tip verify" form is NOT sufficient: a run ending `done=[T1,T3,T4] human=[T2] tipVerify=passed` is a closed PARTIAL run — three of four delivered, one parked — and calling it green is how a park becomes invisible. Empty execution buckets are not sufficient either (D-660): a run ending with every execution bucket empty and `tipVerify=passed` after an operator waived one review still owes that accepted-risk review check — status reads `outstanding 1 (T7 review)`, and `tickmarkr run` and `resume` exit 0 on execution alone — so it is execution complete, not green. Read the debt from CURRENT status, never from the run-end record: a `tickmarkr verify --record <runId>` discharge that lands after run-end moves current status to `outstanding 0` while the historical run-end row still carries 1, and only then is that run green; a legacy waiver without a recorded obligation reads `outstanding unknown` and is never green. A fatal run-end is never green either: the crash record (`fatal: true`) names its phase and error, every task it left running or gated sits in `pending` or `blocked`, and even with every bucket empty status and report lead with the crash and read `outstanding unknown` until the run is resumed; from then on the resumed engagement owns the debt. Never report green to the operator, tab titles, or records until every clause holds; when one does not, name the bucket that is not empty, the outstanding checks, or the unknown debt. Tickmarkr consolidates accepted work on `tickmarkr/<runId>` and never signs off to the main branch. A human controls any later release merge.
    - `tickmarkr verify --base <ref>` — run the gate battery standalone against merge-base(base, HEAD)..HEAD: no daemon, no retries, one fail-closed verdict (`--criteria <file>` or `--task <id>` adds the semantic gates; `--no-review` for deterministic-only); pass `--author <adapter:model of the agent that wrote it>` whenever an agent wrote the diff
@@ -268,11 +264,12 @@ cd <repo> && node -e "require('child_process').spawn(process.argv[1], process.ar
   ([On a plain host (neither herdr nor Orca)](#on-a-plain-host-neither-herdr-nor-orca)).
 
 After any launch, read this repository's lock pid from `<state-dir>/graph.lock` and confirm it:
+match the checkout, run ID and PID to the shared claim and the run-start journal entry, then check
 `kill -0 <pid>` succeeds, `ps -o pgid= -p <pid>` prints that same pid (its own session group;
 ppid 1 is never proof on its own), walk its ppid chain and verify no agent session is an ancestor,
-and read `<state-dir>/daemon.log`. No live holder means the launch failed: read the log, fix the
-cause and run the same line again — never a second daemon beside a live holder, and never a
-visible split to watch it.
+and read `<state-dir>/daemon.log`. A missing lock can mean the run already ended. Check current
+status and the journal before recovery. Never retry blindly, start a second daemon beside a live
+holder or launch a visible split to watch it.
 
 - **On herdr (`HERDR_ENV=1`)**: the daemon-placed board is the live surface.
 - **On Orca (`TERM_PROGRAM=Orca` and non-empty `ORCA_TERMINAL_HANDLE`)**: the daemon-placed board is the live surface.

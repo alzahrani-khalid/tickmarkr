@@ -17,7 +17,7 @@
 # THIS WATCHER IS SUPERVISED, and the tier is PER SEAT: `<role>-context`, one per supervising seat, so a
 # live overseer watcher can never make a dead orchestrator one read as covered. Every beat declares the
 # seat it watches (`--seat`), because a tier that is armed and seatless reads as coverage, which is worse
-# than absent. Four rules the shipped version broke, each of which made the tier lie:
+# than absent. Five rules the shipped version broke, each of which made the tier lie:
 #   1. BEAT ON THE SUPERVISION CADENCE, NOT ON THE POLL. Beats gap by TICK (below), never by POLL, so a
 #      poll interval above the supervision beat interval cannot leave the tier stale half of every cycle.
 #   2. BEAT AFTER EVERY SUCCESSFUL SCREEN READ. A missing percentage is an explicit UNREADABLE
@@ -80,13 +80,6 @@ BEAT_EVERY=5
 TICK=$(( POLL < BEAT_EVERY ? POLL : BEAT_EVERY ))
 [ "$TICK" -ge 1 ] 2>/dev/null || TICK=1   # a zero or junk poll would spin, not watch
 SEAT="$TARGET"
-# ⚠ THE OTHER HALF OF OBS-730 LIVES IN THE PRODUCT, NOT HERE. `tickmarkr beat` enforces its own CLOSED
-# tier set (`src/run/supervision.ts:45`), so widening only this script would let an auxiliary seat's
-# watcher run while every beat failed SILENTLY — armed-looking, tier nonexistent. That is strictly worse
-# than the exit 64 it replaced, and it is the precise failure this whole file exists to prevent.
-# So PROBE ONCE and be loud about the answer. Watching still has real value without a tier — the warn,
-# act and blind lines all still fire — but it must never be mistaken for registered supervision.
-
 # ⚠ THE OTHER HALF OF OBS-730 LIVES IN THE PRODUCT, NOT HERE. `tickmarkr beat` enforces its own CLOSED
 # tier set (`src/run/supervision.ts:45`), so widening only this script would let an auxiliary seat's
 # watcher run while every beat failed SILENTLY — armed-looking, tier nonexistent, which is strictly
@@ -171,17 +164,32 @@ for a in d.get("result", {}).get("agents", []):
         break
 ' "$TARGET" 2>/dev/null) || return 1
   [ -n "$sid" ] || return 1
-  CTX_JSONL=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1)
-  [ -n "$CTX_JSONL" ]
+  case "$sid" in *[!a-zA-Z0-9_-]*) return 1 ;; esac
+  local files=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$sid".jsonl)
+  [ "${#files[@]}" -eq 1 ] && [ -f "${files[0]}" ] || return 1
+  CTX_JSONL="${files[0]}"
 }
 
-# The banner names its own window ("Opus 5 (1M context)"). Read it ONCE; it cannot change mid-session.
+# Both the window size and the fill must come from the active status area.
+# In a Claude pane that is below the last input rule or prompt; Codex has a
+# prompt but may have no rule. A clipped, unanchored transcript is not evidence.
+status_area() {
+  awk -v rule='─' '
+    { line[NR] = $0
+      bare = $0; gsub(/[[:space:]]/, "", bare)
+      stripped = bare; gsub(rule, "", stripped)
+      if ((bare != "" && stripped == "") || $0 ~ /^[[:space:]]*(❯|›)/) last = NR }
+    END { if (last) for (i = last+1; i <= NR; i++) print line[i] }'
+}
+
+# Use only an explicit window or the active statusline, not a transcript example.
 resolve_window() {
   [ "$CTX_WINDOW" -gt 0 ] 2>/dev/null && return 0
   local w
   w=$(herdr agent read "$TARGET" --source visible --lines 8 2>/dev/null |
-      grep -oEi '\(([0-9]+(\.[0-9]+)?)[KM] context\)' | tail -1 |
+      status_area | grep -oEi '\(([0-9]+(\.[0-9]+)?)[KM] context\)' |
       grep -oEi '[0-9]+(\.[0-9]+)?[KM]') || return 1
+  [[ "$w" =~ ^[0-9]+(\.[0-9]+)?[KkMm]$ ]] || return 1
   case "$w" in
     *[Kk]) CTX_WINDOW=$(awk -v n="${w%[Kk]}" 'BEGIN{printf "%d", n*1000}') ;;
     *[Mm]) CTX_WINDOW=$(awk -v n="${w%[Mm]}" 'BEGIN{printf "%d", n*1000000}') ;;
@@ -211,47 +219,25 @@ print(int(round(fill * 100.0 / window)))
 ' "$CTX_JSONL" "$CTX_WINDOW" 2>/dev/null
 }
 
-# The banner path stays as the FALLBACK, and it now selects by POSITION (OBS-865). A seat's statusline
-# renders BELOW the input box's horizontal rule, so the only rows that can carry THIS seat's fill are the
-# rows after the LAST rule line in the window. A tip, a transcript row, or a decoy quoting another seat's
-# percentage sits ABOVE that rule and can no longer be chosen. The previous selector took the last
-# vendor-word line ANYWHERE in the window: on a Fable seat that was `Tip: Ask Claude ...` (UNREADABLE,
-# duty silently dead), and a quoted `opus 12%` would have been read as this seat's fill. The model
-# vocabulary survives only as a SANITY CHECK on the already-chosen row, never as the selector (OBS-780).
+# Never search for labelled context in the transcript. Require one status row
+# and one reading. A label identifies the metric even for a future model;
+# unlabelled percentages still require a model banner or a context gauge.
 banner_pct() {
   local screen banner pct
   screen=$(herdr agent read "$TARGET" --source visible --lines 8 2>/dev/null) || return 1
-  # The rule glyph is passed IN, never written as an escape: this host's awk (BWK 20200816) does not
-  # honour \xNN, and an unsupported escape matches nothing — the selector would find no rule line and
-  # report UNREADABLE on every real pane while staying green against any fixture that skipped awk.
-  # OBS-964 (2): a codex footer has NO rule line above it, so the rule selector is UNREADABLE for the whole
-  # life of a codex seat. Fall back to the self-labelled `Context N% used` row — the label IS the selector.
-  banner=$(printf '%s\n' "$screen" | awk -v rule='─' '
-    { line[NR] = $0
-      bare = $0; gsub(/[[:space:]]/, "", bare)
-      stripped = bare; gsub(rule, "", stripped)
-      if (bare != "" && stripped == "") last = NR }
-    END { labelled = 0
-          for (i = 1; i <= NR; i++) if (line[i] ~ /Context [0-9]+% used/ || line[i] ~ /ctx [0-9]+%/) { print line[i]; labelled = 1 }
-          if (!labelled && last) for (i = last + 1; i <= NR; i++) if (line[i] ~ /[0-9]+%/) print line[i] }
-  ' | tail -1)
-  # No rule line in the window, or no percentage below it: say so out loud rather than guess.
+  banner=$(printf '%s\n' "$screen" | status_area | awk '
+    /[0-9]+%/ { n++; candidate=$0 }
+    END { if (n == 1) print candidate }')
   [ -n "$banner" ] || { printf 'UNREADABLE\n'; return 0; }
-  # OBS-964 add.6: a claude-code statusline plugin (Graft) can replace the model row with a self-labelled
-  # `ctx N%` row; the label IS the selector, so no model name is required on that row.
-  printf '%s\n' "$banner" | grep -Eq 'ctx [0-9]+%' ||
-  printf '%s\n' "$banner" |
-    grep -Eqi '(^|[^[:alnum:]])(claude|opus|sonnet|haiku|fable|gpt|gemini|glm|kimi|grok|composer|openai|zai)[[:alnum:]_./-]*([[:space:]]|$)' ||
-    { printf 'UNREADABLE\n'; return 0; }
-  # OBS-964: a codex banner carries TWO percentages ("Context 16% used · weekly 96% left"); the LAST one is the
-  # quota, not the fill. Prefer the labelled context figure; fall back to the last bare % (claude-code banner).
-  pct=$(printf '%s\n' "$banner" | grep -oE '(Context [0-9]+% used|ctx [0-9]+%)' | grep -oE '[0-9]+' | head -1)
-  # OBS-964 add.3: a codex footer while WORKING drops the labelled figure but keeps `weekly N% left`; strip the
-  # quota phrase before the bare-% fallback so a quota can never be read as fill.
-  [ -n "$pct" ] || pct=$(printf '%s\n' "$banner" | sed -E 's/weekly [0-9]+% left//g' | grep -oE '[0-9]+%' | tail -1 | tr -d '%')
-  # OBS-964 add.4: keep the row the number came from, so a false reading can be diagnosed from bytes.
-  printf '%s\t%s\n' "$(date -u +%H:%M:%SZ)" "$banner" >> "${TMPDIR:-/tmp}/tkr-watch-context-banner-$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9' _).log" 2>/dev/null || true
-  [ -n "$pct" ] && printf '%s\n' "$pct" || printf 'UNREADABLE\n'
+  # Codex may show both "Context 16% used" and "weekly 96% left". Quota
+  # alone is not a reading. Other matching labels must not silently win.
+  pct=$(printf '%s\n' "$banner" | grep -oE '(^|[[:space:]│·])(Context [0-9]+% used|ctx [0-9]+%)' | grep -oE '[0-9]+')
+  if [ -z "$pct" ]; then
+    printf '%s\n' "$banner" | grep -Eqi '(^|[^[:alnum:]])(claude|opus|sonnet|haiku|fable|gpt|gemini|glm|kimi|grok|composer|openai|zai)[[:alnum:]_./-]*([[:space:]]|$)|[█▏▎▍▌▋▊▉─]{3,}[[:space:]]+[0-9]+%' ||
+      { printf 'UNREADABLE\n'; return 0; }
+    pct=$(printf '%s\n' "$banner" | sed -E 's/weekly [0-9]+% left//g' | grep -oE '[0-9]+%' | tr -d '%')
+  fi
+  if [[ "$pct" =~ ^(0|[1-9][0-9]?|100)$ ]]; then printf '%s\n' "$pct"; else printf 'UNREADABLE\n'; fi
 }
 
 context_pct() {
@@ -338,12 +324,25 @@ wait_for_clear_receipt() {
 
 handoff_fresh() {
   [ -n "$HANDOFF" ] || return 1
-  [ -f "$HANDOFF" ] || return 1
+  [ -f "$HANDOFF" ] && [ -s "$HANDOFF" ] || return 1
   local age now mt
   now=$(date +%s)
   mt=$(stat -c %Y "$HANDOFF" 2>/dev/null || stat -f %m "$HANDOFF" 2>/dev/null) || return 1
   age=$((now - mt))
-  [ "$age" -le "$MAXAGE" ]
+  [ "$age" -ge 0 ] && [ "$age" -le "$MAXAGE" ]
+}
+
+# Some host versions return zero even with an explicit error envelope.
+# A successful send also needs a fresh banner read below the previous fill.
+submit() {
+  local reply
+  reply=$(herdr agent prompt "$TARGET" "$1" 2>&1) || return 1
+  [ -z "$reply" ] && return 0
+  printf '%s' "$reply" | python3 -c '
+import json, sys
+try: obj = json.load(sys.stdin)
+except ValueError: sys.exit(1)
+sys.exit(0 if isinstance(obj, dict) and not obj.get("error") and obj.get("ok") is not False else 1)'
 }
 
 act_on() {
@@ -356,17 +355,23 @@ act_on() {
       fi
       BEFORE=$(banner_pct 2>/dev/null) || BEFORE=""
       case "$BEFORE" in ''|*[!0-9]*) echo "CONTEXT_CLEAR_UNVERIFIED $TARGET — no numeric banner baseline; not clearing"; return 0 ;; esac
-      herdr agent prompt "$TARGET" "/clear" >/dev/null 2>&1
+      if ! submit "/clear"; then
+        echo "CONTEXT_CLEAR_UNVERIFIED $TARGET — clear send failed; inspect the seat before retrying"
+        exit 0
+      fi
       if ! AFTER=$(wait_for_clear_receipt "$BEFORE"); then
         echo "CONTEXT_CLEAR_UNVERIFIED $TARGET at ${P}% — banner did not re-read below ${BEFORE}% within ${SETTLE}s"
         echo "  no re-brief sent and CONTEXT_CLEARED withheld; inspect the seat before acting again"
         exit 0
       fi
-      herdr agent prompt "$TARGET" "Read ${REBRIEF} and continue exactly where it says. Your context was cleared at ${P}% against that handoff; it is current as of $(date '+%H:%M'). The same-process clear kept every background task alive: kill only this seat's recorded watcher pids first, verify the process table twice, then re-arm. Do not reconstruct from memory — everything you need is on disk." >/dev/null 2>&1
+      if ! clear_target_ready || ! submit "Read ${REBRIEF} and continue exactly where it says. Your context was cleared at ${P}% against that handoff; it is current as of $(date '+%H:%M'). The same-process clear kept every background task alive: kill only this seat's recorded watcher pids first, verify the process table twice, then re-arm. Do not reconstruct from memory — everything you need is on disk."; then
+        echo "CONTEXT_REBRIEF_FAILED $TARGET — banner dropped but re-brief send failed; inspect the seat now"
+        exit 0
+      fi
       echo "CONTEXT_CLEARED $TARGET ${P}% -> ${AFTER}% — banner re-read lower, handoff fresh, re-briefed from ${REBRIEF}"
       exit 0
     fi
-    echo "CONTEXT_ACT $TARGET ${P}% (>= ${ACT}) — handoff is FRESH, a clear is SAFE now"
+    echo "CONTEXT_ACT $TARGET ${P}% (>= ${ACT}) — handoff is FRESH, check the live seat before a manual clear"
     echo "  herdr agent prompt $TARGET \"/clear\"  then re-brief from ${REBRIEF}"
     exit 0
   fi

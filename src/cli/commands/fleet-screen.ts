@@ -1,10 +1,19 @@
+import { dirname } from "node:path";
 import { outcomeCommand, outcomeRanker } from "../../fleet/outcomes.js";
-import { qualificationCommand, qualifiedKeys } from "../../fleet/qualification.js";
+import { qualificationCommand, qualifiedKeys, workerEvidence } from "../../fleet/qualification.js";
+import { revisions } from "../../fleet/policy-store.js";
+import type { Panel, WorkspaceData } from "../../fleet/workspace.js";
+import { freshFleet, intersect, resolveTeam } from "../../fleet/policy.js";
+import { channelKey } from "../../adapters/types.js";
+import { start } from "../../fleet/simple.js";
+import { showDialog, type Review } from "../../fleet/action-view.js";
+import { nearbyProjects } from "./fleet-projects.js";
+import { fleetAction } from "./fleet-actions.js";
 import { fleetPolicy } from "./fleet-policy.js";
 import { existsSync } from "node:fs";
 import { graphPath, loadGraph } from "../../graph/graph.js";
 import { PREFERENCES, type Preference, recommend, recommendationText } from "../../fleet/recommend.js";
-// `tickmarkr fleet`: one screen. YOUR TEAM, then NEEDS YOU. This command owns the files the screen
+// `tickmarkr fleet`: interactive decisions first, detailed team report in a pipe. This command owns the files the screen
 // reads and the one guarded write; the screen itself is pure (src/fleet/screen.ts).
 import { parseArgs } from "node:util";
 import { allAdapters } from "../../adapters/registry.js";
@@ -19,9 +28,9 @@ import { evidenceAgeDays, type FleetModel } from "../../fleet/model.js";
 import { freeSeat, othersOf } from "../../fleet/rules.js";
 import { disallowedBy, observedSeat, type PreferenceRole } from "../../route/preference.js";
 import { SHAPES, type Shape } from "../../graph/schema.js";
-import { derive, errorFiles, errorWhere, initialScreen, type Kept, plainOne, plainSave, resumeScreen, type ScreenSource, teamRows } from "../../fleet/screen.js";
+import { guidedChecks, derive, errorFiles, errorWhere, initialScreen, type Kept, plainOne, plainSave, resumeScreen, type ScreenSource, teamRows } from "../../fleet/screen.js";
 import { doctor } from "./doctor.js";
-import { fleet, type FleetIO, type FleetInput, type FleetOutput, writeFleetOverlay } from "./fleet.js";
+import { assembleFleetEditor, fleet, type FleetIO, type FleetInput, type FleetOutput, writeFleetOverlay } from "./fleet.js";
 
 export type FleetScreenIO = FleetIO & {
   /** test seam: the interactive mount (the Ink app in production) */
@@ -61,6 +70,27 @@ function currentInventory(cwd: string, src: ScreenSource, base: FleetModel) {
   if (!src.inventory) return;
   const keys = qualifiedKeys(cwd, base, src.inventory, Date.parse(src.inventory.asOf));
   return inventoryView(src.inventory, base, src.activity, keys);
+}
+
+// Read once per mount. No file reads in render, search or cursor handling; staged
+// choices never acquire the saved snapshot's evidence or consent.
+function workspaceData(cwd: string, src: ScreenSource, base: FleetModel): WorkspaceData {
+  const evidence = src.inventory && workerEvidence(cwd, base, src.inventory, Date.parse(src.inventory.asOf));
+  const inventory = src.inventory && inventoryView(src.inventory, base, src.activity, evidence?.passed);
+  try {
+    const policy = revisions(cwd).at(-1)?.policy;
+    const fresh = inventory && freshFleet(base, inventory, false);
+    const pool = fresh && (policy ? intersect(fresh, policy.roster) : fresh).pools;
+    const quick = pool && { worker: pool.worker.map(channelKey), judge: pool.judge.map(channelKey), review: pool.review.map(channelKey), consult: pool.consult.map(channelKey) };
+    const savedWorkers = new Map(policy?.follow.map(f => [f.anchor.key, f.primary.key]));
+    let sample: WorkspaceData["sample"];
+    if (inventory && policy) {
+      const qualified = new Set(inventory.adapters.flatMap(a => a.models.filter(m => m.qualification === "worker-passed").map(m => `${a.adapter}:${m.model}`)));
+      const { lines, issues } = resolveTeam(freshFleet(base, inventory, policy.paid), inventory, policy, qualified, undefined, outcomeRanker(cwd, Date.parse(inventory.asOf)));
+      sample = { lines, issues };
+    }
+    return { inventory, testable: evidence?.testable, quick, savedWorkers, sample, policy: policy ? { preference: policy.preference, updates: policy.updates, paid: policy.paid } : null };
+  } catch { return { inventory, policy: "unreadable" }; }
 }
 
 function jsonScreen(cwd: string, src: ScreenSource): string {
@@ -215,7 +245,9 @@ export async function fleetCommand(argv: string[], cwd = process.cwd(), adapters
       set: { type: "string", multiple: true },
       save: { type: "boolean" },
       edit: { type: "boolean" },
+      advanced: { type: "boolean" },
       pick: { type: "string" },
+      "require-current": { type: "string", multiple: true },
       author: { type: "string" },
       "exclude-vendor": { type: "string", multiple: true },
       print: { type: "boolean" },
@@ -225,15 +257,16 @@ export async function fleetCommand(argv: string[], cwd = process.cwd(), adapters
     },
   });
   if (action && Object.keys(values).some(k => !["plain", "json", "global-dir"].includes(k))) return { out: "fleet scan/sync: use only --plain or --json; no probes or edits", code: 1 };
+  if (values.advanced && Object.keys(values).some(k => !["advanced", "global-dir"].includes(k))) return { out: "fleet --advanced opens the interactive editor; use it on its own", code: 1 };
   if (values.json && values.fresh) return { out: "fleet --json is read-only; use fleet sync for a probe preview", code: 1 };
   // The seat picker, the YAML print, the why report and the 2.24.0 editor keep their command.
-  if (values.pick !== undefined || values.author !== undefined || values["exclude-vendor"]?.length || values.print || values.why || values.edit) {
+  if (values["require-current"] || values.pick !== undefined || values.author !== undefined || values["exclude-vendor"]?.length || values.print || values.why || values.edit) {
     return fleet(argv.filter((a) => a !== "--edit"), cwd, adapters, io);
   }
   const globalDir = values["global-dir"] ?? globalConfigDir();
   const load = (): ScreenSource => loadFleetSource(cwd, { scan: action === "scan", globalDir, adapters, ...(io.now !== undefined ? { now: io.now } : {}) });
   const input = io.input ?? (process.stdin as FleetInput), output = io.output ?? (process.stdout as FleetOutput);
-  const probe = async (): Promise<void> => { output.write(`${await (io.doctor ?? doctor)([], cwd, adapters, { banner: false, compact: true, globalDir })}\n`); };
+  const probe = async (args: string[] = []): Promise<void> => { output.write(`${await (io.doctor ?? doctor)(args, cwd, adapters, { banner: false, compact: true, globalDir })}\n`); };
   // --json prints the screen and changes nothing: beside an answer it would report as if nothing had been asked
   if (values.json && (values.yes?.length || values.set?.length || values.save)) return { out: "tickmarkr fleet: --json prints the screen and changes nothing — it does not go with --yes, --set or --save", code: 1 };
   if (values.save && !values.yes?.length && !values.set?.length) return { out: "tickmarkr fleet: --save needs --yes <id> or --set <line>=<models>", code: 1 };
@@ -256,7 +289,7 @@ export async function fleetCommand(argv: string[], cwd = process.cwd(), adapters
     return action ? inventory : `${plainOne(src, 100)}\n\n${inventory}`;
   }
 
-  return fleetScreenLoop(cwd, { load, probe, input: input as NodeJS.ReadStream, output: output as NodeJS.WriteStream, runScreen: io.runScreen });
+  return fleetScreenLoop(cwd, { simple: !values.advanced, load, probe, input: input as NodeJS.ReadStream, output: output as NodeJS.WriteStream, runScreen: io.runScreen, io });
 }
 
 /**
@@ -264,19 +297,87 @@ export async function fleetCommand(argv: string[], cwd = process.cwd(), adapters
  * screen, so the screen itself never writes. `tickmarkr init` ends on this same loop.
  */
 export async function fleetScreenLoop(cwd: string, opts: {
-  load: () => ScreenSource; probe: () => Promise<void>; input: NodeJS.ReadStream; output: NodeJS.WriteStream; runScreen?: FleetScreenIO["runScreen"];
+  simple?: boolean; load: () => ScreenSource; probe: (args?: string[]) => Promise<void>; input: NodeJS.ReadStream; output: NodeJS.WriteStream; runScreen?: FleetScreenIO["runScreen"]; io?: FleetScreenIO;
 }): Promise<string> {
   const run = opts.runScreen ?? (await import("../../tui/ink/fleet-screen.js")).runFleetScreen;
   let src = opts.load(), note = "", keep: Kept | undefined;
   // the files this session wrote, by the names the screen gives them: the last line names these and no other
+  let simple = opts.simple ? start() : undefined;
+  let panel: Panel | undefined, review: Review | undefined;
+  const completed = new Set<string>();
   const written = new Set<string>();
   const wrote = (layers: readonly Layer[]): void => { for (const l of layers) written.add(src.labels?.[l] ?? src.paths[l]); };
   for (;;) {
     // after a probe the screen opens with what was answered and changed before it, still unsaved
     const again = resumeScreen(src, keep);
+    const { base } = derive(src, again.state);
+    if (base) src.workspace = workspaceData(cwd, src, base);
     keep = undefined;
-    const action = await run({ source: src, note: [note, again.note].filter(Boolean).join(" "), resume: again.state, input: opts.input, output: opts.output, onDismiss: (need) => dismissNeed(cwd, need), onRestore: (signature) => restoreNeed(cwd, signature) });
-    if (action.kind === "probe") { await opts.probe(); src = opts.load(); note = "Probed."; keep = action.keep; continue; }
+    if (panel) again.state.panel = panel;
+    if (simple && !panel) again.state.simple = simple;
+    const resume = review ? showDialog(again.state, { kind: "review", review }) : again.state;
+    panel = undefined; review = undefined;
+    const action = await run({ source: src, note: [note, again.note].filter(Boolean).join(" "), resume, input: opts.input, output: opts.output, onDismiss: (need) => dismissNeed(cwd, need), onRestore: (signature) => restoreNeed(cwd, signature) });
+    simple = action.simple;
+    if (action.kind === "projects") {
+      try { simple = nearbyProjects(cwd, src); note = ""; }
+      catch { simple = start("defaults"); note = "Open Fleet in a trusted project with a workspace folder."; }
+      continue;
+    }
+    if (action.kind === "preview" || action.kind === "approve") {
+      const approval = action.kind === "approve" ? action.approval : undefined;
+      const request = action.kind === "preview" ? action.request : action.approval.request;
+      const fresh = opts.load();
+      const changed = fresh.inputs.repoText !== src.inputs.repoText || fresh.inputs.userText !== src.inputs.userText || src.inherited !== fresh.inherited;
+      if (changed) review = { title: "Settings changed", blocked: true, body: ["Open a new preview. No actions taken."] };
+      else {
+        if (approval && request.kind === "access") opts.output.write("Checking access to one model…\n");
+        if (approval && request.kind === "challenge") opts.output.write(simple ? "Running one coding test…\n" : "Running the approved worker challenge (one launch maximum)…\n");
+        review = await fleetAction({ guided: !!simple, repo: cwd, src: fresh, adapters: fresh.inputs.adapters, now: opts.io?.now }, request, approval);
+        if (approval && !review.blocked) completed.add(review.title);
+      }
+      if (simple) {
+        review = { ...review, guided: true };
+        if (approval && !review.blocked && request.kind !== "challenge" && request.kind !== "access" && simple.page !== "projects")
+          simple = start(request.kind === "defaults" && request.direction === "access" ? "defaults" : "home");
+      }
+      panel = action.panel;
+      src = approval ? opts.load() : fresh;
+      note = "";
+      continue;
+    }
+    if (action.kind === "advanced") {
+      // Reuse the advanced editor's original review / stale write guard. Never call
+      // its standalone startup path: that can refresh catalogs or launch doctor.
+      const io = { ...opts.io, input: opts.input, output: opts.output };
+      const editor = await assembleFleetEditor(cwd, src.inputs.adapters, io, { globalDir: dirname(src.paths.user), allowStaleCache: true });
+      if ("unavailable" in editor) note = "Check models first. Press r to preview checks.";
+      else {
+        const edit = io.runEditor ?? (await import("../../tui/ink/fleet-app.js")).runFleetInkEditor;
+        // Ink's useInput unrefs stdin on unmount. The raw-key screen must
+        // own it again or Node exits after the first frame back in Settings.
+        const result = await edit(editor.props);
+        opts.input.ref?.();
+        note = result.kind === "refresh" ? "Press r to preview checks before refreshing." : editor.commit(result);
+        if (result.kind === "write") completed.add(note);
+      }
+      src = opts.load(); panel = { tab: "Settings", at: 0, query: "" };
+      continue;
+    }
+    if (action.kind === "probe") {
+      // Recheck saved layers and doctor scope just before handing off to the existing doctor.
+      const now = opts.load();
+      keep = action.keep;
+      const exact = simple && guidedChecks(src);
+      if ((exact && (!exact.length || JSON.stringify(exact) !== JSON.stringify(guidedChecks(now)))) ||
+          !src.doctorTargets || !now.doctorTargets || src.inputs.repoText !== now.inputs.repoText || src.inputs.userText !== now.inputs.userText
+          || JSON.stringify(src.doctorTargets) !== JSON.stringify(now.doctorTargets)) {
+        src = now;
+        note = "Checks cancelled: configuration or targets changed. Press r for a new preview.";
+        continue;
+      }
+      await opts.probe(exact?.flatMap(key => ["--model", key])); src = opts.load(); note = simple ? "Checks finished. Review the results below." : "Probed."; continue;
+    }
     if (action.kind === "save") {
       try { note = saveFleet(src, action.texts, action.touched, opts.load()); wrote(action.touched); }
       catch (e) { note = `Not saved: ${e instanceof Error ? e.message : String(e)}`; wrote((e as { saved?: Layer[] }).saved ?? []); }
@@ -284,8 +385,9 @@ export async function fleetScreenLoop(cwd: string, opts: {
       continue;
     }
     const files = [...written].join(" and ");
-    if (action.unsaved) return `fleet: quit; ${action.unsaved} ${action.unsaved === 1 ? "change was" : "changes were"} not saved${files ? ` (saved before that: ${files})` : ""}`;
-    return files ? `fleet: saved ${files}` : "fleet: nothing changed";
+    const summary = [...completed].join("\n");
+    if (action.unsaved) return `${summary ? `${summary}\n` : ""}fleet: quit; ${action.unsaved} ${action.unsaved === 1 ? "change was" : "changes were"} not saved${files ? ` (saved before that: ${files})` : ""}`;
+    return [summary, files ? `fleet: saved ${files}` : ""].filter(Boolean).join("\n") || "fleet: nothing changed";
   }
 }
 

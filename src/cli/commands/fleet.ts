@@ -1,4 +1,6 @@
+import { currentPick } from "../../fleet/current-pick.js";
 import { inspectFleet } from "../../fleet/inventory.js";
+import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -158,6 +160,8 @@ function currentRepoOverlayText(repoRoot: string): string {
 }
 
 export type FleetWriteHooks = {
+  /** New private file or a reviewed original mode. Never reuse an existing sibling. */
+  privateMode?: number;
   readPrior?: (path: string) => string;
   beforeRename?: () => void;
 };
@@ -189,14 +193,16 @@ export function writeFleetOverlay(
     : (existsSync(path) ? readFileSync(path, "utf8") : "");
   const bytes = serialize(prior);
   mkdirSync(dirname(target), { recursive: true });
-  const tmp = `${target}.tmp`;
+  const tmp = hooks.privateMode === undefined ? `${target}.tmp` : `${target}.${randomUUID()}.tmp`;
+  let owned = hooks.privateMode === undefined;
   try {
-    writeFileSync(tmp, bytes);
+    writeFileSync(tmp, bytes, hooks.privateMode === undefined ? undefined : { mode: hooks.privateMode, flag: "wx" });
+    owned = true;
     hooks.beforeRename?.();
     renameSync(tmp, target);
   } catch (error) {
     try {
-      if (existsSync(tmp)) unlinkSync(tmp);
+      if (owned && existsSync(tmp)) unlinkSync(tmp);
     } catch {
       // Preserve the write failure; cleanup is constrained to the exact sibling candidate.
     }
@@ -356,7 +362,7 @@ const MODE_GLOSS: Record<RoutingMode, string> = {
   "staff-led": "implement/refactor one band down · integrity shapes hold frontier",
 };
 
-type PickValues = { pick: string; author?: string; "exclude-vendor"?: string[]; print?: boolean; why?: boolean; fresh?: boolean };
+type PickValues = { pick: string; "require-current"?: string[]; author?: string; "exclude-vendor"?: string[]; print?: boolean; why?: boolean; fresh?: boolean };
 
 /**
  * Rows 362 and 367 R2/R5, ruling Q-a (D-2187 conditions 4 and 5): `fleet --pick` ranks only through the
@@ -377,9 +383,14 @@ function pickSeat(values: PickValues, cwd: string, adapters: WorkerAdapter[], gl
     say("context-required — pass --author <adapter:model>, the worker whose diff this seat would judge");
     return { out: "", code: 2 };
   }
+  const requirements = values["require-current"];
+  if (requirements && (requirements.length !== 1 || !/^claude-code:[a-z]{2,20}$/.test(requirements[0]))) {
+    return refuse("--require-current expects one Claude Code family, e.g. claude-code:opus");
+  }
   const { cfg } = resolveRunMode(cwd, { globalDir });
   const raw = readDoctor(cwd);
-  const health = raw && inspectFleet(cwd, cfg, adapters, raw).health;
+  const inspection = raw && inspectFleet(cwd, cfg, adapters, raw);
+  const health = inspection?.health;
   const excludeVendors = new Set(values["exclude-vendor"] ?? []);
   const missing = "probe data missing — run tickmarkr doctor first";
   const sayAll = (skips: SeatSkip[]) => {
@@ -434,10 +445,13 @@ function pickSeat(values: PickValues, cwd: string, adapters: WorkerAdapter[], gl
   // Every successful receipt names the seat's vendor and channel; a seat no configured channel describes
   // is refused rather than printed half-known (rows 362 and 367 R2/R5, D-2187).
   if (!vendor || !channel) return refuse(`${channelKey(pick)} names no configured channel — its vendor and channel are unknown`);
+  const current = requirements && inspection ? currentPick(requirements[0], pick, role, cfg, adapters, inspection) : undefined;
+  if (typeof current === "string") return refuse(current);
+  if (requirements && !current) return refuse(missing);
   const ageMs = doctorAgeMs(cwd, cfg) ?? 0;
   const stale = ageMs >= INIT_DOCTOR_REUSE_MS;
   if (stale) say(`doctor cache is ${formatDoctorAgeForInit(ageMs)} old (stale) — picked from cached verdicts; run tickmarkr doctor to refresh`);
-  return JSON.stringify({ role, adapter, model, vendor, channel, skips, cache: { ageMs, stale }, ...(independent ? {} : { judgeIndependent: false }) });
+  return JSON.stringify({ role, adapter, model, vendor, channel, skips, cache: { ageMs, stale }, current, ...(independent ? {} : { judgeIndependent: false }) });
 }
 
 export async function fleet(
@@ -450,6 +464,7 @@ export async function fleet(
     args: argv,
     options: {
       pick: { type: "string" },
+      "require-current": { type: "string", multiple: true },
       author: { type: "string" },
       "exclude-vendor": { type: "string", multiple: true },
       print: { type: "boolean" },
@@ -460,6 +475,7 @@ export async function fleet(
   });
   const globalDir = values["global-dir"] ?? globalConfigDir();
   if (values.pick !== undefined) return pickSeat({ ...values, pick: values.pick }, cwd, adapters, globalDir);
+  if (values["require-current"]) return { out: "tickmarkr fleet: --require-current requires --pick <role>", code: 1 };
   if (values.author !== undefined) return { out: "tickmarkr fleet: --author requires --pick judge or review", code: 1 };
   if (values["exclude-vendor"]?.length) return { out: "tickmarkr fleet: --exclude-vendor requires --pick <role>", code: 1 };
   const print = values.print ?? false;

@@ -127,6 +127,24 @@ function copiedConsumerInstall(stubBin: string): string {
 const calls = (log: string): string[] => readFileSync(log, "utf8").trim().split("\n");
 
 describe("seat-send.sh delivery outcomes (OBS-552)", () => {
+  test("the 900-byte guard protects Arabic handoffs without changing the banner locale", () => {
+    const stub = makeStub();
+    expect(run(stub, "w1:p9", "م".repeat(451))).toMatchObject({ code: 2, out: expect.stringContaining("REFUSED_SIZE 902 bytes") });
+    expect(existsSync(stub.log)).toBe(false);
+    expect(run(stub, "w1:p9", "م".repeat(450)).code).toBe(0);
+  });
+
+  test.each(["agent prompt", "pane run"])("exit zero with a host error from %s cannot be called delivered", surface => {
+    const stub = makeStub({ prompt: surface === "agent prompt" ? "ok" : "not_ready" });
+    const bin = join(stub.bin, "herdr");
+    writeFileSync(bin, readFileSync(bin, "utf8").replace(`"${surface}")`, `"${surface}") echo '{"error":{"code":"pane_not_found"}}'; exit 0;`));
+    const r = run(stub);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("pane_not_found");
+    expect(r.out).not.toContain("DELIVERED");
+    expect(calls(stub.log).filter(x => x.startsWith("pane run"))).toHaveLength(surface === "agent prompt" ? 0 : 1);
+  });
+
   test("a delivering agent prompt reports DELIVERED_SUBMITTED and never reaches for the pane surface", () => {
     const stub = makeStub({ prompt: "ok" });
     const r = run(stub);

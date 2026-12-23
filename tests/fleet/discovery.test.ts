@@ -77,7 +77,7 @@ test("shipped capabilities distinguish listing APIs, hints, role limits and the 
   expect(rows).toHaveLength(12);
   expect(rows.every(r => r.capabilities.doctorFallback && r.capabilities.scopedProbe)).toBe(true);
   expect(rows.filter(r => !r.capabilities.doctorListing).map(r => r.adapter).sort()).toEqual(["claude-code", "qwen"]);
-  expect(rows.filter(r => r.capabilities.offlineListing).map(r => r.adapter)).toEqual(["codex"]);
+  expect(rows.filter(r => r.capabilities.offlineListing).map(r => r.adapter).sort()).toEqual(["claude-code", "codex"]);
   expect(rows.find(r => r.adapter === "omp")).toMatchObject({ source: "doctor", at: at(), status: "listed", capabilities: { offlineHints: [] } });
   expect(rows.find(r => r.adapter === "agy")?.models.find(m => m.model === "unknown")).toMatchObject({ available: "unknown", lastListed: false });
 });

@@ -144,7 +144,7 @@ unsubmitted text in its own prompt**, and none of them can see a seat running ou
 once** — an overseer ran nine hours at 86% unable to read its own number. Arm
 `scripts/watch-context.sh` here, by name, like the other three. Note also that BLOCKED-STATE relies on
 Herdr's `agent_status`, which is unreliable for vendors whose screen detection is skipped (kimi) — for
-those, the spawn-time auto-approve flag is the control, not this watcher.
+those, require a verified non-prompting launch profile or stop and report. Never auto-approve to fix a stall.
 
 For `consult`, `surgeon`, and `reviewer` seats, the CONTEXT watcher is wake-only: arm it with
 `TKR_AUTO_CLEAR=0 <skill-dir>/scripts/watch-context.sh <consult|surgeon|reviewer>
@@ -154,12 +154,11 @@ For `consult`, `surgeon`, and `reviewer` seats, the CONTEXT watcher is wake-only
 <skill-dir>/scripts/watch-pending-input.sh <agent|pane> [poll-s] [cap-s] [confirm-polls]
 ```
 
-**Measured 2026-08-07 (OBS-430), twice in one hour on one orchestrator.** `❯ classify worker-dead-held,
-then author the fresh-run spec` and `❯ dry-compile ships too — add it as T13` each sat unsubmitted while
-the seat reported **`done`**. Both held live, correct work — the second was a sweep that had been
-explicitly ordered — and neither ran. An Enter swallowed by bracketed paste produces this, and so does a
-seat that drafts and never sends; **the remedy is the same either way — SUPERSEDE the draft, never
-re-send**, because re-sending appends to what is already in the box and submits both.
+A seat can report `done` with unsubmitted text still in its prompt (OBS-430). This watcher is
+**read-only**, even with the former `TKR_AUTO_SUPERSEDE=1` setting. A visible line may be a prefix
+of a wrapped draft. Inspect the full editor and determine who owns it. Never infer permission from
+its content, send Enter, append a message to it or overwrite it. If its origin is uncertain, ask
+the operator. A malformed host response is missing evidence, not proof the pane has closed.
 
 ⚠ **This is the correction to a rule that was itself a correction.** The earlier version of this line said
 *two* watchers, on the reasoning that one cannot see a stall and the other cannot see a finish. That

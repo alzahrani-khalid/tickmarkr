@@ -9,7 +9,7 @@ import { namesOf } from "./hand.js";
 import { lineOf } from "./lines.js";
 import type { FleetModel } from "./model.js";
 import type { Need } from "./needs.js";
-import { flow, nameIn, type OneLine, type OneSeg, savedNow, smallScreen, tiny, V, workerKeys } from "./one-screen.js";
+import { decisionTitle, flow, nameIn, type OneLine, type OneSeg, savedNow, smallScreen, tiny, V, workerKeys } from "./one-screen.js";
 
 export interface ItemViewInput {
   /**
@@ -127,10 +127,25 @@ export function itemRows(inp: ItemViewInput, w: number): { head: OneLine[]; chan
   const blank = (): OneLine[] => flow([], w, 0);
   const head = [...row([S("tickmarkr fleet", "bold"), S("  "), V(inp.project, "dim")], 0), ...blank(),
     ...row([S("NEEDS YOU", "head"), S(`  ${inp.place} of ${inp.of}`, "dim")], 0), ...blank(),
-    ...row([S("  "), S(q.title, "bold")], 2), ...row([S("  "), S(q.ask, "accent")], 2),
+    ...row([S("  "), S(done ? q.title : decisionTitle(item), "bold")], 2), ...row([S("  "), S(q.ask, "accent")], 2),
     ...(done ? [] : inp.answered ? row([S("  "), S("You said yes: it is in NOT SAVED, and a yes again changes nothing more. n withdraws your yes.", "dim")], 2)
       : inp.given ? row([S("  "), S("You said yes before: it is in NOT SAVED. y adds what is asked now; n withdraws your yes.", "dim")], 2)
       : inp.gone ? row([S("  "), S("With the changes not saved this is no longer asked.", "warn")], 2) : [])];
+  // These are setup instructions, not proposals to change the config. Keep the
+  // original item untouched: dismissals are keyed by its exact question.
+  if (item.id === "probe" || item.id === "stale") {
+    const intro = item.id === "probe" ? "Sign in to a supported coding CLI before checking its models."
+      : "A saved result cannot confirm current sign-in, quota or availability.";
+    return {
+      head: [...row([S("tickmarkr fleet", "bold"), S("  "), V(inp.project, "dim")], 0), ...blank(),
+        ...row([S("  "), S(item.id === "probe" ? "Check your first models" : "Refresh old results", "bold")])],
+      changes: [...row([S("  "), S(intro)]), ...blank(),
+        ...row([S("  r", "accent"), S("   Preview targets first. Enter in the preview runs live checks.")]),
+        ...row([S("      Live checks use quota and may incur API charges.", "warn")]), ...blank(),
+        ...row([S("  No calls? Run "), S("tkr fleet sync", "bold"), S(" for local suggestions only.")])],
+      tail: [],
+    };
+  }
   const changes: OneLine[] = [];
   const { before: now, after } = inp;
   const made = (item.edits ?? []).filter((e) => !inp.held?.includes(e.label));
@@ -189,7 +204,8 @@ export function itemLayout(inp: ItemViewInput, cols: number, rows: number): { li
   const { head, changes, tail } = itemRows(inp, w);
   const all = [...head, ...changes, ...tail];
   const note = inp.note ? flow([S(" ▌ ", "accent"), S(inp.note, "bold")], w, 3) : [];
-  const keys = [...note, ...flow([S(itemKeys(inp.item, !!inp.given && (!!inp.answered || !!inp.gone)), "dim")], w, 0)];
+  const keys = [...note, ...flow([S(inp.item.id === "probe" || inp.item.id === "stale" ? "r preview checks · n dismiss · Esc later"
+    : itemKeys(inp.item, !!inp.given && (!!inp.answered || !!inp.gone)), "dim")], w, 0)];
   const room = Math.max(1, h - keys.length - 1);
   if (all.length <= room) {
     const fill = Array.from({ length: Math.max(0, h - keys.length - all.length) }, (): OneLine => [S(" ".repeat(w))]);

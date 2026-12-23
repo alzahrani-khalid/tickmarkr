@@ -182,10 +182,14 @@ function anyOrder(M: FleetModel, written: readonly string[], picks: readonly str
 /** One rule in force per entry of every deny list, in the lists' order, with its comment as its reason (or null). */
 export function keptOut(M: FleetModel): Array<{ rule: string; list: string; reason: string | null }> {
   const holder = holderIn(parsedLayers(M.inputs));
+  const docs = new Map<string, ReturnType<typeof parseDocument>>();
   return DENY_SCOPES.flatMap((sc) => {
     const rules = denyEntriesAt(M.cfg.routing, sc) ?? [];
+    if (!rules.length) return [];
     const text = holder(sc.path) === "repo" ? M.inputs.repoText : M.inputs.userText;
-    return rules.map((rule, i) => ({ rule, list: sc.dotted, reason: reasonOf(text, sc.path, rule, rules.slice(0, i).filter((r) => r === rule).length) }));
+    const doc = docs.get(text) ?? parseDocument(text || "{}");
+    docs.set(text, doc);
+    return rules.map((rule, i) => ({ rule, list: sc.dotted, reason: reasonOf(doc, text, sc.path, rule, rules.slice(0, i).filter((r) => r === rule).length) }));
   });
 }
 
@@ -205,8 +209,7 @@ function linesAbove(text: string, offset: number | undefined): string | null {
  * reads its own) or any other layer never gives one; a path not tied to the text by plain keys (an aliased
  * key, a merge key) gives none. A list, entry or map reached through an alias is read where it is written.
  */
-function reasonOf(text: string, path: readonly string[], entry: string, occurrence: number): string | null {
-  const doc = parseDocument(text || "{}");
+function reasonOf(doc: ReturnType<typeof parseDocument>, text: string, path: readonly string[], entry: string, occurrence: number): string | null {
   const res = (n: unknown): unknown => (isAlias(n) ? n.resolve(doc) : n);
   let node: unknown = doc.contents;
   const keys: Array<{ map: YAMLMap; pair: Pair }> = [];

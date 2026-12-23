@@ -210,17 +210,17 @@ const OVERSEER_FILES = ["SKILL.md", join("scripts", "watch-panes.sh"),
 // Queue row 242; D-2141, D-2152: byte measurements beside fixed caps; 128 bytes reserve
 // the ownership marker. Round size + headroom up to a 4096-byte boundary, never scripts.
 const SKILL_SIZE_CAPS: Record<string, number> = {
-  "tickmarkr-auto/SKILL.md": 36864, // 34875 bytes (queue row 340; D-2180: On the Herdr app scopes)
-  "tickmarkr-loop/SKILL.md": 36864, // 34553 bytes (queue row 340; D-2180: On the Herdr app scopes)
+  "tickmarkr-auto/SKILL.md": 36864, // 35346 bytes after dynamic picks and live ownership checks
+  "tickmarkr-loop/SKILL.md": 36864, // 36065 bytes after dynamic picks and live ownership checks
   "tickmarkr-loop/references/cockpit.md": 12288, // 8879 bytes
-  "tickmarkr-overseer/SKILL.md": 114688, // 110606 bytes after the owed-review reseat recipe
+  "tickmarkr-overseer/SKILL.md": 114688, // 113656 bytes after dynamic picks and live ownership checks
   "tickmarkr-overseer/references/context-supervision.md": 20480, // 16553 bytes
   "tickmarkr-overseer/references/evidence-discipline.md": 45056, // 41385 bytes
-  "tickmarkr-overseer/references/pane-mechanics.md": 16384, // 13303 bytes
+  "tickmarkr-overseer/references/pane-mechanics.md": 16384, // 13093 bytes
   "tickmarkr-overseer/references/release-proof.md": 16384, // 12559 bytes
   "tickmarkr-overseer/references/security-briefing.md": 4096, // 1218 bytes
   "tickmarkr-overseer/references/specialist-pipeline.md": 8192, // 6942 bytes
-  "tickmarkr-overseer/references/watchers.md": 24576, // 20909 bytes
+  "tickmarkr-overseer/references/watchers.md": 24576, // 20817 bytes
 };
 
 function shippedMarkdown(root: string): string[] {
@@ -300,10 +300,11 @@ describe("T9 overseer skill packaging (canonical tree)", () => {
     const watchers = readFileSync(join(CANONICAL, "tickmarkr-overseer/references/watchers.md"), "utf8");
     expect(watchers).not.toContain(lawStart);
     expect(watchers).not.toContain(lawEnd);
-    // The only watcher cut is the 2319-byte law plus its trailing blank line (34 lines).
+    // OVERSEER-SKILL-BYPASS-TEXT: pin the non-prompting profile rule instead of implicit auto-approval.
+    // The original watcher cut is the 2319-byte law plus its trailing blank line (34 lines).
     // Its SHA-256 was 3f15b0b17916652462d19765eb16cab79eb96102f3e456e994da21f2f78ad479.
     expect(createHash("sha256").update(watchers.replaceAll("<skill-dir>/scripts/", ".claude/skills/tickmarkr-overseer/scripts/")).digest("hex"))
-      .toBe("7af00694f3aacb2f40b674f30863a5b791a98ceacf3b4b73dcce0509c444fa62");
+      .toBe("f6b710199b98aff75efb06b461e0aac141b0710ec67547aaf468cebe6643fff9");
     for (const name of ["loop", "auto"]) {
       const text = readFileSync(join(CANONICAL, `tickmarkr-${name}/SKILL.md`), "utf8");
       expect(text).toContain("`<skills-dir>` is the skills directory holding this skill.");

@@ -118,6 +118,36 @@ describe("allowing a model", () => {
     expect(press(src, cleared, "esc").state).toMatchObject({ view: "line", models: null, line: { chosen: [Q] } });
   });
 
+  test("search follows the match, not the eligible count, and never edits the line", () => {
+    const src = world(), start = models(src), st = keysFrom(src, start, ..."gemini-3-pro");
+    const shown = text(src, st, 100, 24).join("\n");
+    expect(shown).toContain("1 match · 0 usable");
+    expect(shown).toMatch(/▸● omp\s+1\s+│/);
+    expect(shown).toContain("kept out · your guard");
+    expect(st.line).toEqual(start.line);
+    expect(st.hand).toEqual([]);
+    expect(press(src, st, "enter").state.msg).toContain("Nothing was added");
+    expect(press(src, st, "esc").state.models).toMatchObject({ cli: start.models!.cli, query: "" });
+    const keep = { ...start, models: { ...start.models!, keep: true, onCli: true } };
+    expect(keysFrom(src, keep, ..."gemini-3-pro").models).toMatchObject({ cli: keep.models.cli, onCli: true });
+  });
+
+  test("navigation reuses a line, not its mutable choices, another role or another snapshot", () => {
+    const cfg = "routing:\n  deny:\n    workers:\n      models: [codex:gpt-6-astra]\n";
+    const team = (repoText = "") => derive(source({ repoText }), initialScreen()).base!;
+    const key = "codex:gpt-6-astra", M = team(), chosen: string[] = [];
+    const row = (m = M, line = "implement", q = "") => modelColumns(m, line, chosen, q).flatMap(c => c.rows).find(r => r.key === key)!;
+    const first = row();
+    expect(row(M, "implement", "astr")).toBe(first);
+    expect(first.state).toBe("can be used");
+    chosen.push(key);
+    expect(row().state).toBe("on this line");
+    const guarded = team(cfg);
+    expect(row(guarded).rule).toBe(key);
+    expect(row(guarded, "judge").rule).toBeUndefined();
+    expect(row(guarded).rule).toBe(key);
+  });
+
   test("Enter allows a model as part of the line's pending change; one not allowed yet is allowed in the same save by name", () => {
     const src = world(), before = { ...src.inputs };
     let st = on(src, models(src), IRON);
@@ -216,9 +246,9 @@ describe("allowing a model", () => {
       ["servable empty", { ...base, codex: { ...base.codex, servable: [] } }, false, "does not answer: codex does not offer it"],
       ["validated list without it", { ...base, codex: { ...base.codex, models: base.codex.models!.filter((m) => m !== "gpt-6-astra"), modelsDetectedAt: NOW_ISO } }, false, "does not answer: codex does not offer it"],
       ["hidden", { ...base, codex: { ...base.codex, models: base.codex.models!.filter((m) => m !== "gpt-6-astra"), modelsHidden: ["gpt-6-astra"] } }, false, "does not answer: codex does not offer it"],
-      ["no probe at all, unverified routed", null, true, "does not answer: not checked yet"],
-      ["no codex record, unverified routed", Object.fromEntries(Object.entries(base).filter(([k]) => k !== "codex")), true, "does not answer: not checked yet"],
-      ["never probed, unverified not routed", { ...base, codex: { ...base.codex, modelAuth: {} } }, false, "does not answer: not checked yet"],
+      ["no probe at all, unverified routed", null, true, "not checked yet"],
+      ["no codex record, unverified routed", Object.fromEntries(Object.entries(base).filter(([k]) => k !== "codex")), true, "not checked yet"],
+      ["never probed, unverified not routed", { ...base, codex: { ...base.codex, modelAuth: {} } }, false, "not checked yet"],
       ["never probed, unverified routed", { ...base, codex: { ...base.codex, modelAuth: {} } }, true, "can be used"],
     ];
     for (const [name, h, unverified, word] of cases) {
@@ -399,8 +429,9 @@ describe("allowing a model", () => {
       selectedShown(denied, refused, id);
       expect(seen(denied, refused, 80, 20), `${n} refused`).toContain(flat(refused.msg));
       if (n === 160) {
-        const ci = modelColumns(derive(denied, models(denied)).base!, "implement", [Q]).findIndex((c) => c.id === "omp");
-        const typed = press(denied, keysFrom(denied, models(denied), ...id, ...Array<string>(ci).fill("right")), "enter", { cols: 80, rows: 20 }).state;
+        // A unique match is now focused without an extra walk to the matching CLI.
+        const typed = press(denied, keysFrom(denied, models(denied), ...id), "enter", { cols: 80, rows: 20 }).state;
+        expect(typed.msg).toContain("Nothing was added");
         selectedShown(denied, typed, id);
         expect(seen(denied, typed, 80, 20)).toContain(flat(typed.msg));
       }
@@ -495,7 +526,7 @@ describe("allowing a model: what doctor.json holds besides CLIs, and inputs up t
       expect(flat(right.join("")), `${n}`).toContain(flat(`${cli} · OpenAI models · sign-in: API key, paid per use`));
       const at = right.findIndex((r) => r.includes("▸ gpt-review-new"));
       expect(at, `${n}`).toBeGreaterThan(0);
-      expect(flat(right.slice(at).join(" "))).toContain(flat("gpt-review-new frontier — — — does not answer: not checked yet"));
+      expect(flat(right.slice(at).join(" "))).toContain(flat("gpt-review-new frontier — — — not checked yet"));
     }
   });
 });

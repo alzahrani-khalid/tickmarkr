@@ -12,11 +12,13 @@ import { hostViolations, skillCorpus, skillReading } from "./helpers/skill-readi
 const source = join(import.meta.dirname, "../skills/tickmarkr-overseer");
 const heading = "## References — read each one before the step it names\n";
 // Queue row 242; D-2141, D-2152: hashes of the deleted sections BEFORE the four path substitutions.
+// DYNAMIC-SKILLS: read-only pending-input detection; never send over an existing draft.
 const sections = [
-  ["pane-mechanics.md", "## Pane mechanics that bite", "a1f52460298f210c2571045af0d07c7939df7e8dbd67cc18889f7afb4cf39fc3"],
+  ["pane-mechanics.md", "## Pane mechanics that bite", "13a5b4c50cb52712478d6de357ac9ec0344e4164e8c5e6d28f56d786c741f8f5"],
   // Queue row 242; D-2141, D-2152: after removing only the 34-line mixed-tree law.
   // Before that cut: 6cd55b5cf933afa9b90ca46f277b3a707176372ca2d42e31d2cc2b0cfa41c71c.
-  ["watchers.md", "## Supervision watcher", "7af00694f3aacb2f40b674f30863a5b791a98ceacf3b4b73dcce0509c444fa62"],
+  // OVERSEER-SKILL-BYPASS-TEXT: blocked watchers never give permission.
+  ["watchers.md", "## Supervision watcher", "f6b710199b98aff75efb06b461e0aac141b0710ec67547aaf468cebe6643fff9"],
   ["specialist-pipeline.md", "## Specialist pipeline rules", "fe9299cd69e4c02c60c34585772b479b9be4f201c137985ab75557c93d939d9b"],
   ["security-briefing.md", "## Briefing a seat to audit a security-shaped check — phrasing matters", "2f93beee243b722bfc3e8a5b0f3ef1141e13d425ac1b52103209b8b4d233d4fa"],
 ] as const;

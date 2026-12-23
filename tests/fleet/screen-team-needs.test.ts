@@ -498,7 +498,10 @@ describe("NEEDS YOU", () => {
     expect(derive(at(16), initialScreen()).items[0].title).toBe("The team rests on probe results over 2 weeks old.");
     expect(derive(at(8), initialScreen()).items[0].title).toBe("The team rests on probe results over 1 week old.");
     // the header warns from the same day on
-    expect(frame(at(5), initialScreen(), 100, 30)[0].find((x) => x.text.includes("checked 5 days ago"))!.style).toBe("warn");
+    const header = frame(at(5), initialScreen(), 100, 30).slice(1, 3).flat();
+    expect(header.find(x => x.text === "Stale cache")?.style).toBe("warn");
+    expect(header.find(x => x.text === "oldest check 5 days ago")?.style).toBe("warn");
+    expect(header.map(x => x.text).join("")).not.toMatch(/models work/);
     // a no is remembered until the age reads differently
     const no = new Set([needSignature(five)]);
     expect(derive({ ...at(5), ctx: { dismissed: no } }, initialScreen()).items.some((n) => n.id === "stale")).toBe(false);

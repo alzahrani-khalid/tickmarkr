@@ -158,8 +158,8 @@ export function otherParts(inp: OtherViewInput, w = 100): { body: OneLine[]; foo
     ? [S(pad("  APPLIES TO", 14), "head"), S(`every project with no ${label} of its own; `, "dim"), V(inp.project, "dim"), S(" has none", "dim")]
     : [S(pad("  APPLIES TO", 14), "head"), S("this project only", "dim")], w, 14), blank);
   const footer: OneLine[] = inp.note ? flow([S("  "), S(inp.note, "accent")], w, 2) : [];
-  footer.push(...flow([S(id === "mode" ? "↑↓ move · Enter choose · Esc back" : id === "judge" ? "↑↓ move · Enter pick the model · Esc back"
-    : "↑↓ move · Enter pick the model for a row · [ ] move the row · x remove · Esc back", "dim")], w, 0));
+  footer.push(...flow([S(id === "mode" ? "↑↓ move · Enter choose · s Save changes · Esc back" : id === "judge" ? "↑↓ move · Enter pick the model · s Save changes · Esc back"
+    : "↑↓ move · Enter pick · [ ] reorder · x remove · s Save changes · Esc back", "dim")], w, 0));
   return { body: out, footer };
 }
 

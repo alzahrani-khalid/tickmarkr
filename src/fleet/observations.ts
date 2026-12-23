@@ -5,6 +5,7 @@ import { homedir, hostname } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { readCodexModelsCache } from "../adapters/codex.js";
+import { claudeAccountStamp } from "./claude-catalog.js";
 import { inventoryId } from "./discovery-sources.js";
 
 
@@ -55,7 +56,9 @@ export function observationContext(id: string, cli?: string, endpoint?: string):
   return digest(host(), id, cli, home, home && ["auth.json", "config.toml", "config.json", "settings.json", ".credentials.json"].map(f => stamp(join(home, f))),
     env.TICKMARKR_FLEET_ACCOUNT, env.TICKMARKR_FLEET_ENDPOINT, endpoint,
     id === "codex" ? [env.OPENAI_BASE_URL, env.OPENAI_ORG_ID, env.CODEX_PROFILE, env.CODEX_ACCOUNT_ID, env.OPENAI_API_KEY, env.CODEX_API_KEY]
-      : id === "claude-code" ? [env.ANTHROPIC_BASE_URL, env.ANTHROPIC_API_KEY, env.ANTHROPIC_AUTH_TOKEN, env.CLAUDE_CODE_OAUTH_TOKEN] : accountStamp(id));
+      : id === "claude-code" ? [env.ANTHROPIC_BASE_URL, env.ANTHROPIC_API_KEY, env.ANTHROPIC_AUTH_TOKEN, env.CLAUDE_CODE_OAUTH_TOKEN, claudeAccountStamp(),
+        env.CLAUDE_CODE_USE_BEDROCK, env.CLAUDE_CODE_USE_VERTEX, env.CLAUDE_CODE_USE_FOUNDRY, env.CLAUDE_CODE_USE_ANTHROPIC_AWS,
+        env.CLAUDE_CODE_USE_MANTLE, env.CLAUDE_CODE_USE_CUSTOM_PROVIDER, env.CLAUDE_CODE_OAUTH_TOKEN_FD] : accountStamp(id));
 }
 
 // Codex slugs only. Never copy paths, free text, credential-shaped strings or arbitrary doctor fields.
@@ -145,4 +148,15 @@ export function codexObservation(repo: string, cli: string | undefined, scan: bo
   }
   // A file mtime is useful for display but never orders an omission against a probe.
   return { current, fetchedAt: current && fetched, undated, good, seen, previous: prior?.good };
+}
+
+// This receipt lives apart from doctor. It never authenticates a routing channel,
+// refreshes a sibling's clock, selects a model, or authorizes a paid challenge.
+const accessReceipt = z.strictObject({ model, at: date, state: z.enum(["pending", "passed", "inconclusive"]) });
+export function accessReceiptFor(context: string, id: string) {
+  const key = digest("claude-picker-access-v1", context, id);
+  const prior = read(key, accessReceipt);
+  return { prior: prior?.model === id ? prior : undefined,
+    record: (state: z.infer<typeof accessReceipt>["state"], now: number) => save(key,
+      accessReceipt.parse({ model: id, state, at: new Date(now).toISOString() })) };
 }

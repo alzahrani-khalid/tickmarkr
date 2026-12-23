@@ -123,3 +123,56 @@ describe("the overseer watchers read a fatal run-end and a dead holder's lock as
     }
   }, 60_000);
 });
+
+const scripts = copies("watch-journal.sh");
+const terminal = { runId: "run-b", done: ["T1"], human: [], failed: [], pending: [], blocked: [], tipVerify: "passed" };
+const entry = (data: object) => JSON.stringify({ event: "run-end", data });
+
+// Use complete physical lines as receipts, including a historical line at arm time.
+function appended(next: string, after = "") {
+  const runs = makeTestTempDir("watch-arm-");
+  const path = join(runs, "run-b", "journal.jsonl");
+  mkdirSync(dirname(path));
+  writeFileSync(path, entry(terminal) + "\n");
+  const old = join(runs, "run-a");
+  mkdirSync(old);
+  writeFileSync(join(old, "journal.jsonl"), "");
+  mkdirSync(join(runs, "run-c")); // newer directory but no journal yet
+  const append = (i: number, text: string) => {
+    const staged = join(runs, `staged-${i}`);
+    writeFileSync(staged, text);
+    return `cat "${staged}" >> "${path}"; touch "${old}"`;
+  };
+  const shim = shimPath({ 1: append(1, next), 2: append(2, after) });
+  return spawnSync("bash", [scripts[0], runs, "1", "3"], { encoding: "utf8", env: shim.env });
+}
+
+test("unparseable and mismatched records, fatal with whitespace and incomplete buckets cannot report completion", () => {
+  for (const text of ['{"event":"run-end","data":', entry({ tipVerify: "passed" }),
+    entry({ ...terminal, runId: "run-a" }), entry({ ...terminal, pending: null }),
+    entry({ ...terminal, blocked: [false] }), entry({ ...terminal, fatal: "false" }),
+    entry({ ...terminal, tipVerify: "maybe" }), entry({ ...terminal, approvalDisposition: "outstanding" }),
+    entry({ ...terminal, approvalDisposition: "unknown" }),
+    entry({ ...terminal, approvalDisposition: "complete", outstandingApprovals: ["T1"] }),
+    entry({ ...terminal, fatal: true }).replace('"fatal":true', '"fatal": true')]) {
+    const r = appended(text + "\n");
+    expect(r.stdout + r.stderr, text).toContain("NOT GREEN");
+    expect(r.stdout, text).not.toContain("EXECUTION COMPLETE");
+  }
+}, 30_000);
+
+test("a split row waits for its newline; only top-level events, IDs and park timestamps count", () => {
+  const ts = "2026-06-12T01:02:03.000Z";
+  const unrelated = JSON.stringify({ event: "task-note", data: { event: "run-end", ...terminal } });
+  const park = JSON.stringify({ event: "task-human", ts, taskId: "T2", data: { reason: "stop\u001b[2J", taskId: "T3", ts: "wrong" } });
+  const r = appended(unrelated + "\n" + park.slice(0, 40), park.slice(40) + "\n");
+  expect(r.status).toBe(0);
+  expect(r.stdout).toContain(`tickmarkr approve run-b T2 --park 3@${ts}`);
+  expect(r.stdout).not.toMatch(/T3|EXECUTION COMPLETE|\u001b/);
+  expect(r.stdout).toContain("stop\\x1b[2J");
+  const badId = appended(park.replace("T2", "bad;command") + "\n");
+  expect(badId.stdout).not.toContain("tickmarkr approve");
+  const torn = appended(entry(terminal));
+  expect(torn.stdout).toContain("WATCH_CAP_REACHED");
+  expect(torn.stdout).not.toContain("EXECUTION COMPLETE");
+});

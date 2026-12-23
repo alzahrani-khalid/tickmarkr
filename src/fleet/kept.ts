@@ -15,10 +15,16 @@ export interface KeptRule {
   says: string | null;
 }
 
-export function keptOut(M: FleetModel): KeptRule[] {
-  return rulesInForce(M).map((r) => {
+// Like handLines, cache by the immutable team snapshot. Edits and probes build a new model.
+const rules = new WeakMap<FleetModel, readonly KeptRule[]>();
+export function keptOut(M: FleetModel): readonly KeptRule[] {
+  const hit = rules.get(M);
+  if (hit) return hit;
+  const result = rulesInForce(M).map((r) => {
     const workersOnly = r.list.startsWith("routing.deny.workers.");
     const says = r.reason === null ? (workersOnly ? "kept out for workers" : null) : workersOnly ? `${r.reason} · workers only` : r.reason;
     return { ...r, workersOnly, says };
   });
+  rules.set(M, result);
+  return result;
 }

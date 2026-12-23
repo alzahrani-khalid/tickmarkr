@@ -1,3 +1,5 @@
+import { fleetAction } from "../../src/cli/commands/fleet-actions.js";
+import { loadFleetSource } from "../../src/fleet/load.js";
 import { doCommand } from "../../src/cli/commands/do.js";
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -290,4 +292,62 @@ test("everyday Astra previews follow approval, not listings or challenge alone, 
   expect((await pick()).plan.worker.model).toBe(old);
   vi.stubEnv("TICKMARKR_FLEET_ACCOUNT", "other");
   expect((await pick()).reason).toMatch(/context changed.*fleet sync/);
+});
+
+test("terminal setup, single worker upgrade and history use the actual admission order without widening non-worker grants", async () => {
+  const f = fixture(), ctx = () => ({ repo: f.repo, adapters: f.adapters, now: f.now, src: loadFleetSource(f.repo, { adapters: f.adapters, now: f.now }) });
+  const setup = { kind: "setup", preference: "balanced" } as const;
+  const upgrade = { kind: "upgrade", from: anchor, to: target } as const;
+  f.write([old]);
+  const first = await fleetAction(ctx(), setup);
+  expect(first.approval).toBeDefined();
+  expect(revisions(f.repo)).toEqual([]);
+  expect((await fleetAction(ctx(), setup, first.approval)).title).toBe("Team policy saved");
+  const saved = await fleetAction(ctx(), setup);
+  expect(saved.title).toBe("Saved team");
+  expect(saved.approval).toBeUndefined();
+  const prior = revisions(f.repo)[0].policy!, frozen = f.start().snapshot;
+  expect(f.start().pick().model).toBe(old);
+  expect((await fleetAction(ctx(), upgrade)).approval).toBeUndefined();
+  f.write();
+  expect((await fleetAction(ctx(), upgrade)).approval).toBeUndefined();
+  await f.qualify();
+  const approval = (await fleetAction(ctx(), upgrade)).approval;
+  expect(approval).toBeDefined();
+  expect(f.start().pick().model).toBe(old);
+  expect((await fleetAction({ ...ctx(), now: f.now + 300_000 }, upgrade, approval)).blocked).toBe(true);
+  expect((await fleetAction(ctx(), { ...upgrade, to: anchor })).blocked).toBe(true);
+  const config = readFileSync(f.config, "utf8");
+  appendFileSync(f.config, "\n# changed after preview\n");
+  expect((await fleetAction(ctx(), upgrade, approval)).blocked).toBe(true);
+  writeFileSync(f.config, config);
+  expect(revisions(f.repo)).toHaveLength(1);
+  expect((await fleetAction(ctx(), upgrade, approval)).title).toBe("Team policy saved");
+  expect((await fleetAction(ctx(), upgrade, approval)).blocked).toBe(true);
+  expect(revisions(f.repo)).toHaveLength(2);
+  const policy = revisions(f.repo)[1].policy!;
+  for (const role of ["judge", "review", "consult"] as const) expect(policy.roster[role]).toEqual(prior.roster[role]);
+  expect(f.start().pick().model).toBe(next);
+  expect(f.start().fallback()?.model).toBe(old);
+  expect(f.start(events(frozen)).pick().model).toBe(old);
+  await f.save("rollback");
+  expect(f.start().pick().model).toBe(old);
+});
+
+test("a first terminal worker promotion names every new role and refuses to grant that successor any other role", async () => {
+  const f = fixture(), ctx = () => ({ repo: f.repo, adapters: f.adapters, now: f.now, src: loadFleetSource(f.repo, { adapters: f.adapters, now: f.now }) });
+  await f.qualify();
+  const q = { kind: "upgrade", from: anchor, to: target } as const;
+  const r = await fleetAction(ctx(), q);
+  expect(r.approval).toBeDefined();
+  expect(r.body).toContain(`+ worker ${target} (sub)`);
+  expect(r.body.join("\n")).not.toMatch(/\+ (review|judge|consult) codex:gpt-6\.3-astra/);
+  expect((await fleetAction(ctx(), q, r.approval)).title).toBe("Team policy saved");
+  expect(f.start().pick().model).toBe(next);
+  const other = fixture();
+  await other.save(...strategy("automatic"));
+  const otherCtx = { repo: other.repo, adapters: other.adapters, now: other.now, src: loadFleetSource(other.repo, { adapters: other.adapters, now: other.now }) };
+  expect((await fleetAction(otherCtx, q)).blocked).toBe(true);
+  await other.save("balanced", "--allow-paid");
+  expect((await fleetAction(otherCtx, { kind: "setup", preference: "quality" })).blocked).toBe(true);
 });

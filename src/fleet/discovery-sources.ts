@@ -78,25 +78,34 @@ function sources(adapter: string): FileSource[] {
 
 // The file clock describes the file only, never when a model was used or
 // offered. Bound the actual read, including if the file grows after stat.
+export function readLocalObject(path: string, limit: number) {
+  try {
+    if (!lstatSync(path).isFile()) return;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const s = fstatSync(fd);
+      if (!s.isFile() || s.uid !== process.getuid?.() || s.nlink !== 1 || s.mode & 0o022 || s.size > limit) return;
+      const buf = Buffer.alloc(s.size);
+      if (readSync(fd, buf, 0, buf.length, 0) !== buf.length || fstatSync(fd).ctimeMs !== s.ctimeMs) return;
+      const data = object(JSON.parse(buf.toString("utf8")));
+      if (!data) return;
+      return { data, mtime: s.mtime };
+    } finally { closeSync(fd); }
+  } catch { return; } // no raw parse errors or paths
+}
+
 function readSource({ source, kind, dir, file, extract }: FileSource, now: number) {
   const empty = { source, kind, models: [] as string[], at: undefined };
   try {
     if (!isAbsolute(dir) || !lstatSync(dir).isDirectory()) return { ...empty, status: "unavailable" };
     const path = join(dir, file);
-    if (!lstatSync(path).isFile()) return { ...empty, status: "unavailable" };
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const s = fstatSync(fd);
-      if (!s.isFile() || s.uid !== process.getuid?.() || s.nlink !== 1 || s.mode & 0o022 || s.size > (kind === "catalog" ? 16_000_000 : 1_000_000)) return { ...empty, status: "unavailable" };
-      const buf = Buffer.alloc(s.size);
-      if (readSync(fd, buf, 0, buf.length, 0) !== buf.length || fstatSync(fd).ctimeMs !== s.ctimeMs) return { ...empty, status: "unavailable" };
-      const data = object(JSON.parse(buf.toString("utf8")));
-      if (!data) return { ...empty, status: "unavailable" };
-      const models = [...new Set(extract(data).filter(selector))];
-      if (models.length > 5000) return { ...empty, status: "unavailable" };
-      return { source, kind, status: models.length ? "observed" : "empty", models, at: s.mtimeMs <= now ? s.mtime.toISOString() : undefined };
-    } finally { closeSync(fd); }
-  } catch { return { ...empty, status: "unavailable" }; } // no raw parse errors or paths
+    const fileData = readLocalObject(path, kind === "catalog" ? 16_000_000 : 1_000_000);
+    if (!fileData) return { ...empty, status: "unavailable" };
+    const { data, mtime } = fileData;
+    const models = [...new Set(extract(data).filter(selector))];
+    if (models.length > 5000) return { ...empty, status: "unavailable" };
+    return { source, kind, status: models.length ? "observed" : "empty", models, at: mtime.getTime() <= now ? mtime.toISOString() : undefined };
+  } catch { return { ...empty, status: "unavailable" }; }
 }
 
 export function localMetadata(adapter: string, now: number) {

@@ -1,3 +1,4 @@
+import { claudeCatalog, claudeRestriction } from "../../fleet/claude-catalog.js";
 import { stampDoctor } from "../../fleet/inventory.js";
 import { hasTmpdir } from "../../run/environment.js";
 import { seatLaunchModes, seatPermissionLine, seatRoles } from "../../adapters/seat-permissions.js";
@@ -1355,6 +1356,19 @@ export function doctorProbePreflight(
   adapters: WorkerAdapter[] = allAdapters(),
   opts: ProbeScopeOpts = {},
 ): string {
+  // Doctor remains configuration-scoped. Point a single, unconfigured picker
+  // version to the separate permission flow without scheduling a doctor call.
+  if (opts.model?.length === 1 && !opts.all && !opts.adapter?.length && adapters.some(a => a.id === "claude-code")) {
+    const [adapter, model, ...extra] = opts.model[0].split(":");
+    if (adapter === "claude-code" && model && !extra.length && !Object.hasOwn(cfg.tiers[adapter]?.models ?? {}, model)) {
+      const entry = claudeCatalog(Date.now(), !!cfg.cliproxy?.baseUrl).models.get(model);
+      if (entry) {
+        const reason = entry.disabled || entry.section === "deprecated" ? "Disabled in Claude Code" : claudeRestriction(cfg, model);
+        return `tickmarkr doctor — probe preflight:\nconfigured model-call scope: 0 models — ${opts.model[0]} is listed, not configured.\n`
+          + (reason ? `${reason}. No check scheduled.` : "Open tkr fleet → Advanced → Models, select this version and press c to preview an access check. No call made.");
+      }
+    }
+  }
   const models = probeScope(cfg, opts, readDoctor(cwd)).filter((c) => adapters.some((a) => a.id === c.adapter));
   const scope = models.length
     ? models.map(({ adapter, model }) => `${adapter}:${model}`).join(", ")

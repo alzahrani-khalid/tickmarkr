@@ -265,7 +265,11 @@ function named(edits: readonly Edit[]): { leaves: string[][]; whole: string[][] 
     if (isSlot(p) && SLOT.some((k) => Object.hasOwn(v, k))) for (const k of SLOT) if (!Object.hasOwn(v, k)) whole.push([...p, k]);
     for (const [k, x] of Object.entries(v)) walk([...p, k], x);
   };
-  for (const e of edits) walk(e.path, e.value);
+  for (const e of edits) {
+    // Removing the project pool reveals the user pool's mode and channels.
+    if (e.value === undefined && e.path[3] === "pool") whole.push(e.path);
+    else walk(e.path, e.value);
+  }
   return { leaves, whole };
 }
 
@@ -286,7 +290,13 @@ function fleetMakes(e: Edit): boolean {
   const { path, value: v } = e;
   if (e.layer !== "repo" && e.layer !== "user") return false;
   if (!Array.isArray(path) || !path.every((s) => typeof s === "string" && s !== "")) return false;
-  const [a, b, c, , f] = path;
+  const [a, b, c, d, f] = path;
+  // Following user defaults removes only a local manual assignment. Never
+  // remove a pin, a permission or an entire slot (it can include escalate).
+  if (e.layer === "repo" && v === undefined) {
+    if (path.length === 4 && a === "routing" && b === "map" && among(SHAPES, c) && d === "pool") return true;
+    if (path.length === 2 && (a === "judge" && ["model", "adapter"].includes(b) || ["review", "consult"].includes(a) && b === "prefer")) return true;
+  }
   if (path.length === 1 && a === "judge") return exactly(v, ["adapter", "model"]) && typeof v.adapter === "string" && typeof v.model === "string";
   if (path.length === 3 && a === "routing" && b === "map" && among(SHAPES, c)) {
     return exactly(v, ["pool"]) && exactly(v.pool, ["mode", "channels"]) && among(POOL_MODES, v.pool.mode) && isStrings(v.pool.channels);

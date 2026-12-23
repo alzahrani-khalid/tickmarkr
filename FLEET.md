@@ -118,7 +118,7 @@ A draft uses a planner, not the provisional implementation worker shown by `rout
 
 `tickmarkr fleet scan` checks known CLI paths without executing them and records private
 inventory history, including with `--json`. For a read-only view, use `tickmarkr fleet --json`.
-The Codex model cache can reveal additions before the next doctor check. Other adapters can add local hints and
+The Codex cache and the signed-in Claude Code picker can reveal additions before the next doctor check. Other adapters can add local hints and
 previous doctor observations, not proof of access. A newer version in the same family is a suggestion, not evidence
 of access, quality, retirement of the older version, or permission to change a pin.
 
@@ -127,6 +127,29 @@ running the separate doctor command. `tickmarkr fleet recommend` previews `balan
 try `quality`, `economy` or `throughput` for comparison. `--allow-paid` includes API channels in
 the preview only. No preference is saved. Check the reviewer and coverage gaps before changing
 a line in Fleet. A subscription without a fresh positive probe can be missing from a preview.
+
+## Require the current model for a direct seat
+
+When the operator requests “always the latest Opus”, repeat the check **before each launch**
+(including a replacement). Use the actual author of the work for a judge or reviewer:
+
+```sh
+tkr fleet --pick consult --require-current claude-code:opus
+tkr fleet --pick judge --author "$AUTHOR" --require-current claude-code:opus
+```
+
+Set `AUTHOR` to the writer's `adapter:model` first. “Current” means the version the active
+Claude Code provider maps that family to, not the largest version string or the newest benchmark.
+The guard checks Fleet's **normal** role selection; it does not reorder it. It requires an enabled
+listing, a matching identity and a recent successful doctor check for the selected channel in the
+same account and CLI context. A different pin or unavailable evidence stops the pick. Review the
+reason, the account's `/model` list and `tkr fleet sync` before authorizing a check.
+
+On exit 0, compare `current.identity` to the served model and confirm effort before handing over work.
+`current.defaultEffort` and `current.effortLevels` are optional catalog information, not launch flags.
+The check spends no model quota, edits no settings and does not change a running assignment.
+It cannot authorize a different vendor, weaken review independence, or convert a worker into a judge.
+For ordinary Fleet selection without a family constraint, omit `--require-current`.
 
 ## Approve a strategy for new runs
 
@@ -248,7 +271,7 @@ routing:
 
 **A score and a list price.** A model's score is its Artificial Analysis Intelligence Index, and it comes from the
 model catalogs the probe reads. Its list price is the price in US dollars per million tokens, in and out. The probe
-(`tickmarkr doctor`, `r` on the screen, `tickmarkr fleet --fresh`) records both as `modelFacts` in the doctor record;
+(`tickmarkr doctor`, `r` then `Enter` on the screen, `tickmarkr fleet --fresh`) records both as `modelFacts` in the doctor record;
 routing reads the score from that record, so a new score reaches routing at the next probe. With no Artificial Analysis
 data the probe still succeeds. When a model a line could use for a task has no score, the line is grouped by level,
 frontier then mid then cheap, and `tickmarkr plan` names the model that has no score.
@@ -284,9 +307,133 @@ line by complexity re-pooled there takes the mode chosen there.
 
 ## Where a fleet save lands
 
-**On the one screen (`tickmarkr fleet`).** Its keys are `↑↓ move · Enter change the line · y n answer · s save · u undo ·
-r check again · ? help · q quit`. A yes and a change wait under NOT SAVED, and nothing is written until the save: `s`
-opens it (`Nothing to save.` when nothing is pending). The save lists each change after and before, and under WRITTEN TO
+**Start here: `tkr fleet`.** The first screen answers “Who would do the work?” using
+examples, not live assignments. A stale check is not evidence that the model works today.
+Use `↑↓` to choose, `Enter` to open, `Esc` to return and `q` to quit. Minimum size: 80×20.
+
+- **Check model access** previews the `fleet sync` suggestions for your saved team, not every
+  model. An empty list makes no calls. Advanced `r` still previews the default doctor scope. **Run these checks** can spend quota
+  or incur API charges. Sign in first; independent review requires another vendor.
+- **Recommend a team → Balanced** previews a subscription team, including who would review
+  the work. Read the whole proposal. To accept it, move off **Not now** and confirm **Save
+  this team for future work**. This is a private decision for this checkout, not an edit
+  to a running task. Preview `tkr fleet policy rollback` to undo a policy change.
+- **Choose who does each job** creates a draft. **Review my changes** names the affected
+  settings file and its scope. Press `d` for the file diff. **Undo the last change** undoes
+  a draft, not a saved team. Resolve drafts before testing or approving a model.
+- **See new models** compares versions, not usage. For an enabled Claude Code version, select
+  **Check access** to preview **only that version** without classifying it first. **Not now**
+  cancels. Approval uses one launch, may spend subscription quota and records a private access
+  result. It does not edit your settings, run doctor, qualify a worker or replace your team.
+  A changed account or tool can invalidate old checks without removing your saved preferences.
+  Review effort again before adopting a successor.
+- A **Try** shortcut appears for a
+  testable successor to a selected worker in an approved family. It opens a preview.
+  Preview a small coding test, then explicitly authorize one subscription call if desired.
+  A passing result does not enable a model. Follow any level or sign-in instructions,
+  then review an eligible switch separately. An existing automatic policy may use fresh
+  evidence on the next run. Fixed choices and exclusions still apply.
+
+**Team across projects** works on saved manual assignments, not the example team or an
+approved automatic policy. You can use it before checking model access. No models run.
+
+1. In the project with the team you like, choose **Make this my default team**. Review
+   the job order and backups. If a new subscription model needs a level or permission,
+   **Enable listed models** is a separate decision: it can enable that exact model for
+   other permitted jobs, but saves no assignments. Reopen **Make this my default team**
+   to review the jobs. Declining the second step does not undo the first.
+2. The defaults are for this user on this computer. A saved project choice still wins,
+   **even in the original project**. Choose **See saved job choices** to compare it with
+   your defaults without relying on a cached example. If a linked checkout reads the
+   main checkout's file, change those choices from the main checkout.
+3. In a project that should follow future changes, choose **Use my defaults here**.
+   This removes only the listed local assignments, not your project rules. Check **Kept
+   unchanged** for fixed choices, permission limits and other exceptions. No other
+   project files are rewritten.
+4. **Review nearby projects** lists other main Git checkouts next to this repository’s
+   main checkout. Select a project to preview following your defaults. Check the full
+   path and exceptions before confirming. This is not a bulk save. The list skips linked
+   worktrees, nested directories, links, shared-writable settings and projects without
+   their own settings. For a private worktree override, open Fleet there instead.
+
+Read each review, then move off **Not now** to confirm. A review expires after five
+minutes. The receipt gives the saved location and, when replacing a file, the backup
+in your user configuration's `backups` folder. No sign-ins or policy approvals transfer.
+
+**Advanced controls (`tkr fleet --advanced`).** Choose **Advanced** on the home screen
+or start here directly. `Tab`, `←→` or `1`–`5` switch sections. `Esc` from Overview
+returns to your team. The shortcuts below refer to this advanced workspace.
+
+**Reading the screen.** At **104 columns** or more, the right side of Models, Team, Updates and
+Settings follows the highlighted row. There is just one cursor. Narrower terminals keep the list;
+`Enter` opens details or the selected editor at either width. At **120 columns** or more, Overview
+also shows inventory counts and a suggested next step. A newly listed successor is not an approved
+worker. **Draft only** stages a change, **Policy review** asks about future routing, and **Uses quota**
+identifies a live check or worker challenge. `Esc` leaves a preview without confirming it.
+
+**First team.** Press `g` to see prerequisites or compare balanced, quality, economy and
+throughput. If there is no saved check, sign in to your coding CLIs and press `r` to review
+the default live checks. Return to `g` afterwards. Independent review needs another vendor.
+Opening the guide or a team preview does not launch models. The review shows the compiled tasks
+or sample work, candidate order, independent checks and role permissions. A missing required role
+or unavailable pin blocks approval. Resolve these first; Fleet will not silently replace pins.
+
+**A new Claude release.** In **Models**, search for the version, press `Enter`, then `c`
+where offered. A confirmed result requires a matching result and a single matching CLI usage
+identity. If the picker has expired, check `/model` in Claude Code and reopen Fleet. The list
+is not an entitlement. An excluded family stays excluded. See [discovery](docs/fleet-discovery.md).
+
+**One worker, three separate decisions.** Open a row in **Models** or a replacement in **Updates**:
+
+1. `v` previews a worker challenge for the exact model where supported. A separate `Enter`
+   authorizes at most **one subscription launch**, including failures and timeouts. A current
+   pass is reused. Only supported Codex and Claude Code models qualify here. A pass does not
+   change a level, authenticate the account or grant a role. A previously approved automatic
+   policy may use the evidence on a later run.
+2. `l` stages a capability level for a listed subscription model. Base it on independent
+   evidence. `s` reviews the file change, `d` shows the diff, `Enter` there saves it. Check
+   sign-in separately. A new model may not be in the default `r` scope; inspect `tkr fleet sync`
+   before authorizing a targeted doctor call.
+3. On an upgrade row in **Updates**, `p` previews the exact successor and any standby. Only a
+   qualified, eligible successor can be approved. The first policy shows the full subscription
+   roster. With an existing policy the worker upgrade preserves unrelated permissions and never
+   adds reviewer, judge or consult grants. A saved choice is not evidence of current availability.
+
+**Policy reviews (`g` and `p`).** Scroll with `PgDn` or `↓` until the approval prompt appears.
+`Esc` cancels. A separate `Enter` approves for **new runs in this checkout**, not active runs.
+The review expires after five minutes. Changed settings or launch terms require a new review.
+`g` reorders an existing subscription roster without adding seats. For paid policies, changing
+an automatic succession rule, or expanding the roster, use `tkr fleet policy` and review the
+full proposal. See `tkr fleet policy history` and preview `tkr fleet policy rollback` to undo.
+
+For example, to check whether a newer Astra is available, type `/astra`. Choose the CLI and version
+and press `Enter`. A listing, a previous successful check, a capability level, a worker challenge
+and permission to route are different facts. In **4 Updates**, `/astra` filters changes instead.
+Compare affected roles, pins and check dates before considering a switch. A missing listing is
+not proof of retirement. Browsing never qualifies a model, changes policy or spends quota.
+
+**2 Models** and **4 Updates** show the inventory at open, not a simulation of your edits.
+**3 Team** previews staged configuration using sample tasks, before applying an adaptive policy;
+use `tkr fleet policy` to inspect approved choices. A refused edit cannot be saved: `s` explains why
+and `u` undoes it. Reopen Fleet after an external change to reload the snapshot.
+
+| I want to… | Keys |
+| --- | --- |
+| Understand a suggestion | `a` jumps to questions. `Enter` opens one; `Esc` leaves it for later. |
+| Choose a worker | `3` for **Team**, select a role, then `Enter` for fresh subscription choices. A quick worker choice sets one worker without a backup. Existing custom pools, preferences and pins require `e` for the full editor. |
+| Edit advanced rules | Save or undo drafts first. From the **Settings** list, `e` opens the cached advanced browser in this session. `w` reviews its own diff. Quit it to return to Settings. A refresh request returns to Fleet for the separate `r` preview. |
+| Check my settings | `5` for **Settings**. Open Saved policy for billing, Agent CLIs for installed tools, Configuration for file paths, or Permissions for the allow list and read-only role exclusions. |
+| Explain a blocked model | `b`, then `Enter` on a rule to see its scope and original comment. `--plain` shows the expanded report. |
+| Answer a question | `y` stages the proposed change. `n` remembers a dismissal immediately, withdrawing a staged yes on that question. `u` undoes the latest answer or change. |
+| Review edits | Press `s` directly in the role editor to review **all** staged changes, or `Esc` to keep the draft for later in this session. `s` shows **NOT SAVED** changes. `d` toggles the diff. `Enter` in this review saves configuration; `Esc` returns without saving. |
+| Check availability | `r` previews **all** default `doctor` targets for the **saved** configuration, not a single model. A selected model can be outside this scope. `Esc` cancels. A separate `Enter` runs live checks and can spend quota or incur charges. |
+| Get help or quit | `?` shows shortcuts. `q` quits from home. Inside model search letters are text: clear the query and leave with `Esc` first. |
+
+`tickmarkr fleet sync` suggests targeted checks without calling models. That list can be smaller than
+the default `doctor` scope. `tickmarkr fleet --fresh` explicitly requests a live check **before**
+the screen opens; it does not wait for an interactive confirmation.
+
+The save lists each change after and before, and under WRITTEN TO
 names every file it writes: `your settings: ~/.config/tickmarkr/config.yaml`, read by every project with no line of its
 own, or `this project's settings: .tickmarkr/config.yaml`, read by this project only. In a linked worktree with no config
 of its own, a save that writes this project's settings says it writes a full copy there, after which a change to the
@@ -431,9 +578,9 @@ tickmarkr fleet --json | grep -q '"id": "setup"' && tickmarkr fleet --yes setup 
 
 ## KEPT OUT: what removes a rule
 
-The one screen's KEPT OUT lists every rule of every deny list in force (`routing.deny.*`), in the lists' order. A
-row may show a reason taken from a comment in the config file; a rule with no reason found shows none. An entry of a
-workers' list ends ` · workers only` (with no reason it reads `kept out for workers`).
+**KEPT OUT** lists every active `routing.deny.*` rule in list order. Each row says `all roles`
+or `workers only`. Open a rule to read the reason from its config comment, if present. The
+`--plain` report prints those comments inline.
 
 **No item removes a KEPT OUT rule.** No yes changes, empties, removes or adds to a deny list, with no exception. The
 tidy item removes names from lines only; a judge item may offer a replacement the rules allow, and its yes changes the

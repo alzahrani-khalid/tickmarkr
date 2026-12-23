@@ -119,7 +119,8 @@ test("Cite the changed engine-default paragraph, worker tab line and brief list 
       "`tickmarkr fleet --pick review --exclude-vendor <author-vendor>`, adding every applicable vendor exclusion");
   const digests = [
     "2bd2610bc3b024ef984e1a5ae915fec5de05c8dc9afcb0a3729c6dd30b85ce86",
-    "0e6ce44042ad45cadc27fc9d1c0ccc9762af22e29078f18528ce77961f4f3fd4",
+    // OVERSEER-SKILL-BYPASS-TEXT: report Git denials; do not switch tools to sidestep them.
+    "0e4ee0dd6f0eb3b84e204944fce72ccffc5c60fd9d011a8e6175cd4f60d2f606",
     "8fef3add55aedc7eee323f0a572290d6513bd7e2c4e6b4a0d6e751ffc03e7794",
   ];
   for (const [index, digest] of digests.entries()) {
@@ -182,9 +183,10 @@ describe("overseer skill host neutrality (HD-1 / OBS-1003)", () => {
 
     const herdrSpawn = skillFile.slice(skillFile.indexOf("2. **Orchestrator**"), skillFile.indexOf("- **On Orca", skillFile.indexOf("2. **Orchestrator**")));
     expect(herdrSpawn).toContain("--settings '{\"promptSuggestionEnabled\":false}'");
-    expect(herdrSpawn).toContain("For kimi, pass `-y`");
-    expect(herdrSpawn).toContain("--sandbox read-only` CONTRADICTS");
-    expect(herdrSpawn).toContain("The unsandboxed flag is REQUIRED");
+    expect(herdrSpawn).toContain("stop and report rather than turn on auto-approval");
+    expect(herdrSpawn).toContain("--permission-mode dontAsk");
+    expect(herdrSpawn).toContain("-a never --sandbox workspace-write");
+    expect(herdrSpawn).not.toMatch(/bypassPermissions|dangerously-bypass/);
 
     expect(skill).toContain("### A GO has a deadline");
     const context = skill.slice(skill.indexOf("### Context is a supervised resource"), skill.indexOf("### A GO has a deadline"));

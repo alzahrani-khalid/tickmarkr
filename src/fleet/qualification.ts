@@ -13,12 +13,21 @@ import { targets, type Target } from "./qualification-targets.js";
 
 /** Capability evidence only. This can include an unclassified, unprobed
  * successor. Never union these keys into a role pool or a doctor's grants. */
-export function qualifiedKeys(repo: string, fleet: FleetModel, inventory: Inventory, now: number): Set<string> {
+export function workerEvidence(repo: string, fleet: FleetModel, inventory: Inventory, now: number) {
   try {
-    if (fleet.inputs.assume?.length) return new Set();
-    const candidates = targets(repo, fleet.cfg, fleet.inputs.adapters, fleet.health, inventory, now);
-    return new Set(candidates.filter(t => Array.isArray(currentReceipt(t.binding, now)?.outcome)).map(t => t.key));
-  } catch { return new Set(); } // A missing context cannot prove any key.
+    const candidates = fleet.inputs.assume?.length ? [] : targets(repo, fleet.cfg, fleet.inputs.adapters, fleet.health, inventory, now);
+    const passed = new Set<string>(), testable = new Set<string>();
+    for (const t of candidates) {
+      const proof = currentReceipt(t.binding, now);
+      if (Array.isArray(proof?.outcome)) passed.add(t.key);
+      else if (t.binding.billing === "sub" && !t.needsPaidConsent && proof?.outcome !== "pending") testable.add(t.key);
+    }
+    return { passed, testable };
+  } catch { return { passed: new Set<string>(), testable: new Set<string>() }; }
+}
+
+export function qualifiedKeys(repo: string, fleet: FleetModel, inventory: Inventory, now: number): Set<string> {
+  return workerEvidence(repo, fleet, inventory, now).passed;
 }
 
 const USAGE = `tkr fleet qualify (--model adapter:model [--model ...] | --auto) (--preview | --budget N) [--allow-paid] [--timeout-ms N] [--json]
@@ -51,8 +60,19 @@ function candidates(repo: string, adapters: WorkerAdapter[], now: number) {
   return targets(repo, cfg, adapters, health, inventory, now);
 }
 
+// Bind the one-launch TUI review to the exact binary, account, identity,
+// checkout, vendor, billing and effort. Never persist or display the binding.
+export function reviewChallenge(repo: string, adapters: WorkerAdapter[], key: string, now = Date.now()) {
+  const target = candidates(repo, adapters, now).find(t => t.key === key);
+  if (!target) throw new Error("Not eligible. Check supported model ID, CLI sign-in, account, fresh evidence and worker permissions.");
+  if (target.needsPaidConsent || target.binding.billing !== "sub") throw new Error("API billing detected. Fleet quick actions are subscriptions only.");
+  const prior = currentReceipt(target.binding, now);
+  return { stamp: digest(target.binding), prior: prior && digest(prior), timeoutMs: TIMEOUT_MS, effort: target.binding.effort,
+    passed: Array.isArray(prior?.outcome), pending: prior?.outcome === "pending" && now - prior.at <= prior.timeoutMs };
+}
+
 type Result = string | { out: string; code: number };
-export async function qualificationCommand(argv: string[], repo: string, adapters: WorkerAdapter[], now?: number): Promise<Result> {
+export async function qualificationCommand(argv: string[], repo: string, adapters: WorkerAdapter[], now?: number, expectedBinding?: string): Promise<Result> {
   if (argv.length === 1 && argv[0] === "--help") return USAGE;
   let args: ReturnType<typeof options>;
   try { args = options(argv); } catch { return { out: USAGE, code: 2 }; }
@@ -65,8 +85,11 @@ export async function qualificationCommand(argv: string[], repo: string, adapter
     const initial = snapshot();
     // Validate the entire requested set before spending on even one entry.
     const selected = automatic ? initial.filter(t => t.automatic) : models.map(key => initial.find(t => t.key === key));
+    if (expectedBinding !== undefined && (automatic || paid || budget !== 1 || selected.length !== 1 || !selected[0]
+      || digest(selected[0].binding) !== expectedBinding)) return { code: 1, out: "Context changed. No launch. Preview again." };
     if (selected.some(t => !t || (budget && t.needsPaidConsent && !paid))) {
-      return { code: 2, out: "No launches. Check exact supported IDs, CLI/account binding, fresh listing/probe, worker exclusions and --allow-paid for API paths." };
+      const help = models.some(m => m.startsWith("claude-code:")) ? " For a new Claude version, open tkr fleet → See new models → Check access first." : "";
+      return { code: 2, out: "No launches. Check exact supported IDs, CLI/account binding, fresh listing/probe, worker exclusions and --allow-paid for API paths." + help };
     }
     const unchanged = (target: Target) => snapshot().some(t => t.key === target.key && (!automatic || t.automatic)
       && t.needsPaidConsent === target.needsPaidConsent && digest(t.binding) === digest(target.binding));

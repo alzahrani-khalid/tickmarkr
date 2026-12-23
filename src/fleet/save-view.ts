@@ -9,6 +9,7 @@ import { sliceCells } from "../tui/cockpit/width.js";
 import { clean, clip, fit, fmt, type Line, S, type Style, width, wrap } from "./draw.js";
 import { type Edit, layerDiff, type Layer } from "./edits.js";
 import { handLines } from "./hand.js";
+import { jobs } from "./simple.js";
 import { lineOf } from "./lines.js";
 import { consequence, type FleetModel } from "./model.js";
 import { parsedLayers } from "./needs.js";
@@ -160,13 +161,33 @@ function readBy(src: ScreenSource, d: Derived, layer: Layer, project: string): s
   return lines.length ? `read by every project with no ${lines.join(", ")} line of its own; ${project} has none` : "read by every project that has no line of its own";
 }
 
+/** Only shorten the one change the guided job picker can make. Keep the
+ * full review for every compound edit, custom rule and permission change. */
+function jobChange(d: Derived, w: number): OneLine[] | undefined {
+  if (d.said.length || d.edits.length !== 1 || !d.base || !d.full || d.refused) return;
+  const edit = d.edits[0], path = edit.path, worker = path.length === 3 && path[0] === "routing" && path[1] === "map";
+  const id = worker ? path[2] : path.join(".") === "judge" ? "judge" :
+    path.join(".") === "review.prefer" ? "review" : path.join(".") === "consult.prefer" ? "consult" : undefined;
+  if (!id || !Object.hasOwn(jobs, id)) return;
+  const before = handLines(d.base).find(l => l.id === id), after = handLines(d.full).find(l => l.id === id);
+  if (!before || !after?.current.length) return;
+  if (worker && (before.pinned || before.current.length || after.current.length !== 1 || after.mode !== "ordered")) return;
+  const previous = before.current.length ? before.current.join(" → ") : "Automatic selection";
+  const effect = worker ? "Only this model will do this job. It will have no backup."
+    : id === "judge" ? "This model will check the requirements when eligible." : "Try these models in order when eligible.";
+  return [[S(`  Change who handles ${jobs[id as keyof typeof jobs].toLowerCase()}?`, "bold")], [],
+    ...flow([S("  Before: "), S(previous)], w, 10), ...flow([S("  After:  "), S(after.current.join(" → "), "accent")], w, 10),
+    ...flow([S("  "), S(effect, worker ? "warn" : "dim")], w, 2), []];
+}
+
 /** The save's body (5.7): every row of the design that has a value, then THIS ALSO CHANGES, or the refusal. */
-export function saveBody(src: ScreenSource, d: Derived, pending: readonly Pending[], project: string, w: number): OneLine[] {
+export function saveBody(src: ScreenSource, d: Derived, pending: readonly Pending[], project: string, w: number, guided = false): OneLine[] {
   const base = d.base as FleetModel, M = d.full ?? base, n = pending.length;
   // the files Enter writes, each read as saved and as the candidate bytes load
   const was = parsedLayers(src.inputs), now = d.texts ? parsedLayers(d.texts) : was;
   const files: Written[] = (d.texts?.touched ?? []).map((layer) => ({ layer, before: was[layer] ?? {}, after: now[layer] ?? {} }));
-  const out: OneLine[] = [[S("tickmarkr fleet", "bold"), S("  "), V(project, "dim")], [S("")],
+  const concise = guided && jobChange(d, w);
+  const out: OneLine[] = concise || [[S("tickmarkr fleet", "bold"), S("  "), V(project, "dim")], [S("")],
     [S("YOU ARE SAVING", "head"), S(`  ${n} change${n === 1 ? "" : "s"}`, "accent"), S("      nothing is written yet", "dim")], [S("")],
     ...changeRows(base, M, pending, files, w), [S("")]];
   if (d.refused || !d.full || !d.texts) {
@@ -179,12 +200,26 @@ export function saveBody(src: ScreenSource, d: Derived, pending: readonly Pendin
       ...flow([S(" ".repeat(HEAD)), S(readBy(src, d, layer, project), layer === "repo" && src.inherited ? "warn" : "dim")], w, HEAD));
   });
   const kept = untouched(base, M);
-  if (kept.length) out.push(...flow([S(pad("  UNTOUCHED", HEAD), "bold"), S(kept.join(", "))], w, HEAD));
+  if (kept.length && !concise) out.push(...flow([S(pad("  UNTOUCHED", HEAD), "bold"), S(kept.join(", "))], w, HEAD));
   // silent in the design, so ruled (5.7): where a measure moves the wrong way, every measure that moves, before and after, with `bar` for floor
   const cq = consequence(base, M);
   const barMoved = d.edits.some((e) => e.path[0] === "routing" && (e.path[1] === "floors" || e.path[1] === "mode"));
   const bar = (label: string) => barMoved && /floor/.test(label);
   // any measure that moves the wrong way opens the block, a bar measure too: a moved bar never hides a worse count
+  if (concise && cq.changes.some(c => !c.better)) {
+    const names: Record<string, string> = {
+      "shapes with fewer than two models at their floor": "Jobs without a suitable backup",
+      "shapes at their floor": "Jobs meeting the required skill level",
+      "shapes with no model": "Jobs without a model",
+      "tasks below their floor": "Tasks below the required skill level",
+      "tasks judged by the worker's vendor": "Tasks checked by the same vendor",
+      "frontier vendors among the workers": "Providers with top-level workers",
+      "consult model": "Second opinion",
+    };
+    out.push([], [S("  Effect on example tasks", "bold")]);
+    for (const c of cq.changes) out.push(...flow([S("  "), S(`${names[c.label] ?? c.label}: ${c.before} → ${c.after} (${c.better ? "better" : "worse"})`, c.better ? "ok" : "warn")], w, 2));
+    return out;
+  }
   if (cq.changes.some((c) => !c.better)) {
     const lw = Math.max(...cq.changes.map((c) => width(c.label.replace(/floor/g, "bar")))) + 4;
     out.push([S("")], [S("THIS ALSO CHANGES", "head")], ...cq.changes.flatMap((c) => {
