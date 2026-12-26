@@ -4,6 +4,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { classifyWake, JournalTail, type WakeCursor } from "../../src/cli/commands/wait.js";
 import { type JournalEvent } from "../../src/run/journal.js";
 import { makeTestTempDir } from "../helpers/tmprepo.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 const ts = "2026-10-28T00:00:00.000Z";
 const row = (event: string, data: Record<string, unknown> = {}): JournalEvent => ({ event, ts, data });
@@ -23,7 +24,7 @@ test("test: wait's exported wake classification returns run end, park, task fail
   const entries = [["task-human", "park"], ["task-failed", "task-failed"], ["run-end", "run-end"]] as const;
   for (const a of entries) for (const b of entries) {
     if (a === b) continue;
-    const f = tailFixture([row("run-start", { pid: process.pid })]);
+    const f = tailFixture([row("run-start", { ...LOCAL_RUN, pid: process.pid })]);
     try {
       const cursor: WakeCursor = {};
       expect(classifyWake(f.tail, cursor)).toBeUndefined();
@@ -35,7 +36,7 @@ test("test: wait's exported wake classification returns run end, park, task fail
     } finally { closeSync(f.fd); }
   }
   for (const mode of ["dead", "park", "failure", "end", "park-end", "resume", "replace", "truncate"] as const) {
-    const f = tailFixture([row("run-start", { pid: racingPid })]);
+    const f = tailFixture([row("run-start", { ...LOCAL_RUN, pid: racingPid })]);
     const original = process.kill.bind(process);
     let probes = 0;
     const kill = vi.spyOn(process, "kill").mockImplementation((pid, sig) => {
@@ -45,7 +46,7 @@ test("test: wait's exported wake classification returns run end, park, task fail
         if (mode === "failure") f.append([row("task-failed")]);
         if (mode === "end") f.append([row("run-end")]);
         if (mode === "park-end") f.append([row("task-human"), row("run-end")]);
-        if (mode === "resume") f.append([row("run-resume", { pid: process.pid })]);
+        if (mode === "resume") f.append([row("run-resume", { ...LOCAL_RUN, pid: process.pid })]);
         if (mode === "replace") { renameSync(f.path, `${f.path}.old`); writeFileSync(f.path, encode([row("run-end")])); }
         if (mode === "truncate") truncateSync(f.path, 0);
       }
@@ -75,7 +76,7 @@ test("test: wait's exported wake classification returns run end, park, task fail
     try { expect(classifyWake(f.tail, cursor)).toEqual(expected); }
     finally { closeSync(f.fd); }
   }
-  const f = tailFixture([row("run-start", { pid: process.pid })]);
+  const f = tailFixture([row("run-start", { ...LOCAL_RUN, pid: process.pid })]);
   try {
     const cursor: WakeCursor = {};
     expect(classifyWake(f.tail, cursor)).toBeUndefined();

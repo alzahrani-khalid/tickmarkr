@@ -1256,6 +1256,11 @@ export function configTemplate(overlay?: InitConfigOverlay): string {
 #                         # max(author tier, task floor, this tier, prior reviewer); a tier here only raises it
 #                         # prefer: ordered reviewer seat preference (adapter | adapter:model); ranks
 #                         # diversity-eligible channels only — never admits a same-vendor/same-model reviewer
+# judge: { adapter: claude-code, model: fable }
+#                         # the acceptance gate's seat, separate from review and consult: moving those two
+#                         # does not move this one. A flat routing.deny that names it leaves acceptance with
+#                         # no judge (plan reports a REFUSAL); keep worker-only exclusions in
+#                         # routing.deny.workers, or point judge at an allowed adapter and model
 # consult: { adapter: claude-code, model: fable, stallMinutes: 15, prefer: [codex:gpt-5.6-sol, kimi:kimi-code/k3] }
 #                         # prefer: ranked consult seat failover — entries are adapter:model ONLY (a
 #                         # consult seat has no channel to inherit a model from). The seat walks the

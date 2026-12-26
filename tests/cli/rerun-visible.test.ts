@@ -6,6 +6,7 @@ import { status } from "../../src/cli/commands/status.js";
 import { graphDefinitionHash, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { GATE_NAMES, validateGraph } from "../../src/graph/schema.js";
 import type { JournalEvent } from "../../src/run/journal.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 const RUN_ID = "run-rerun-visible";
 const TS = "2026-01-01T00:00:00.000Z";
@@ -41,7 +42,7 @@ const fixture = () => {
   const dir = join(tickmarkrDir(repo), "runs", RUN_ID);
   mkdirSync(dir, { recursive: true });
   const write = (rows: JournalEvent[], pid?: number) => {
-    const start = runRow("run-start", { graphDefinitionHash: graphDefinitionHash(graph), pid });
+    const start = runRow("run-start", { graphDefinitionHash: graphDefinitionHash(graph), ...LOCAL_RUN, pid });
     writeFileSync(join(dir, "journal.jsonl"), [start, ...rows].map((row) => JSON.stringify(row)).join("\n") + "\n");
   };
   const now = () => Date.parse(TS);

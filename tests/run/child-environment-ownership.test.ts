@@ -1262,9 +1262,15 @@ setInterval(() => { const go = dir + '/go-' + n; if (!fs.existsSync(go)) return;
       }
       expect(recaptureLeft(f.linked).concat(readdirSync(parent).filter(d => /^p[cmeb]-/.test(d))), why).toEqual([]);
       for (const branch of [`pe-${slug}`, `pm-${slug}`]) git(repo, "branch", "-q", "-D", branch);
-      // 2.8.1 T2: the resume created its missing integration ref create-only at the journaled base, in the trusted store
+      // The recapture runs beside the create of the missing integration ref. A rewrite that lands first refuses the create,
+      // so the refused resume leaves either no ref or one at the journaled base, never another value. 2.8.1 T2: the next
+      // resume, with the metadata restored, finds or creates it at that base in the trusted store.
       const integration = `refs/heads/tickmarkr/run-persistent-${slug}`;
-      expect(git(repo, "rev-parse", integration), why).toBe(run.journal.read().find((e) => e.event === "run-start")!.data.baseRef);
+      expect(["", run.baseRef], why).toContain(git(repo, "for-each-ref", "--format=%(objectname)", integration));
+      await runDaemon(f.linked, { adapters: [fake], runId: run.journal.runId, resume: true });
+      releaseRunLock(f.linked);
+      expect(git(repo, "rev-parse", integration), why).toBe(run.baseRef);
+      expect(trustedWorktrees(), why).toEqual(["task"]);
       git(repo, "update-ref", "-d", integration);
       expect(refMap(repo), why).toBe(trustedRefs);
     }

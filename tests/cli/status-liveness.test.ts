@@ -14,6 +14,7 @@ import {
   beatSupervision,
   supervisionBeatPath,
 } from "../../src/run/supervision.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 const hostLoad = vi.hoisted(() => ({ value: undefined as number[] | undefined }));
 vi.mock("node:os", async (importOriginal) => {
@@ -53,7 +54,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     const repo = mkRepo();
     seedGraph(repo);
     const dead = spawnSync("true").pid!; // reaped-dead foreign pid (lock.test.ts idiom) → kill(pid,0) ESRCH
-    seedJournal(repo, [ev("run-start", { pid: dead })]);
+    seedJournal(repo, [ev("run-start", { ...LOCAL_RUN, pid: dead })]);
     const out = await status([], repo);
     expect(out).toContain("dead");
     expect(out).not.toContain("alive");
@@ -63,7 +64,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     const repo = mkRepo();
     seedGraph(repo);
     const dead = spawnSync("true").pid!;
-    seedJournal(repo, [ev("run-start", { pid: dead }), ev("run-end", { done: ["T1"] })]);
+    seedJournal(repo, [ev("run-start", { ...LOCAL_RUN, pid: dead }), ev("run-end", { done: ["T1"] })]);
     const out = await status([], repo);
     expect(out).toContain("finished");
     expect(out).not.toContain("dead");
@@ -74,7 +75,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     seedGraph(repo);
     const dead = spawnSync("true").pid!;
     seedJournal(repo, [
-      ev("run-start", { pid: dead }),
+      ev("run-start", { ...LOCAL_RUN, pid: dead }),
       ev("run-end", { phase: "setup", error: "cannot lock ref refs/heads/tickmarkr/run-x", fatal: true }),
     ]);
 
@@ -88,7 +89,7 @@ describe("VIS-11 status liveness (SC4)", () => {
   test("live recorded pid renders alive", async () => {
     const repo = mkRepo();
     seedGraph(repo);
-    seedJournal(repo, [ev("run-start", { pid: process.pid })]); // this test process is alive
+    seedJournal(repo, [ev("run-start", { ...LOCAL_RUN, pid: process.pid })]); // this test process is alive
     const out = await status([], repo);
     expect(out).toContain("alive");
     expect(out).not.toContain("dead");
@@ -97,7 +98,7 @@ describe("VIS-11 status liveness (SC4)", () => {
   test("test: the board's liveness line carries load1 read from os.loadavg formatted to two decimals beside the daemon pid state whereas a board that renders the line without the host load fails", async () => {
     const repo = mkRepo();
     seedGraph(repo);
-    seedJournal(repo, [ev("run-start", { pid: process.pid })]);
+    seedJournal(repo, [ev("run-start", { ...LOCAL_RUN, pid: process.pid })]);
     hostLoad.value = [3.456, 0, 0];
     const tty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
     const columns = Object.getOwnPropertyDescriptor(process.stdout, "columns");
@@ -135,7 +136,7 @@ describe("VIS-11 status liveness (SC4)", () => {
   test("garbage pid data renders unknown (non-integer / ≤0 fail toward unknown)", async () => {
     const repo = mkRepo();
     seedGraph(repo);
-    seedJournal(repo, [ev("run-start", { pid: "50938" })]); // string, not a positive integer
+    seedJournal(repo, [ev("run-start", { ...LOCAL_RUN, pid: "50938" })]); // string, not a positive integer
     const out = await status([], repo);
     expect(out).toContain("unknown");
     expect(out).not.toContain("alive");
@@ -147,7 +148,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     seedGraph(repo);
     const past = new Date(Date.now() - 120_000).toISOString(); // 2 minutes ago
     seedJournal(repo, [
-      ev("run-start", { pid: process.pid }, past),
+      ev("run-start", { ...LOCAL_RUN, pid: process.pid }, past),
       ev("task-dispatch", { assignment: { adapter: "fake", model: "fake-1" } }, past, "T1"),
     ]);
     const out = await status([], repo);
@@ -157,7 +158,7 @@ describe("VIS-11 status liveness (SC4)", () => {
   test("last-event age renders a seconds-form when fresh", async () => {
     const repo = mkRepo();
     seedGraph(repo);
-    seedJournal(repo, [ev("run-start", { pid: process.pid })]); // ts ≈ now
+    seedJournal(repo, [ev("run-start", { ...LOCAL_RUN, pid: process.pid })]); // ts ≈ now
     const out = await status([], repo);
     expect(out).toMatch(/\b\d+s\b/); // <90_000ms ⇒ seconds form
   });
@@ -167,8 +168,8 @@ describe("VIS-11 status liveness (SC4)", () => {
     seedGraph(repo);
     const dead = spawnSync("true").pid!;
     seedJournal(repo, [
-      ev("run-start", { pid: dead }),       // older recording: dead daemon
-      ev("run-resume", { pid: process.pid }), // newer recording: this live process
+      ev("run-start", { ...LOCAL_RUN, pid: dead }),       // older recording: dead daemon
+      ev("run-resume", { ...LOCAL_RUN, pid: process.pid }), // newer recording: this live process
     ]);
     const out = await status([], repo);
     expect(out).toContain("alive");
@@ -178,7 +179,7 @@ describe("VIS-11 status liveness (SC4)", () => {
   test("test: status renders every known tier including those that never beat, so a tier missing from the output cannot be mistaken for a tier that is healthy", async () => {
     const repo = mkRepo();
     seedGraph(repo);
-    seedJournal(repo, [ev("run-start", { pid: process.pid })]);
+    seedJournal(repo, [ev("run-start", { ...LOCAL_RUN, pid: process.pid })]);
     // Exactly TWO tiers have ever beaten, and one of them armed and then died — the surface must
     // still name all five, because a tier it omitted would be read as one that is fine.
     beatSupervision(repo, "orchestrator", "ORCH-w1:p1");
@@ -257,7 +258,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     // no phase-start has arrived yet, which is exactly the window a fixture that always pairs the
     // two never enters.
     const dispatched = paneRepo("run", (hash) => [
-      { ts: at(0), event: "run-start", data: { pid: process.pid, graphDefinitionHash: hash } },
+      { ts: at(0), event: "run-start", data: { ...LOCAL_RUN, pid: process.pid, graphDefinitionHash: hash } },
       { ts: at(1), event: "task-dispatch", taskId: "T2", data: { assignment: { adapter: "fake", model: "fake-2" }, attempt: 0 } },
       { ts: at(2), event: "worker-result", taskId: "T2", data: { ok: true, finished: true } },
       { ts: at(3), event: "task-done", taskId: "T2", data: { attempts: 1 } },
@@ -266,7 +267,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     ]);
     // The SAME dispatch history under each setting: harvested, gates not yet started.
     const harvested = (hash: string): JournalEvent[] => [
-      { ts: at(0), event: "run-start", data: { pid: process.pid, graphDefinitionHash: hash } },
+      { ts: at(0), event: "run-start", data: { ...LOCAL_RUN, pid: process.pid, graphDefinitionHash: hash } },
       { ts: at(1), event: "task-dispatch", taskId: "T3", data: { assignment: { adapter: "fake", model: "fake-3" }, attempt: 0 } },
       { ts: at(2), event: "worker-result", taskId: "T3", data: { ok: true, finished: true } },
     ];
@@ -296,7 +297,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     const graph = seedGraph(repo);
     const startedAt = Date.parse("2026-07-23T08:00:00.000Z");
     seedJournal(repo, [
-      ev("run-start", { pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
+      ev("run-start", { ...LOCAL_RUN, pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
       ev("task-dispatch", { assignment: { adapter: "fake", model: "fake-1" } }, new Date(startedAt).toISOString(), "T1"),
       ev("phase-start", { phase: "worker" }, new Date(startedAt).toISOString(), "T1"),
     ]);
@@ -316,7 +317,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     const graph = seedGraph(repo);
     const startedAt = Date.parse("2026-07-23T08:00:00.000Z");
     seedJournal(repo, [
-      ev("run-start", { pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
+      ev("run-start", { ...LOCAL_RUN, pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
       ev("task-dispatch", { assignment: { adapter: "fake", model: "fake-1" }, attempt: 2 }, new Date(startedAt).toISOString(), "T1"),
       ev("phase-start", { phase: "worker", attempt: 2 }, new Date(startedAt).toISOString(), "T1"),
     ]);
@@ -345,7 +346,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     const graph = seedGraph(repo);
     const startedAt = Date.parse("2026-07-23T08:00:00.000Z");
     const seed = (extra: JournalEvent[]) => seedJournal(repo, [
-      ev("run-start", { pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
+      ev("run-start", { ...LOCAL_RUN, pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
       ev("task-dispatch", { assignment: { adapter: "fake", model: "fake-1" } }, new Date(startedAt).toISOString(), "T1"),
       ev("phase-start", { phase: "worker" }, new Date(startedAt).toISOString(), "T1"),
       ...extra,
@@ -377,7 +378,7 @@ describe("VIS-11 status liveness (SC4)", () => {
     const graph = seedGraph(repo);
     const startedAt = Date.parse("2026-07-23T08:00:00.000Z");
     const seed = (extra: JournalEvent[]) => seedJournal(repo, [
-      ev("run-start", { pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
+      ev("run-start", { ...LOCAL_RUN, pid: process.pid, graphDefinitionHash: graphDefinitionHash(graph) }, new Date(startedAt - 1_000).toISOString()),
       ev("task-dispatch", { assignment: { adapter: "fake", model: "fake-1" } }, new Date(startedAt).toISOString(), "T1"),
       ev("phase-start", { phase: "worker" }, new Date(startedAt).toISOString(), "T1"),
       ...extra,

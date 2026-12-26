@@ -509,7 +509,7 @@ function verifiedEmptyIdentityStore(): boolean {
   return false;
 }
 
-function readerIdentity(): ReaderIdentity {
+export function readerIdentity(): ReaderIdentity {
   const identity = readHostIdentity();
   const id = qualifiedId(identity.id);
   if (id !== null) return { state: "identified", id };

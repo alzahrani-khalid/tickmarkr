@@ -18,6 +18,7 @@ import {
 import { deriveRunCockpitData } from "../../src/tui/cockpit/derive.js";
 import { writeDoctor } from "../../src/adapters/registry.js";
 import { COMMIT, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 // LOCK-04 pid seam: the table itself is exercised unmocked everywhere else in this file. This wrapper
 // exists so ONE test can change the table's answer and watch the two surfaces that consume it move —
@@ -465,7 +466,7 @@ describe("compile acquires graph lock around saveGraph (T5)", () => {
 // by another user read dead there and alive in the lock.
 describe("LOCK-04 pid-scoped seam — one predicate for every pid-liveness call site", () => {
   const runStartRaw = (pid: number) =>
-    JSON.stringify({ ts: "2026-08-26T00:00:00.000Z", event: "run-start", data: { pid } }) + "\n";
+    JSON.stringify({ ts: "2026-08-26T00:00:00.000Z", event: "run-start", data: { ...LOCAL_RUN, pid } }) + "\n";
 
   // The cockpit's answer, read off the only field it publishes: an active run whose daemon is alive
   // is `running`; the same journal with a dead daemon is `interrupted`.

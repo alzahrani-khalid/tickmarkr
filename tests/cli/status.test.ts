@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 import { dispatch as dispatchCommand } from "../../src/cli/index.js";
 import { status } from "../../src/cli/commands/status.js";
 import { graphDefinitionHash, tickmarkrDir, saveGraph } from "../../src/graph/graph.js";
@@ -647,8 +648,10 @@ describe("status <runId> reports the run you named", () => {
 
   test("omitting the argument still renders the latest run while naming it prints the lock-derived run line", async () => {
     const { repo, g } = oneTaskRepo();
-    seedJournal(repo, "run-20260101-000000", [startFor(g)]);
-    seedJournal(repo, "run-20260102-000000", [startFor(g)]);
+    // This host's identity: only a local run's lock line may say abandoned.
+    const local = { ...startFor(g), data: { ...startFor(g).data, ...LOCAL_RUN } };
+    seedJournal(repo, "run-20260101-000000", [local]);
+    seedJournal(repo, "run-20260102-000000", [local]);
 
     const implicit = await status([], repo, { now: fixedNow });
     const explicit = await status(["run-20260102-000000"], repo, { now: fixedNow });

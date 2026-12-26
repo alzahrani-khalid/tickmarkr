@@ -275,6 +275,28 @@ test("a failed version check or a live lock launches nothing, and a launch binds
       expect(checksAfterRow).toBe(1);
     } finally { spy.mockRestore(); await f.finish(); }
   }
+  // The lock can go while waiting input is read, after the checks beside the row passed.
+  {
+    const f = fixture();
+    const original = locks.runLockOwner;
+    let inTurn = false, passed = false;
+    const spy = vi.spyOn(locks, "runLockOwner").mockImplementation(cwd => {
+      if (passed) return undefined;
+      const recheck = inTurn;
+      if (!inTurn) { inTurn = true; queueMicrotask(() => { inTurn = false; }); }
+      const owner = original(cwd);
+      // After this turn, but before the timer launchDaemon registers next: only a check made after its pause sees the loss.
+      if (recheck && existsSync(f.file("row"))) setTimeout(() => { passed = true; }, 0);
+      return owner;
+    });
+    try {
+      const launching = launchDaemon({ cwd: f.cwd, self: f.entry, verb: "run" });
+      await until(() => existsSync(f.file("partial")));
+      writeFileSync(f.file("row"), "yes");
+      expect(await launching).toMatchObject({ status: "refused", message: expect.stringContaining("before binding") });
+      expect(passed).toBe(true);
+    } finally { spy.mockRestore(); await f.finish(); }
+  }
   const error = fixture();
   let checks = 0;
   try {

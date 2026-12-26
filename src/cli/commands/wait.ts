@@ -7,12 +7,12 @@ import { SEAT_MARKER_ENV } from "../../drivers/host-env.js";
 import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { decisionCommands, permittedDecisionVerbs } from "../../run/decision-verbs.js";
-import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
+import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, runHasEnded, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
 import { runLockOwner } from "../../run/lock.js";
 import { commandHelp, hasHelpFlag } from "../help.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, recordProjection, statusRecord, statusRunInputs } from "./status.js";
+import { daemonLiveness, foreignHostText, recordProjection, statusRecord, statusRunInputs } from "./status.js";
 import { StatusSnapshotSchema, type StatusSnapshot } from "./status-snapshot.js";
 
 export type WaitOpts = { now?: () => number; sleep?: (ms: number) => Promise<void>; env?: NodeJS.ProcessEnv };
@@ -129,7 +129,9 @@ export function classifyWake(tail: JournalTail, cursor: WakeCursor, { skipRemove
     if (first) return wake(causes[first.event] as Wake["cause"], physicalLine([first], 0));
     const lifecycle = newestLifecycle();
     if (cursor.initial !== false && lifecycle?.event === "run-end") return wake("run-end", physicalLine([lifecycle], 0));
-    if (lifecycle?.event !== "run-end" && daemonLiveness(tail.events).state === "dead") {
+    // A superseded run is over whatever its pid or host says: only a dead daemon's run is superseded, and it never resumes.
+    const superseded = () => runHasEnded(tail.events.filter(row => physicalLine([row], 0) <= tail.completeLineCount));
+    if (lifecycle?.event !== "run-end" && (superseded() || daemonLiveness(tail.events).state === "dead")) {
       // A dying daemon can append after the tick's stat. Never decide from that stale batch.
       tail.read();
       const final = qualifying();
@@ -264,9 +266,18 @@ export async function wait(argv: string[], cwd = process.cwd(), opts: WaitOpts =
       ].map(visibleControls).join("\n") };
     };
     const cursor: WakeCursor = { after };
+    let noted = -1;
     for (;;) {
       const wake = classifyWake(tail, cursor, { skipRemovedTasks: true });
       if (wake) return finish(wake.cause, wake.line);
+      // Say on stderr, once per daemon, that its death cannot end this wait. A later start or resume can name a new one.
+      const daemon = daemonLiveness(tail.events);
+      // Two daemons can share a pid and hostname (containers), so the start row is the key, not the pid.
+      const started = tail.events.filter(row => row.event === "run-start" || row.event === "run-resume").length;
+      if (daemon.state === "unknown" && daemon.pid !== undefined && started !== noted) {
+        noted = started;
+        console.error(`tickmarkr wait: ${runId} ${foreignHostText(daemon) ?? "has no verifiable host"}; a stopped daemon cannot be detected here — use --timeout`);
+      }
       if (now() >= deadline) return finish("timeout", tail.line);
       await (opts.sleep ?? sleep)(1000);
     }

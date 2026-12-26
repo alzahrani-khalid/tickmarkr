@@ -8,6 +8,7 @@ import { graphDefinitionHash, saveGraph, tickmarkrDir } from "../../src/graph/gr
 import { validateGraph } from "../../src/graph/schema.js";
 import type { JournalEvent } from "../../src/run/journal.js";
 import { COCKPIT_COLUMN_FLOOR } from "../../src/tui/cockpit/layout.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 const RUN_ID = "run-live-phase";
 const NOW = Date.parse("2026-08-26T12:00:00.000Z");
@@ -43,7 +44,7 @@ const phaseJournal = (hash: string, pid: unknown, includePid = true): JournalEve
   {
     ts: new Date(PHASE_STARTED - 2_000).toISOString(),
     event: "run-start",
-    data: { ...(includePid ? { pid } : {}), graphDefinitionHash: hash },
+    data: { ...(includePid ? { ...LOCAL_RUN, pid } : {}), graphDefinitionHash: hash },
   },
   {
     ts: new Date(PHASE_STARTED - 1_000).toISOString(),

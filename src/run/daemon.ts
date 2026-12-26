@@ -70,7 +70,7 @@ import { shGitOk } from "./git.js";
 import { recordedTestIntent, resolveTestIntent, TEST_INTENT_REMEDY } from "./test-intent.js";
 import { runInteractiveSeed, type InteractiveSeedResult } from "./interactive-seed.js";
 import { answerTrustDialog, type TrustAnswer } from "./trust-dialog.js";
-import { classifyRepairDisposition, grantableRepairPath, namedPaths, resolveScopeHints } from "./repair-disposition.js";
+import { classifyRepairDisposition, grantableRepairPath, namedPaths, resolveProseHints } from "./repair-disposition.js";
 import { poolExcludedPark, poolExclusionPark } from "./pool-exclusion.js";
 import { ADJUDICATOR_INDEPENDENCE_CAUSE, adjudicatorParkHasMaterialReview, firstRedGate, recheckParkInForce } from "./recheck-disposition.js";
 import { admitScopeGrant, applyScopeAmendments, pendingScopeGrantLines, pendingScopeGrants, projectScopeGrant, activeRetryBan, interruptedAttempt, RESUME_HARVEST_SOURCE, approvalAction, APPROVAL_REFUSED, ATTEMPT_CAP_RELEASE, REVIEW_UPHELD_RELEASE, effectiveEvents, foldDecisions, physicalLine, staleApprovals, classifyTaskFailure, classifyWorkerResultCause, deferredReviewFindings, formatPriorFindingEvidence, GATE_FINGERPRINT_CAP, identicalGateFailures, isDeferredFinding, journaledFailureBrief, Journal, loadRoutingProfile, newRunId, normalizeGateFailure, outstandingConsultGuidance, readableExcerpt, receiptOrigin, recordedBinding, outstandingReviewFindings, pendingApprovalActions, pendingRepairFunding, phaseForGate, priorJudgments, readPriorRunEvidence, recordedTaskFailureKind, replayStoppedFailures, stoppedBeforeDispatch, reraisedReviewChains, RECHECK_RELEASE, renderStructuredReviewFinding, repairApprovalLine, repairReachSinceApproval, repairsSinceApproval, reviewRoundsSinceApproval, runHasEnded, standingRulings, structuredFindings, upheldFeedbackByTask, upheldVerdictIndex, type GateLimit, type CurrentAttemptGateReplay, type JournalEvent, type ParkKind, type ResumeState, type RetryMode, type StructuredFinding } from "./journal.js";
@@ -4847,7 +4847,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // task's PINNED base, never the main checkout and never the moving integration branch.
       const wt = worktreePath(repoRoot, `${branch}--${t.id}`);
       const inventory = existsSync(wt) ? await treeOrDiffPaths(taskBases.get(t.id) ?? "HEAD", wt) : new Set<string>();
-      paths.push(...resolveScopeHints(namedPaths(worker.data.summary).filter((path) => !allowed(path)), inventory).resolved);
+      paths.push(...resolveProseHints(namedPaths(worker.data.summary).filter((path) => !allowed(path)), [...inventory]).resolved);
     }
     const hint = refusingReplay && refused && repairHint ? repairHint : [...new Set(paths)].filter((path) => !allowed(path) && grantableRepairPath(path)).sort();
     if (hint.length) reason += ` — files[] repair hint: ${hint.join(", ")}`;

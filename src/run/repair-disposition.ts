@@ -87,6 +87,33 @@ export function resolveScopeHints(candidates: Iterable<string>, inventory: Itera
   return { resolved: [...resolved].sort(), diagnostics };
 }
 
+/** A duration, ratio, count or version (0.5s, 0/1, 6.45, 0.5sec, v2.35.0, v1.2.3-rc.1): never a path unless tracked
+ * under that exact name. A numeric path suffix (2024/01 for data/2024/01) reads the same as a ratio, so it needs its full path. */
+const QUANTITY_RE = new RegExp([
+  /v?\d+(?:[./]\d+)*/, // count, ratio, decimal, version
+  /v?\d+(?:\.\d+){2,}-[0-9a-z-]+(?:\.\d+)*/, // prerelease version; 1.2.3-notes.md and 1.2-helper.ts are files
+  /\d+(?:[./]\d+)*(?:ns|us|ms|s|m|h|d|w|x|b|k|kb|mb|gb|tb|kib|mib|gib|(?:milli|micro|nano)?sec(?:ond)?s?|msecs?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?)/, // closed units
+].map((form) => `^(?:${form.source})$`).join("|"), "i");
+const extensionOf = (path: string) => /[^/]\.([A-Za-z][A-Za-z0-9]*)$/.exec(path)?.[1];
+
+/** Binds path-shaped tokens lexed from PROSE. A tracked path always binds; a token that binds to nothing is
+ * reported only when it looks like a project path: a separator plus an extension or a tracked top-level
+ * directory, or a bare name whose extension the project uses. Typed paths go to resolveScopeHints directly. */
+export function resolveProseHints(candidates: readonly string[], inventory: readonly string[]): ScopeHintResolution {
+  const known = new Set(inventory);
+  const r = resolveScopeHints(candidates.filter((path) => known.has(path) || !QUANTITY_RE.test(path)), inventory);
+  if (!r.diagnostics.length) return r;
+  const roots = new Set(inventory.filter((path) => path.includes("/")).map((path) => path.split("/")[0]!));
+  const extensions = new Set(inventory.map(extensionOf));
+  const credible = ({ candidate, kind }: ScopeHintDiagnostic) => {
+    if (kind === "ambiguous") return true;
+    const extension = extensionOf(candidate);
+    return candidate.includes("/") ? extension !== undefined || roots.has(candidate.split("/")[0]!)
+      : extension !== undefined && extensions.has(extension);
+  };
+  return { ...r, diagnostics: r.diagnostics.filter(credible) };
+}
+
 export function classifyRepairDisposition(input: RepairDispositionInput): RepairDisposition {
   const reds = input.results.filter(failed);
   const none = (reason: string, extra: Partial<RepairDisposition> = {}): RepairDisposition =>
@@ -105,14 +132,16 @@ export function classifyRepairDisposition(input: RepairDispositionInput): Repair
 
   const allowed = filesGlob([...input.files]);
   const inventory = [...input.inventory];
-  const unowned = (text: string, candidates = namedPaths(text)) => {
-    const r = resolveScopeHints(candidates.filter((path) => !allowed(path)), inventory);
+  const unowned = (text: string, typed?: readonly string[]) => {
+    const r = typed ? resolveScopeHints(typed.filter((path) => !allowed(path)), inventory)
+      : resolveProseHints(namedPaths(text).filter((path) => !allowed(path)), inventory);
     return { paths: r.resolved.filter((path) => !allowed(path)), diagnostics: r.diagnostics };
   };
-  const owned = (text: string) => resolveScopeHints(namedPaths(text), inventory).resolved.some(allowed);
+  const owned = (text: string) => resolveProseHints(namedPaths(text), inventory).resolved.some(allowed);
   // Queue row 235 (D-2134): acceptance prose quotes declarations; only execution and typed evidence
   // attribute a repair. A misplaced declared landing is authoritative even when it was never written.
-  const acceptanceEvidence = (g: GateResult): { paths: string[]; landings: string[] } => {
+  // Oracle output is prose; a judgment's paths are typed.
+  const acceptanceEvidence = (g: GateResult): { paths: string[]; landings: string[]; resolve: typeof resolveProseHints } => {
     if (Array.isArray(g.meta?.oracles)) {
       const paths: string[] = [];
       const landings: string[] = [];
@@ -123,14 +152,14 @@ export function classifyRepairDisposition(input: RepairDispositionInput): Repair
           landings.push(oracle.landing);
         }
       }
-      return { paths, landings };
+      return { paths, landings, resolve: resolveProseHints };
     }
     const judgment = g.meta?.judgment;
     const criteria = Array.isArray(judgment) ? judgment
       : judgment && typeof judgment === "object" && "criteria" in judgment ? judgment.criteria : undefined;
     const paths = Array.isArray(criteria) ? criteria.flatMap((row) =>
       row?.met === false && Array.isArray(row.paths) ? row.paths.filter((path: unknown) => typeof path === "string") : []) : [];
-    return { paths, landings: [] };
+    return { paths, landings: [], resolve: resolveScopeHints };
   };
 
   const summary = input.refusalSummary;
@@ -144,7 +173,7 @@ export function classifyRepairDisposition(input: RepairDispositionInput): Repair
   const hints = others.map((g, i) => {
     const e = evidence[i];
     if (!e) return unowned(g.details);
-    const r = resolveScopeHints(e.paths.filter((path) => !allowed(path)), inventory);
+    const r = e.resolve(e.paths.filter((path) => !allowed(path)), inventory);
     return { paths: [...e.landings, ...r.resolved.filter((path) => !allowed(path))], diagnostics: r.diagnostics };
   });
   const diagnostics = [refusal, ...sites, ...hints].flatMap((r) => r.diagnostics)
@@ -157,7 +186,7 @@ export function classifyRepairDisposition(input: RepairDispositionInput): Repair
   }
   const repair = uniq(hints);
   if (repair.length && !others.some((g, i) => evidence[i]
-    ? resolveScopeHints(evidence[i]!.paths, inventory).resolved.some(allowed) : owned(g.details))) {
+    ? evidence[i]!.resolve(evidence[i]!.paths, inventory).resolved.some(allowed) : owned(g.details))) {
     const review = others.some((g) => g.gate === "review");
     return { kind: review ? "scope-request" : "authoring", paths: repair, source: others[0]!.gate, diagnostics,
       reason: `files[] repair hint: ${repair.join(", ")}` };

@@ -2,6 +2,15 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.37.1 — make the next action trustworthy
+
+- `status` and `wait` check which machine a run belongs to before looking for its daemon. A run from another computer reads "on another host" with its liveness unknown, instead of "abandoned". A recorded end still reads finished everywhere.
+- **Behavior change:** an unfinished run with no recorded host (journals written before 2.34.0), or one read on a machine that cannot verify its own identity, now reads unknown. `wait` cannot detect a stopped daemon for such a run. It says so on stderr; use `--timeout`.
+- Scope suggestions no longer mistake durations, ratios and versions (`0.5s`, `0/1`, `v1.2.3`) for file paths. Files such as `1.2-migration.sql` are still suggested.
+- `approve` works when the system user lookup is unavailable: it records `$USER`, then the numeric user id. An explicit `--by` never performs the lookup.
+- An ACP client that cancels while a run is launching is no longer attached to that run, and a launch no longer attaches to a process that has already exited.
+- The configuration reference documents `judge:` separately from `review:` and `consult:`.
+
 ## v2.37.0 — Smarter Fleet, safer automation
 
 - `tkr fleet` opens on your team. Compare recommendations, review changes before saving and see which jobs use a model. Saved choices stay visible when access checks go stale. Browse inventory and edit individual roles in **Advanced** (`tkr fleet --advanced`).

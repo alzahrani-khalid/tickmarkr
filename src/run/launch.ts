@@ -157,10 +157,20 @@ export async function launchDaemon(options: {
         if ((runId && namedRun !== runId) || (heldRun && namedRun !== heldRun)) return refuse(`Child lock names run ${namedRun}, expected ${runId ?? heldRun}`);
         heldRun = namedRun;
         if (pid !== undefined && hasLifecycle(cwd, heldRun, pid, verb, marks.get(heldRun))) {
-          const finalLock = runLockOwner(cwd);
-          if (!finalLock?.live || finalLock.pid !== pid || finalLock.runId !== heldRun) return refuse("Child lock released or changed before binding");
-          if (exited || !isPidLive(pid)) return refuse("Daemon exited before binding");
-          if (cancelled()) return cancel; // Last check: cancellation wins even alongside the row.
+          const child = pid, run = heldRun;
+          const lost = (): DaemonLaunch | undefined => {
+            const finalLock = runLockOwner(cwd);
+            if (!finalLock?.live || finalLock.pid !== child || finalLock.runId !== run) return refuse("Child lock released or changed before binding");
+            return exited || !isPidLive(child) ? refuse("Daemon exited before binding") : undefined;
+          };
+          const before = lost();
+          if (before) return before;
+          // Read any cancellation already waiting on this process's input. An immediate alone can run before the next
+          // input poll, so a timer comes first. The child can exit meanwhile: check it again before binding.
+          await new Promise<void>(resolve => setTimeout(() => setImmediate(resolve), 0));
+          if (cancelled()) return cancel; // Cancellation wins even alongside the row.
+          const after = lost();
+          if (after) return after;
           return { status: "bound", runId: heldRun, pid, driver: "subprocess", logPath };
         }
       } else if (heldRun) return refuse("Child lock released or changed before its lifecycle row");

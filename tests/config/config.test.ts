@@ -311,6 +311,9 @@ describe("TickmarkrConfigSchema validation", () => {
     expect(loadConfig(absent.repo, { globalDir: absent.globalDir }).review.floor).toBe("worker");
     expect(DEFAULT_CONFIG.review.floor).toBe("worker");
     expect(configTemplate()).toMatch(/floor: worker/);
+    // Private issue 2: the acceptance seat is its own key, documented beside review and consult.
+    expect(configTemplate()).toMatch(/^# judge: \{ adapter: claude-code, model: fable \}$/m);
+    expect(configTemplate()).toMatch(/routing\.deny\.workers/);
     expect(configTemplate()).toMatch(/# floor: worker \(default\) \| cheap \| mid \| frontier/);
 
     const tier = repoWithOverlay("review:\n  floor: frontier\n");

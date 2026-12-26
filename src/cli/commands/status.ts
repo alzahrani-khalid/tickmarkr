@@ -4,6 +4,8 @@ import * as os from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { GLYPHS, LIVE } from "../../brand.js";
+import { bindHost } from "../../board/host.js";
+import { readerIdentity } from "../../board/read.js";
 import { DEFAULT_CONFIG, loadConfig, type TickmarkrConfig } from "../../config/config.js";
 import { HerdrDriver } from "../../drivers/herdr.js";
 import {
@@ -836,11 +838,11 @@ const fmtAge = (ms: number): string => {
 
 // last valid recording wins: scan from the newest event for the most recent run-start/run-resume
 // carrying a positive-integer pid. Anything else (absent, non-integer, ≤0) ⇒ undefined ⇒ unknown.
-const daemonPid = (events: JournalEvent[]): number | undefined => {
+const daemonStart = (events: JournalEvent[]): (JournalEvent & { data: { pid: number } }) | undefined => {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]!;
     if ((e.event === "run-start" || e.event === "run-resume") && Number.isInteger(e.data.pid) && (e.data.pid as number) > 0) {
-      return e.data.pid as number;
+      return e as JournalEvent & { data: { pid: number } };
     }
   }
   return undefined;
@@ -849,18 +851,33 @@ const daemonPid = (events: JournalEvent[]): number | undefined => {
 // One pid-scoped reading per frame. The journal can prove an owner alive, prove it dead, or carry
 // no probeable identity at all; only ESRCH (reported by lock.ts's shared predicate as false) is proof
 // of death. Keeping that third state explicit is what lets pre-identity journals retain their phase
-// markers without claiming that an unknown daemon is alive.
+// markers without claiming that an unknown daemon is alive. A pid means something only on the host that
+// issued it, so the board's host decision comes first: a run from another host, or one whose identity is
+// missing or unverifiable, is unknown and its pid is never probed (STATUS-PID-NO-HOST-CHECK).
 type DaemonLiveness =
   | { state: "alive"; pid: number }
   | { state: "dead"; pid: number }
-  | { state: "unknown" };
+  | { state: "unknown"; pid?: number; host?: { relation: "foreign" | "unknown"; name?: string } };
 
 export const daemonLiveness = (events: JournalEvent[]): DaemonLiveness => {
-  const pid = daemonPid(events);
-  const stop = currentRuntimeStop(events);
-  if (pid === undefined) return { state: "unknown" };
-  return { state: stop || !isPidLive(pid) ? "dead" : "alive", pid };
+  const start = daemonStart(events);
+  if (start === undefined) return { state: "unknown" };
+  const { pid } = start.data;
+  if (currentRuntimeStop(events)) return { state: "dead", pid };
+  const reader = readerIdentity();
+  const owner = bindHost({ state: "absent" }, { ...start, _line: 0 }, String(start.data.runId ?? ""), reader);
+  if (owner.relation !== "local") {
+    // A reader with no identity of its own cannot tell another machine from this one before it lost its identity file.
+    const relation = reader.state === "identified" ? owner.relation : "unknown";
+    return { state: "unknown", pid, host: { relation, ...(owner.name ? { name: owner.name } : {}) } };
+  }
+  return { state: isPidLive(pid) ? "alive" : "dead", pid };
 };
+
+/** Where an unprobed daemon runs, for a person; undefined when its host is this one or was never recorded. */
+export const foreignHostText = (daemon: DaemonLiveness): string | undefined =>
+  daemon.state === "unknown" && daemon.host?.relation === "foreign"
+    ? `on another host${daemon.host.name ? ` (${visibleControls(daemon.host.name)})` : ""}` : undefined;
 
 const terminalFailureCause = (events: JournalEvent[]): string | undefined => {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -1074,10 +1091,15 @@ const liveness = (events: JournalEvent[], daemon: DaemonLiveness, now: number): 
   const age = fmtAge(now - Date.parse(last.ts));
   const stopped = currentRuntimeStop(events);
   const cause = stopped ? undefined : terminalFailureCause(events);
-  if (daemon.state === "unknown") return `last event ${age} ago · daemon pid unknown${cause ? ` · ${cause}` : ""}`;
+  if (daemon.state === "unknown") {
+    // The journal's own run-end proves a finish on any host; nothing else about an unprobed pid is claimed.
+    const about = daemon.pid === undefined ? "unknown" : runHasEnded(events) ? `${daemon.pid} finished`
+      : `${daemon.pid} ${foreignHostText(daemon) ?? "unverified"}, liveness unknown`;
+    return `last event ${age} ago · daemon pid ${about}${cause ? ` · ${cause}` : ""}`;
+  }
   // a dead pid after run-end is a clean exit, not a crash — "dead" is only alarming (red) while
   // the run is still incomplete (operator's crash indicator)
-  const ended = events.some((e) => e.event === "run-end");
+  const ended = runHasEnded(events); // a resume reopens the run: its crash is not the earlier finish
   const state = stopped ? "stopped" : daemon.state === "alive" ? "alive" : ended ? "finished" : "dead";
   return `last event ${age} ago · daemon pid ${daemon.pid} ${state}${cause ? ` · ${cause}` : ""}`;
 };
@@ -1438,10 +1460,13 @@ const renderFrame = (
   const newestEvidence = newestNonBeat(events);
   const g = inputs?.graph ?? loaded;
   const judgeNotes = statusNotes(events);
-  const runLine = runId && record ? runStatusLine(cwd, runId, events) : null;
   // The header and every live-phase consumer share this exact process reading. Proved death retires
   // stale phase markers; unknown identity deliberately does not, preserving pre-identity journals.
   const daemon = daemonLiveness(events);
+  // The lock line reads a local pid too, so it cannot call a run on another or an unverifiable host active or abandoned.
+  const elsewhere = foreignHostText(daemon) ?? (daemon.state === "unknown" && daemon.pid !== undefined ? "liveness unknown" : undefined);
+  const runLine = !runId || !record ? null
+    : elsewhere ? (runHasEnded(events) ? null : `run ${runId} ${elsewhere}`) : runStatusLine(cwd, runId, events);
   const reruns = testRerunLines(original?.events ?? [], daemon);
   const gateOutcomes = gateRoundOutcomeLines(events);
   const rerunRows = (taskId: string): string[] => {
@@ -1974,8 +1999,9 @@ const oneLine = (cwd: string, namedRunId?: string): string => {
     return sanitizeTaskText([`tickmarkr · no runs yet · 0/${loaded.tasks.length} done`, ...runningAnomaly(ownerless)].join(" · "));
   }
   const { graph, record, removed } = statusRunInputs(loaded, original);
-  const { rows, activity } = recordProjection(record, graph);
-  const anomalies = runningAnomaly(ownerlessRunningTasks(graph, record, daemonLiveness(record.events), activity));
+  const daemon = daemonLiveness(record.events);
+  const { rows, activity } = recordProjection(record, graph, () => daemon.state !== "dead");
+  const anomalies = runningAnomaly(ownerlessRunningTasks(graph, record, daemon, activity));
   const claims = record.comparable
     ? [
       `${recordedDone(recordedTasks(graph, rows), rows)}/${graph.tasks.length} done`,

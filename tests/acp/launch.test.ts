@@ -50,6 +50,19 @@ for (const name of ['spawn','spawnSync','exec','execSync','execFile','execFileSy
     return original.apply(this,args);
   };
 }
+// Hold acp's journal read until the row is published, so a cancel sent meanwhile is unread input when the row is seen.
+const path=require('node:path'), at=name=>path.join(path.dirname(process.env.LAUNCH_AUDIT),name);
+if (process.argv[2]==='acp' && JSON.parse(fs.readFileSync(at('case.json'),'utf8')).mode==='cancel-unread') {
+  const open=fs.openSync;let held=false;
+  fs.openSync=function(file,...rest) {
+    if (!held && String(file).endsWith('journal.jsonl') && fs.existsSync(at('partial'))) {
+      held=true;fs.writeFileSync(at('reading'),'yes');
+      const end=Date.now()+5000;
+      while (!fs.existsSync(at('published')) && Date.now()<end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+    }
+    return open.call(this,file,...rest);
+  };
+}
 require('node:module').syncBuiltinESMExports();record({kind:'installed'});
 `;
 
@@ -187,7 +200,7 @@ test("run and resume typed in a session bind the launched run, title the session
       expect(updates(f.output, "session_info_update")).toHaveLength(1);
     } finally { await f.cleanup(); }
   }
-  for (const mode of ["usage", "live", "version-fail", "slow-version", "cancel-row", "immediate-cancel"]) {
+  for (const mode of ["usage", "live", "version-fail", "slow-version", "cancel-row", "cancel-unread", "immediate-cancel"]) {
     const f = await fixture(mode);
     try {
       if (mode === "usage") {
@@ -209,12 +222,16 @@ test("run and resume typed in a session bind the launched run, title the session
         await pause(60); // readiness is sleeping with only an incomplete row
         f.cancel(); writeFileSync(f.file("row"), "yes");
       }
-      const cancelled = ["slow-version", "cancel-row", "immediate-cancel"].includes(mode);
+      if (mode === "cancel-unread") {
+        await until(() => existsSync(f.file("reading")));
+        f.cancel(); writeFileSync(f.file("row"), "yes");
+      }
+      const cancelled = ["slow-version", "cancel-row", "cancel-unread", "immediate-cancel"].includes(mode);
       expect((await turning.answer).result.stopReason).toBe(cancelled ? "cancelled" : "end_turn");
       expect(updates(f.output, "session_info_update")).toEqual([]);
       if (cancelled) expect(messages(f.output.slice(before))).toEqual([]);
       else expect(messages(f.output.slice(before))).toEqual([expect.stringContaining(mode === "live" ? `pid ${process.pid} (run run-other)` : "version --check exited 4\nversion check output")]);
-      expect(f.children().filter(row => row.args[0] === "run")).toHaveLength(mode === "cancel-row" ? 1 : 0);
+      expect(f.children().filter(row => row.args[0] === "run")).toHaveLength(["cancel-row", "cancel-unread"].includes(mode) ? 1 : 0);
       const unbound = f.output.length;
       expect((await f.prompt("hello").answer).result.stopReason).toBe("end_turn");
       expect(messages(f.output.slice(unbound))).toEqual([expect.stringContaining(`Session directory: ${f.cwd}`)]);

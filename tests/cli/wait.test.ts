@@ -11,6 +11,7 @@ import { graphDefinitionHash, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph, type RunGraph } from "../../src/graph/schema.js";
 import * as journal from "../../src/run/journal.js";
 import { makeRepo, T } from "../helpers/tmprepo.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 const waitCut = vi.hoisted(() => ({ path: undefined as string | undefined }));
 vi.mock("node:fs", async importOriginal => {
@@ -31,7 +32,7 @@ const ts = "2026-10-26T12:00:00.000Z";
 const row = (event: string, taskId?: string, data: Record<string, unknown> = {}): journal.JournalEvent =>
   ({ ts, event, ...(taskId ? { taskId } : {}), data });
 const start = (graph: RunGraph, pid: number | undefined = process.pid) =>
-  row("run-start", undefined, { graphDefinitionHash: graphDefinitionHash(graph), ...(pid === undefined ? {} : { pid }) });
+  row("run-start", undefined, { graphDefinitionHash: graphDefinitionHash(graph), ...(pid === undefined ? {} : { ...LOCAL_RUN, pid }) });
 const end = () => row("run-end", undefined, { failed: [], human: [], blocked: [], pending: [], tipVerify: "passed" });
 const park = (taskId = "T1") => row("task-human", taskId, { kind: "human-gate", reason: "needs a decision" });
 const encode = (rows: journal.JournalEvent[]) => rows.map(value => JSON.stringify(value)).join("\n") + "\n";
@@ -140,9 +141,9 @@ test("wait snapshots equal status across dependency, phase, gate, decision, enga
     encode([start(f.graph), dispatchRow, parkRow, row("approval-window-start", undefined, { windowMs: 60_000, parked: ["T1"] })]),
     encode([start(f.graph), dispatchRow, parkRow, row("task-approved", "T1", { park: { line: 3, ts } })]),
     encode([start(f.graph), dispatchRow, parkRow, row("task-approved", "T1", { park: { line: 999, ts } })]),
-    encode([start(f.graph), dispatchRow, end(), row("run-resume", undefined, { pid: process.pid })]),
-    encode([row("run-start", undefined, { graphDefinitionHash: "previous", pid: process.pid }), dispatchRow]),
-    encode([row("run-start", undefined, { graphDefinitionHash: "previous", pid: process.pid }), dispatchRow,
+    encode([start(f.graph), dispatchRow, end(), row("run-resume", undefined, { ...LOCAL_RUN, pid: process.pid })]),
+    encode([row("run-start", undefined, { graphDefinitionHash: "previous", ...LOCAL_RUN, pid: process.pid }), dispatchRow]),
+    encode([row("run-start", undefined, { graphDefinitionHash: "previous", ...LOCAL_RUN, pid: process.pid }), dispatchRow,
       row("graph-rehash", undefined, { from: "previous", to: graphDefinitionHash(f.graph) })]),
     encode([start(f.graph), dispatchRow]) + "\nnot-json\n" + JSON.stringify({ ts, event: "note" }) + "\n",
     encode([start(f.graph), dispatchRow]) + "\nnot-json\n" + encode([parkRow,
@@ -166,7 +167,7 @@ test("wait snapshots equal status across dependency, phase, gate, decision, enga
 test("wait preserves attention rows across bounded byte splits including UTF-8 and the final newline", async () => {
   const f = fixture();
   const id = "run-split-class";
-  const history = [start(f.graph), park(), row("task-failed", "T1"), end(), row("run-resume", undefined, { pid: process.pid })];
+  const history = [start(f.graph), park(), row("task-failed", "T1"), end(), row("run-resume", undefined, { ...LOCAL_RUN, pid: process.pid })];
   for (const [event, cause, code] of [
     [row("task-human", "T1", { kind: "human-gate", reason: "قرار 🟢" }), "park", 3],
     [row("task-failed", "T1", { reason: "قرار 🟢" }), "task-failed", 4],
@@ -250,7 +251,7 @@ test("the post-death journal observation preserves physical row order across all
   const id = "run-race-orders";
   const entries = [[park(), "park", 3], [row("task-failed", "T1"), "task-failed", 4], [end(), "run-end", 0]] as const;
   const orders = entries.flatMap((a, i) => entries.flatMap((b, j) => i === j ? [] : [[a, b, entries.find((_, k) => k !== i && k !== j)!]]));
-  const history = [start(f.graph, racingPid), park(), row("task-failed", "T1"), end(), row("run-resume", undefined, { pid: racingPid })];
+  const history = [start(f.graph, racingPid), park(), row("task-failed", "T1"), end(), row("run-resume", undefined, { ...LOCAL_RUN, pid: racingPid })];
   for (const order of orders) for (const atDeadline of [false, true]) for (const explicitAfter of [false, true]) {
     f.seed(id, history);
     const probe = diesDuringProbe(() => {
@@ -270,7 +271,7 @@ test("the post-death journal observation preserves physical row order across all
 
 test.each([
   { name: "run end", rows: [end()], cause: "run-end", code: 0 },
-  { name: "live resume", rows: [end(), row("run-resume", undefined, { pid: process.pid })], cause: "timeout", code: 6 },
+  { name: "live resume", rows: [end(), row("run-resume", undefined, { ...LOCAL_RUN, pid: process.pid })], cause: "timeout", code: 6 },
   { name: "routine phase", rows: [row("phase-end", "T1", { phase: "worker" })], cause: "daemon-death", code: 5 },
 ])("a $name observed after the death proof respects the newest lifecycle and last line even before an explicit future baseline", async ({ rows, cause, code }) => {
   const f = fixture();
@@ -286,7 +287,7 @@ test("wait exits once with the park code at the first park appended after it sta
   for (const explicitAfter of [false, true]) {
     const f = fixture();
     const id = "run-park";
-    const history = [start(f.graph), park(), row("task-failed", "T1"), end(), row("run-resume", undefined, { pid: process.pid }), row("task-dispatch", "T1", { attempt: 0 })];
+    const history = [start(f.graph), park(), row("task-failed", "T1"), end(), row("run-resume", undefined, { ...LOCAL_RUN, pid: process.pid }), row("task-dispatch", "T1", { attempt: 0 })];
     f.seed(id, history);
     const time = clock(tick => {
       if (tick === 1) fs.appendFileSync(f.path(id), encode([row("phase-start", "T1", { phase: "worker" })]));
@@ -331,7 +332,7 @@ test("each cell of the closed exit table decides as ruled, a run ended before th
     f.seed(id, [start(f.graph, child.pid), end()]);
     expect((await wait([id], f.cwd, immediate)).code).toBe(0);
     expect(immediate.sleep).not.toHaveBeenCalled();
-    f.seed(id, [start(f.graph, child.pid), end(), row("run-resume", undefined, { pid: child.pid })]);
+    f.seed(id, [start(f.graph, child.pid), end(), row("run-resume", undefined, { ...LOCAL_RUN, pid: child.pid })]);
     expect((await wait([id], f.cwd, immediate)).code).toBe(5);
     fs.writeFileSync(join(f.cwd, ".tickmarkr", "graph.lock"), JSON.stringify({ pid: child.pid, runId: id, startedAt: 0 }));
     expect((await wait([], f.cwd)).code).toBe(7);

@@ -1,7 +1,7 @@
 import { graphDefinitionHash, loadGraph, saveGraph, taskDefinitionFingerprint } from "../../graph/graph.js";
 import { readFileSync } from "node:fs";
-import { userInfo } from "node:os";
 import { join } from "node:path";
+import { currentActor } from "../../run/actor.js";
 import { allAdapters } from "../../adapters/registry.js";
 import { channelKey } from "../../adapters/types.js";
 import { globalConfigDir, loadConfig, loadConfigWithMode, repoOverlayPath } from "../../config/config.js";
@@ -97,7 +97,7 @@ export function releaseForDecision(verb: DecisionVerb, park: Pick<NewestPark, "k
 // LOUD refusals that name the reason and append NO event — never a silent no-op. A handler throw
 // becomes `tickmarkr approve: <message>` at exit 1 (src/cli/index.ts dispatch).
 //
-// Who/when is truthful, not dressed-up auth (D-03): default actor os.userInfo().username; --by overrides
+// Who/when is truthful, not dressed-up auth (D-03): default actor currentActor() (the OS user); --by overrides
 // for delegated approval; optional --reason; the event's ts (stamped by Journal.append) is the when.
 // OBS-189/OBS-567: gate-fail parks require a named decision. `--waive` accepts the rejected
 // diff (gate-satisfied); plain approve refuses instead of silently waiving; `--uphold` sides WITH
@@ -713,5 +713,5 @@ function parseArgs(argv: string[]): ParsedArgs {
     throw new Error(USAGE);
   }
   if (onRed !== undefined && !recheck) throw new Error(`--on-red applies only to --recheck; ${USAGE}`);
-  return { runId, taskId, by: by ?? userInfo().username, reason, ruling, waive, uphold, recheck, onRed: onRed ?? DEFAULT_ON_RED, reviewRoundCeiling, files, park, gate };
+  return { runId, taskId, by: by ?? currentActor(), reason, ruling, waive, uphold, recheck, onRed: onRed ?? DEFAULT_ON_RED, reviewRoundCeiling, files, park, gate };
 }

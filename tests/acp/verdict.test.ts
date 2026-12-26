@@ -10,6 +10,7 @@ import { validateGraph } from "../../src/graph/schema.js";
 import { owedCriteria, owedSubject, rangePatch, rangePatches, type JournalEvent, type OwedCheck } from "../../src/run/journal.js";
 import { validateAgentMessage } from "../helpers/acp-schema.js";
 import { makeRepo, T } from "../helpers/tmprepo.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 vi.mock("node:fs", async original => {
   const actual = await original<typeof import("node:fs")>();
@@ -44,7 +45,7 @@ test("test: the final message's first line is green only when a fresh final stat
       declared: [{ key: "codex:gpt-5", vendor: "openai" }, { key: "claude-code:sonnet", vendor: "anthropic" }],
       cause: "review risk", evidence: "verify exact range", disposition: "accepted-risk", known: true,
     };
-    const rows = [row("run-start", undefined, { graphDefinitionHash: graphDefinitionHash(graph), pid: mode === "dead" ? 2_147_483_000 : process.pid }), row("task-dispatch", "T1", { attempt: 0 })];
+    const rows = [row("run-start", undefined, { graphDefinitionHash: graphDefinitionHash(graph), ...LOCAL_RUN, pid: mode === "dead" ? 2_147_483_000 : process.pid }), row("task-dispatch", "T1", { attempt: 0 })];
     if (["owing", "discharged", "invalidate", "read-fails"].includes(mode)) rows.push(
       row("gate-result", "T1", { gate: "review", pass: false }), row("task-human", "T1", { kind: "gate-fail" }),
       row("task-approved", "T1", { release: "gate-satisfied", gate: "review", park: { line: 4, ts }, obligation }),

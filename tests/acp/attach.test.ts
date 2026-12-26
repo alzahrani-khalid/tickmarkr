@@ -7,6 +7,7 @@ import { validateGraph } from "../../src/graph/schema.js";
 import { visibleControls, type JournalEvent } from "../../src/run/journal.js";
 import { validateAgentMessage } from "../helpers/acp-schema.js";
 import { makeRepo, T } from "../helpers/tmprepo.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 vi.mock("node:fs", async original => {
   const actual = await original<typeof import("node:fs")>();
@@ -25,7 +26,7 @@ function fixture(tasks = [T("T1")], pid: number | null = process.pid) {
   const dir = join(cwd, ".tickmarkr", "runs", runId);
   fs.mkdirSync(dir, { recursive: true });
   const path = join(dir, "journal.jsonl");
-  const start = row("run-start", undefined, { graphDefinitionHash: graphDefinitionHash(graph), ...(pid === null ? {} : { pid }) });
+  const start = row("run-start", undefined, { graphDefinitionHash: graphDefinitionHash(graph), ...(pid === null ? {} : { ...LOCAL_RUN, pid }) });
   fs.writeFileSync(path, encode([start]));
   const append = (...rows: JournalEvent[]) => fs.appendFileSync(path, encode(rows));
   const updates: any[] = [];

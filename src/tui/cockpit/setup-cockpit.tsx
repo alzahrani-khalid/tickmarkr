@@ -1,5 +1,4 @@
 import { Box, render, useApp, useInput, useStdout } from "ink";
-import { userInfo } from "node:os";
 import { join } from "node:path";
 import {
   cloneElement,
@@ -25,6 +24,7 @@ import {
   RECHECK_RELEASE,
   REVIEW_UPHELD_RELEASE,
 } from "../../run/journal.js";
+import { currentActor } from "../../run/actor.js";
 import {
   BANNER,
   GLYPHS,
@@ -1806,7 +1806,7 @@ export async function runSetupDecisionsCockpit({
   output,
   cwd,
   runId,
-  actor = userInfo().username,
+  actor = currentActor(),
 }: {
   input: NodeJS.ReadStream;
   output: NodeJS.WriteStream;

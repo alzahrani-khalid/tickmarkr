@@ -6,6 +6,7 @@ import { status } from "../../src/cli/commands/status.js";
 import { graphDefinitionHash, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { validateGraph, type RunGraph } from "../../src/graph/schema.js";
 import type { JournalEvent } from "../../src/run/journal.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 
 // The visual header prints load1; pin it so two renders of one fixture compare byte for byte.
 vi.mock("node:os", async (importOriginal) => {
@@ -44,7 +45,7 @@ const graphFor = (ids: readonly string[], hash = "story", statuses: Record<strin
 });
 
 const runStart = (graph: RunGraph, pid: unknown): JournalEvent =>
-  ({ ts: at, event: "run-start", data: { pid, graphDefinitionHash: graphDefinitionHash(graph) } });
+  ({ ts: at, event: "run-start", data: { ...LOCAL_RUN, pid, graphDefinitionHash: graphDefinitionHash(graph) } });
 const dispatch = (taskId: string): JournalEvent => ({
   ts: at,
   event: "task-dispatch",
@@ -242,11 +243,11 @@ describe("status board story: one next action after the lead rows", () => {
     saveGraph(incomparable, graphFor(["T1", "T2"], "changed-after-recording"));
     const resumed = seed(FINISHED_GRAPH, [
       ...finishedEvents(),
-      { ts: at, event: "run-resume", data: { pid: "not-a-pid" } },
+      { ts: at, event: "run-resume", data: { ...LOCAL_RUN, pid: "not-a-pid" } },
     ]);
     const branchless = seed(FINISHED_GRAPH, [
       ...finishedEvents(),
-      { ts: at, event: "run-resume", data: { pid: "not-a-pid" } },
+      { ts: at, event: "run-resume", data: { ...LOCAL_RUN, pid: "not-a-pid" } },
       runEnd({ tipVerify: "passed" }),
     ]);
     const noMergeAdvice: [string, string][] = [
