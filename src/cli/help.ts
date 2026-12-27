@@ -8,6 +8,17 @@ const AA_KEY_RECIPE = "Artificial Analysis key (free key: artificialanalysis.ai)
 // Descriptions live beside dispatch, not in mutating command bodies. The parser/registry drift
 // test checks these option names against production source; adding a command requires help here.
 export const COMMAND_HELP = {
+  clean: {
+    usage: "clean [options]", description: "Preview abandoned checkouts with proven local ownership. Keep branches, existing recovery refs, journals and reports.",
+    options: {
+      "--apply": "Execute eligible actions under the repository run lock. The default is a read-only preview.",
+      "--run <id>": "Limit cleanup to one run. Skip shared verification and baseline checkouts.",
+      "--archive-staged": "Include staged checkouts and preserve their index separately before removal.",
+      "--logs-older-than <days>": "Compress unchanged, successful worker logs of ended runs older than this many days. Off by default.",
+      "--json": "Print the inventory and any action results as JSON.",
+    },
+    examples: ["clean", "clean --run run-123 --archive-staged", "clean --logs-older-than 30 --apply"],
+  },
   "focused-verify": {
     usage: "focused-verify <test-path>...",
     description: "Request up to eight exact tracked Vitest test paths at the active worker's committed HEAD. Prints JSON and exits 0 for green, 1 for red or 2 for inconclusive. Focused results are advisory.",
@@ -180,7 +191,7 @@ export const COMMAND_HELP = {
   },
   wait: {
     usage: "wait [<run>] [--after <line>] [--timeout <n>s|m|h] [--json]",
-    description: "Wait once for a run to need attention or end. Without a run, attach to the live graph lock owner. Poll once per second; the earliest new run-end, task-human or task-failed row wins, then proven daemon death, then timeout. Exit codes: run-end 0 (including an already ended run that was not superseded), park 3, task-failed 4, daemon-death 5, superseded 5 (inspect the successor), timeout 6, no live lock unnamed 7, seat 8 (a nonblank TICKMARKR_SEAT returns at once: a seat never waits); unknown run, unreadable journal or bad flag 1. Prints the green-rule fields and each open park's admitted commands for you to run.",
+    description: "Wait once for a run to need attention or end. Without a run, attach to the live graph lock owner. Poll once per second; the earliest new run-end, task-human or task-failed row wins, then proven daemon death, then timeout. Exit codes: run-end 0 (including an already ended run that was not superseded), park 3, task-failed 4, daemon-death 5, disk-space-pause 5 (free space before resuming), superseded 5 (inspect the successor), timeout 6, no live lock unnamed 7, seat 8 (a nonblank TICKMARKR_SEAT returns at once: a seat never waits); unknown run, unreadable journal or bad flag 1. Prints the green-rule fields and each open park's admitted commands for you to run.",
     options: {
       "--after <line>": "Consider qualifying rows after this physical journal line; defaults to the line count when called.",
       "--timeout <n>s|m|h": "Exit once with code 6 after this duration unless a row or proven daemon death wins at that tick.",

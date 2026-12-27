@@ -1,3 +1,5 @@
+import { markScratch, scratchRefusal, verifyStateDir } from "../../run/scratch-owner.js";
+import { requireDiskSpace } from "../../run/disk-space.js";
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +26,7 @@ import {
   supersedeContainment, type JournalEvent, type OwedCheck, type OwedFold, type OwedSupersede,
 } from "../../run/journal.js";
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
-import { isPidLive, withApprovalRecoveryLock } from "../../run/lock.js";
+import { withApprovalRecoveryLock } from "../../run/lock.js";
 import { LAUNCHSERVICES_PORT_STOP, probeLaunchServicesPorts, recordLaunchServices } from "../../run/launchservices-check.js";
 import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF } from "../../run/outcome.js";
 import { recordedTestIntent, resolveTestIntent } from "../../run/test-intent.js";
@@ -78,16 +80,7 @@ const DIRTY_WHY = `refusing to gate a dirty worktree: the shell gates run agains
   + `evidence, scope and the merge read commits, so these uncommitted changes would be gated `
   + `and never merged (and the committed diff would never be run)`;
 
-// GATE-FIX-4 defect 1 (false-RED on macOS): os.tmpdir() returns /var/folders/…, a symlink into
-// /private/var — so a baseline captured under the repo path and a head battery run under the tmp
-// path disagree on every path-bearing fingerprint, and verify reds a green diff. graph.ts's
-// saveGraph carries the standing precedent ("never os.tmpdir()" — rename(2) atomicity there, path
-// identity here): tmpdir is fine for verify's disposable state, but only through realpathSync so
-// every path verify hands to gates is already canonical. Exported for the unit test that pins the
-// realpath (CI cannot rely on the macOS symlink).
-export function verifyStateDir(cwd: string): string {
-  return join(realpathSync(tmpdir()), "tickmarkr-verify", createHash("sha256").update(cwd).digest("hex").slice(0, 12));
-}
+export { verifyStateDir };
 
 const STATE_FILES = ["graph.json", "doctor.json", "config.yaml"] as const;
 const LOCKFILES = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"] as const;
@@ -877,6 +870,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // proof is copied into its run only after the battery's final dirty-worktree check.
   // ponytail: tmpdir means the baseline cache dies on reboot/cleanup — worst case is one re-capture.
   const stateDir = verifyStateDir(cwd);
+  requireDiskSpace(stateDir, "verify");
   mkdirSync(stateDir, { recursive: true });
   const deferred: Array<[string, Record<string, unknown>]> = [];
 
@@ -940,15 +934,20 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     }
     if (!routed) console.error(`verify: capturing baseline at merge-base ${mergeBase.slice(0, 12)} for ${names.join(", ")}${diagnostics ? ` (cached by base, lockfile, command and effective runner hashes at ${cachePath})` : ""}`);
     // Unleased captures of the SAME checkout overlap, so each owns a unique base worktree and removes
-    // only its own; the pid in the name lets a later verify sweep what a killed one left behind.
+    // only its own. A later sweep requires the matching local Git registration and a clean checkout.
     for (const entry of readdirSync(stateDir)) {
       const owner = /^base-[0-9a-f]{12}-(\d+)-\w{6}$/.exec(entry)?.[1];
-      if (owner && !isPidLive(Number(owner))) await removeWorktree(cwd, join(stateDir, entry));
+      const stale = join(stateDir, entry);
+      if (owner && !scratchRefusal(cwd, stale, "verify-base", Number(owner))) {
+        await removeWorktree(cwd, stale, { registeredOnly: true });
+      }
     }
+    requireDiskSpace(stateDir, "baseline");
     const baseDir = mkdtempSync(join(stateDir, `base-${mergeBase.slice(0, 12)}-${process.pid}-`));
     try {
       const added = await addDetachedWorktree(cwd, baseDir, mergeBase);
       if (added.code !== 0) throw new Error(`command failed (${added.code}): git worktree add --detach '${baseDir}' '${mergeBase}'\n${added.stderr || added.stdout}`);
+      markScratch(cwd, baseDir, "verify-base", mergeBase);
       linkNodeModules(cwd, baseDir, { force: true });
       const baseline = await captureBaseline(baseDir, subset, { priors });
       if (baseline.refusal) return baseline;

@@ -14,6 +14,7 @@ import { doctor } from "../../src/cli/commands/doctor.js";
 import { loadConfig, type TickmarkrConfig } from "../../src/config/config.js";
 import { pickReviewer } from "../../src/gates/review.js";
 import { observedIdentity } from "../../src/route/preference.js";
+import * as diskSpace from "../../src/run/disk-space.js";
 import { type FakeCliproxy, modelList, refusedUrl, startFakeCliproxy } from "../helpers/fake-cliproxy.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
@@ -515,6 +516,8 @@ test("the gateway credential in any doctor.json entry is dropped at the sink in 
 test("a failed listing with a cached credential-bearing identity leaves doctor.json and every printed line as at the base", async () => {
   // The reviewer's anchored regression (doctor's sink, queue row 392 R6, D-2187 add.11): a failed listing confirms no
   // proxy, so doctor writes and prints exactly what its twin with no credential does — the base, where no sink ran.
+  // Free space changes between probes. Hold the measurement constant and compare the entire disk row.
+  vi.spyOn(diskSpace, "availableMiB").mockReturnValue(4096);
   const failed = await fake(LISTED, 404);
   const verdict = { authed: true, probedAt: now().toISOString() };
   const planted = { modelAuth: { fable: { ...verdict, identity: `gemini-${SINK_SECRET}` }, opus: verdict }, modelIdentities: { fable: `gemini-${SINK_SECRET}` } };
@@ -534,6 +537,7 @@ test("a failed listing with a cached credential-bearing identity leaves doctor.j
     const twin = await runOnce(model, false);
     expect(raw(withCredential.repo).gateway?.listing.status, cell).toBe("failed");
     expect(stable(withCredential.json), cell).toBe(stable(twin.json));
+    expect(withCredential.printed, cell).toContain("4096 MiB free");
     expect(withCredential.printed, cell).toBe(twin.printed);
     expect(linesWith(withCredential.out, "credential withheld"), cell).toEqual([]);
     // a scoped run retains the cached identity and fallback byte for byte; a full run drops neither by containment

@@ -12,24 +12,32 @@ import { graphDefinitionHash, loadGraph, tickmarkrDir } from "../../../src/graph
 import { releaseRunLock } from "../../../src/run/lock.js";
 import { NO_TESTS_DECLARATION, COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
 
-// Pass-through fs whose one hook observes the staged baseline at the instant it would be published.
+// Pass-through fs with cuts at the staged write and the create-only publication.
 const fsHooks = vi.hoisted(() => ({
-  beforeRename: undefined as ((from: string, to: string) => void) | undefined,
-  initialCut: undefined as string | undefined,
+  beforeLink: undefined as ((from: string, to: string) => void) | undefined,
+  initialCut: undefined as string | number | undefined,
+  torn: "",
 }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  const renameSync = ((from: string, to: string) => {
-    fsHooks.beforeRename?.(String(from), String(to));
-    return actual.renameSync(from, to);
-  }) as typeof actual.renameSync;
+  const openSync: typeof actual.openSync = (path, flags, mode) => {
+    const fd = actual.openSync(path, flags, mode);
+    if (typeof fsHooks.initialCut === "string" && flags === "wx"
+      && String(path).startsWith(fsHooks.initialCut + ".") && String(path).endsWith(".tmp")) fsHooks.initialCut = fd;
+    return fd;
+  };
+  const linkSync = ((from: string, to: string) => {
+    fsHooks.beforeLink?.(String(from), String(to));
+    return actual.linkSync(from, to);
+  }) as typeof actual.linkSync;
   const writeFileSync: typeof actual.writeFileSync = (path, body, options) => {
     if (path !== fsHooks.initialCut) return actual.writeFileSync(path, body, options);
     fsHooks.initialCut = undefined;
-    actual.writeFileSync(path, String(body).slice(0, 45), options);
+    fsHooks.torn = String(body).slice(0, 45);
+    actual.writeFileSync(path, fsHooks.torn, options);
     throw new Error("initial baseline write cut");
   };
-  return { ...actual, renameSync, writeFileSync };
+  return { ...actual, linkSync, openSync, writeFileSync };
 });
 
 // The red depends on the checkout: a capture of the moved HEAD fingerprints `moved`, which would leave
@@ -51,7 +59,7 @@ const pristineLeft = (repo: string) => {
   return existsSync(dir) ? readdirSync(dir).filter((d) => d.startsWith("baseline-recapture-")) : [];
 };
 
-afterEach(() => { fsHooks.beforeRename = undefined; fsHooks.initialCut = undefined; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(() => { fsHooks.beforeLink = undefined; fsHooks.initialCut = undefined; fsHooks.torn = ""; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 /** The interrupted-capture state: run-start journaled, no baseline.json published. */
 async function seeded(runId: string, status: "human" | "pending" = "human", recorded: Record<string, string> = commands) {
@@ -216,15 +224,15 @@ test("production runDaemon fails closed on existing malformed and truncated base
   expect(readFileSync(join(journal.dir, "baseline.json"), "utf8")).toBe(valid);
 }, 180_000);
 
-// SLOWEST-RUNNER: owned staged-publication barrier at the publishing rename; the ceiling only bounds cleanup.
+// SLOWEST-RUNNER: owned staged-publication barrier at the publishing link; the ceiling only bounds cleanup.
 test("production runDaemon interrupted after staging a recaptured baseline exposes no partial destination and resumes to complete journaled-base provenance before its first gate versus exposing truncated destination bytes", async () => {
   const { repo, fake, baseRef, journal } = await seeded("run-staged-recapture", "pending");
   await moveHead(repo, baseRef);
   const destination = join(journal.dir, "baseline.json");
   let staged = "";
-  fsHooks.beforeRename = (from, to) => {
+  fsHooks.beforeLink = (from, to) => {
     if (to !== destination) return;
-    fsHooks.beforeRename = undefined;
+    fsHooks.beforeLink = undefined;
     staged = readFileSync(from, "utf8");
     expect(JSON.parse(staged).provenance.baseRef).toBe(baseRef);
     expect(existsSync(destination)).toBe(false);
@@ -273,7 +281,7 @@ test("production runDaemon interrupted after staging a recaptured baseline expos
   releaseRunLock(direct.repo);
 }, 300_000);
 
-test("a cut in the real initial baseline write produces a named-file refusal with no candidate authorization. The operator's remedy yields one original-base recapture using recorded commands across two resumes. Retain the existing malformed-destination negative and cover the fresh-run remedy for unavailable provenance", async () => {
+test("a cut during the initial write leaves no baseline and no candidate authorization. A legacy truncated destination still needs operator recovery, with one original-base recapture across two resumes", async () => {
   const { repo, fake } = fixture("pending");
   const runId = "run-baseline-initial-cut";
   const baseRef = await gitHead(repo);
@@ -282,7 +290,12 @@ test("a cut in the real initial baseline write produces a named-file refusal wit
   fsHooks.initialCut = path;
   await expect(runDaemon(repo, opts)).rejects.toThrow("initial baseline write cut");
   const journal = Journal.open(repo, runId);
-  const partial = readFileSync(path);
+  expect(existsSync(path)).toBe(false);
+  expect(readdirSync(journal.dir).filter(f => f.startsWith("baseline.json"))).toEqual([]);
+  expect(fsHooks.torn).toHaveLength(45);
+  // Simulate the previous in-place writer for the separate refusal and remedy.
+  const partial = Buffer.from(fsHooks.torn);
+  writeFileSync(path, partial);
   expect(() => JSON.parse(partial.toString())).toThrow();
   expect(journal.read().filter((row) => ["merge", "stack-intent", "gate-result"].includes(row.event))).toEqual([]);
   await moveHead(repo, baseRef);

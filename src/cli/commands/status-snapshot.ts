@@ -103,9 +103,9 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const source = join(cwd, stateDirName(cwd), "runs", original.runId, "journal.jsonl");
   const { graph, record, operator, removed } = statusRunInputs(loaded, original, source);
   const events = effectiveEvents(record.events);
-  const stop = currentRuntimeStop(events);
   const liveness = daemonLiveness(events, cwd, original.runId);
   const supersededBy = observedSuccessor(cwd, original.runId, events, liveness.state === "alive");
+  const stop = supersededBy ? undefined : currentRuntimeStop(events);
   const daemon = supersededBy ? "unknown" : liveness.state;
   const sequence = original.raw.split("\n").length - (original.raw.endsWith("\n") ? 1 : 0);
   const observedAt = Date.now();
@@ -180,7 +180,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
         : state.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
           : { known: true, debt: state.debt, checks: state.outstanding },
     },
-    approvalWindow: supersededBy ? null : approvalWindow(events), tasks, parks,
+    approvalWindow: supersededBy || stop !== undefined ? null : approvalWindow(events), tasks, parks,
     ...(removed.length ? { removed } : {}),
     ...(degraded ? { degradedCapture: { ...degraded, line: degradedCaptureLine(degraded).trim() } } : {}),
   });

@@ -7,6 +7,7 @@ import { runDaemon } from "../../src/run/daemon.js";
 import { gitHead, worktreePath } from "../../src/run/git.js";
 import { Journal, readJournalSnapshot, type JournalEvent, type TelemetryRow } from "../../src/run/journal.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
+import { comparableWorkerDigest } from "../helpers/worker-stream.js";
 
 // Hold measured host input constant when comparing the observational sinks byte for byte.
 import { resetHostLatencySampleForTests, setHostLatencySampleForTests } from "../../src/run/host-health.js";
@@ -15,18 +16,16 @@ afterEach(() => { resetHostLatencySampleForTests(); });
 
 const VERDICT = "fake-judge-verdict-marker-39";
 
-const cleanScript = {
-  tasks: {
-    T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }],
-  },
+// Keep Git's per-repository branch and commit summary out of the compared worker output.
+const tasks = {
+  T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1 >/dev/null`, result: { ok: true, summary: "t1" } }],
 };
+const cleanScript = { tasks };
 
 const failScript = {
   judge: { pass: false, criteria: [{ criterion: "c1", met: false, reason: VERDICT }] },
   review: { approve: true, issues: [] },
-  tasks: {
-    T1: [{ shell: `echo one > t1.txt && ${COMMIT} t1`, result: { ok: true, summary: "t1" } }],
-  },
+  tasks,
 };
 
 // Artifact paths (review rawPath/briefPath) are absolute and rooted in each fixture's tmp repo; mask
@@ -119,6 +118,10 @@ function normJournal(events: JournalEvent[], repo: string, runId: string, baseRe
       expect(row.data.dispatchScript).toBe(`${Journal.open(repo, runId).dir}/prompts/${taskId}-a${row.data.attempt}.sh`);
       row = { ...row, data: { ...row.data, nonce: "<NONCE>", dispatchScript: `<PROMPTS>/${taskId}-a${row.data.attempt}.sh`,
         slot: { ...slot, cwd: "<WORKTREE>", name: `<RUNID>-${taskId}-${row.data.attempt}` } } };
+    }
+    if (row.event === "worker-result") {
+      const streamSha256 = comparableWorkerDigest(Journal.open(repo, runId).dir, events, row);
+      row = { ...row, data: { ...row.data, streamSha256 } };
     }
     if (row.event === "worker-process-reaped") {
       // PGIDs and slot run IDs are host identities, not effects of the notification sink.

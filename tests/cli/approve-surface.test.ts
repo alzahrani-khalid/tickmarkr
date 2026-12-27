@@ -131,3 +131,12 @@ test("test: production approve refuses missing reason using an actionable CLI er
   expect(applyScopeAmendments(loadGraph(repo), journal).tasks[0]!.files).toEqual(patterns(6));
   expect(readFileSync(graphPath, "utf8")).toBe(graphBefore);
 });
+
+test("an over-budget literal in the same directory offers the precise spec fold without granting it", async () => {
+  const { repo, journal, before, journalPath } = parked("T1", criteria(5), patterns(4), "src/new.ts");
+  await expect(approve([journal.runId, "T1", "--files", "src/new.ts"], repo))
+    .rejects.toThrow(/surface of 25 .*above the 24 bound.*spec.*src\/\{owned-1\.ts,new\.ts\}.*recompile/s);
+  expect(readFileSync(journalPath, "utf8")).toBe(before);
+  await expect(approve([journal.runId, "T1", "--files", "src/*.ts"], repo))
+    .rejects.not.toThrow(/fold .*src\//);
+});

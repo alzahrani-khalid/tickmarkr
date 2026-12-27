@@ -1,6 +1,6 @@
 {
   "name": "tickmarkr",
-  "version": "2.37.2",
+  "version": "2.38.0",
   "description": "Spec in, verified work out.",
   "type": "module",
   "license": "MIT",
@@ -21,6 +21,7 @@
   },
   "bin": {
     "tickmarkr": "dist/cli/index.js",
+    "tickmarkr-pi-roam": "hooks/pi-roam/launcher.mjs",
     "tkr": "dist/cli/index.js"
   },
   "files": [

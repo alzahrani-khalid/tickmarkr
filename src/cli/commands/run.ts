@@ -666,7 +666,7 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
       supersedes: values.supersedes,
       narrate,
     });
-    const out = `run ${s.runId} finished — ${formatSummary(s)} (merge to main is a human decision)${finalRail(s, cwd)}`;
+    const out = `run ${s.runId} finished — ${snapshot.piRoam ? `Pi Roam · ${driver.id} — ` : ""}${formatSummary(s)} (merge to main is a human decision)${finalRail(s, cwd)}`;
     return { out, code: summaryGreen(s) ? 0 : 2 };
   } finally {
     if (noExplore) delete process.env[NO_EXPLORE_ENV];

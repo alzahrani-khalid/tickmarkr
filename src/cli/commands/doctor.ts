@@ -15,6 +15,7 @@ import { failedVerdictLabel, shq } from "../../adapters/types.js";
 import { type EndpointSeam, probeEndpoints } from "../../adapters/provider-endpoint.js";
 import { confirmedClaudeProxy, containLines, containReport, type CredentialWithheld, credentialWithheldLine, gatewayCredential, type GatewaySeam, gatewayLine, gatewayNotes, listGateway, proxiedIdentityModels, proxiedIdentityResolver, recordGateway } from "../../adapters/cliproxy.js";
 import { BANNER, compactTokens, dim, fail, kvRow, legend, ok, rule, statusRow, title, warn } from "../../brand.js";
+import { cleanupDiagnostic } from "../../run/clean.js";
 import { graphPath, loadGraph, tickmarkrDir, stateDirName } from "../../graph/graph.js";
 import { catalogModelAdvisory, catalogTierRanking, declaredModelWindow, hasWindowsConfig, modelLints, modelListingLints, suggestOverlay, ttyVisual } from "../../adapters/model-lints.js";
 import { recordModelFacts } from "../../adapters/model-facts.js";
@@ -1215,17 +1216,18 @@ type EnvLike = NodeJS.ProcessEnv | Record<string, string | undefined>;
  * and no Claude variable alone is a host. Panes configured where no pane host exists cannot be honored.
  */
 export function hostRows(env: EnvLike, llm: "pane" | "headless", configDriver: DriverChoice = "auto"): { verdict: "pass" | "warn"; key: string; detail: string }[] {
-  const host = classifyHost(env as NodeJS.ProcessEnv);
+  const snapshot = captureHost(env);
+  const { host } = snapshot;
   if (host !== "none") {
     // D-2180 add.11: the same one resolution as every other host row; "auto selects" only when auto really does.
     const claim = hostSelection(host, env, configDriver);
     return [{ verdict: "pass", key: "host", detail: `${HOST_LABEL[host]} — ${claim.kind === "auto" ? `auto selects the ${host} driver` : claim.detail}` }];
   }
-  const name = env.CLAUDE_CODE_ENTRYPOINT === "claude-desktop" ? "Claude Desktop" : "no herdr, Herdr app or Orca host";
+  const name = snapshot.piRoam ? "Pi Roam detected" : env.CLAUDE_CODE_ENTRYPOINT === "claude-desktop" ? "Claude Desktop" : "no herdr, Herdr app or Orca host";
   // A config naming a host-specific driver here is refused by run and resume: no headless-subprocess claim either.
   const refused = configDriver !== "auto" && configDriver !== "subprocess" ? hostSelection(configDriver, env, configDriver).detail : undefined;
   // Queue row 391 (D-2187 add.263): a detected Rex pane (read only when the host is none) says so; a refusal keeps its words.
-  const detail = refused === undefined && captureHost(env).rex
+  const detail = refused === undefined && snapshot.rex
     ? "Rex detected, no Rex driver: running headless on the subprocess driver, with no daemon board"
     : `${name} — ${refused ?? "seats run headless on the subprocess driver with no daemon board"}`;
   return [
@@ -1423,6 +1425,8 @@ export function cachedDoctorDiagnostics(
     `cache source: ${health ? `${state}/doctor.json` : "unavailable"}`,
     `cache age: ${cacheAge(age)}`,
     "cache policy: read-only; adapter and model probes were not called",
+    ...hostRows(process.env, cfg.visibility.llm, cfg.driver).map(row => `${row.key}: ${row.detail}`),
+    `disk: ${cleanupDiagnostic(cwd).detail}`,
     ...(rows.length ? ["configured model status:", ...rows] : ["configured model status: none (no configured models)"]),
   ].join("\n");
 }
@@ -1784,6 +1788,8 @@ export async function doctor(
     herdrClaim.kind === "unselected" || herdrClaim.kind === "refused" ? `${herdrDetail} — ${herdrClaim.detail}` : herdrDetail));
   // Queue rows 196 and 197 (D-2102 add.1): where seats run, and the locale every gate inherits.
   for (const row of hostRows(process.env, cfg.visibility.llm, cfg.driver)) rows.push(alignedStatusRow(row.verdict, row.key, row.detail));
+  const disk = cleanupDiagnostic(cwd);
+  rows.push(alignedStatusRow(disk.verdict, "disk", disk.detail));
   if (process.platform === "darwin" && !hasTmpdir(process.env.TMPDIR)) {
     rows.push(alignedStatusRow("warn", "TMPDIR", "unset on macOS — the daemon can put temporary files in shared /tmp"));
   }

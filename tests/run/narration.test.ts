@@ -2,7 +2,7 @@ import { isolatedBuild } from "../fixtures/screen-soak/isolated-build.js";
 import { readFileSync, mkdirSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { tickmarkrDir } from "../../src/graph/graph.js";
+import { comparableWorkerDigest } from "../helpers/worker-stream.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { formatJournalNarration, Journal, type JournalEvent } from "../../src/run/journal.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
@@ -44,12 +44,8 @@ describe("narration side-channel (fake adapter, zero tokens)", () => {
 
   test("journal with narration enabled is byte-identical to one without it (modulo wall-clock ts)", async () => {
     // Narration is a pure side-channel: enabling it must not add, drop, reorder, or alter events.
-    // The one field that genuinely cannot be held constant is `ts` — the daemon's worker-wait loop
-    // polls on Date.now() (src/run/daemon.ts), so the clock can't be pinned without stalling the run.
-    // Everything else is held deterministic: the SAME scripted run, the SAME runId (→ identical branch
-    // refs recorded in the journal), and git author/committer dates pinned so commit SHAs (baseRef,
-    // merge commit) are byte-exact too. Any remaining divergence would be narration perturbing the run,
-    // not the clock.
+    // Hold the script, run ID, branch names and Git dates constant. The worker wait loop polls
+    // Date.now(), so leave the clock running and account for measurements and fresh IDs below.
     const prevAuthor = process.env.GIT_AUTHOR_DATE;
     const prevCommitter = process.env.GIT_COMMITTER_DATE;
     const restore = () => {
@@ -75,20 +71,19 @@ describe("narration side-channel (fake adapter, zero tokens)", () => {
 
       // The identity mask is allowed to erase a VALUE, never the field's existence. If production
       // omits durationMs from either run, this oracle fails before normalizing the two ledgers.
-      for (const journal of [Journal.open(on.repo, "run-byte"), Journal.open(off.repo, "run-byte")]) {
-        for (const row of journal.read().filter((e) => e.event === "gate-result")) {
+      const comparableJournal = (repo: string) => {
+        const journal = Journal.open(repo, "run-byte");
+        const rows = journal.read();
+        for (const row of rows.filter((e) => e.event === "gate-result")) {
           expect(Object.hasOwn(row.data, "durationMs")).toBe(true);
           expect(typeof row.data.durationMs).toBe("number");
         }
-      }
-
-      // v2.0 T2 (OBS-554): `ts` is no longer the only field the clock owns. A gate-result row now
-      // carries its own measurement — a wall-clock durationMs (its own, and one per judge/review
-      // invocation) and the host load samples bracketing it — which vary run to run for exactly the
-      // reason the ts mask exists. Presence and shape of that measurement are pinned over all seven
-      // gates in tests/run/gate-telemetry.test.ts; what THIS oracle asserts is that narration does
-      // not add, drop, reorder, or alter events, and a number the host clock chose cannot answer that.
-      const maskTs = (s: string) => {
+        const results = rows.filter(e => e.event === "worker-result");
+        expect(results).toHaveLength(1);
+        const result = results[0]!;
+        const digest = comparableWorkerDigest(journal.dir, rows, result);
+        const s = readFileSync(join(journal.dir, "journal.jsonl"), "utf8").split(repo).join("<repo>")
+          .replace(`"streamSha256":"${result.data.streamSha256}"`, `"streamSha256":"${digest}"`);
         // UUIDs differ between runs. Preserve their equality relationships so a mismatched
         // terminal or an invocation reused across rounds still changes the comparison.
         const invocations = new Map<string, number>();
@@ -104,9 +99,7 @@ describe("narration side-channel (fake adapter, zero tokens)", () => {
         .replace(/^(.*"event":"worker-launch".*"nonce":)"[0-9a-f]{8}"/gm, '$1"NONCE"')
         .replace(/"(durationMs|seatDurationMs|selectedDurationMs|fullDurationMs|load1Start|load1End|load1Max|load1Mean)":-?[\d.e+-]+/g, '"$1":"X"');
       };
-      const onFile = maskTs(readFileSync(join(tickmarkrDir(on.repo), "runs", "run-byte", "journal.jsonl"), "utf8").split(on.repo).join("<repo>"));
-      const offFile = maskTs(readFileSync(join(tickmarkrDir(off.repo), "runs", "run-byte", "journal.jsonl"), "utf8").split(off.repo).join("<repo>"));
-      expect(onFile).toBe(offFile); // byte-identical except the unavoidable clock
+      expect(comparableJournal(on.repo)).toBe(comparableJournal(off.repo));
       expect(narrated).toEqual(Journal.open(on.repo, "run-byte").read());
     } finally {
       restore();

@@ -1,3 +1,5 @@
+import { markScratch, scratchRefusal } from "./scratch-owner.js";
+import { requireDiskSpace } from "./disk-space.js";
 import { checkNodeRuntimes, childCouldNotStart, monitorsNodeRuntimes, readNodeRuntimes, RuntimeChangedError } from "./node-runtime.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -11,7 +13,6 @@ import { addDetachedWorktree, type AdmittedGateInvocation, dependencyLinkRefusal
 import { checkedAuthority } from "./git-trust.js";
 import type { Journal } from "./journal.js";
 import { COMMAND_LEASE_TOKEN_ENV, commandLeaseEnvironment, currentCommandLeaseToken, withCommandLease, withFreshCommandLease } from "./lease.js";
-import { isPidLive } from "./lock.js";
 import type { TipVerifyResult, verifyIntegrationTip } from "./merge.js";
 
 const short = (commit: string | undefined) => commit ? commit.slice(0, 12) : "none";
@@ -256,15 +257,16 @@ export async function cancellableTipBattery(
 export async function openVerificationCheckout(repo: string, expected: string, created: (dir: string) => void, candidateSignal?: AbortSignal):
 Promise<{ ok: true; dir: string; h0: string[] } | { ok: false; leg: "setup" | "witness"; details: string; infra?: true }> {
   const parent = join(tickmarkrDir(repo), WORKTREES_DIR);
+  requireDiskSpace(parent, "verify");
   const prefix = candidateSignal ? "candidate-verify-" : "tip-verify-";
   mkdirSync(parent, { recursive: true });
   // A killed daemon never reaches the caller's finally; sweep checkouts whose owner is dead.
   for (const entry of readdirSync(parent)) {
     candidateSignal?.throwIfAborted();
     const owner = entry.startsWith(prefix) && /^(\d+)-\w{6}$/.exec(entry.slice(prefix.length))?.[1];
-    if (!owner || isPidLive(Number(owner))) continue;
     const stale = join(parent, entry);
-    try { await removeWorktree(repo, stale); }
+    if (!owner || scratchRefusal(repo, stale, candidateSignal ? "candidate-verify" : "tip-verify", Number(owner))) continue;
+    try { await removeWorktree(repo, stale, { registeredOnly: true }); }
     catch (error) {
       // queue row 283: a permission loss on a dead owner's checkout (macOS folder access) skips that entry; it never
       // blocks this checkout, which takes a fresh name, and the next sweep retries it. Any other failure stays fatal.
@@ -278,6 +280,7 @@ Promise<{ ok: true; dir: string; h0: string[] } | { ok: false; leg: "setup" | "w
   const added = await (candidateSignal ? withoutGitReplacements(add) : add());
   candidateSignal?.throwIfAborted();
   if (added.code !== 0) return { ok: false, leg: "setup", infra: true, details: `verification checkout setup failed (add: ${(added.stderr || added.stdout).trim()})` };
+  markScratch(repo, dir, candidateSignal ? "candidate-verify" : "tip-verify", expected);
   if (!linkNodeModules(repo, dir, { force: true })) return { ok: false, leg: "setup", infra: true, details: "verification checkout setup failed (node_modules link returned false)" };
   const h0 = await (candidateSignal ? withoutGitReplacements(() => reflogWitness(dir, "HEAD")) : reflogWitness(dir, "HEAD"));
   if (h0.code !== 0 || h0.lines[0] !== expected) {

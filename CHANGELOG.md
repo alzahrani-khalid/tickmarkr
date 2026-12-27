@@ -2,6 +2,13 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.38.0 — Pi Roam and disk safety
+
+- `tickmarkr-pi-roam` declares the launch environment for one command or a fresh app process. Diagnostics and the journal distinguish Pi Roam from the worker adapter. Existing driver choices take precedence.
+- Low space stops new work. Running tasks finish first, then the run pauses. A check or merge that itself needs a checkout pauses the run at once. After freeing space, resume the same run. A volume that does not report its size is never blocked. `doctor --cached` reports reclaimable bytes. `clean` previews its decisions and sizes before you opt into removal, separate index preservation or lossless log compression.
+- Run graph, baseline and collateral files publish from synced staging files. The [recovery guide](docs/codebase/RECOVERY.md) covers interrupted startup and recovery after a cut.
+- Repair suggestions separate reproduced failures from timing-only observations. Approval still checks the actual grant against the remaining scope budget.
+
 ## v2.37.2 — know which run to recover
 
 - A graph lock with a foreign or unverifiable host blocks takeover. `init`, `plan`, the cockpit and `wait` check host evidence before interpreting a PID. For a remote lock, use `tickmarkr wait <run-id> --timeout 5m`. Older locks with neither host nor engagement metadata keep their original PID-only behavior.

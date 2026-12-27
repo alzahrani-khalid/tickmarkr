@@ -43,7 +43,7 @@ import { acquireApprovalSerialization, runLockOwner, tryAcquireGraphProjection }
 import { permittedDecisionVerbs, type DecisionVerb } from "../../run/decision-verbs.js";
 import { newestPark, type NewestPark } from "../../run/newest-park.js";
 export { isTombstonePark, newestPark, type NewestPark } from "../../run/newest-park.js";
-import { grantSlotFiles, readFilesValue } from "../files-flag.js";
+import { grantSlotFiles, readFilesValue, scopeFoldAdvice } from "../files-flag.js";
 import { DEFAULT_ON_RED, parseOnRed, RECHECK_ENACTS, type OnRed } from "../../run/recheck-disposition.js";
 export { DECISION_VERBS, permittedDecisionVerbs, type DecisionVerb } from "../../run/decision-verbs.js";
 
@@ -300,6 +300,8 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     const overBound = [...taskBudgetErrors([slotted]), ...surfaceErrors([slotted], [])];
     if (overBound.length) {
       refuseGrant(`refusing scope-request approval for ${taskId}: ${overBound.join("\n")}\n`
+        + "The compiled patterns and one slot for all live grants count toward the same limits. "
+        + scopeFoldAdvice(slotted.files.slice(0, -1), grantFiles)
         + `remedy: close the run, split the task in its spec, recompile, then \`tickmarkr resume ${runId} --graph-changed\``);
     }
     const to = graphDefinitionHash(amended);

@@ -1,3 +1,5 @@
+import { markScratch, scratchRefusal } from "./scratch-owner.js";
+import { DISK_PAUSE, diskSpaceLow, DiskSpacePause, onDiskPause, requireDiskSpace, withDiskMonitor } from "./disk-space.js";
 import { gateSatisfied } from "../gates/satisfaction.js";
 import { admitFleet } from "../fleet/admission.js";
 import { routingEvidence } from "../fleet/inventory.js";
@@ -23,7 +25,7 @@ import { COMMAND_LEASE_TOKEN_ENV, CommandLeases, isRunnerCommand, runWithCommand
 import { execFileSync } from "node:child_process";
 import { createHash, type Hash, randomBytes, randomUUID } from "node:crypto";
 import { promptFitsArgv, shq } from "../adapters/types.js";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +36,7 @@ import { allAdapters, discoverChannelIdentities, getAdapter, modelAuthExclusions
 import { matchStartupBanner, startupBannersFor } from "../adapters/startup-banners.js";
 import { type Assignment, SettledTrailerTracker, addUsage, CAPACITY_RE, channelKey, matchesInputBox, matchesTrustDialog, quotaSignal, type TokenUsage, type WorkerAdapter, type WorkerResult } from "../adapters/types.js";
 import { bannerShell, paneDispatchCommand } from "../brand.js";
+import { publishRunFile, readRunFile } from "./run-file.js";
 import { readCollateralPin, writeCollateralPin } from "./collateral-pin.js";
 import { collateralHits, type ScopeCollateralVerdict } from "../compile/collateral.js";
 import {
@@ -45,7 +48,7 @@ import { HC_SCOPE_ENV, HC_SCOPE_WARNING, hcScopePresent, SEAT_MARKER_ENV } from 
 import { agentEnvShellPrefix, stripArtificialAnalysisKeyFromDaemon } from "../drivers/agent-env.js";
 import { DeliveryReadinessError } from "../drivers/herdr.js";
 import { HcError, HcReadUnavailableError } from "../drivers/hc-client.js";
-import { driverEvidence, type DriverChoice } from "../drivers/index.js";
+import { driverEvidence, launchHost, type DriverChoice } from "../drivers/index.js";
 import { OrcaError } from "../drivers/orca.js";
 import { herdrSealShellPrefix, MAX_BUF, SubprocessDriver } from "../drivers/subprocess.js";
 import { formatOwnedName, type ExecutorDriver, type Slot } from "../drivers/types.js";
@@ -61,6 +64,8 @@ import { GATE_NAMES, type GateName, type RunGraph, type Task } from "../graph/sc
 import { distFingerprint } from "../cli/commands/version.js";
 import { augmentRetryBrief, consult, renderRetryGuidance, type ConsultInvocation, type ConsultVerdict } from "./consult.js";
 import { executionSignal, remainingExecutionMs, withExecutionBudget, withoutExecutionBudget, ExecutionBudgetExceeded } from "./execution-budget.js";
+import { deadTaskGuard } from "./clean.js";
+import { splitRepairHints } from "./scope-repair-hints.js";
 import { repairSelectionDecision, repairSelectionEnabled } from "./repair-selection.js";
 import { candidateReservations, executedFullTest, keyedTest, readCandidateHistory, witnessedCandidateTest, type CandidateTestEvidence, failureDisposition, INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT, interruptedLedger, isInterruptedResult, LISTING_INVOCATION_SUFFIX, readAccountingJournal, refusedLedger, reserveInfrastructureRetry, type InterruptedLedger } from "./recovery.js";
 import { runEnvironment } from "./environment.js";
@@ -1780,7 +1785,7 @@ async function captureWorkerStream(
   driver: ExecutorDriver,
   slot: Slot,
   fallback: string,
-): Promise<{ path: string; output: string }> {
+): Promise<{ path: string; output: string; sha256: string }> {
   let captured = fallback;
   try {
     captured = await driver.read(slot, PANE_READ_ROWS);
@@ -1793,7 +1798,7 @@ async function captureWorkerStream(
   const tail = bytes.length > MAX_BUF ? bytes.subarray(bytes.length - MAX_BUF) : bytes;
   const path = posix.join("prompts", `${taskId}-a${attempt}.out`);
   writeFileSync(join(journalDir, path), tail);
-  return { path, output: captured };
+  return { path, output: captured, sha256: createHash("sha256").update(tail).digest("hex") };
 }
 /** Test seam — shrink the quota-banner silence gate without minute-long sleeps. */
 export function setQuotaBannerSilentMsForTests(ms: number): void {
@@ -3079,6 +3084,7 @@ async function removeJournaledTaskWorktrees(repo: string, owner: Journal, curren
     // Row 581: a removed task's worktree, branch and refs stay, at run end and in a later dead-run sweep alike.
     removeTaskIds: events.flatMap((e) => e.event === "task-dispatch" && e.taskId && !removedTasks(events).has(e.taskId) ? [e.taskId] : []),
     run: owner.runId, by: current.runId,
+    ...(owner === current ? {} : deadTaskGuard(repo, owner.dir, branch)),
     producer: (task) => knownProducer(events, task),
     append: (event, task, data) => {
       // Queue row 240 (D-2138): the recovery handle retains its terminal task reason without reopening the decision.
@@ -3218,7 +3224,9 @@ export function assertFreshGraphHasNoRunningTasks(graph: RunGraph): void {
 
 export async function runDaemon(repoRoot: string, opts: RunOptions = {}): Promise<RunSummary> {
   const sleep: SleepObserver = {};
-  return withSleepObserver(sleep, () => withNodeRuntimeObservations(() => runDaemonSession(repoRoot, opts, sleep), { fresh: true }));
+  requireDiskSpace(repoRoot, "start", opts.resume ? opts.runId : undefined);
+  return withDiskMonitor(() => withSleepObserver(sleep,
+    () => withNodeRuntimeObservations(() => runDaemonSession(repoRoot, opts, sleep), { fresh: true })));
 }
 
 async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: SleepObserver): Promise<RunSummary> {
@@ -3279,6 +3287,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   let fatalPhase = "setup";
   let deliberateTermination = false;
   let runtimeStop: RuntimeChangedError | undefined;
+  let diskStop: DiskSpacePause | undefined;
   let runtimeReap: Promise<void> | undefined;
   let runEnded = false;
   const fatalStop = new AbortController();
@@ -3636,9 +3645,32 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   let abortRun: (err: Error) => void = () => {};
   const aborted = new Promise<never>((_, reject) => { abortRun = reject; });
   aborted.catch(() => { /* pre-handled: a signal after the loop drained must not crash as unhandled */ });
+  let diskNoted = false;
+  const noteDiskHeld = () => {
+    if (!diskNoted) console.error(`tickmarkr ${runId}: disk space is low; no new attempt starts until space is freed`);
+    diskNoted = true;
+  };
+  let diskWaiters = 0;
+  /** A repair attempt needs a fresh checkout. While other tasks are still working it waits for space, because the
+   * pause would end their workers. Once every running task waits here, the pause is the only way forward. */
+  const diskRoom = async (path: string): Promise<void> => {
+    diskWaiters++;
+    try {
+      while (diskSpaceLow(path) && inflight.size > diskWaiters) {
+        noteDiskHeld();
+        await new Promise((wake) => setTimeout(wake, APPROVAL_POLL_MS));
+        fatalStop.signal.throwIfAborted();
+        // A signal is ending this process. Failing here would record the interrupted task as failed.
+        if (deliberateTermination) await new Promise(() => {});
+        executionSignal()?.throwIfAborted();
+      }
+      executionSignal()?.throwIfAborted();
+      requireDiskSpace(path, "task");
+    } finally { diskWaiters--; }
+  };
   let reaping = false;
   const exit = opts.exit ?? ((code: number) => process.exit(code));
-  const terminate = async (sig?: NodeJS.Signals, changed?: RuntimeChangedError) => {
+  const terminate = async (sig?: NodeJS.Signals, changed?: RuntimeChangedError | DiskSpacePause) => {
     stopQuietBeat?.();
     awake?.finish();
     termSignal = sig;
@@ -3689,6 +3721,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         await baselineCapture.catch(() => {});
         await Promise.resolve().then(() => driver.notify(`tickmarkr ${runId}: ${changed.message}`, { tier: "attention" })).catch(() => {});
       }
+      // A disk pause rejects to the caller. Its outer finally owns the lock.
+      if (changed instanceof DiskSpacePause) return;
       releaseRunLock(repoRoot); // the process dies at exit() below — the finally never runs on this path
     } else countDeferred(); // a second signal exits before the first reaper finishes
     await closeFocusedAttempts();
@@ -3696,7 +3730,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     exit(changed ? 2 : sig === "SIGINT" ? 130 : 143);
   };
   onTermination = (sig) => {
-    if (!runtimeStop) void terminate(sig);
+    if (!runtimeStop && !diskStop) void terminate(sig);
   };
 
   if (!opts.resume) journal = Journal.create(repoRoot, runId, observeJournalAppend);
@@ -3854,7 +3888,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     };
     let baselineBytes: Buffer | undefined;
     try {
-      baselineBytes = readFileSync(baselinePath);
+      baselineBytes = readRunFile(baselinePath);
       baseline = JSON.parse(baselineBytes.toString("utf8"));
       if (!isRecord(baseline) || !isRecord(baseline.commands)) throw new Error("malformed baseline");
     } catch (error) {
@@ -3910,7 +3944,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       const archives = readdirSync(journal.dir)
         .filter(name => /^baseline\.superseded-[1-9]\d*\.json$/.test(name))
         .sort((a, b) => a.length - b.length || a.localeCompare(b));
-      const existing = archives.find(name => readFileSync(join(journal.dir, name)).equals(baselineBytes));
+      const existing = archives.find(name => readRunFile(join(journal.dir, name)).equals(baselineBytes));
       const occupied = new Set(archives);
       let k = 1;
       while (occupied.has(`baseline.superseded-${k}.json`)) k++;
@@ -4378,6 +4412,9 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // Keep the loaded-config hash's existing meaning; resolved execution inputs are explicit beside it.
   // Journal.append applies the normal credential redaction to the readable policy snapshot.
   const sessionMetadata = {
+    ...(launchHost(driver) ? { launchHost: launchHost(driver) } : {}),
+    driver: driver.id,
+    driverEvidence: driverEvidence(cfg, driver, opts.driverOverride),
     environment: runEnvironment(cfg, channels, health, {}, sessionRuntimes),
     distFingerprint: distFingerprint(),
     verification: sessionVerification,
@@ -4397,6 +4434,18 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   const startEngagement = () => {
     runStarted = true;
     if (deliberateTermination) return;
+    onDiskPause(runId, error => {
+      if (diskStop || deliberateTermination || runEnded) return;
+      diskStop = error;
+      try {
+        journal.append(DISK_PAUSE, undefined, {
+          reason: error.message, freeMiB: error.freeMiB, requiredMiB: error.requiredMiB, use: error.use,
+          resume: `tickmarkr resume ${runId}`,
+        });
+      } finally {
+        runtimeReap = terminate(undefined, error);
+      }
+    });
     stopQuietBeat = startQuietBeat(journal, engagement.engagementId, opts.quietBeatClock);
     return startKeepAwake(journal, sleep, opts.keepAwake);
   };
@@ -4451,18 +4500,22 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       baselinePending = true;
       baselineCapture = withCommandContext(undefined, async () => {
         const parent = join(tickmarkrDir(repoRoot), WORKTREES_DIR);
+        requireDiskSpace(parent, "baseline");
         mkdirSync(parent, { recursive: true });
         // A killed daemon never reaches the finally below; sweep checkouts whose owner is dead.
         for (const entry of readdirSync(parent)) {
           const owner = /^baseline-recapture-(\d+)-\w{6}$/.exec(entry)?.[1];
-          if (owner && !isPidLive(Number(owner))) await removeWorktree(repoRoot, join(parent, entry));
+          const stale = join(parent, entry);
+          if (owner && !scratchRefusal(repoRoot, stale, "baseline-recapture", Number(owner))) {
+            await removeWorktree(repoRoot, stale, { registeredOnly: true });
+          }
         }
         const pristine = mkdtempSync(join(parent, `baseline-recapture-${process.pid}-`));
-        const staged = `${baselinePath}.${process.pid}.tmp`;
         try {
           // the detached worktree capability (see addDetachedWorktree); a commondir moved while it ran is refused
           const added = await addDetachedWorktree(repoRoot, pristine, baseRef);
           if (added.code !== 0) throw new Error(`baseline recapture: journaled base ${baseRef} cannot be checked out: ${added.stderr.trim()}`);
+          markScratch(repoRoot, pristine, "baseline-recapture", baseRef);
           if (!linkNodeModules(repoRoot, pristine, { force: true })) throw new Error("baseline recapture: pristine node_modules link could not be provisioned");
           await initializeHost();
           const captured: Baseline = { ...await captureForEngagement(pristine, newestCapturePriors(repoRoot, runId)),
@@ -4482,17 +4535,17 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
               return;
             }
           }
-          writeFileSync(staged, JSON.stringify(captured, null, 2));
-          if (supersededBaseline && !supersededBaseline.reuse) {
-            writeFileSync(join(journal.dir, supersededBaseline.archive), supersededBaseline.bytes, { flag: "wx" });
+          if (supersededBaseline) {
+            const archive = join(journal.dir, supersededBaseline.archive);
+            if (!supersededBaseline.reuse) publishRunFile(archive, supersededBaseline.bytes);
+            if (!readRunFile(archive).equals(supersededBaseline.bytes)) throw new Error(`baseline archive changed at ${archive}`);
           }
-          renameSync(staged, baselinePath);
+          publishRunFile(baselinePath, JSON.stringify(captured, null, 2), supersededBaseline?.bytes);
           baselineReady = true;
           baseline = captured;
           journal.append("baseline-recapture-complete", undefined, { provenance: captured.provenance });
           for (const warning of captured.warnings ?? []) journal.append("baseline-warning", undefined, { ...warning });
         } finally {
-          rmSync(staged, { force: true });
           await removeWorktree(repoRoot, pristine);
         }
       }).finally(() => { baselinePending = false; });
@@ -4510,7 +4563,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     const integration = await ensureIntegration(repoRoot, branch, baseRef).then(
       (tip) => ({ tip }), (error: unknown) => ({ error }),
     );
-    writeFileSync(join(journal.dir, "graph.json"), originalGraphBytes!);
+    publishRunFile(join(journal.dir, "graph.json"), originalGraphBytes!);
     journal.append("run-start", undefined, {
       ...sessionMetadata,
       ...(inventory.probes.length ? { fleetRefreshSuggested: inventory.probes } : {}),
@@ -4521,8 +4574,6 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         review: pools.review.map(channelKey),
         consult: pools.consult.map(channelKey),
       },
-      driver: driver.id,
-      driverEvidence: driverEvidence(cfg, driver, opts.driverOverride),
       branch, ...engagement, graphDefinitionHash: graphDefinitionHash(graph), ...graphSpecIdentity(graph),
       integrationAnchor: "journal", // 2.8.1 T2: this run creates its branch at baseRef and journals every publication with `from`
       ...(prior && !("error" in integration) ? { runId, supersedes: prior.runId } : {}),
@@ -4550,16 +4601,17 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // With no commands, capture is already complete: persist it before the probe can wait.
       // Otherwise a kill during startup can strand a resumable run without baseline.json.
       const emptyCapture = Object.keys(commands).length === 0 ? await captureForEngagement(repoRoot) : undefined;
-      if (emptyCapture) {
+      const placeholder = emptyCapture && Buffer.from(JSON.stringify({ commands: emptyCapture.commands }, null, 2));
+      if (placeholder) {
         // This startup placeholder has no measurements. The completed publication below carries the stamp.
-        writeFileSync(baselinePath, JSON.stringify({ commands: emptyCapture.commands }, null, 2), { flush: true });
+        publishRunFile(baselinePath, placeholder);
         baselineReady = true;
       }
       await initializeHost();
       // OBS-1123: the capture's identity and publication time ride the measurement every forgiveness reads.
       const captured: Baseline = { ...(emptyCapture ?? await captureForEngagement(repoRoot, newestCapturePriors(repoRoot, runId))),
         provenance: { baseRef, capturedAt: new Date().toISOString() } };
-      writeFileSync(baselinePath, JSON.stringify(captured, null, 2), { flush: true });
+      publishRunFile(baselinePath, JSON.stringify(captured, null, 2), placeholder);
       baselineReady = true;
       baseline = captured;
       for (const warning of captured.warnings ?? []) journal.append("baseline-warning", undefined, { ...warning });
@@ -4843,7 +4895,10 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       const inventory = existsSync(wt) ? await treeOrDiffPaths(taskBases.get(t.id) ?? "HEAD", wt) : new Set<string>();
       paths.push(...resolveProseHints(namedPaths(worker.data.summary).filter((path) => !allowed(path)), [...inventory]).resolved);
     }
-    const hint = refusingReplay && refused && repairHint ? repairHint : [...new Set(paths)].filter((path) => !allowed(path) && grantableRepairPath(path)).sort();
+    const held = Array.isArray(details.unattributedFiles) ? details.unattributedFiles : [];
+    const hint = refusingReplay && refused && repairHint ? repairHint : [...new Set(paths)].filter((path) =>
+      !held.includes(path) && !allowed(path) && grantableRepairPath(path)).sort();
+    if (held.length) reason += ` — failing files without a repair grant (timing or missing individual confirmation): ${held.join(", ")}`;
     if (hint.length) reason += ` — files[] repair hint: ${hint.join(", ")}`;
     checkNodeRuntimes();
     graph = setStatus(graph, t.id, "human");
@@ -4875,9 +4930,13 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       .filter((e) => e.event === "reroute-unavailable").at(-1);
     // Keep the cap reason byte-stable and the guidance on the headline so the release commands keep their own lines.
     const capGuidance = details.reviewCapGuidance?.replace(/\s*[\r\n]+\s*/g, " ");
+    const recheck = commands.find(c => c.verb === "recheck");
+    const confirmed = held.length && recheck && parked?.failedGate === "test" && !refused
+      ? hint.filter(file => repairHint?.includes(file) && !file.startsWith("-")) : [];
     const notice = [`tickmarkr ${runId}: ${t.id} needs a human — ${noticeReason}${capGuidance ? ` — ${capGuidance}` : ""}`,
       ...(unavailable ? [`Reroute unavailable at journal line ${physicalLine([unavailable], 0)}: the consult reroute found no other eligible channel in ${String(unavailable.data.pool)}, so ${String(unavailable.data.channel)} was re-dispatched.`] : []),
       ...commands.map(({ verb, command }) => `${verb}: ${command}`),
+      ...(confirmed.length ? [`Optional repair after reviewing the diff: ${recheck!.command} --on-red repair --files ${shq(confirmed.join(","))}`] : []),
     ].join("\n");
     driver.postSync?.({ kind: "park", text: notice });
     await driver.notify(notice, { tier: "attention" });
@@ -4898,9 +4957,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // force marker: the fresh re-execution sentence only for a full execution after the subject's force.
   const outsideScopePark = (t: Task, commit: string, round: readonly JournalEvent[], subject: OutsideScopeSubject) => ({
     reason: gateFailApprovalReason(t.id, testRedWording(parkTestEvidence(t, commit), true)),
-    // Queue row 635: the caller has certified every matched red in this parking battery.
-    repairHint: testRedsOnSubject(round, subject).flatMap((red) =>
-      repairSelectionDecision([red], t.id, true).requiredFiles),
+    ...splitRepairHints(t.id, testRedsOnSubject(round, subject), journal.read()),
   });
 
   // OBS-1106 residual: before a timeout or wall-budget red accompanied by runner infra diagnostics — or, rows 486 and
@@ -4994,6 +5051,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         journal.append("gate-reobserved", t.id, {
           gate: "test", attempt, commit: subject, fingerprint, ...(observation ? { observation } : {}), files, outcome, trigger, titles,
           ...(selection ? { selection } : {}),
+          ...(rerun && outcome === "reproduced" ? { reproducedFiles: rerunFailingFiles(rerun) } : {}),
           ...(rerun ? { pass: rerun.pass, details: rerun.details, ...gateInfraStamp(rerun.infraStructured),
             ...(rerun.meta?.infra === true ? { infra: true } : {}) } : {}),
           ...(rerun?.evidenceReceipt ? { evidenceReceipt: rerun.evidenceReceipt } : {}),
@@ -5333,11 +5391,13 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     const producerNow = (): PreserveProducer => knownProducer(journal.read(), t.id);
     const readTaskWork = taskWorkReader(t.id);
     const recreateTaskWorktree = async (taskBranch: string, taskBase: string, priorWt: string) => {
+      await diskRoom(priorWt); // before the snapshot below, so an edit made during the wait is in it
       const producer = producerNow();
       const ref = await preserveWorktree(priorWt, producer);
       if (ref) journal.append("worktree-preserved", t.id, { ref, ...producerFields(producer) });
       // Queue row 223 (D-2118): only this typed add race buys retries, with three adds total.
       const addWorktree = () => {
+        requireDiskSpace(priorWt, "task");
         return driver.worktree(repoRoot, taskBranch, taskBase);
       };
       // Row 412 (D-2187 add.67): a safety ref one attempt created is removed by a later attempt's success.
@@ -6423,8 +6483,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         || ((recheckBattery || p.fundedRefresh) && test && gateFailed(test) && parkTestEvidence(t, p.commit).kind === "fresh");
       const round = outsideScopeCandidate ? latestGateRound(t) : undefined;
       if (round && allOutsideScopeReds(t, round, p)) {
-        const { reason, repairHint } = outsideScopePark(t, p.commit, round, p);
-        await parkAs(reason, "gate-fail", { repairHint, ...denial("fresh outside-scope test red") });
+        const { reason, repairHint, unattributedFiles } = outsideScopePark(t, p.commit, round, p);
+        await parkAs(reason, "gate-fail", { repairHint, unattributedFiles, ...denial("fresh outside-scope test red") });
         return { kind: "parked" };
       }
       // OBS-547: scope dispositions precede the usual gate-failure accounting.
@@ -6706,7 +6766,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // A driver with no read-only adoption is declined BEFORE anything is bound: slot() allocates —
       // herdr's reclaims the same-named pane (closing the evidence unread) and holds a dispatch lease
       // only run() releases — so it is never an adoption fallback; that driver keeps ordinary recovery.
-      if (!driver.adopt) return decline("no read-only adoption on this driver");
+      // Its worker can outlive the daemon that spawned it, so account for it before anything reuses the checkout.
+      if (!driver.adopt) return decline(await reapOwned(slot, launch) ?? "no read-only adoption on this driver");
       let ownedSlot: Slot;
       let pane: string;
       try {
@@ -7260,8 +7321,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           if (sameRuntime(latest) && (lastRound.some((e) => outsideScopeForceOn(t, e, subject)) || (evidence.kind === "fresh" && evidence.funded))) {
             if (await adjudicateInfraShapedRed(t, [restoreGateRow(latest.data)], wt, measuredCommit, rs?.attempts ?? 0, true, (reason) =>
               park(t, reason, "infra", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode))) return;
-            const { reason, repairHint } = outsideScopePark(t, measuredCommit, lastRound, subject);
-            await park(t, reason, "gate-fail", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode, { repairHint });
+            const { reason, repairHint, unattributedFiles } = outsideScopePark(t, measuredCommit, lastRound, subject);
+            await park(t, reason, "gate-fail", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode, { repairHint, unattributedFiles });
             return;
           }
         }
@@ -7466,10 +7527,10 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           }
           const round = postWaive && failing.every((g) => g.gate === "test") ? latestGateRound(t) : undefined;
           if (round && allOutsideScopeReds(t, round, subject)) {
-            const { reason, repairHint } = outsideScopePark(t, gateSubject.commit, round, subject);
+            const { reason, repairHint, unattributedFiles } = outsideScopePark(t, gateSubject.commit, round, subject);
             persistGateEvidence();
             await park(t, reason, "gate-fail", gateAuthor, rs?.attempts ?? 0,
-              startMs, gateFails, consults, tokens, metered, retryMode, { repairHint });
+              startMs, gateFails, consults, tokens, metered, retryMode, { repairHint, unattributedFiles });
             return;
           }
           if (!postWaive || !failing.some((g) => g.gate === "review")) {
@@ -9407,7 +9468,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       journal.append("worker-result", t.id, {
         attempt, workerDispatchOrdinal, commitsAhead, ...(!workerFinished ? { nonce, launchHead } : {}),
         ok: result.ok, summary: result.summary, deviations: result.deviations, finished: workerFinished, exitCode,
-        mode: interactive ? "interactive" : "print", stream: capturedStream.path,
+        mode: interactive ? "interactive" : "print", stream: capturedStream.path, streamSha256: capturedStream.sha256,
         ...(daemonKilled ? { daemonKilled: true } : {}),
         ...(workerCause ? { cause: workerCause } : {}),
       });
@@ -10294,6 +10355,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     while (true) {
       // v1.54 T2: a signal that landed while nothing was racing `aborted` (empty inflight window)
       // must still stop the run before it can dispatch more work or write run-end.
+      if (diskStop) throw diskStop;
       if (termSignal) throw new Error(`terminated by ${termSignal}`);
       await watchBoard();
       sweepLiveApprovals();
@@ -10301,6 +10363,14 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         .filter((t) => !inflight.has(t.id))
         .slice(0, Math.max(0, concurrency - inflight.size));
       for (const t of ready) {
+        const checkouts = join(tickmarkrDir(repoRoot), WORKTREES_DIR);
+        // Low space stops new work only. Running attempts finish first, and the pause follows once none is left.
+        if (inflight.size > 0 && diskSpaceLow(checkouts)) {
+          noteDiskHeld();
+          break;
+        }
+        diskNoted = false;
+        requireDiskSpace(checkouts, "task");
         checkNodeRuntimes();
         const p = executeWithPolicy(t)
           .finally(() => closeFocusedAttempt(t.id))
@@ -10593,6 +10663,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       }
     }
     checkNodeRuntimes();
+    if (diskStop) throw diskStop;
     if (testProof) summary.testProof = testProof;
     stopQuietBeat?.();
     const total = awake?.finish();
@@ -10655,7 +10726,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         }
       }
     }
-    throw runtimeStop ?? err;
+    throw diskStop ?? runtimeStop ?? err;
   } finally {
     stopQuietBeat?.();
     // Startup/dispatch errors must not leave a capture running after its daemon releases the lock.

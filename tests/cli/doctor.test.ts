@@ -2,7 +2,7 @@ import * as childProcess from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, afterEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { CLAUDE_ALIAS_IDENTITY_STAMPS, type ClaudeAlias, resolveClaudeAliasIdentity } from "../../src/adapters/claude-code.js";
 import { codex, hasCodexTrustedProject, seedCodexTrust } from "../../src/adapters/codex.js";
 import { ARTIFICIAL_ANALYSIS_CATALOG_URL, CATALOG_REFRESH_TIMEOUT_MS, LIVEBENCH_CATEGORIES_URL, LIVEBENCH_TABLE_DATE, LIVEBENCH_TABLE_URL, MODELS_DEV_CATALOG_URL, readCachedCatalog, refreshCatalogCommand } from "../../src/adapters/catalog-remote.js";
@@ -21,6 +21,7 @@ import { loadConfig } from "../../src/config/config.js";
 import * as orcaDriver from "../../src/drivers/orca.js";
 import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
 import { route } from "../../src/route/router.js";
+import * as diskSpace from "../../src/run/disk-space.js";
 import { gitHead } from "../../src/run/git.js";
 import { Journal } from "../../src/run/journal.js";
 import { authedModels, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
@@ -822,6 +823,9 @@ describe("T3 brand banner (TTY gate)", () => {
   });
 
   test("non-TTY stdout is byte-identical to pre-T3 (no banner prefix)", async () => {
+    // The banner comparison needs the same disk reading in both checkouts.
+    const freeSpace = vi.spyOn(diskSpace, "availableMiB").mockReturnValue(4096);
+    onTestFinished(() => freeSpace.mockRestore());
     const repo = makeRepo({ "keep.txt": "x" });
     let out: string;
     await withoutTTY(async () => {
@@ -829,6 +833,7 @@ describe("T3 brand banner (TTY gate)", () => {
     });
     expect(out!.startsWith(BANNER)).toBe(false);
     expect(out!).toMatch(/^tickmarkr doctor — capability matrix:/);
+    expect(out!).toContain("4096 MiB free");
     const repo2 = makeRepo({ "keep.txt": "x" });
     let out2: string;
     await withoutTTY(async () => {

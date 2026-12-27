@@ -34,9 +34,10 @@ vi.mock("node:fs", async (original) => {
       if (path === "/private/var/db") stat.dev += fixture.dataDevice;
       return stat;
     },
-    statfsSync: (path: string) => fixture.root && path.startsWith("/proc/")
+    // Real repository paths need the caller's bigint mode for the disk-space preflight.
+    statfsSync: (path: string, options?: Parameters<typeof real.statfsSync>[1]) => fixture.root && path.startsWith("/proc/")
       ? { type: 0x9fa0 }
-      : virtual(path) ? { type: fixture.volumeType } : real.statfsSync(path),
+      : virtual(path) ? { type: fixture.volumeType } : real.statfsSync(path, options),
     mkdirSync: (path: string, options: Parameters<typeof real.mkdirSync>[1]) =>
       real.mkdirSync(virtual(path) ? map(path) : path, options),
     openSync: (path: string, flags: string | number, mode?: number) =>

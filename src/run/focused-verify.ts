@@ -1,3 +1,5 @@
+import { markScratch } from "./scratch-owner.js";
+import { diskSpaceLow, DiskSpacePause, withDiskMonitor } from "./disk-space.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
@@ -398,11 +400,16 @@ export async function executeFocusedRequest(options: ExecutionOptions, request: 
     if (tree.code !== 0 || !matchesFiles(tracked, request.paths)) return inconclusive;
 
     admit();
+    // Advisory: a worker's request never stops the run it belongs to.
+    if (diskSpaceLow(options.parentDir)) return inconclusive;
     const parent = mkdtempSync(join(realpathSync(options.parentDir), "focused-checkout-"));
     const dir = join(parent, "checkout");
     try {
-      const added = await addDetachedWorktree(repoRoot, dir, request.head, remaining(), { signal });
-      if (added.code !== 0 || !await atCommit(dir)) return inconclusive;
+      // Space can run out while this waits its turn, so the last check stays outside the run's pause too.
+      const added = await withDiskMonitor(() => addDetachedWorktree(repoRoot, dir, request.head, remaining(), { signal }))
+        .catch((error: unknown) => { if (error instanceof DiskSpacePause) return undefined; throw error; });
+      if (!added || added.code !== 0 || !await atCommit(dir)) return inconclusive;
+      markScratch(repoRoot, dir, "focused-checkout", request.head);
       if (!linkNodeModules(repoRoot, dir, { force: true })) return inconclusive;
       const commands = focusedCommands(command, dir, request.paths);
       if (!commands) return inconclusive;

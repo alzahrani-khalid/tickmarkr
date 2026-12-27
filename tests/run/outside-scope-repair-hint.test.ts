@@ -61,7 +61,8 @@ async function seedWaivedReview(repo: string, commands: Record<string, string>) 
   await approve([RUN, "T1", "--waive"], repo);
 }
 
-async function fixture({ paths = [OUTSIDE], files = ["work.txt"], conflict = false, waive = false } = {}) {
+async function fixture({ paths = [OUTSIDE], files = ["work.txt"], conflict = false, waive = false,
+  reproduced = paths, timed = [] as string[] } = {}) {
   const commands = { build: "true", lint: "true",
     test: `if [ -f work.txt ] && ! grep -q fixed ${shq(OUTSIDE)}; then printf '%s\\n' ${shq(failure(paths[0]!))}; exit 1; fi` };
   const { repo, fake } = setupRepo([
@@ -82,7 +83,8 @@ async function fixture({ paths = [OUTSIDE], files = ["work.txt"], conflict = fal
     ...ctx,
     onGate: async (event) => {
       if (event.phase === "end" && event.result.gate === "test" && !event.result.pass) {
-        event.result.meta = { ...event.result.meta, classification: "regression", failingFiles: paths, fullSuite: true };
+        event.result.meta = { ...event.result.meta, classification: "regression", failingFiles: paths, fullSuite: true,
+          failingTests: paths.map(file => timed.includes(file) ? `FAIL ${file} > cost ratio: expected 4.2 to be less than 3` : failure(file)) };
         event.result.details += `\n${CERTIFICATE}`;
       }
       await ctx.onGate?.(event);
@@ -90,7 +92,7 @@ async function fixture({ paths = [OUTSIDE], files = ["work.txt"], conflict = fal
   }));
   vi.spyOn(gates, "reobserveTestFiles").mockImplementation(async (_wt, _command, _baseline, selected) => ({
     gate: "test", pass: false, details: failure(paths[0]!),
-    meta: { classification: "regression", manifest: [...selected], failingFiles: [...selected] },
+    meta: { classification: "regression", manifest: [...selected], failingFiles: reproduced.filter(path => selected.includes(path)) },
   }));
   const run = (resume = false) => runDaemon(repo, { adapters: [fake], runId: RUN, resume, approvalWindowMs: 1 });
 
@@ -225,4 +227,28 @@ test("after the grant the recheck's on-red repair is funded for that file instea
   expect(resumed.some((row) => row.event === "task-human")).toBe(false);
   const merge = resumed.find((row) => row.event === "merge")!;
   expect(await shGitOk(`git show ${merge.data.commit}:${OUTSIDE}`, f.repo)).toBe("fixed\n");
+}, 120_000);
+
+test.each([false, true])("the mixed test park grants only the individually reproduced non-timing file, including on restore (waive=%s)", async waive => {
+  const timing = "journal.test.ts";
+  const f = await fixture({ paths: [OUTSIDE, SECOND, timing], reproduced: [OUTSIDE, timing], timed: [timing], waive });
+  const assertSeparation = async () => {
+    const priorApprovals = own(f.journal, "task-approved");
+    expectHint(f.journal, [OUTSIDE]);
+    expect(park(f.journal).data.unattributedFiles).toEqual([SECOND, timing]);
+    expect(park(f.journal).data.reason).toContain("without a repair grant");
+    await expect(runRecheck(f.repo, "--files", timing)).rejects.toThrow("is not a recorded repair hint");
+    await expect(runRecheck(f.repo, "--files", SECOND)).rejects.toThrow("is not a recorded repair hint");
+    expect(own(f.journal, "task-approved")).toEqual(priorApprovals);
+  };
+  await assertSeparation();
+  if (!waive) {
+    await recover(f, rows => {
+      const worker = rows.findLast(e => e.event === "worker-result" && e.taskId === "T1")!;
+      worker.data.summary = `infeasible inside files[]: ${timing}, ${SECOND}`;
+      worker.data.ok = false;
+    });
+    await assertSeparation();
+  }
+  expect(await runRecheck(f.repo, "--files", OUTSIDE)).toContain("re-dispatch");
 }, 120_000);

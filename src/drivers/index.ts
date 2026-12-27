@@ -2,7 +2,7 @@ import type { TickmarkrConfig } from "../config/config.js";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { stateDirName } from "../graph/graph.js";
-import { hcScopePresent, localeFinding, protectedFolderFinding } from "./host-env.js";
+import { PI_ROAM_ENV, hcScopePresent, localeFinding, protectedFolderFinding } from "./host-env.js";
 import { HcClient } from "./hc-client.js";
 import { HerdrDriver } from "./herdr.js";
 import { HerdrAppDriver } from "./herdr-app.js";
@@ -17,13 +17,18 @@ export type DriverChoice = (typeof DRIVER_CHOICES)[number];
 export type ClassifiedHost = "herdr" | "herdr-app" | "orca" | "none";
 /** Run/resume's one captured launch instant: the host, and whether an hc scope token was inherited (boolean only).
  * `rex` (queue row 391, D-2187 add.263) is present, true, only when the host is none and a Rex pane was detected. */
-export interface HostSnapshot { readonly host: ClassifiedHost; readonly inheritedScope: boolean; readonly rex?: true }
+export interface HostSnapshot { readonly host: ClassifiedHost; readonly inheritedScope: boolean; readonly rex?: true; readonly piRoam?: true }
 
 const overrideByDriver = new WeakMap<ExecutorDriver, DriverChoice>();
 // The host snapshot the driver was selected under: driverEvidence reads this, never process.env,
 // so preflight, selection and the journal row all describe the same instant.
 const hostByDriver = new WeakMap<ExecutorDriver, ClassifiedHost>();
-const rexByDriver = new WeakSet<ExecutorDriver>();
+const diagnosticHost = new WeakMap<ExecutorDriver, "rex" | "pi-roam">();
+
+/** The launch surface is separate from both the execution driver and the machine identity. */
+export function launchHost(driver: ExecutorDriver): string | undefined {
+  return diagnosticHost.get(driver);
+}
 
 /**
  * One host classifier beside the driver chooser reads the launching environment (CASE H, queue row 340; D-2180), in
@@ -73,12 +78,19 @@ function rexDetected(env: NodeJS.ProcessEnv | Record<string, string | undefined>
     && (nonblank(env.REX_SERVER) || nonblank(env.REX_SESSION) || nonblank(env.REX_BLOCK));
 }
 
+/** Pi Roam is an explicit launch fact, never inferred from the standalone Pi adapter. */
+export function piRoamDetected(env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): boolean {
+  return env[PI_ROAM_ENV] === "1";
+}
+
 /** The immutable launch snapshot: later environment mutation (the daemon deletes HC_SCOPE) cannot change it. */
 export function captureHost(env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): HostSnapshot {
   const host = classifyHost(env as NodeJS.ProcessEnv);
   // Row 391: the Rex fact rides the snapshot so no line formed after selection reads process.env.
   const rex = host === "none" && rexDetected(env);
-  return Object.freeze({ host, inheritedScope: hcScopePresent(env), ...(rex ? { rex: true as const } : {}) });
+  const piRoam = host === "none" && !rex && piRoamDetected(env);
+  return Object.freeze({ host, inheritedScope: hcScopePresent(env),
+    ...(rex ? { rex: true as const } : {}), ...(piRoam ? { piRoam: true as const } : {}) });
 }
 
 const UNMANAGED_CHECKOUT = "checkout is not Orca-managed; run from an orca worktree create checkout or pass --driver subprocess";
@@ -219,7 +231,8 @@ export function driverEvidence(cfg: TickmarkrConfig, driver: ExecutorDriver, ove
   if (host === "herdr-app" && driver.id === "herdr-app") return "auto → herdr-app (HC_TERMINAL_ID+HC_TERMINAL_SOCKET)";
   if (host === "orca" && driver.id === "orca") return "auto → orca (TERM_PROGRAM+ORCA_TERMINAL_HANDLE)";
   if (host === "none" && driver.id === "subprocess") {
-    return rexByDriver.has(driver) ? "auto → subprocess (Rex detected, no Rex driver: running headless)" : "auto → subprocess (HERDR_ENV unset)";
+    if (launchHost(driver) === "pi-roam") return "auto → subprocess (Pi Roam detected, no native driver)";
+    return launchHost(driver) === "rex" ? "auto → subprocess (Rex detected, no Rex driver: running headless)" : "auto → subprocess (HERDR_ENV unset)";
   }
   return `auto → ${driver.id} (runtime)`;
 }
@@ -246,6 +259,7 @@ export function pickDriver(cfg: TickmarkrConfig, override?: string, launch: Clas
         : new SubprocessDriver();
   if (selectedOverride !== undefined) overrideByDriver.set(driver, selectedOverride);
   hostByDriver.set(driver, host);
-  if (snapshot?.rex) rexByDriver.add(driver);
+  if (snapshot?.rex) diagnosticHost.set(driver, "rex");
+  else if (snapshot?.piRoam) diagnosticHost.set(driver, "pi-roam");
   return driver;
 }

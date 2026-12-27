@@ -1,3 +1,5 @@
+import { markScratch } from "../../src/run/scratch-owner.js";
+import { LOCAL_RUN as LOCAL_SCRATCH } from "../helpers/local-run.js";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -158,6 +160,8 @@ test("test: the tip verification's sweep of a dead owner's stale checkout skips 
   const parent = join(tickmarkrDir(repo), git.WORKTREES_DIR);
   const stale = join(parent, "tip-verify-99999999-abcdef"); // no process holds that pid
   mkdirSync(stale, { recursive: true });
+  expect((await git.addDetachedWorktree(repo, stale, tip)).code).toBe(0);
+  markScratch(repo, stale, "tip-verify", tip, { pid: 99999999, host: LOCAL_SCRATCH.host.id });
   const realRemove = git.removeWorktree;
   for (const denied of [true, false]) {
     let thrown: Error | undefined;

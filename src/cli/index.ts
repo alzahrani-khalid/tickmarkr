@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { DiskSpacePause } from "../run/disk-space.js";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { approve } from "./commands/approve.js";
 import { acp } from "./commands/acp.js";
 import { beat } from "./commands/beat.js";
 import { board } from "./commands/board.js";
+import { clean } from "./commands/clean.js";
 import { compile } from "./commands/compile.js";
 import { doCommand } from "./commands/do.js";
 import { doctor } from "./commands/doctor.js";
@@ -36,7 +38,7 @@ const normalize = (r: CommandResult): { out: string; code: number } =>
   typeof r === "string" ? { out: r, code: 0 } : r;
 
 export const COMMANDS = {
-  acp, init, doctor, fleet, route: routeCommand, do: doCommand, start, compile, scope, plan, run, status, wait, board, stats, resume, report, profile, ui, unlock, approve, beat, version, verify, "focused-verify": focusedVerify, eval: evalCommand,
+  acp, init, doctor, clean, fleet, route: routeCommand, do: doCommand, start, compile, scope, plan, run, status, wait, board, stats, resume, report, profile, ui, unlock, approve, beat, version, verify, "focused-verify": focusedVerify, eval: evalCommand,
 } satisfies CommandMap;
 export type RegisteredCommand = keyof typeof COMMANDS;
 
@@ -77,6 +79,7 @@ usage: tickmarkr <command>
   report <id>   cost/quality report (--md writes Markdown to stdout; redirect to save a record)
   profile       show learned routing profile (profile reset = forget history via cursor, keeps telemetry)
   ui            open Home, Run or Evidence (--view home|run|evidence; --setup <id> opens Run Parks)
+  clean         preview reclaimable checkouts and optional log compression (--apply to execute)
   unlock        recover a stale run lock or a dead holder’s runner lease
   beat <tier>   supervision beats for orchestrator|orchestrator-context|overseer|overseer-context|watch, --seat <identity> required: beat start|stop|status <tier> owns one detached loop per tier (status is read-only); the legacy beat <tier> records one beat (--stand-down to hand off), and status reads the tier STALE once the beats stop
   approve <id> <task>  release a park (--uphold sides with the reviewer and funds a fixed attempt; --by <name> --reason <text>); takes effect on resume
@@ -110,7 +113,7 @@ export async function dispatch(
     }
     return normalize(await fn(argv));
   } catch (err) {
-    return { out: `tickmarkr ${cmd}: ${(err as Error).message}`, code: 1 };
+    return { out: `tickmarkr ${cmd}: ${(err as Error).message}`, code: err instanceof DiskSpacePause ? 2 : 1 };
   }
 }
 
@@ -123,10 +126,11 @@ if (argv1Real && import.meta.url === pathToFileURL(argv1Real).href) {
   dispatch(cmd, argv).then(({ out, code }) => {
     // byte-identical streams: usage + success → stdout; a handler throw → stderr (original behavior).
     // A focused-verify verdict is JSON on stdout whatever its exit; only its thrown errors use stderr.
-    const verdict = cmd === "focused-verify" && out.startsWith("{");
+    // So is a clean report: a partly failed cleanup still names the recovery refs of what it removed.
+    const verdict = (cmd === "focused-verify" || cmd === "clean") && out.startsWith("{");
     if (out) (code === 1 && !out.endsWith(USAGE) && !verdict ? console.error : console.log)(out);
-    // A failed `do --json` can carry a large verification report. Drain stdout before exiting.
-    if (cmd === "do") process.exitCode = code;
+    // A failed `do --json` or `clean --json` can carry a large report. Drain stdout before exiting.
+    if (cmd === "do" || cmd === "clean") process.exitCode = code;
     else if (code !== 0) process.exit(code);
   });
 }

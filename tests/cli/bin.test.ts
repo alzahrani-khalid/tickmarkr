@@ -10,7 +10,8 @@ import { commandHelp, PROFILE_HELP } from "../../src/cli/help.js";
 import { buildInto, disposeBuiltCli, privateBuiltCli } from "../helpers/built-cli.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const BINS = ["tickmarkr", "tkr"];
+const BINS = ["tickmarkr", "tkr"]; // direct CLI aliases, distinct from the host launcher
+const PI_ROAM_LAUNCHER = "hooks/pi-roam/launcher.mjs";
 const retiredBanner = `${["dro", "vr"].join("")} —`;
 const CONSUMER_SKILLS = ["skills/tickmarkr-loop/SKILL.md", "skills/tickmarkr-auto/SKILL.md"];
 const OVERSEER_SKILLS = ["skills/tickmarkr-overseer/SKILL.md", "skills/tickmarkr-overseer/scripts/watch-panes.sh"];
@@ -49,15 +50,18 @@ const rootDistBytes = (): Record<string, string> | null => {
 afterAll(disposeBuiltCli);
 
 describe("package bins", () => {
-  test("declares only tickmarkr and tkr", () => {
+  test("declares only tickmarkr, tkr and the opt-in Pi Roam launcher", () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
     expect(pkg.name).toBe("tickmarkr");
     expect(pkg.description).toBe("Spec in, verified work out.");
-    expect(pkg.bin).toEqual(Object.fromEntries(BINS.map((name) => [name, "dist/cli/index.js"])));
+    expect(pkg.bin).toEqual({
+      ...Object.fromEntries(BINS.map((name) => [name, "dist/cli/index.js"])),
+      "tickmarkr-pi-roam": PI_ROAM_LAUNCHER,
+    });
   });
 
-  test("packs consumer skills", () => {
-    expect(packedPaths()).toEqual(expect.arrayContaining(CONSUMER_SKILLS));
+  test("packs consumer skills and the Pi Roam launcher", () => {
+    expect(packedPaths()).toEqual(expect.arrayContaining([...CONSUMER_SKILLS, PI_ROAM_LAUNCHER]));
   });
 
   test("the packaged distribution includes the overseer skill and its pane watcher script alongside the existing driving skills", () => {

@@ -24,6 +24,7 @@ import { makeTestTempDir } from "../helpers/tmprepo.js";
 // Queue row 193 (D-2102 add.1): no agent CLI or gate command inherits the launching agent session's host variables.
 
 const GOAL_NAMES = [
+  "TICKMARKR_PI_ROAM",
   "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID",
   "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
   "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_EXECPATH",
@@ -40,9 +41,12 @@ const USER_SET: Record<string, string> = Object.fromEntries([
   "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
   "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY",
 ].map((k) => [k, odd(k)]));
-const UNLISTED = { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: odd("teams") };
+const UNLISTED = {
+  CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: odd("teams"),
+  TICKMARKR_PI_ROAM_OTHER: odd("pi-roam"),
+};
 const KEPT: Record<string, string> = { ...USER_SET, ...UNLISTED };
-const HOST: Record<string, string> = Object.fromEntries(GOAL_NAMES.map((k) => [k, odd(k)]));
+const HOST: Record<string, string> = Object.fromEntries(GOAL_NAMES.map((k) => [k, k === "TICKMARKR_PI_ROAM" ? "1" : odd(k)]));
 
 /** Sets every host-session, user and unlisted name (plus `extra`) on process.env for `fn`, then restores. */
 async function withParent<T>(extra: Record<string, string>, fn: () => Promise<T>): Promise<T> {
@@ -243,10 +247,10 @@ test("each bare agent-CLI probe, namely the claude alias probe, the version prob
   for (const r of rec.records()) expectSealed(r.env);
 });
 
-test("the exported host-session denylist equals exactly the thirty-one names this task's goal lists, with no duplicate and no pattern, and holds no name of the user set nor any other CLAUDE_CODE name, so a list missing the bridge session id, holding a prefix or swallowing a user variable fails", () => {
-  expect(GOAL_NAMES).toHaveLength(31);
+test("the exported host-session denylist contains only the Pi Roam marker and the thirty-one Claude host names, with no duplicates, patterns or user variables", () => {
+  expect(GOAL_NAMES).toHaveLength(32);
   expect([...HOST_SESSION_VARS]).toEqual(GOAL_NAMES);
-  expect(new Set(HOST_SESSION_VARS).size).toBe(31);
+  expect(new Set(HOST_SESSION_VARS).size).toBe(GOAL_NAMES.length);
   for (const k of HOST_SESSION_VARS) expect(k).toMatch(/^[A-Z][A-Z_]*[A-Z]$/);
   for (const k of Object.keys(KEPT)) expect(HOST_SESSION_VARS as readonly string[]).not.toContain(k);
   expect(HOST_SESSION_VARS as readonly string[]).toContain("CLAUDE_CODE_BRIDGE_SESSION_ID");

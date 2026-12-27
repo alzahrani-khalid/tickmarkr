@@ -6,6 +6,8 @@
 // Every oracle row supplies the inherited operator config / foreign token ITSELF. (tests/setup.ts's D-1196
 // containment for an installed <= 2.6.7 harness was removed in 2.7.0, queue row 12; it never supplied a positive.)
 // Slowest-runner note: deadlines below bound fixture setup/cleanup; readiness is a file/exit event, never a delay.
+import { markScratch } from "../../src/run/scratch-owner.js";
+import { LOCAL_RUN as LOCAL_SCRATCH } from "../helpers/local-run.js";
 import { execFileSync, spawn, spawnSync, type SpawnOptions, type SpawnSyncReturns } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -984,7 +986,10 @@ setInterval(() => { const go = dir + '/go-' + n; if (!fs.existsSync(go)) return;
     const parent = join(tickmarkrDir(f.linked), WORKTREES_DIR);
     mkdirSync(parent, { recursive: true });
     const [deadOwner, liveOwner] = [join(parent, `baseline-recapture-${exited}-aaaaaa`), join(parent, `baseline-recapture-${process.pid}-bbbbbb`)];
-    for (const dir of [deadOwner, liveOwner]) expect((await addDetachedWorktree(f.linked, dir, f.base)).code).toBe(0);
+    for (const dir of [deadOwner, liveOwner]) {
+      expect((await addDetachedWorktree(f.linked, dir, f.base)).code).toBe(0);
+      markScratch(f.linked, dir, "baseline-recapture", f.base, { pid: dir === deadOwner ? exited : process.pid, host: LOCAL_SCRATCH.host.id });
+    }
     armed = { gitdir: f.gitdir, worktree: f.worktree, hostileCommon: f.hostileCommon, rewrite: directRewrite, match: /^git worktree add --no-checkout --detach / };
     const raced = seeded(f.linked, "run-linked-recapture-raced");
     seen.length = 0;

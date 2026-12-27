@@ -8,16 +8,18 @@ import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { decisionCommands, permittedDecisionVerbs } from "../../run/decision-verbs.js";
 import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, supersededByRun, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
+import { DISK_PAUSE } from "../../run/disk-space.js";
+import { currentRuntimeStop, currentStop } from "../../run/node-runtime.js";
 import { runLockOwner } from "../../run/lock.js";
 import { commandHelp, hasHelpFlag } from "../help.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, observedSuccessor, foreignHostText, recordProjection, statusRecord, statusRunInputs } from "./status.js";
+import { daemonLiveness, observedSuccessor, foreignHostText, recordProjection, statusRecord, statusRunInputs, sanitizeTaskText } from "./status.js";
 import { StatusSnapshotSchema, type StatusSnapshot } from "./status-snapshot.js";
 
 export type WaitOpts = { now?: () => number; sleep?: (ms: number) => Promise<void>; env?: NodeJS.ProcessEnv };
-export type Cause = "run-end" | "park" | "task-failed" | "daemon-death" | "superseded" | "timeout";
-const EXIT = { "run-end": 0, park: 3, "task-failed": 4, "daemon-death": 5, superseded: 5, timeout: 6 } as const;
+export type Cause = "run-end" | "park" | "task-failed" | "daemon-death" | typeof DISK_PAUSE | "superseded" | "timeout";
+const EXIT = { "run-end": 0, park: 3, "task-failed": 4, "daemon-death": 5, [DISK_PAUSE]: 5, superseded: 5, timeout: 6 } as const;
 const causes: Readonly<Record<string, Cause | undefined>> = { "run-end": "run-end", "task-human": "park", "task-failed": "task-failed" };
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -152,6 +154,8 @@ export function classifyWake(tail: JournalTail, cursor: WakeCursor, {
       }
       const by = supersededByRun(tail.completeEvents) ?? supersededBy;
       if (by) return { ...wake("superseded", tail.completeLineCount), supersededBy: by };
+      const stop = currentStop(tail.completeEvents);
+      if (stop?.event === DISK_PAUSE) return wake(DISK_PAUSE, physicalLine(tail.completeEvents, stop.index));
       return wake("daemon-death", tail.line);
     }
     cursor.after = tail.completeLineCount;
@@ -199,16 +203,18 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
     } else if (["approval-window-expired", "task-approved", "task-dispatch", "run-end", "run-start", "run-resume"].includes(row.event)) approvalWindow = null;
   }
   const last = (own: JournalEvent[], name: string) => [...own].reverse().find(row => row.event === name);
+  const stop = supersededBy ? undefined : currentRuntimeStop(events);
   return StatusSnapshotSchema.parse({
-    version: 1, runId, sequence: tail.line, observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: supersededBy ? "PARTIAL" : operator.lifecycle,
+    version: 1, runId, sequence: tail.line, observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: supersededBy || stop !== undefined ? "PARTIAL" : operator.lifecycle,
+    ...(stop === undefined ? {} : { runtimeStop: sanitizeTaskText(stop) }),
     ...(supersededBy ? { supersededBy } : {}),
     verdict: {
-      green: !supersededBy && operator.green, fatal: fatalRunEndCause(history) !== undefined, currentTip: operator.currentTip,
+      green: !supersededBy && stop === undefined && operator.green, fatal: fatalRunEndCause(history) !== undefined, currentTip: operator.currentTip,
       buckets: Object.fromEntries(Object.entries(operator.buckets).map(([key, ids]) => [key, ids ?? null])),
       outstanding: !readable ? { known: false, reason: "complete journal holds an invalid line" }
         : operator.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
           : { known: true, debt: operator.debt, checks: operator.outstanding },
-    }, approvalWindow: supersededBy ? null : approvalWindow, parks,
+    }, approvalWindow: supersededBy || stop !== undefined ? null : approvalWindow, parks,
     tasks: graph.tasks.map(task => {
       const own = events.filter(row => row.taskId === task.id);
       const dispatch = last(own, "task-dispatch");
@@ -275,6 +281,7 @@ export async function wait(argv: string[], cwd = process.cwd(), opts: WaitOpts =
       const verdict = state.verdict;
       return { code: EXIT[cause], out: values.json ? JSON.stringify({ cause, line, snapshot: state }) : [
         `tickmarkr wait ${runId}: ${cause} at journal line ${line}`,
+        ...(state.runtimeStop ? [state.runtimeStop] : []),
         ...(state.supersededBy ? ["superseded by " + state.supersededBy] : []),
         `green ${verdict.green}; fatal ${verdict.fatal}; current tip ${verdict.currentTip}`,
         ...Object.entries(verdict.buckets).map(([name, ids]) => `${name}: ${ids === null ? "unknown" : ids.length ? ids.join(", ") : "0"}`),

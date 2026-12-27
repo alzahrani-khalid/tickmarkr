@@ -5,10 +5,11 @@ import dns from "node:dns";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, assert, expect, test, vi } from "vitest";
 import { apiRoot, detectGateway, GATEWAY_LISTING_TIMEOUT_MS, gatewayFamily, gatewayLine, type GatewayRequest, listGateway, recordGateway } from "../../src/adapters/cliproxy.js";
 import type { WorkerAdapter } from "../../src/adapters/types.js";
 import { doctor } from "../../src/cli/commands/doctor.js";
+import * as diskSpace from "../../src/run/disk-space.js";
 import { failingLookup, type FakeCliproxy, modelList, refusedUrl, type ScriptedReply, startFakeCliproxy } from "../helpers/fake-cliproxy.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
@@ -64,23 +65,24 @@ test("the gateway listing CASE table yields succeeded down timeout unauthorized 
     const proxy = c.reply ? await fake(c.reply) : undefined;
     const url = c.url ?? proxy!.url;
     const record = await listGateway({}, { env: { ANTHROPIC_BASE_URL: url, ANTHROPIC_AUTH_TOKEN: "tok" }, timeoutMs: c.timeoutMs, lookup: c.lookup });
-    expect(record?.listing.status, c.cell).toBe(c.status);
-    expect(record?.listing.failure, c.cell).toBe(c.failure);
-    expect(record?.listing.reason, c.cell).toBe(c.reason);
-    expect(record?.host, c.cell).toBe(c.host ?? "127.0.0.1");
-    expect(record?.source, c.cell).toBe("env");
+    assert(record && "listing" in record, c.cell);
+    expect(record.listing.status, c.cell).toBe(c.status);
+    expect(record.listing.failure, c.cell).toBe(c.failure);
+    expect(record.listing.reason, c.cell).toBe(c.reason);
+    expect(record.host, c.cell).toBe(c.host ?? "127.0.0.1");
+    expect(record.source, c.cell).toBe("env");
     if (proxy) {
       // exactly one GET to the API root's /models; a redirect is never followed
       expect(proxy.requests.map((r) => `${r.method} ${r.path}`), c.cell).toEqual(["GET /v1/models"]);
     }
     if (c.status === "succeeded") {
       // only ids matching MODEL_ID_RE are kept, each with its family or unclassified
-      expect(record?.models).toEqual([
+      expect(record.models).toEqual([
         { id: "claude-opus-5-5", vendor: "anthropic" }, { id: "gemini-3-pro", vendor: "google" },
         { id: "gpt-6.1-sol", vendor: "openai" }, { id: "grok-5", vendor: "xai" }, { id: "opus", vendor: null },
       ]);
     } else {
-      expect(record?.models, c.cell).toEqual([]);
+      expect(record.models, c.cell).toEqual([]);
     }
   }
   // each scripted resolver was asked once, for the gateway's own name: the one request went through it
@@ -90,10 +92,10 @@ test("the gateway listing CASE table yields succeeded down timeout unauthorized 
   const request = vi.fn<GatewayRequest>(async () => ({ kind: "timeout" }));
   const timedOut = await listGateway({}, { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:8317" }, request });
   expect(request).toHaveBeenCalledWith("http://127.0.0.1:8317/v1/models", { accept: "application/json" }, 5000);
-  expect(timedOut?.listing).toMatchObject({ status: "failed", failure: "timeout", reason: "no reply within 5000 ms" });
+  expect(timedOut).toMatchObject({ listing: { status: "failed", failure: "timeout", reason: "no reply within 5000 ms" } });
   // an errno-shaped TEXT in a reply body is a reply, never a transport failure
   const texty = await listGateway({}, { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:8317" }, request: async () => ({ kind: "reply", status: 200, body: "ETIMEDOUT ECONNREFUSED" }) });
-  expect(texty?.listing).toMatchObject({ failure: "refused" });
+  expect(texty).toMatchObject({ listing: { failure: "refused" } });
 });
 
 test("the api root keeps exactly one version segment for every base url form on the wire", async () => {
@@ -103,7 +105,7 @@ test("the api root keeps exactly one version segment for every base url form on 
   expect(apiRoot("http://h:8317/proxy/")).toBe("http://h:8317/proxy/v1");
   const proxy = await fake(modelList(["gpt-6"]));
   for (const base of [proxy.url, `${proxy.url}/`, `${proxy.url}/v1`, `${proxy.url}/v1/`]) {
-    expect((await listGateway({}, { env: { ANTHROPIC_BASE_URL: base } }))?.listing.status, base).toBe("succeeded");
+    expect(await listGateway({}, { env: { ANTHROPIC_BASE_URL: base } }), base).toMatchObject({ listing: { status: "succeeded" } });
   }
   // the config override replaces the detected URL through the same helper (source config)
   const viaConfig = await listGateway({ cliproxy: { baseUrl: `${proxy.url}/v1/` } }, { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:1" } });
@@ -145,6 +147,7 @@ test("with no gateway source a disabled detection or the anthropic url no reques
 
   // doctor: no gateway line, no gateway key, and a stale record from an earlier doctor is removed
   vi.stubEnv("XDG_CONFIG_HOME", tmp());
+  vi.spyOn(diskSpace, "availableMiB").mockReturnValue(4096); // same host measurement across all reports
   const repo = makeRepo({ "keep.txt": "x" });
   const base = await doctor(["--"], repo, [stub], { banner: false });
   const path = join(repo, ".tickmarkr", "doctor.json");
@@ -204,7 +207,8 @@ test("the vendor family table classifies each listed prefix and leaves every bai
   // through the listing: a recorded vendor is the family, never the carrying adapter's vendor
   const proxy = await fake(modelList([...classified.map(([id]) => id), ...bait]));
   const record = await listGateway({}, { env: { ANTHROPIC_BASE_URL: proxy.url } });
-  expect(record?.models).toEqual([
+  assert(record && "listing" in record);
+  expect(record.models).toEqual([
     ...classified.map(([id, vendor]) => ({ id, vendor })),
     ...bait.filter((id) => id !== " claude-opus-5-5").map((id) => ({ id, vendor: null })),
   ]);

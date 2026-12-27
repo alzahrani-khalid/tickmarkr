@@ -1,3 +1,4 @@
+import { DISK_PAUSE } from "./disk-space.js";
 import type { GateEvidenceOptions } from "../gates/baseline.js";
 import type { GateEvidenceReceipt, ShellReceipt } from "./protocol.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -270,10 +271,14 @@ export function childCouldNotStart(value: unknown): boolean {
 }
 
 export function currentRuntimeStop(events: readonly { event: string; data: Record<string, unknown> }[]): string | undefined {
+  return currentStop(events)?.reason;
+}
+
+export function currentStop(events: readonly { event: string; data: Record<string, unknown> }[]) {
   for (let i = events.length - 1; i >= 0; i--) {
     const { event, data } = events[i]!;
     if (["run-start", "run-resume", "run-end", "superseded"].includes(event)) return;
-    if (event === RUNTIME_CHANGED_EVENT && typeof data.reason === "string") return data.reason;
+    if ((event === RUNTIME_CHANGED_EVENT || event === DISK_PAUSE) && typeof data.reason === "string") return { event, reason: data.reason, index: i };
   }
   return undefined;
 }

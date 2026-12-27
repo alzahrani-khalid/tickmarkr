@@ -1,11 +1,16 @@
 // Queue row 391, phase 0 (D-2187 add.263): inside a detected Rex pane only the closed set of host lines changes.
 // Every environment is built here; the real environment's TERM_PROGRAM and REX_ values are scrubbed by tests/setup.ts.
+import { execFileSync, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { writeDoctor } from "../../src/adapters/registry.js";
 import { hostRows } from "../../src/cli/commands/doctor.js";
+import { init } from "../../src/cli/commands/init.js";
+import { resume } from "../../src/cli/commands/resume.js";
+import { withoutHostSession } from "../../src/drivers/host-env.js";
 import { plan } from "../../src/cli/commands/plan.js";
 import { run } from "../../src/cli/commands/run.js";
 import { DEFAULT_CONFIG, TickmarkrConfigSchema, type TickmarkrConfig } from "../../src/config/config.js";
@@ -163,5 +168,78 @@ describe("row 391 phase 0: Rex detected, no Rex driver", () => {
     expect(DRIVER_CHOICES as readonly string[]).not.toContain("rex");
     expect(() => parseDriverOverride("rex")).toThrow(/usage: --driver must be one of/);
     expect(TickmarkrConfigSchema.safeParse({ ...DEFAULT_CONFIG, driver: "rex" }).success).toBe(false);
+  });
+});
+
+describe("Pi Roam companion", () => {
+  const marked = { TICKMARKR_PI_ROAM: "1" };
+  const launcher = fileURLToPath(new URL("../../hooks/pi-roam/launcher.mjs", import.meta.url));
+
+  test("only an exact marker is recognized, never a Pi adapter or a process name", () => {
+    for (const marker of [undefined, "", "0", "true", " 1"]) {
+      const env = { TERM_PROGRAM: "Pi Roam", PI_CODING_AGENT_DIR: "/tmp/pi", TICKMARKR_PI_ROAM: marker };
+      expect(captureHost(env)).toEqual(captureHost({}));
+      expect(lineIn(env)).toEqual(lineIn({}));
+    }
+    const snapshot = captureHost(marked);
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(snapshot).toEqual({ host: "none", inheritedScope: false, piRoam: true });
+    expect(pickDriver(cfg("auto"), undefined, snapshot).id).toBe("subprocess");
+    expect(lineIn(marked)).toBe("auto → subprocess (Pi Roam detected, no native driver)");
+    expect(lineIn(marked, "subprocess")).toBe("subprocess (config)");
+    expect(lineIn(marked, "auto", "subprocess")).toBe("subprocess (--driver)");
+    expect(() => parseDriverOverride("pi-roam")).toThrow(/usage/);
+    expect(hostRow(marked)).toMatch(/Pi Roam.*subprocess/);
+    expect(hostRow(marked, "herdr")).toMatch(/Pi Roam.*refus/i);
+    expect(withoutHostSession({ ...marked, TICKMARKR_PI_ROAM_OTHER: "kept" })).toEqual({ TICKMARKR_PI_ROAM_OTHER: "kept" });
+  });
+
+  test("all existing hosts retain precedence and the marker is frozen with driver selection", () => {
+    for (const env of [{ HERDR_ENV: "1" }, { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: "/tmp/hc.sock" },
+      { TERM_PROGRAM: "Orca", ORCA_TERMINAL_HANDLE: "h1" }, ...REX_PANES]) {
+      expect(captureHost({ ...marked, ...env })).toEqual(captureHost(env));
+      expect(lineIn({ ...marked, ...env })).toBe(lineIn(env));
+      expect(hostRow({ ...marked, ...env })).toBe(hostRow(env));
+    }
+    stubPane(marked);
+    const driver = pickDriver(cfg("auto"));
+    vi.stubEnv("TICKMARKR_PI_ROAM", undefined);
+    expect(driverEvidence(cfg("auto"), driver)).toContain("Pi Roam");
+    expect(driverEvidence(cfg("auto"), pickDriver(cfg("auto")))).not.toContain("Pi Roam");
+  });
+
+  test("launcher marks its child only, preserves argv literally, propagates status and never guesses a Pi CLI", () => {
+    const literal = "folder with spaces; $HOME ' quotes";
+    const started = spawnSync(process.execPath, [launcher, "--launch", process.execPath, "-e",
+      'console.log(JSON.stringify([process.env.TICKMARKR_PI_ROAM, ...process.argv.slice(1)]));process.exitCode=7', "--", literal], { encoding: "utf8" });
+    expect(started.status, started.stderr).toBe(7);
+    expect(JSON.parse(started.stdout)).toEqual(["1", literal]);
+    expect(process.env.TICKMARKR_PI_ROAM).toBeUndefined();
+    expect(spawnSync(process.execPath, [launcher, "--launch", "pi"], { encoding: "utf8" }).status).not.toBe(0);
+  });
+
+  test("the marked CLI, setup, plan, run and resume agree and worker shells lose the operator marker", async () => {
+    const { repo, scriptPath } = setupRepo([T("T1", { files: ["result.txt"] })],
+      { tasks: { T1: [{ shell: `test -z "$TICKMARKR_PI_ROAM" && echo ok > result.txt && ${COMMIT} ok`,
+        result: { ok: true, summary: "ok" } }] } }, "driver: auto\n");
+    writeDoctor(repo, FAKE_DOCTOR);
+    vi.stubEnv("TICKMARKR_FAKE_SCRIPT", scriptPath);
+    expect(execFileSync(process.execPath, [launcher, "plan"], { cwd: repo, encoding: "utf8" })).toContain("Pi Roam");
+    stubPane(marked);
+    expect((await mountedWizard(65)).replace(/\s+/g, " ")).toMatch(/Pi Roam detected/);
+    expect(await init(["--global-dir", join(repo, "global")], repo)).toContain("Pi Roam");
+    expect(await plan([], repo)).toMatch(/driver: auto → subprocess \(Pi Roam detected/);
+    const started = await run([], repo);
+    expect(started.code, started.out).toBe(0);
+    expect(started.out).toMatch(/Pi Roam.*subprocess/);
+    const id = readdirSync(join(tickmarkrDir(repo), "runs"))[0]!;
+    const resumed = await resume([id], repo);
+    expect(resumed.code, resumed.out).toBe(0);
+    expect(resumed.out).toMatch(/Pi Roam.*subprocess/);
+    const rows = Journal.open(repo, id).read().filter(row => ["run-start", "run-resume"].includes(row.event));
+    expect(rows).toHaveLength(2);
+    for (const { data } of rows) expect(data).toMatchObject({
+      launchHost: "pi-roam", driver: "subprocess", driverEvidence: lineIn(marked),
+    });
   });
 });

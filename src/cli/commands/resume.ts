@@ -46,7 +46,7 @@ export async function resume(argv: string[], cwd = process.cwd()): Promise<{ out
   // Queue row 340 (D-2180): the ONE host snapshot; selection, evidence and the daemon's scope warning all read it.
   const snapshot = captureHost();
   await preflightHostDriver(cfg, driverOverride, snapshot.host, cwd);
-  const driver = pickDriver(cfg, driverOverride, snapshot.host);
+  const driver = pickDriver(cfg, driverOverride, snapshot);
   const narrate = await endpointPreflight(driver, narrationSink(runId));
   const s = await runDaemon(cwd, {
     runId,
@@ -63,6 +63,6 @@ export async function resume(argv: string[], cwd = process.cwd()): Promise<{ out
     // the operator named, so a resumed run's lifecycle rows name THIS run and not a generic word.
     narrate,
   });
-  const out = `resumed ${s.runId} — ${formatSummary(s)}${finalRail(s, cwd)}`;
+  const out = `resumed ${s.runId} — ${snapshot.piRoam ? `Pi Roam · ${driver.id} — ` : ""}${formatSummary(s)}${finalRail(s, cwd)}`;
   return { out, code: summaryGreen(s) ? 0 : 2 };
 }

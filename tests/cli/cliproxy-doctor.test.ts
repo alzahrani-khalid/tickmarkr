@@ -26,6 +26,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 import type { GatewayRecord } from "../../src/adapters/cliproxy.js";
 import type { WorkerAdapter } from "../../src/adapters/types.js";
 import { doctor, type DoctorOpts } from "../../src/cli/commands/doctor.js";
+import * as diskSpace from "../../src/run/disk-space.js";
 import { failingLookup, type FakeCliproxy, modelList, refusedUrl, type ScriptedReply, startFakeCliproxy } from "../helpers/fake-cliproxy.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
@@ -188,6 +189,7 @@ test("the gateway credential travels only in request headers and never appears i
 }, 60_000); // a doctor run per cell
 
 test("doctor records the gateway with its typed listing result and prints its line while a failed listing leaves the exit code unchanged", async () => {
+  vi.spyOn(diskSpace, "availableMiB").mockReturnValue(4096); // same host measurement across all reports
   const repo = makeRepo({ "keep.txt": "x" });
   const ids = ["claude-opus-5-5", "claude-sonnet-5-5", "gemini-3-pro", "gpt-6.1-sol", "codex-mini-latest", "grok-5", "opus"];
   const proxy = await fake(modelList(ids));

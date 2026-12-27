@@ -40,7 +40,9 @@ export function protectedFolderFinding(
 // probes. Exact names only — never a prefix: an unlisted CLAUDE_CODE variable and every user auth or
 // provider variable reach children byte-equal. Declared residual: a host variable a future host adds
 // reaches children until it is listed here. Leaf module: imports nothing from src/.
+export const PI_ROAM_ENV = "TICKMARKR_PI_ROAM";
 export const HOST_SESSION_VARS = [
+  PI_ROAM_ENV,
   "CLAUDECODE",
   "CLAUDE_CODE_ENTRYPOINT",
   "CLAUDE_CODE_SESSION_ID",

@@ -66,3 +66,17 @@ const GATE_DIFF_CAP_REMEDY = "split the task, or raise gates.diffCap";
 /** Row 411: a granted task cannot be split (its definition fingerprint refuses), so only the raise is executable. */
 export const grantedDiffCapReason = (reason: string): string =>
   reason.replaceAll(GATE_DIFF_CAP_REMEDY, "raise gates.diffCap, then approve --recheck");
+
+/** Show only a literal, same-directory authoring alternative. Never broaden a
+ * wildcard automatically or imply that --files can rewrite a compiled pattern. */
+export function scopeFoldAdvice(compiled: readonly string[], requested: readonly string[]): string {
+  const path = requested[0];
+  if (requested.length !== 1 || !path || !/^[\w./-]+$/.test(path)) return "";
+  const root = path.slice(0, path.lastIndexOf("/") + 1);
+  for (const entry of compiled) {
+    if (!entry.startsWith(root) || entry === path || !/^[\w.-]+$/.test(entry.slice(root.length))) continue;
+    const fold = root + "{" + entry.slice(root.length) + "," + path.slice(root.length) + "}";
+    return `Alternatively, close the run and fold these two literal paths in the spec as ${fold}. Check sibling ownership and recompile. `;
+  }
+  return "";
+}

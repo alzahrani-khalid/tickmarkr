@@ -645,6 +645,19 @@ task dispatch, gate verdicts, worker status, and merges. Narration streams to st
 `--watch` or tail the journal directly. If interrupted, `tickmarkr resume <runId>` replays the journal
 and continues from the last stable state — deterministic, not ephemeral.
 
+### Recover space safely
+
+Preview abandoned checkouts with `tickmarkr clean`. Use `tickmarkr clean --run <run-id>` to narrow the list.
+Review the decisions and sizes, then repeat with `--apply` to remove eligible checkouts. The command
+keeps live, foreign and uncertain owners, branches, recovery refs, journals and reports.
+Staged work needs `--archive-staged` to save the index separately. To preview compression of eligible
+successful worker logs older than 30 days, use `tickmarkr clean --logs-older-than 30`.
+
+The default free-space reserve is 512 MiB. Set `TICKMARKR_MIN_FREE_MIB` to change it.
+A mid-run `disk-space-pause` wakes `wait` with exit 5. Free space on the named volume, check
+`tickmarkr doctor --cached` and resume the same run. See [recovery after an interruption](docs/codebase/RECOVERY.md)
+for preflight refusals, staged work and recovery commands.
+
 ## Usage and cost
 
 Every engagement record includes a **Usage & efficiency** section showing token/window consumption, cost estimates,
@@ -677,6 +690,21 @@ and first-attempt success rate. Cost reporting follows strict honesty rules and 
 
 When running under [herdr](https://herdr.dev), tickmarkr creates a labeled pane-and-tab workspace
 for real-time visibility (optional — omit `--driver herdr` or run headless if preferred).
+
+### Pi Roam
+
+From an existing Pi Roam session use `tickmarkr-pi-roam doctor --cached`. Replace `doctor --cached`
+with any normal tickmarkr command. The companion sets `TICKMARKR_PI_ROAM=1` only for that invocation.
+For a fresh Pi Roam process on macOS, launch the app executable with the marker already set.
+
+```sh
+tickmarkr-pi-roam --launch "/Applications/Pi Roam.app/Contents/MacOS/Pi Roam"
+```
+
+An already running app may reuse its original environment. Check the reported host in your session.
+Herdr, the Herdr app, Orca and Rex retain precedence over the marker. On its own Pi Roam uses
+the subprocess driver in `auto` mode. Watch with `tickmarkr status <run-id> --watch --events`.
+The Pi coding-agent CLI is a separate worker adapter.
 
 ### The Herdr app: hc terminals in task tabs
 

@@ -73,6 +73,11 @@ let homePrev: string | undefined;
 let binDir: string;
 let adapters: WorkerAdapter[];
 
+// Narrow the adapter itself so Vitest can infer the signature of each optional method.
+function hasMethod<K extends "listModels" | "trust">(adapter: WorkerAdapter, key: K): adapter is WorkerAdapter & Required<Pick<WorkerAdapter, K>> {
+  return typeof adapter[key] === "function";
+}
+
 // Shared by the describe below and the top-level enrolment test: the acceptance oracle anchors its
 // -t filter on the runner-visible FULL name (describe titles + test title), so a criterion-titled
 // test cannot live under a describe — it enters and leaves this fixture environment itself.
@@ -93,8 +98,8 @@ const enterCandidateEnv = () => {
     // banner), and probeAll cannot substitute a shell probe for it — leave it live so the fixture
     // binary's own bytes decide installed/authed rather than a mock.
     if (adapter.hardcodedFlags) vi.spyOn(adapter, "probe").mockResolvedValue({ installed: false, authed: false, models: [] });
-    if (adapter.listModels) vi.spyOn(adapter, "listModels").mockResolvedValue([]);
-    if (adapter.trust) vi.spyOn(adapter, "trust").mockReturnValue({ status: "trusted" });
+    if (hasMethod(adapter, "listModels")) vi.spyOn(adapter, "listModels").mockResolvedValue([]);
+    if (hasMethod(adapter, "trust")) vi.spyOn(adapter, "trust").mockReturnValue({ status: "trusted" });
   }
 };
 
@@ -180,12 +185,14 @@ describe("doctor candidate-CLI truth (v1.86 T12)", () => {
       resolveClaudeAliasIdentity: () => undefined,
     });
     const health = JSON.parse(readFileSync(join(repo, ".tickmarkr", "doctor.json"), "utf8")) as Record<string, AuthHealth>;
-    // herdr, host, locale and tickmarkr-binary are ENVIRONMENT rows (driver presence, the launching
-    // host and locale of queue rows 196/197, Q142s self-shadow of the operator's live PATH) — real
-    // truths of the machine, not candidate-CLI matrix content. The self-shadow row fires on any dev
-    // tree versioned ahead of the global install, which is every pre-publish tree by construction.
-    const environmentRows = new Set(["herdr", "host", "visibility", "locale", "tickmarkr-binary"]);
-    const rows = capabilityRows(out).filter((row) => !environmentRows.has(row.id));
+    // Check the new disk diagnostic separately from the candidate CLI matrix. Keep the list of
+    // machine diagnostics explicit so any unexpected CLI still fails the exact row assertions.
+    const matrix = capabilityRows(out);
+    expect(matrix.filter((row) => row.id === "disk")).toEqual([
+      { id: "disk", value: expect.stringMatching(/^\d+ MiB free\b/) },
+    ]);
+    const environmentRows = new Set(["herdr", "host", "visibility", "locale", "tickmarkr-binary", "disk"]);
+    const rows = matrix.filter((row) => !environmentRows.has(row.id));
     const adapterIds = new Set(adapters.map((adapter) => adapter.id));
     const adapterRows = rows.filter((row) => adapterIds.has(row.id));
     const advisoryRows = rows.filter((row) => !adapterIds.has(row.id));

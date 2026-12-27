@@ -1,3 +1,5 @@
+import { markScratch } from "../../src/run/scratch-owner.js";
+import { LOCAL_RUN as LOCAL_SCRATCH } from "../helpers/local-run.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -386,7 +388,10 @@ test("two overlapping verifies of one checkout capture their unleased baselines 
   mkdirSync(stateDir, { recursive: true });
   const deadLeftover = join(stateDir, `base-${base.slice(0, 12)}-${spawnSync("true").pid}-abcdef`);
   const liveLeftover = join(stateDir, `base-${base.slice(0, 12)}-${process.pid}-ghijkl`);
-  for (const dir of [deadLeftover, liveLeftover]) git(repo, "worktree", "add", "--detach", dir, base);
+  for (const dir of [deadLeftover, liveLeftover]) {
+    git(repo, "worktree", "add", "--detach", dir, base);
+    markScratch(repo, dir, "verify-base", base, { pid: Number(basename(dir).split("-")[2]), host: LOCAL_SCRATCH.host.id });
+  }
 
   const errors = vi.spyOn(console, "error").mockImplementation(() => {});
   const waits = () => errors.mock.calls.filter((c) => String(c[0]).includes("waiting for the repository's runner lease")).length;

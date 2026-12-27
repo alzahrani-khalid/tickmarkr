@@ -123,6 +123,10 @@ describe("REN-05 brand sweep — no retired spellings in src", () => {
 describe("v1.31 bin aliases (package.json)", () => {
   test("only `tickmarkr` and `tkr` bin keys point at the identical entry", () => {
     const pkg = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")) as { bin: Record<string, string> };
-    expect(pkg.bin).toEqual({ tickmarkr: "dist/cli/index.js", tkr: "dist/cli/index.js" });
+    expect(pkg.bin).toEqual({
+      tickmarkr: "dist/cli/index.js",
+      tkr: "dist/cli/index.js",
+      "tickmarkr-pi-roam": "hooks/pi-roam/launcher.mjs",
+    });
   });
 });

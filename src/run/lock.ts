@@ -55,8 +55,8 @@ const ownerHost = (host: unknown): string | undefined => {
 /** Why an unverified owner refuses, and the one explicit way out. A Linux host identity holds the boot id and lives
  * on tmpfs, so a restart leaves this machine's own dead lock unverifiable: only the operator can say it stopped. */
 export function unverifiedOwnerText(label: string, owner: { runId?: string; host?: string }, checkout?: string): string {
-  let run = "<run-id>";
-  try { run = parseRunId(owner.runId ?? ""); } catch { /* never print an invalid id inside a command */ }
+  // A holder is a run or a command such as `clean`. Never print anything else inside a command.
+  const run = /^[A-Za-z0-9][A-Za-z0-9_-]{0,200}$/.test(owner.runId ?? "") ? owner.runId! : "<run-id>";
   return `${label} names run ${run} on ${owner.host ? `host ${owner.host}` : "an unidentified host"}, whose daemon cannot be verified from here — check the owning host. `
     + `If that daemon has stopped (a restart also changes a Linux host's identity), run \`tickmarkr unlock ${run} --owner-stopped\`${checkout ? ` in ${checkout}, or here if that checkout is gone` : ""}`;
 }

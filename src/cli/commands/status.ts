@@ -1,3 +1,5 @@
+import { stagedCleanupAdvice } from "../../run/clean.js";
+import { DISK_PAUSE } from "../../run/disk-space.js";
 import { currentRuntimeStop, RUNTIME_CHANGED_EVENT } from "../../run/node-runtime.js";
 import { existsSync } from "node:fs";
 import * as os from "node:os";
@@ -266,7 +268,7 @@ export const decisionEventsFromJournal = (
       ...(typeof event.data.reason === "string" ? { reason: event.data.reason } : {}),
     }];
   }
-  if (event.event === RUNTIME_CHANGED_EVENT && typeof event.data.reason === "string") {
+  if ((event.event === RUNTIME_CHANGED_EVENT || event.event === DISK_PAUSE) && typeof event.data.reason === "string") {
     return [{ ...base, type: "phase-change", tier: "decision", phase: "stopped", reason: sanitizeTaskText(event.data.reason) }];
   }
   if (event.event === "run-end") {
@@ -1586,7 +1588,10 @@ const renderFrame = (
     }, supersededBy ? { human: 0, failed: 0 } : undefined).map(sanitizeTaskText)
     : [];
   // Row 581: each removed task named once, with its cause, beside the lead — never as a task-state row.
-  const removedRows = removedLines(inputs?.removed ?? []).map(sanitizeTaskText);
+  const removedRows = [
+    ...removedLines(inputs?.removed ?? []),
+    ...(runId && daemon.state !== "alive" ? stagedCleanupAdvice(cwd, runId) : []),
+  ].map(sanitizeTaskText);
   // Row 339 (D-2181 D5): a check the CURRENT fold closed by supersede reads closed, from its fixing head and verify record.
   const closedLines = (owed?.superseded ?? []).map((closed) => {
     const check = owed!.acceptedRisk.find((o) => o.id === closed.id);

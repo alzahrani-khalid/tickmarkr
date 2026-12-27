@@ -34,8 +34,12 @@ const DRIVER_DESC: Record<Driver, string> = {
 // Queue row 391 (D-2187 add.263): inside a detected Rex pane auto still resolves to subprocess, and says why.
 const REX_AUTO_DESC = "auto — resolves to subprocess here (Rex detected, no Rex driver: running headless)";
 
-export function driverDescription(driver: Driver, host: DetectedHost = detectedHost(), rex: boolean = captureHost().rex === true): string {
-  if (driver === "auto") return host === "subprocess" && rex ? REX_AUTO_DESC : `auto — resolves to ${host} here`;
+const PI_ROAM_AUTO_DESC = "auto — resolves to subprocess here (Pi Roam detected, no native driver)";
+
+export function driverDescription(driver: Driver, host: DetectedHost = detectedHost(), rex?: boolean): string {
+  const snapshot = captureHost();
+  if (driver === "auto" && host === "subprocess" && snapshot.piRoam) return PI_ROAM_AUTO_DESC;
+  if (driver === "auto") return host === "subprocess" && (rex ?? snapshot.rex) ? REX_AUTO_DESC : `auto — resolves to ${host} here`;
   return DRIVER_DESC[driver];
 }
 const VISIBILITY: readonly VisibilityLlm[] = ["pane", "headless"];
@@ -242,9 +246,9 @@ export function InitWizardApp({ fields, frameColumns = 74 }: { fields: InitWizar
         <Text> </Text>
         {rendered}
       </Box>
-      {/* Row 391: the Rex sentence wraps rather than clipping; every other description keeps its clip. */}
-      {rows[cursor].desc === REX_AUTO_DESC
-        ? <Text dimColor wrap="wrap">{` ${REX_AUTO_DESC}`}</Text>
+      {/* Row 391: wrap host-specific explanations so the detected host stays visible. */}
+      {rows[cursor].desc === REX_AUTO_DESC || rows[cursor].desc === PI_ROAM_AUTO_DESC
+        ? <Text dimColor wrap="wrap">{` ${rows[cursor].desc}`}</Text>
         : <Text dimColor>{` ${clip(rows[cursor].desc, width - 2)}`}</Text>}
       <KeyBar
         binds={[

@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { allAdapters, writeDoctor } from "../../src/adapters/registry.js";
 import { channelsFromConfig, type WorkerAdapter } from "../../src/adapters/types.js";
@@ -11,6 +11,7 @@ import { codexCommitHeadline } from "../../src/adapters/codex-commit-check.js";
 import { harnessLine, resolveHarness } from "../../src/cli/harness.js";
 import { run } from "../../src/cli/commands/run.js";
 import { graphDefinitionHash, loadGraph, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
+import * as diskSpace from "../../src/run/disk-space.js";
 import { Journal } from "../../src/run/journal.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { authedModels, makeRepo, NO_TESTS_DECLARATION } from "../helpers/tmprepo.js";
@@ -782,13 +783,17 @@ describe("v1.86 T3 autoPrefer deleted — plan and doctor surfaces", () => {
   test("non-TTY doctor stdout stays deterministic across repos with no auto-prefer lines (golden pins hold)", async () => {
     const stdoutTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
     Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: false });
+    // Creating the second repo can change free space between otherwise identical reports.
+    const freeSpace = vi.spyOn(diskSpace, "availableMiB").mockReturnValue(4096);
     try {
       const out = await doctor(["--"], makeRepo({ "keep.txt": "x" }), ADAPTERS5_STUB);
+      expect(out).toContain("4096 MiB free");
       expect(out).not.toMatch(/prefer \S+ \(auto\):/);
       expect(out).not.toContain("auto-modernized");
       const out2 = await doctor(["--"], makeRepo({ "keep.txt": "x" }), ADAPTERS5_STUB);
       expect(out2).toBe(out);
     } finally {
+      freeSpace.mockRestore();
       if (stdoutTTY) Object.defineProperty(process.stdout, "isTTY", stdoutTTY);
       else delete (process.stdout as { isTTY?: boolean }).isTTY;
     }

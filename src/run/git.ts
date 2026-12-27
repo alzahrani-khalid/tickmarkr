@@ -1,3 +1,4 @@
+import { requireDiskSpace } from "./disk-space.js";
 import { HOST_DEADLINE_CHECK_MS, HostClock, pollHostDeadline, type HostInterruption, type TimeoutObservation } from "./host-interruption.js";
 import type { CommandReceiptAttribution, ShellReceipt } from "./protocol.js";
 import { observeVerificationReceipt, observeVerificationSpawn, verificationInvocationContext, verificationJobEnvironment } from "./verification-job.js";
@@ -1298,6 +1299,7 @@ export async function addDetachedWorktree(cwd: string, dir: string, commitish: s
 }
 
 async function addDetachedWorktreeHeld(cwd: string, dir: string, commitish: string, timeoutMs: number, logHead: boolean, signal?: AbortSignal): Promise<ShResult> {
+  requireDiskSpace(dir, "detached");
   // 2.8.1 T1 (ANL-023 §7.1): `logHead` writes the new checkout's HEAD reflog whatever the repository's
   // core.logAllRefUpdates says, so a later HEAD move by any command is appended to an established witness.
   const git = logHead ? "git -c core.logAllRefUpdates=always" : "git";
@@ -1497,30 +1499,47 @@ export async function cleanupRunWorktrees(
     producer: (task: string) => PreserveProducer;
     append: (event: string, task: string | undefined, data: Record<string, unknown>) => void;
     failed: (data: Record<string, unknown>) => void;
+    /** An explicit operator archive in addition to the working tree. */
+    archiveIndex?: boolean;
+    preflight?: (task: string, dir: string) => void;
+    confirm?: (head: string, recovery: string | undefined, staged: string | undefined, task: string, dir: string) => void;
   },
 ): Promise<void> {
   for (const task of new Set(opts.removeTaskIds)) {
     const dir = worktreePath(repo, `${branch}--${task}`);
     if (!existsSync(dir)) continue;
     try {
+      opts.preflight?.(task, dir);
       const head = await gitHead(dir);
       const producer = opts.producer(task);
+      const indexRef = opts.archiveIndex ? await archiveIndex(dir, head) : undefined;
+      if (indexRef) opts.append("worktree-index-archived", task, { ref: indexRef, head, by: opts.by });
       let ref = await preserveWorktree(dir, producer, repo);
       if (!ref) {
         const merged = await shGit(`git merge-base --is-ancestor ${shq(head)} ${shq(`refs/heads/${branch}`)}`, repo);
         if (merged.code !== 0 && merged.code !== 1) throw new Error(merged.stderr || merged.stdout || "ancestry comparison failed");
         if (merged.code === 1) {
           ref = `refs/tickmarkr/preserved/${head}`;
-          await shGitOk(`git update-ref ${shq(ref)} ${shq(head)}`, repo);
+          await pinRecoveryRef(repo, ref, head);
         }
       }
       // Queue row 240 (D-2138 add.4): a disposable preservation index never sees staged-only bytes.
       const staged = await shGit(`git diff-index --cached --name-only --diff-filter=ACMRT -z ${shq(ref ?? head)} --`, dir);
-      if (staged.code !== 0 || staged.stdout.length) throw new Error(staged.stderr || "staged bytes are absent from the recovery tree");
+      if (staged.code !== 0) throw new Error(staged.stderr || "could not verify the checkout index");
+      if (staged.stdout.length && !indexRef) {
+        // A tracked edit in the worktree alone also differs from the real index.
+        // Explicit cleanup proves that index is still HEAD, then verifies both trees byte by byte.
+        const unchanged = opts.confirm && await shGit(`git diff-index --cached --quiet ${shq(head)} --`, dir);
+        if (unchanged?.code !== 0) throw new Error("staged bytes are absent from the recovery tree");
+      }
       if (ref) opts.append("worktree-preserved", task, { ref, ...producerFields(producer), by: opts.by });
-      if (ref) opts.append("worktree-removed", undefined, { task, dir, head, ref, by: opts.by });
       // Queue row 240 (D-2138): unlike rollback, a refused deletion must never fall through to rm -rf.
-      await withWorktreeAdmin(() => shGitOk(`git worktree remove --force ${shq(dir)}`, repo));
+      await withWorktreeAdmin(() => {
+        opts.confirm?.(head, ref, indexRef, task, dir);
+        // Before the removal: resume carries the saved work forward from this row, so a cut must never lose it.
+        if (ref) opts.append("worktree-removed", undefined, { task, dir, head, ref, by: opts.by });
+        return shGitOk(`git worktree remove --force ${shq(dir)}`, repo);
+      });
     } catch (error) {
       try { opts.failed({ run: opts.run, task, dir, error: error instanceof Error ? error.message : String(error) }); }
       catch { /* Queue row 240 (D-2138): cleanup never replaces the run's outcome, even with an unwritable journal. */ }
@@ -1558,6 +1577,31 @@ const producerLabel = (producer: PreserveProducer): string => {
   return f.producerAttempt === undefined ? f.producer : `${f.producer} attempt ${f.producerAttempt}`;
 };
 
+// Old recovery handles belong to the operator. Never retarget one, including
+// a symbolic ref. Repeated attempts may safely find the identical direct pin.
+async function pinRecoveryRef(cwd: string, ref: string, commit: string): Promise<void> {
+  const existing = await shGit(`git symbolic-ref -q ${shq(ref)}`, cwd);
+  if (existing.code !== 1) throw new Error(`cannot create recovery ref ${ref}: symbolic or unreadable`);
+  const create = await shGit(`git update-ref --no-deref ${shq(ref)} ${shq(commit)} ''`, cwd);
+  if (create.code === 0) return;
+  const sym = await shGit(`git symbolic-ref -q ${shq(ref)}`, cwd);
+  if (sym.code === 1 && (await shGitOk(`git rev-parse --verify ${shq(ref)}`, cwd)).trim() === commit) return;
+  throw new Error(`cannot create recovery ref ${ref}: ${create.stderr.trim()}`);
+}
+
+const recoveryIdentity = "GIT_AUTHOR_NAME=tickmarkr GIT_AUTHOR_EMAIL=tickmarkr@localhost "
+  + "GIT_COMMITTER_NAME=tickmarkr GIT_COMMITTER_EMAIL=tickmarkr@localhost";
+
+async function archiveIndex(cwd: string, head: string): Promise<string> {
+  const tree = (await shGitOk("git write-tree", cwd)).trim();
+  const commit = (await shGitOk(
+    `${recoveryIdentity} git commit-tree ${shq(tree)} -p ${shq(head)} -m 'tickmarkr: archive staged worktree'`, cwd,
+  )).trim();
+  const ref = `refs/tickmarkr/archive/${commit}`;
+  await pinRecoveryRef(cwd, ref, commit);
+  return ref;
+}
+
 /**
  * Preserve the bytes an existing checkout holds before recreation removes it.
  *
@@ -1588,14 +1632,12 @@ export async function preserveWorktree(cwd: string, producer: PreserveProducer =
 
     // Do not depend on consumer-level identity configuration: this is an engine recovery object,
     // not an authored project commit. Its HEAD parent makes the preserved tree directly inspectable.
-    const identity = "GIT_AUTHOR_NAME=tickmarkr GIT_AUTHOR_EMAIL=tickmarkr@localhost "
-      + "GIT_COMMITTER_NAME=tickmarkr GIT_COMMITTER_EMAIL=tickmarkr@localhost";
     const commit = (await shGitOk(
-      `${identity} git commit-tree ${shq(tree)} -p HEAD -m ${shq(PRESERVE_COMMIT_SUBJECT)} -m ${shq(`${PRESERVE_PRODUCER_TRAILER}: ${producerLabel(producer)}`)}`,
+      `${recoveryIdentity} git commit-tree ${shq(tree)} -p HEAD -m ${shq(PRESERVE_COMMIT_SUBJECT)} -m ${shq(`${PRESERVE_PRODUCER_TRAILER}: ${producerLabel(producer)}`)}`,
       cwd,
     )).trim();
     const ref = `refs/tickmarkr/preserved/${commit}`;
-    await shGitOk(`git update-ref ${shq(ref)} ${shq(commit)}`, cwd);
+    await pinRecoveryRef(cwd, ref, commit);
     return ref;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -1623,6 +1665,7 @@ export async function createWorktree(repo: string, branch: string, baseRef: stri
 async function createWorktreeHeld(repo: string, branch: string, baseRef: string): Promise<string> {
   branch = await resolveTaskBranch(repo, branch);
   const dir = join(tickmarkrDir(repo), WORKTREES_DIR, sanitize(branch));
+  requireDiskSpace(dir, "task");
   // the worktree capability: a branch add, whose symbolic HEAD keeps the ref-store pin (see OwnGitCapability); a raced
   // add is rolled back, its branch restored to the prior head withBranchSafety checked or deleted when it is new
   const cmd = `git worktree add -B ${shq(branch)} ${shq(dir)} ${shq(baseRef)}`;
@@ -1857,7 +1900,12 @@ export async function changeRepresented(cwd: string, commit: string, dest = "HEA
 
 // v2.6.8 T2: through the trusted common directory derived once from `repo`'s layout, never `repo`'s mutable commondir,
 // so a checkout is removed even while that commondir stays hostile (see dropWorktree)
-export async function removeWorktree(repo: string, dir: string): Promise<void> {
+export async function removeWorktree(repo: string, dir: string, options?: { registeredOnly: true }): Promise<void> {
+  if (options?.registeredOnly) {
+    // Recovery must never fall back to recursive deletion or a repository-wide prune.
+    await withWorktreeAdmin(() => shGitOk(`git worktree remove --force ${shq(dir)}`, repo));
+    return;
+  }
   await dropWorktree(trustedCommonDir(repo), { dir });
 }
 

@@ -11,7 +11,7 @@ import { configTemplate, DEFAULT_CONFIG, globalConfigDir, loadConfig, type Tickm
 import { LEGACY_PREFIX, specTemplate } from "../../compile/native.js";
 import { BANNER, kvRow, legend, rule, statusRow, title } from "../../brand.js";
 import { stateDirName, tickmarkrDir } from "../../graph/graph.js";
-import { classifyHost, resolveDriver } from "../../drivers/index.js";
+import { captureHost, classifyHost, resolveDriver } from "../../drivers/index.js";
 import { protectedFolderFinding } from "../../drivers/host-env.js";
 import { canonicalWorktreePath } from "../../drivers/orca.js";
 import { gitSync, WORKTREES_DIR } from "../../run/git.js";
@@ -921,6 +921,7 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
     : await doctor([], cwd, adapters, { banner: false, compact: interactive, globalDir: gdir, askKey: io.askKey, askedKey });
   // Non-interactive surfaces end with the readiness card: doctor's returned report is discarded
   // (its stderr disclosure already ran) and the card reads the health doctor recorded.
+  if (captureHost(env).piRoam) notes.push(hostRows(env, cfg.visibility.llm, cfg.driver)[0]!.detail);
   const card = interactive ? [] : initCardRows(cwd, cfg, adapters, (reused ? health : readDoctor(cwd)) ?? {});
   if (!interactive && !reused) doc = "";
 

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFil
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { execSync } from "node:child_process";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, assert, describe, expect, test, vi } from "vitest";
 import { claudeCode } from "../../src/adapters/claude-code.js";
 import { codex } from "../../src/adapters/codex.js";
 import { cursorAgent } from "../../src/adapters/cursor-agent.js";
@@ -16,11 +16,12 @@ import * as registry from "../../src/adapters/registry.js";
 import { discoverChannels, flagDriftWarnings, missingDeclaredFlags, modelAuthExclusions, probeAll, probeModels, readDoctor, writeDoctor } from "../../src/adapters/registry.js";
 import { modelLints } from "../../src/adapters/model-lints.js";
 import { DEFAULT_CONFIG, loadConfig } from "../../src/config/config.js";
-import { channelsFromConfig, modelAuthed, shq, type WorkerAdapter } from "../../src/adapters/types.js";
+import { channelsFromConfig, modelAuthed, shq, type AuthHealth, type WorkerAdapter } from "../../src/adapters/types.js";
 import { doctor } from "../../src/cli/commands/doctor.js";
 import { plan } from "../../src/cli/commands/plan.js";
 import { saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
+import * as diskSpace from "../../src/run/disk-space.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 const stub = (id: string) =>
@@ -40,6 +41,7 @@ const NON_TTY_DOCTOR_PIN = `tickmarkr doctor — capability matrix:
   ✓ pi             installed
   ✗ herdr          not detected — subprocess driver will be used
   ✓ host           no herdr, Herdr app or Orca host — seats run headless on the subprocess driver with no daemon board
+  ✓ disk           4096 MiB free, 0 bytes reclaimable (estimate)
   ✓ locale         LANG=en_US.UTF-8
 workspace trust:
   = n/a (5): claude-code, codex, cursor-agent, opencode, pi
@@ -300,8 +302,8 @@ describe("model auth probes", () => {
     const repo = mkdtempSync(join(tmpdir(), "tickmarkr-auth-probe-error-"));
     const script = join(repo, "fake.json");
     writeFileSync(script, JSON.stringify({ tasks: {} }));
-    const fake = new FakeAdapter(script);
-    (fake as WorkerAdapter & { probeConcurrency: number }).probeConcurrency = 1;
+    const fake: WorkerAdapter = new FakeAdapter(script);
+    fake.probeConcurrency = 1;
     const calls = new Map<string, number>();
     vi.spyOn(fake, "headlessCommand").mockImplementation((_prompt, model) => {
       calls.set(model, (calls.get(model) ?? 0) + 1);
@@ -444,10 +446,10 @@ describe("model auth probes", () => {
   // The public export omits the private assessment record; the private suite must replay its bytes in place.
   test.skipIf(!existsSync(QWEN_PROBE_CAPTURE_DIR))("test: a model probe whose adapter parse classifies the replayed unknown-model capture as startup-failure records the decoded API error naming 401 and Invalid API-key as its reason while an adapter whose parse yields no startup failure keeps the generic tail whereas a probe that records the event stream tail for the decoded case fails", async () => {
     const repo = mkdtempSync(join(tmpdir(), "tickmarkr-qwen-probe-reason-"));
-    const parsedQwen = { ...qwen, id: "probe-qwen", channels: () => [{ adapter: "probe-qwen", vendor: "alibaba", model: "qwen-unknown", channel: "api", tier: "mid" as const }] };
+    const parsedQwen: WorkerAdapter = { ...qwen, id: "probe-qwen", channels: () => [{ adapter: "probe-qwen", vendor: "alibaba", model: "qwen-unknown", channel: "api", tier: "mid" }] };
     const cfg = structuredClone(DEFAULT_CONFIG);
     cfg.tiers["probe-qwen"] = { vendor: "alibaba", channel: "api", models: { "qwen-unknown": "mid" } };
-    const health = { "probe-qwen": { installed: true, authed: true, models: [] } };
+    const health: Record<string, AuthHealth> = { "probe-qwen": { installed: true, authed: true, models: [] } };
     const capture = readFileSync(
       join(QWEN_PROBE_CAPTURE_DIR, "unknown-model-live.stdout"),
       "utf8",
@@ -482,7 +484,7 @@ describe("model auth probes", () => {
     generic.channels = () => [{ adapter: "generic", vendor: "x", model: "m", channel: "api", tier: "mid" }];
     const genericCfg = structuredClone(DEFAULT_CONFIG);
     genericCfg.tiers.generic = { vendor: "x", channel: "api", models: { m: "mid" } };
-    const genericHealth = { generic: { installed: true, authed: true, models: [] } };
+    const genericHealth: Record<string, AuthHealth> = { generic: { installed: true, authed: true, models: [] } };
     shMock.mockResolvedValue({ code: 1, stdout: capture, stderr: "", timedOut: false });
     try {
       await probeModels(genericCfg, repo, [generic], genericHealth);
@@ -560,8 +562,8 @@ describe("model auth probes", () => {
     const repo = mkdtempSync(join(tmpdir(), "tickmarkr-probe-conc-one-"));
     const script = join(repo, "fake.json");
     writeFileSync(script, JSON.stringify({ tasks: {} }));
-    const fake = new FakeAdapter(script);
-    (fake as WorkerAdapter & { probeConcurrency: number }).probeConcurrency = 1;
+    const fake: WorkerAdapter = new FakeAdapter(script);
+    fake.probeConcurrency = 1;
     vi.spyOn(fake, "headlessCommand").mockImplementation((_prompt, model) => `printf ${model}`);
     const gitMock = await import("../../src/run/git.js");
     const shMock = gitMock.sh as unknown as ReturnType<typeof vi.fn>;
@@ -810,14 +812,16 @@ describe("v1.34 T3 probe progress", () => {
     await probeModels(cfg, repo, [fake], health);
 
     for (const model of ["fake-1", "fake-denied"]) {
-      expect(health.fake.modelAuth?.[model].durationMs, model).toEqual(expect.any(Number));
-      expect(health.fake.modelAuth?.[model].durationMs, model).toBeGreaterThanOrEqual(0);
+      const verdict = health.fake.modelAuth?.[model];
+      assert(verdict && "durationMs" in verdict, model);
+      expect(verdict.durationMs, model).toEqual(expect.any(Number));
+      expect(verdict.durationMs, model).toBeGreaterThanOrEqual(0);
     }
   });
 
   const fixedDoctorReport = async (check?: (out: string, repo: string, adapters: WorkerAdapter[]) => Promise<void>) => {
-    // The host and locale rows read the launching environment: fix every variable they consult.
-    for (const key of ["HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "TERM_PROGRAM", "ORCA_TERMINAL_HANDLE", "CLAUDE_CODE_ENTRYPOINT", "LC_ALL", "LC_CTYPE"]) {
+    // Hold the host, disk and locale inputs constant for the complete stdout comparison.
+    for (const key of ["HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "TERM_PROGRAM", "ORCA_TERMINAL_HANDLE", "TICKMARKR_PI_ROAM", "TICKMARKR_MIN_FREE_MIB", "CLAUDE_CODE_ENTRYPOINT", "LC_ALL", "LC_CTYPE"]) {
       vi.stubEnv(key, undefined);
     }
     vi.stubEnv("LANG", "en_US.UTF-8");
@@ -836,6 +840,7 @@ describe("v1.34 T3 probe progress", () => {
     } catch {
       process.env.PATH = emptyPath;
     }
+    const space = vi.spyOn(diskSpace, "availableMiB").mockReturnValue(4096);
     const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     Object.defineProperty(process.stderr, "isTTY", { configurable: true, value: false });
     Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: false });
@@ -859,6 +864,7 @@ describe("v1.34 T3 probe progress", () => {
       await check?.(out, repo, adapters);
     } finally {
       vi.unstubAllEnvs();
+      space.mockRestore();
       stderrSpy.mockRestore();
       if (pathPrev !== undefined) process.env.PATH = pathPrev;
       else delete process.env.PATH;
@@ -923,8 +929,8 @@ describe("OBS-31 probeCwd", () => {
     const repo = mkdtempSync(join(tmpdir(), "tickmarkr-probe-neutral-"));
     const script = join(repo, "fake.json");
     writeFileSync(script, JSON.stringify({ tasks: {} }));
-    const fake = new FakeAdapter(script);
-    (fake as WorkerAdapter & { probeCwd: "neutral" }).probeCwd = "neutral";
+    const fake: WorkerAdapter = new FakeAdapter(script);
+    fake.probeCwd = "neutral";
     vi.spyOn(fake, "headlessCommand").mockReturnValue("printf OK");
     const cfg = structuredClone(DEFAULT_CONFIG);
     cfg.tiers.fake = { vendor: "fake", channel: "sub", models: { "fake-1": "mid" } };
