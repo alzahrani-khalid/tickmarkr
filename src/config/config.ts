@@ -557,6 +557,7 @@ export const TickmarkrConfigSchema = z.object({
           ? `unsupported stack size ${input}; only 1 is supported`
           : "stack size must be a positive integer",
       }).default(DEFAULT_STACK_MAX),
+      candidateProof: z.boolean().optional().describe("Publish a task only after the full tests pass on its exact merged commit. Off unless true; needs a test command."),
     }).default({ max: DEFAULT_STACK_MAX }),
     // Queue row 575: globs naming recorded JSON fixtures; only the closed data fixture class rule admits a path.
     dataFixtures: z.array(z.string().min(1)),

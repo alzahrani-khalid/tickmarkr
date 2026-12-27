@@ -6,6 +6,7 @@ import { calmWindowReady, waitForCalmWindow } from "../gates/baseline.js";
 import { persistTestCost, type TestCostRow } from "../gates/test-cost.js";
 import { executionSignal } from "./execution-budget.js";
 import { effectiveEvents, physicalLine, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, TASK_REMOVED_EVENT, type Journal } from "./journal.js";
+import { sameNodeVersions, type NodeVersions } from "./node-runtime.js";
 import { candidateReservations, readAccountingJournal, refusedLedger } from "./recovery.js";
 import { candidateTimeoutShaped, verifyCandidate, type CandidateVerification, type VerifyCandidateOptions } from "./stack-verify.js";
 import { createStackProofReader, type StackProofJob } from "./stack-proof.js";
@@ -21,6 +22,8 @@ export interface CandidateRoundOptions extends Pick<VerifyCandidateOptions, "rep
   singleExecution?: true;
   /** The physical slot of the effective release supplying this execution, when operator-funded. */
   approvalLine?: number;
+  /** The Node runtimes of the gated checkout: a recorded red is lent only to a round under the same ones. */
+  nodeVersions?: NodeVersions;
   /** Enter the test phase before any runner or repository admission wait. */
   enterTestPhase?: () => void;
   /** Runs with independently sealed proofs, before publishing the pair. */
@@ -84,9 +87,9 @@ export async function settleCandidateRound(options: CandidateRoundOptions): Prom
       }
     }
     const subjectSpend = new Set(candidateReservations(read.events, taskId, subject));
-    const spend = own.filter(row => row.event === "stack-reservation"
-      && (row.data.closeKey === binding.closeKey || (approvalLine === undefined
-        ? subjectSpend.has(row) : read.events.indexOf(row) > releaseAt)));
+    // One execution per subject and operator decision: a later approval of this task funds one more, a restart does not.
+    const spend = own.filter(row => row.event === "stack-reservation" && (row.data.closeKey === binding.closeKey
+      || (read.events.indexOf(row) > releaseAt && subjectSpend.has(row))));
     return { read, joinRow, closeRow, spend };
   };
 
@@ -95,10 +98,14 @@ export async function settleCandidateRound(options: CandidateRoundOptions): Prom
     const { read, spend } = authorization();
     if (spend.length) {
       const lastSpend = spend.at(-1)!;
-      const execution = [...(read.candidate?.executions.values() ?? [])].find(entry =>
-        entry.job.taskId === taskId && matches(entry.job) && entry.job.rawS === rawS
-        && lastSpend.data.jobKey === entry.job.jobKey);
-      if (!execution) return unproved("the candidate's reserved execution has no verified completion");
+      const executions = [...(read.candidate?.executions.values() ?? [])].filter(entry => entry.job.taskId === taskId);
+      const execution = executions.find(entry => matches(entry.job) && entry.job.rawS === rawS && lastSpend.data.jobKey === entry.job.jobKey)
+        // The same work already failed its full tests under this decision: that red stands, it is not an unproved run.
+        ?? executions.find(entry => entry.outcome === "failed" && lastSpend.data.jobKey === entry.job.jobKey
+          && read.events.some(row => row.event === "stack-join" && row.taskId === taskId
+            && row.data.joinKey === entry.job.joinKey && row.data.subject === subject)
+          && options.nodeVersions !== undefined && sameNodeVersions((entry.row.data as Record<string, unknown>).nodeVersions, options.nodeVersions));
+      if (!execution) return unproved("the full test run already started for this work has no verified result");
       const { data } = execution.row;
       const test = { ...data, details: typeof data.details === "string" ? data.details : "candidate test completed" };
       const gates = execution.proofs.filter(proof => proof.opening.gate !== "test").map(proof => ({
@@ -190,7 +197,7 @@ export async function settleCandidateRound(options: CandidateRoundOptions): Prom
         ...meta, ...test, meta, ...keys, executionKey, branch: joinRow.data.branch, commit: subject,
         subjectHead: control.gatedHead, tree: control.roundTree, E: joinRow.data.E, S: rawS, measuredTree: closeRow.data.tree,
         originRunRoot: journal.dir, testExecution: "executed", fullSuite: true,
-        ...(testCost ? { testCost } : {}),
+        ...(testCost ? { testCost } : {}), ...(options.nodeVersions ? { nodeVersions: options.nodeVersions } : {}),
       };
       journal.append("gate-result", taskId, data);
       journal.append("stack-job-complete", taskId, {

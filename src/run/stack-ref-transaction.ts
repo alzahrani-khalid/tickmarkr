@@ -621,7 +621,7 @@ function history(store: Backend, ref: string, current: string): string {
   }
   let previous = "0".repeat(store.oidLength);
   for (const line of body.slice(0, -1).split("\n")) {
-    const entry = /^([0-9a-f]+) ([0-9a-f]+) [^\r\n\0\t]+ [0-9]+ [+-][0-9]{4}\t[^\r\n\0]*$/.exec(line);
+    const entry = /^([0-9a-f]+) ([0-9a-f]+) [^\r\n\0\t]+ [0-9]+ [+-][0-9]{4}(?:\t[^\r\n\0]*)?$/.exec(line);
     if (!entry || entry[1] !== previous || !rawOid(store, entry[2])) {
       throw new Error(`discontinuous integration ref history at ${path}`);
     }

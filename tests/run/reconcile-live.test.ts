@@ -6,7 +6,7 @@ import { execSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test } from "vitest";
 import { randomUUID } from "node:crypto";
 import { LOCAL_RUN, seedEngagement } from "../helpers/local-run.js";
 import { FakeAdapter } from "../../src/adapters/fake.js";
@@ -208,6 +208,12 @@ test("rolePaneNameFromPrompt folds the adjudicator's -r2 into attempt+2, distinc
 // window polling a closed slot's stale buffer) dies within seconds of the test ending.
 function paneWorld(seed: string[] = [], opts: { missClose?: boolean; capWaitMs?: number } = {}) {
   const inner = new SubprocessDriver();
+  // keepPanes: forever must survive the daemon's exit snapshot. Once assertions
+  // finish, reap only the fixture's own subprocesses without changing the pane log.
+  const pending = new Map<string, Slot>();
+  onTestFinished(async () => {
+    await Promise.all(Array.from(pending.values(), slot => inner.close(slot)));
+  });
   const live = new Set<string>(seed); // pane names — canonical when the call site passed `owned`
   const byId = new Map<string, string>();
   const ops: { kind: "slot" | "close"; name: string }[] = [];
@@ -217,6 +223,7 @@ function paneWorld(seed: string[] = [], opts: { missClose?: boolean; capWaitMs?:
     interactive: false,
     async slot(cwd: string, name: string, o?: SlotOpts) {
       const s = await inner.slot(cwd, name);
+      pending.set(s.id, s);
       const paneName = o?.owned ? formatOwnedName(o.owned) : name;
       live.add(paneName);
       byId.set(s.id, paneName);
@@ -233,7 +240,8 @@ function paneWorld(seed: string[] = [], opts: { missClose?: boolean; capWaitMs?:
       const n = byId.get(s.id) ?? s.name;
       ops.push({ kind: "close", name: n });
       if (!opts.missClose) live.delete(n); // missClose: the daemon's close silently fails to reap the pane
-      return inner.close(s);
+      await inner.close(s);
+      pending.delete(s.id);
     },
     worktree: inner.worktree.bind(inner),
     async reconcile(desired: Set<string>, activeRunId: string, reconcileOpts) {

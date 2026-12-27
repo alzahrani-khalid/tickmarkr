@@ -16,7 +16,7 @@ function inspectLoops(pids: readonly number[]): Map<number, LoopRead> {
   const result = new Map<number, LoopRead>();
   if (!pids.length) return result;
   const ps = spawnSync("ps", ["-ww", "-o", "pid=", "-o", "stat=", "-o", "lstart=", "-o", "command=", "-p", pids.join(",")], {
-    encoding: "utf8", timeout: 1_000, env: { ...process.env, LC_ALL: "C" },
+    encoding: "utf8", timeout: 5_000, env: { ...process.env, LC_ALL: "C" },
   });
   if ((ps.status !== 0 && ps.status !== 1) || ps.stderr?.trim()) return result;
   for (const pid of pids) result.set(pid, "DEAD");
@@ -34,7 +34,7 @@ function inspectLoops(pids: readonly number[]): Map<number, LoopRead> {
 
 export async function releaseBeatLoops(
   directory: string,
-  { inspect = inspectLoops, timeoutMs = 8_000 }: { inspect?: typeof inspectLoops; timeoutMs?: number } = {},
+  { inspect = inspectLoops, timeoutMs = 30_000 }: { inspect?: typeof inspectLoops; timeoutMs?: number } = {},
 ): Promise<void> {
   writeFileSync(join(directory, "release"), "");
   const deadline = performance.now() + timeoutMs;

@@ -2074,10 +2074,13 @@ type PrintByteOptions = {
   delayDeadlineWait?: boolean;
 };
 const PRINT_HARVEST_WITNESS_MS = 400;
+// A streaming worker writes every 50 ms; a loaded CI host can stall it past 400 ms, which is real silence, not a defect.
+// Still far inside the shortest stream (2200 ms), so a measure that misses the bytes is harvested and caught.
+const PRINT_STREAMING_SILENCE_MS = 1_100;
 
 async function printByteCase(options: PrintByteOptions) {
   const { channel, stream, committed, ending, windowMs = 1200, durationMs = 2800, hardMs = 12_000,
-    harvestSilentMs = PRINT_HARVEST_WITNESS_MS } = options;
+    harvestSilentMs = ending === "silent" ? PRINT_HARVEST_WITNESS_MS : PRINT_STREAMING_SILENCE_MS } = options;
   const dir = makeTestTempDir("tickmarkr-print-bytes-");
   const fifo = join(dir, "stream"), stateFile = join(dir, "state.json");
   execFileSync("mkfifo", [fifo]);

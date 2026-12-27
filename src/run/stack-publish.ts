@@ -162,7 +162,9 @@ export function observeRef(repo: string, ref: string): { kind: "missing" } | { k
 export function stackFoldFor(journal: Journal, events: readonly JournalEvent[] = journal.read()): StackFold {
   const repo = join(journal.dir, "..", "..", "..");
   const start = events.find(row => row.event === "stack-job-start");
-  const result = events.find(row => row.event === "gate-result" && typeof row.data.originRunRoot === "string");
+  // Only a candidate's own row names this run's proof root; a reused verdict may name another run's.
+  const result = events.find(row => row.event === "gate-result" && typeof row.data.executionKey === "string"
+    && typeof row.data.originRunRoot === "string");
   const recorded = result?.data.originRunRoot;
   const inputs: StackFoldInputs = {
     runId: journal.runId,

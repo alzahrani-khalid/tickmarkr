@@ -2,6 +2,12 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.39.0 — test the exact merged result
+
+- Set `gates.stack.candidateProof: true` to run the full tests, plus your configured build and lint, on each task's exact merged commit before the integration branch moves. Two tasks that pass alone but break each other no longer both land. The second goes back for repair, or waits for your decision when the failure is outside its files. It is off by default, and then runs behave as in 2.38.0. See [the README](README.md#test-the-exact-merged-result-before-it-lands).
+- With it on, approvals, rechecks, `--waive` and resumes go through the same test. A run started with it keeps it on resume. An interrupted publication is finished or left alone, never repeated.
+- It needs a test command, configured or detected. Candidates are tested one at a time, so projects with very short suites and several parallel tasks can finish later.
+
 ## v2.38.0 — Pi Roam and disk safety
 
 - `tickmarkr-pi-roam` declares the launch environment for one command or a fresh app process. Diagnostics and the journal distinguish Pi Roam from the worker adapter. Existing driver choices take precedence.

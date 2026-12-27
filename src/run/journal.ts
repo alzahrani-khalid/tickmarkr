@@ -4119,7 +4119,8 @@ function publicationFamily(path: string, prefix: JournalEvent[], rows: JournalEv
           && settled.data.transactionKey === prior.data.transactionKey && settled.data.joinKey === prior.data.joinKey
           && settled.data.E === prior.data.E))))) return;
   if (next.event === "stack-join") {
-    const dispatch = lastWhere(current, (prior) => prior.taskId === next.taskId && prior.event === "task-dispatch");
+    const dispatch = lastWhere(current, (prior) => prior.taskId === next.taskId
+      && (prior.event === "task-dispatch" || prior.event === "candidate-dispatch"));
     if (!open || !dispatch || dispatch.data.attempt !== next.data.attempt
       || next.data.engagementKey !== (engagement.data.engagementKey ?? engagement.ts)) return;
   }

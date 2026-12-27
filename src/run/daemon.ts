@@ -29,6 +29,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdt
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { batchedProcessProbes, runnerPids } from "./suite-census.js";
 import { parse, stringify } from "yaml";
 import { BOOTSTRAP_FAILURE_RE, classifyDeadChannel, classifyTransientCapacity, trailerPattern, writePrompt } from "../adapters/prompt.js";
@@ -54,7 +55,7 @@ import { herdrSealShellPrefix, MAX_BUF, SubprocessDriver } from "../drivers/subp
 import { formatOwnedName, type ExecutorDriver, type Slot } from "../drivers/types.js";
 import { type Baseline, type BaselineProvenance, captureBaseline, detectVacuousOracles, effectiveCeilingMs, type GateEvidenceOptions, hostStarvedRerunNote } from "../gates/baseline.js";
 import { JUDGE_TIMEOUT_MS } from "../gates/acceptance.js";
-import { reobserveTestFiles, runGates, type GateContext, type GateEvent } from "../gates/run-gates.js";
+import { reobserveTestFiles, runGates, type GateCandidateControl, type GateContext, type GateEvent } from "../gates/run-gates.js";
 import { canonicalJson, computeVerificationIdentity, environmentFingerprint, getVerdictStore, getWorktreeTree, isInfraResult, resolveStateDir, stampStructuredInfra, verdictOrigin, verificationIdentityKey, type StructuredInfraStamp } from "../gates/cache.js";
 import { ATTRIBUTED_FILE_RE, isolatedRerunTrigger, outsideScopeRed as attributedOutsideScopeRed, RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "../gates/timeout-shaped.js";
 import type { GateResult } from "../gates/types.js";
@@ -94,10 +95,14 @@ import { carriedAuthorVendors, changedPaths, gateReviewerFloor, isDiffCapPark, i
 import { ensureHostIdentity } from "./host-identity.js";
 import { startQuietBeat, type QuietBeatClock } from "./quiet-beat.js";
 import { acquireApprovalSerialization, acquireRunLock, isPidLive, recordedDaemonDead, releaseRunLock } from "./lock.js";
-import { reconcileStackPublications, unresolvedStackPublication, type StackReconcileOutcome } from "./stack-publish.js";
-import { qualifyStackRefBackend, type StackRefQualification } from "./stack-ref-transaction.js";
+import { publishStack, StackPublicationError, reconcileStackPublications, unresolvedStackPublication, type StackReconcileOutcome } from "./stack-publish.js";
+import { settleCandidateRound } from "./candidate-round.js";
+import { prepareStackScratch } from "./stack-scratch.js";
+import { buildChain, readRawStackCommit, readStackRef } from "./stack-verify.js";
+import { leaveCandidate, reconcileCandidateResume } from "./stack-resume.js";
+import { qualifyStackRefBackend, StackRefParked, type StackRefQualification } from "./stack-ref-transaction.js";
 import { NoTrailerStreak } from "./no-trailer-streak.js";
-import { checkIntegrationIdentity, ensureIntegration, integrationBranch, type IntegrationLeg, type IntegrationRefState, integrationRepairText, mergeTask, readIntegrationRef, reusedTipEvidence, type TipVerifyResult, verifyIntegrationTip } from "./merge.js";
+import { checkIntegrationIdentity, ensureIntegration, integrationBranch, type IntegrationLeg, type IntegrationRefState, integrationRepairText, mergeTask, readIntegrationRef, readVerificationCommandRecord, type MergeOutcome, reusedTipEvidence, type TipVerifyResult, verifyIntegrationTip } from "./merge.js";
 import { effectiveReviewPool } from "../route/seat-resolver.js";
 import { channelExclusion, climbChannel, inTaskPool, ladderFor, marginalCostRank, nextChannel, poolExhaustion, route, routeRepair, taskPool } from "../route/router.js";
 import { desiredPanes } from "./reconcile.js";
@@ -905,12 +910,21 @@ export function testRedWording(evidence: TestRedEvidence, outside: boolean): str
   if (evidence.kind === "fresh" && outside) return `test: a fresh re-execution of the unchanged subject failed again${tail}`;
   return `test: an executed full test run failed${tail}`;
 }
-type OutsideScopeSubject = { commit: string; tree?: string };
+type OutsideScopeSubject = { commit: string; tree?: string; gated?: string; attempt?: number };
 const matchesOutsideScopeSubject = (data: Record<string, unknown>, { commit, tree }: OutsideScopeSubject): boolean =>
   data.commit === commit || (named(tree) && data.tree === tree);
 
-export function outsideScopeRed(t: Task, taskId: string, data: Record<string, unknown>, commit: string, tree?: string): boolean {
-  // Attribution still validates the red on its own recorded subject, including for older rows.
+export function outsideScopeRed(t: Task, taskId: string, data: Record<string, unknown>, commit: string, tree?: string,
+  witnessed?: CandidateTestEvidence, authorization?: OutsideScopeSubject): boolean {
+  const candidate = witnessed?.(data);
+  if (candidate === false || candidate === undefined && keyedTest(data)) return false;
+  if (candidate) {
+    if (data.commit !== commit || tree !== undefined && data.tree !== tree
+      || authorization?.gated !== undefined && data.subjectHead !== authorization.gated
+      || authorization?.attempt !== undefined && data.attempt !== authorization.attempt) return false;
+    // The execution binds H and the authorized task tree separately from the tree measured on S.
+    return attributedOutsideScopeRed(t, taskId, { ...data, disposition: "behavioral" }, commit);
+  }
   return named(data.commit) && matchesOutsideScopeSubject(data, { commit, tree })
     && attributedOutsideScopeRed(t, taskId, data, data.commit);
 }
@@ -945,9 +959,9 @@ function fundedRefreshApproval(events: JournalEvent[], taskId: string, recoverin
   return { approval: decision.ts, approvalLine };
 }
 /** C: every test red a round journaled on the subject or its tree is an out-of-scope red (none means none). */
-const allOutsideScopeReds = (t: Task, rows: readonly JournalEvent[], subject: OutsideScopeSubject): boolean => {
+const allOutsideScopeReds = (t: Task, rows: readonly JournalEvent[], subject: OutsideScopeSubject, witnessed?: CandidateTestEvidence): boolean => {
   const reds = testRedsOnSubject(rows, subject);
-  return reds.length > 0 && reds.every((e) => outsideScopeRed(t, e.taskId ?? t.id, e.data, subject.commit, subject.tree));
+  return reds.length > 0 && reds.every((e) => outsideScopeRed(t, e.taskId ?? t.id, e.data, subject.commit, subject.tree, witnessed, subject));
 };
 const outsideScopeForceOn = (t: Task, e: JournalEvent, subject: OutsideScopeSubject): boolean =>
   e.taskId === t.id && e.event === "gate-fresh-forced" && e.data.reason === OUTSIDE_SCOPE_RED
@@ -1211,6 +1225,13 @@ function conclusiveGateFailures(events: JournalEvent[], runId: string, taskId: s
     .filter(({ event, data }) => event !== "gate-result" || (!isInterruptedResult({ pass: data.pass, meta: data })
       && (data.gate !== "test" || witnessed?.(data) !== false && (!keyedTest(data) || witnessed?.(data) === true))))
     .map((e) => e === confirmed ? { ...e, data: { ...e.data, replayMeasurement: true } } : e), taskId, gate, normalized);
+}
+
+/** A replayed candidate red names its source attempt only: the invocation's nonce and receipts stay with the row that ran it. */
+function lendableRow(data: Record<string, unknown>): Record<string, unknown> {
+  if (!keyedTest(data)) return data;
+  const own = new Set(["nonce", "evidenceReceipt", "evidenceReceipts", "executionKey", "joinKey", "closeKey", "jobKey", "engagementKey", "meta"]);
+  return Object.fromEntries(Object.entries(data).filter(([key]) => !own.has(key)));
 }
 
 /** Restore the recorded result, including its own infra policy across engine upgrades (row 557).
@@ -3177,9 +3198,10 @@ function trackReviewMedians(repoRoot: string, runId: string) {
 export async function reconcileStackBeforeAnchor(repoRoot: string, runId: string, journal: Journal,
   qualification: StackRefQualification, notify?: (message: string) => Promise<void>): Promise<StackReconcileOutcome[]> {
   const serialization = await acquireApprovalSerialization(repoRoot, runId);
-  const parkedBefore = journal.read().length;
+  let parkedBefore: number;
   let outcomes: StackReconcileOutcome[];
   try {
+    parkedBefore = journal.read().length;
     outcomes = await reconcileStackPublications(repoRoot, qualification, journal);
   } finally { serialization.release(); }
   // Every spent-claim park this reconciliation journaled is delivered once, naming its journal line and remedy.
@@ -3282,6 +3304,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   let runStarted = false;
   let testProof: typeof UNCONFIGURED_PROOF | undefined;
   let settlingSplit = false;
+  let publicationFailure: { error: unknown } | undefined;
   let taskLoopStarted = false;
   let graph!: RunGraph;
   let fatalPhase = "setup";
@@ -3454,6 +3477,11 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   const capLayers = [join(globalDir, "config.yaml"), repoOverlayPath(repoRoot)];
   const rm = resolveRunMode(repoRoot, { flag: opts.mode, spec: graph.mode, globalDir });
   const cfg = rm.cfg;
+  // Off by default: publish only a candidate whose own full test run on the exact merged commit is recorded.
+  // A run that ever had it on keeps it: a later config edit cannot lower what this run publishes on.
+  const candidateProof = cfg.gates?.stack?.candidateProof === true || (opts.resume === true && journal.read().some((row) =>
+    (row.event === "run-start" || row.event === "run-resume") && typeof row.data.engagementKey === "string"));
+  const engagementKey = candidateProof ? { engagementKey: engagement.engagementId } : {};
   const { health, inventory } = await routingEvidence(repoRoot, cfg, adapters);
   const freshTestIntent = opts.resume ? undefined : resolveTestIntent(repoRoot, cfg);
   if (freshTestIntent && freshTestIntent.intent === undefined) {
@@ -3767,12 +3795,16 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // where a fresh run creates it (below).
   // Each anchor refusal throws here, before this resume journals anything (no exit-cause, lock-reclaimed or approval-refused
   // row), and leaves the ref as found — after the superseded check and the run-start read, which refuse first.
+  let stackQualification = opts.stackPublication?.qualification;
   let resumedTip: string | undefined;
   let resumeAnchor: "journal" | "legacy-ref" | undefined;
   if (opts.resume) {
     const refuse = (why: string) => new Error(`refusing to resume ${runId}: ${why}`);
-    const qualification = opts.stackPublication?.qualification
-      ?? (unresolvedStackPublication(repoRoot, journal) ? await qualifyStackRefBackend(repoRoot) : undefined);
+    const stackHistory = journal.read().some(row => row.event === "stack-join")
+      || existsSync(join(journal.dir, "scratch-setup.json"));
+    const qualification = stackQualification ?? (stackHistory || unresolvedStackPublication(repoRoot, journal)
+      ? await qualifyStackRefBackend(repoRoot) : undefined);
+    stackQualification = qualification;
     if (qualification) {
       await reconcileStackBeforeAnchor(repoRoot, runId, journal, qualification,
         (message) => driver.notify(message, { tier: "attention" }));
@@ -3819,6 +3851,15 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     throw new Error(cmp.reason === "unbound"
       ? `refusing to resume ${runId}: journal has no recorded graph definition hash (older tickmarkr) — pass --graph-changed to override`
       : `refusing to resume ${runId}: graph changed since this run (recorded ${cmp.recorded} ≠ loaded ${loadedHash}) — pass --graph-changed to override`);
+  }
+  // Also under --graph-changed: this resume starts a new engagement, after which an older one's join cannot be restored.
+  if (opts.resume && stackQualification && resumedTip) {
+    const serialization = releaseApprovalSerialization ? undefined : await acquireApprovalSerialization(repoRoot, runId);
+    try {
+      await reconcileCandidateResume({ repo: repoRoot, journal, qualification: stackQualification }, branch, resumedTip,
+        (base, head) => gateCommitSubject(base, head, repoRoot));
+      launchEvents = journal.read();
+    } finally { serialization?.release(); }
   }
   const replayEvents = resumeGraph ? [...launchEvents, ...resumeGraph.rows] : launchEvents;
   pendingGrantTasks = new Set(pendingScopeGrants(replayEvents).map((row) => row.taskId));
@@ -4478,7 +4519,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       ...(resumedPendingScopeGrants.length ? { pendingScopeGrants: resumedPendingScopeGrants } : {}),
       ...(testProof && { testProof }),
       pid: process.pid, // v1.13 (VIS-11): record the live daemon pid for status liveness
-      ...engagement, graphDefinitionHash: loadedHash, ...graphSpecIdentity(graph),
+      ...engagement, ...engagementKey, graphDefinitionHash: loadedHash, ...graphSpecIdentity(graph),
       integrationAnchor: resumeAnchor, // 2.8.1 T3: "journal" (E = A) or "legacy-ref" (E = the ref)
       ...(replayedExclusions.size > 0 ? { excludedChannels: [...replayedExclusions].sort() } : {}),
       ...(opts.retryFailed ? { retryFailed: true } : {}),
@@ -4574,7 +4615,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         review: pools.review.map(channelKey),
         consult: pools.consult.map(channelKey),
       },
-      branch, ...engagement, graphDefinitionHash: graphDefinitionHash(graph), ...graphSpecIdentity(graph),
+      branch, ...engagement, ...engagementKey, graphDefinitionHash: graphDefinitionHash(graph), ...graphSpecIdentity(graph),
       integrationAnchor: "journal", // 2.8.1 T2: this run creates its branch at baseRef and journals every publication with `from`
       ...(prior && !("error" in integration) ? { runId, supersedes: prior.runId } : {}),
       ...declaredBaseRow,
@@ -4749,34 +4790,260 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // hoist back to run scope reddens it.
   // merges are serialized: each is a compare-and-swap from E, and its rows land in publication order (task-done
   // immediately before its merge row, which names its own commit and the E it was published from).
-  let mergeChain: Promise<unknown> = Promise.resolve();
-  const mergeSerial = (taskBranch: string, t: Task, gated: string, done: Record<string, unknown>, ancestorOnly?: true) => {
-    const next = mergeChain.then(async () => {
-      fatalStop.signal.throwIfAborted();
-      executionSignal()?.throwIfAborted();
+  let mergeChain: Promise<void> = Promise.resolve();
+  type CandidateRequest = {
+    subject: string;
+    attempt: number;
+    base: string;
+    wt: string;
+    control?: GateCandidateControl;
+    singleExecution?: boolean;
+    recheck?: boolean;
+    enterTestPhase?: () => void;
+    observe?: (gates: GateResult[]) => void;
+  };
+  type Publication = (MergeOutcome & { candidatePark?: Record<string, unknown> }) | { candidateRed: GateResult; lentBy?: string; unrecorded?: true } | { settledPark: true };
+  const publishDirect = async (taskBranch: string, t: Task, gated: string, done: Record<string, unknown>, ancestorOnly?: true): Promise<Publication> => {
+    fatalStop.signal.throwIfAborted();
+    executionSignal()?.throwIfAborted();
+    journal.phaseStart(t.id, "merge");
+    const setDone = () => {
+      // Row 396 (D-2187): the all-green work is published, so its harvested window is discharged here,
+      // before any fallible projection or telemetry can strand it deferred for the run-end flush.
+      noTrailerStreak.roundEnded(t.id, "merged");
+      graph = setStatus(graph, t.id, "done");
+      saveProjection(graph);
+      journal.append("task-done", t.id, done);
+    };
+    const merged = journal.read().filter((e) => e.taskId === t.id && e.event === "merge" && typeof e.data.commit === "string")
+      .map((e) => e.data.commit as string).reverse();
+    const from = published;
+    const m = await mergeTask(repoRoot, { branch, expected: from, merged, ...(ancestorOnly ? { ancestorOnly } : {}) }, taskBranch, `tickmarkr: merge ${t.id} ${t.title}`, gated,
+      (commit) => {
+        published = commit;
+        setDone();
+        journal.append("merge", t.id, { branch: taskBranch, commit, from });
+      });
+    // Already merged through its own recorded merge: done, with nothing published and no new merge row.
+    if (m.ok && "alreadyMerged" in m) setDone();
+    return m;
+  };
+  const publishCandidate = async (taskBranch: string, t: Task, gated: string, done: Record<string, unknown>,
+    request: CandidateRequest, ancestorOnly?: true): Promise<Publication> => {
+    if (publicationFailure) throw publicationFailure.error;
+    fatalStop.signal.throwIfAborted();
+    executionSignal()?.throwIfAborted();
+    const events = journal.read();
+    const merged = events.filter((e) => e.taskId === t.id && e.event === "merge" && typeof e.data.commit === "string")
+      .map((e) => e.data.commit as string).reverse();
+    const E = published;
+    const built = await buildChain(repoRoot, { branch, expected: E, members: [{
+      branch: taskBranch, gated, message: `tickmarkr: merge ${t.id} ${t.title}`, merged, ancestorOnly,
+    }] });
+    if (!built.ok) {
       journal.phaseStart(t.id, "merge");
-      const setDone = () => {
-        // Row 396 (D-2187): the all-green work is published, so its harvested window is discharged here,
-        // before any fallible projection or telemetry can strand it deferred for the run-end flush.
+      return built;
+    }
+    const member = built.members[0]!;
+    if (member.kind === "already-merged") {
+      journal.phaseStart(t.id, "merge");
+      noTrailerStreak.roundEnded(t.id, "merged");
+      graph = setStatus(graph, t.id, "done");
+      saveProjection(graph);
+      journal.append("task-done", t.id, done);
+      return { ok: true, alreadyMerged: member.commit };
+    }
+
+    const infra = (message: string, candidatePark?: Record<string, unknown>) => ({ ok: false as const, infra: { step: "publish" as const, message }, candidatePark });
+    const remedy = "configure a runnable test command and start or recheck under matching run-start provenance";
+    const pinned = readVerificationCommandRecord(journal.dir).runStartCommands;
+    const usable = (command: unknown): command is string =>
+      typeof command === "string" && !!command.trim() && !command.includes(MASK) && !command.includes("\0");
+    if (!usable(pinned?.test) || ["build", "test", "lint"].some(gate => pinned?.[gate] !== commands[gate]
+      || pinned?.[gate] !== undefined && !usable(pinned[gate]))) return infra(remedy);
+
+    const taskTree = readRawStackCommit(repoRoot, gated).tree;
+    const control = request.control ?? { kind: "full-test-deferred", gatedHead: gated, roundTree: taskTree };
+    if (control.gatedHead !== gated || control.roundTree !== taskTree) return infra("candidate request disagrees with the gated task tree");
+    const currentRefs = async (stage: "check" | "publish"): Promise<Extract<MergeOutcome, { ok: false }> | undefined> => {
+      const integration = await checkIntegrationIdentity(repoRoot, branch, E);
+      if (!integration.ok) {
+        const { state, leg } = integration;
+        return { ok: false, state, integrationMoved: { branch, expected: E, stage, leg,
+          found: (state.kind === "regular" || state.kind === "symbolic" ? state.commit : undefined) ?? null,
+          ...(state.kind === "symbolic" ? { target: state.target } : {}),
+        } };
+      }
+      const head = readStackRef(repoRoot, `refs/heads/${taskBranch}`, true);
+      if (head.kind === "regular" && head.commit !== gated) {
+        return { ok: false, tipMoved: { gatedCommit: gated, branchTip: head.commit } };
+      }
+      if (head.kind !== "regular") return { ok: false, conflict: `task branch ${taskBranch} is ${head.kind}` };
+    };
+
+    try { stackQualification ??= await qualifyStackRefBackend(repoRoot); }
+    catch (error) { return infra(String(error)); }
+    const qualification = stackQualification;
+    let serialization: Awaited<ReturnType<typeof acquireApprovalSerialization>> | undefined = await acquireApprovalSerialization(repoRoot, runId);
+    let openJoin: Parameters<typeof leaveCandidate>[2] | undefined;
+    try {
+      const moved = await currentRefs("publish");
+      if (moved) return moved;
+      if (journal.hasPendingPublication()) {
+        throw new Error("candidate publication is frozen until pending publication recovery settles");
+      }
+      const rows = journal.read();
+      const lifecycle = [...rows].reverse().find(row => row.event === "run-start" || row.event === "run-resume")!;
+      const engagementKey = String(lifecycle.data.engagementKey ?? lifecycle.ts);
+      const attempt = request.attempt;
+      const binding = { runId, engagementKey, attempt };
+      const S = member.commit;
+      const scratch = await prepareStackScratch({ repo: repoRoot, qualification, journal }, {
+        taskId: t.id, rawS: S, tree: member.tree,
+        join: { engagementKey, attempt, branch: taskBranch, subject: request.subject, H: gated, taskTree, E },
+      }, {
+        beforeJoin() {
+          if (unresolvedStackPublication(repoRoot, journal)) {
+            throw new Error("candidate publication is frozen until pending publication recovery settles");
+          }
+          // Replayed and operator-funded rounds may reach this boundary without a worker dispatch.
+          const dispatch = rows.slice(rows.indexOf(lifecycle) + 1).reverse()
+            .find(row => row.taskId === t.id && (row.event === "task-dispatch" || row.event === "candidate-dispatch"));
+          if (dispatch?.data.attempt !== attempt || dispatch.data.base !== request.base) {
+            journal.append("candidate-dispatch", t.id, { attempt, base: request.base });
+          }
+        },
+      });
+      const joined = { ...binding, joinKey: scratch.joinKey };
+      if (!scratch.result.ok) {
+        if (journal.hasPendingPublication()) throw new Error("candidate join is pending journal recovery");
+        // T16 owns this unresolved setup and must establish the scratch state before retiring it.
+        const reason = "details" in scratch.result ? scratch.result.details : `scratch ref ${scratch.result.state.kind}`;
+        return infra(`candidate scratch move refused: ${reason}`);
+      }
+      openJoin = joined;
+      const closeKey = randomUUID();
+      journal.append("stack-close", t.id, { ...joined, closeKey, cap: 1, S, tree: member.tree, parents: member.parents });
+      const stop = executionSignal();
+      const signal = stop ? AbortSignal.any([fatalStop.signal, stop]) : fatalStop.signal;
+      request.enterTestPhase?.();
+      const fundedRows = journal.read();
+      const decision = effectiveEvents(fundedRows).reverse().find(row => row.taskId === t.id && row.event === "task-approved");
+      const line = decision && physicalLine(fundedRows, fundedRows.indexOf(decision));
+      let force = fundedRows.slice().reverse().find(row => row.taskId === t.id && row.event === "gate-fresh-forced"
+        && row.data.reason === FUNDED_TEST_RED && row.data.commit === request.subject && row.data.attempt === attempt
+        && row.data.approvalLine === line && row.data.approval === decision?.ts)?.data;
+      if (!force && request.recheck && decision?.data.release === RECHECK_RELEASE && decision.data.onRed === "repair"
+        && pendingDaemonApprovalActions(fundedRows).get(t.id)?.authority === "battery") {
+        force = { gate: "test", reason: FUNDED_TEST_RED, commit: request.subject, attempt, tree: taskTree,
+          approval: decision.ts, approvalLine: line };
+        journal.append("gate-fresh-forced", t.id, force);
+      }
+      const approvalLine = typeof force?.approvalLine === "number" ? force.approvalLine : undefined;
+      // T10 has its own journal-bound admission. Let unrelated approvals proceed while the shell runs.
+      serialization.release();
+      serialization = undefined;
+      const result = await withCommandContext(t.id, () => settleCandidateRound({
+        repo: repoRoot, journal, control, subject: request.subject, baseline, signal, approvalLine,
+        singleExecution: request.singleExecution ? true : undefined,
+        enterTestPhase: () => activeGatePhases.set(t.id, new Set(["test"])),
+        // A checkout-relative PATH can give the candidate another Node than the task checkout: record none, lend nothing.
+        ...(nodePathDependsOnCheckout() ? {} : { nodeVersions: nodeVersions(readNodeRuntimes(request.wt)) }),
+        evidence: { quotaBytes: cfg.gates?.evidenceQuotaBytes },
+        job: { ...joined, closeKey, taskId: t.id, rawS: S, engineVersion: "tickmarkr-candidate/v1" },
+      }), signal);
+      checkNodeRuntimes(); // a changed Node runtime cannot answer for this run's candidate
+      serialization = await acquireApprovalSerialization(repoRoot, runId);
+      if (journal.hasPendingPublication()) throw new Error("candidate result handoff is pending journal recovery");
+      const refreshed = journal.read();
+      const latestDecision = effectiveEvents(refreshed).reverse().find(row => row.taskId === t.id && row.event === "task-approved");
+      const latestLine = latestDecision && physicalLine(refreshed, refreshed.indexOf(latestDecision));
+      const currentTask = loadGraph(repoRoot).tasks.find(task => task.id === t.id);
+      if (latestLine !== line || latestDecision?.ts !== decision?.ts || !currentTask
+        || taskContentDigest(currentTask) !== done.taskContentDigest) {
+        const message = "candidate approval or task definition changed during verification";
+        const leave = leaveCandidate(journal, t.id, joined, "park");
+        return infra(message, leave);
+      }
+      // A verified build or lint failure on the merged commit is the work's own red, whatever its tests said.
+      const command = result.kind === "failed" && "proofs" in result && result.proofs?.length
+        ? result.gates.find(gate => gate.gate !== "test" && !gate.pass) : undefined;
+      const commandRed: GateResult | undefined = command && { gate: command.gate as GateName, pass: false,
+        details: `${command.gate} failed on the exact merged commit ${short(S)}: ${command.details}` };
+      if (commandRed) request.observe?.([commandRed]);
+      else if ("execution" in result) request.observe?.(result.gates);
+      else request.observe?.([{ gate: "test", pass: false,
+        details: "details" in result ? result.details : "candidate has no verified execution", meta: { infra: true } }]);
+      const lost = await currentRefs("publish");
+      if (lost) {
+        leaveCandidate(journal, t.id, joined, "tipMoved" in lost ? "regate" : "park");
+        return lost;
+      }
+      if (result.kind !== "green" && result.kind !== "forgiven") {
+        const red = result.kind === "failed" && "execution" in result
+          ? result.gates.find(gate => gate.gate === "test") : undefined;
+        const details = "details" in result ? result.details : result.gates.find(gate => !gate.pass)?.details ?? "no usable result";
+        const message = `candidate proof ${result.kind}: ${details} — approve a recheck to run the full tests once more`;
+        const leave = leaveCandidate(journal, t.id, joined, result.kind === "cancelled" ? "cancelled" : red || commandRed ? "retry" : "park");
+        if (commandRed) return { candidateRed: commandRed, unrecorded: true };
+        // An earlier candidate's verified red on the same work: its caller journals the copy for this round.
+        const execution = "execution" in result ? result.execution : undefined;
+        if (red) return { candidateRed: red, ...(execution && execution.job.joinKey !== joined.joinKey ? { lentBy: execution.executionKey } : {}) };
+        return infra(message, leave.disposition === "park" ? leave : undefined);
+      }
+
+      journal.phaseStart(t.id, "merge");
+      const transactionKey = randomUUID();
+      const outcome = await publishStack({ repo: repoRoot, qualification, journal, taskId: t.id, taskBranch, H: gated,
+        keys: { ...joined, closeKey, jobKey: result.execution.job.jobKey, executionKey: result.execution.executionKey,
+          E, S, transactionKey },
+        done, signal,
+      });
+      if (outcome.kind === "uncertain") throw new StackPublicationError(outcome);
+      if (outcome.kind === "published") {
+        published = outcome.S;
         noTrailerStreak.roundEnded(t.id, "merged");
         graph = setStatus(graph, t.id, "done");
+        return { ok: true, from: E, commit: outcome.S };
+      }
+      if (outcome.kind === "abandoned" && journal.read().some(row => row.event === "task-human" && row.taskId === t.id
+        && row.data.spentClaim === transactionKey)) {
+        graph = setStatus(graph, t.id, "human");
         saveProjection(graph);
-        journal.append("task-done", t.id, done);
-      };
-      const merged = journal.read().filter((e) => e.taskId === t.id && e.event === "merge" && typeof e.data.commit === "string")
-        .map((e) => e.data.commit as string).reverse();
-      const from = published;
-      const m = await mergeTask(repoRoot, { branch, expected: from, merged, ...(ancestorOnly ? { ancestorOnly } : {}) }, taskBranch, `tickmarkr: merge ${t.id} ${t.title}`, gated,
-        (commit) => {
-          published = commit;
-          setDone();
-          journal.append("merge", t.id, { branch: taskBranch, commit, from });
-        });
-      // Already merged through its own recorded merge: done, with nothing published and no new merge row.
-      if (m.ok && "alreadyMerged" in m) setDone();
-      return m;
+        return { settledPark: true };
+      }
+      const message = `candidate publication ${outcome.kind}: ${outcome.reason}`
+        + (outcome.kind === "parked" ? ` (${outcome.paths.join(", ") || "no ref locks"}), retry when ${outcome.retry}` : "");
+      const recordedAbandon = outcome.kind === "abandoned" && journal.read().some(row => row.event === "stack-leave"
+        && row.taskId === t.id && row.data.transactionKey === transactionKey);
+      const leave = recordedAbandon ? undefined : leaveCandidate(journal, t.id, joined,
+        outcome.kind === "regate" ? "regate" : signal.aborted ? "cancelled" : "park");
+      return await currentRefs("publish") ?? infra(message, leave?.disposition === "park" ? leave : undefined);
+    } catch (error) {
+      const joined = openJoin;
+      if (joined && !(error instanceof StackPublicationError) && !journal.hasPendingPublication()) {
+        serialization ??= await acquireApprovalSerialization(repoRoot, runId);
+        if (!journal.hasPendingPublication() && !unresolvedStackPublication(repoRoot, journal)
+          && !journal.read().some(row => (row.event === "stack-leave" || row.event === "merge")
+            && row.data.joinKey === joined.joinKey)) {
+          const cancelled = error instanceof ExecutionBudgetExceeded || fatalStop.signal.aborted
+            || error instanceof Error && error.name === "AbortError";
+          leaveCandidate(journal, t.id, joined, cancelled ? "cancelled" : "retry");
+        }
+      }
+      if (error instanceof StackRefParked) return infra(`${error.message}; retry when ${error.retry}`);
+      throw error;
+    } finally { serialization?.release(); }
+  };
+  const mergeSerial = (taskBranch: string, t: Task, gated: string, done: Record<string, unknown>,
+    request: CandidateRequest, ancestorOnly?: true): Promise<Publication> => {
+    const next = mergeChain.then(() => candidateProof
+      ? publishCandidate(taskBranch, t, gated, done, request, ancestorOnly)
+      : publishDirect(taskBranch, t, gated, done, ancestorOnly));
+    mergeChain = next.then(() => {}, error => {
+      const unsettled = () => { try { return journal.hasPendingPublication(); } catch { return true; } };
+      if (error instanceof StackPublicationError || (candidateProof && unsettled())) publicationFailure ??= { error };
     });
-    mergeChain = next.catch(() => undefined);
     return next;
   };
 
@@ -4812,6 +5079,19 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // proves nothing, so the wording is unproved, never executed, fresh or screen (row 337, D-2181 D3 D4).
   const candidateTestEvidence = (events: readonly JournalEvent[]) =>
     witnessedCandidateTest(events, readCandidateHistory(join(journal.dir, "journal.jsonl"), events));
+  const outsideScopeEvidence = (rows: readonly JournalEvent[]): CandidateTestEvidence | undefined => {
+    if (!rows.some(row => row.event === "gate-result" && row.data.gate === "test" && row.data.pass === false)) return;
+    const events = journal.read();
+    const witnessed = candidateTestEvidence(events);
+    const retained = new Map(events.filter(row => row.event === "gate-result" && witnessed(row.data) === true)
+      .map(row => [row.data.executionKey, row.data]));
+    return data => {
+      if (!keyedTest(data)) return witnessed(data);
+      return isDeepStrictEqual(retained.get(data.executionKey), data);
+    };
+  };
+  const certifiedOutsideScope = (t: Task, rows: readonly JournalEvent[], subject: OutsideScopeSubject) =>
+    allOutsideScopeReds(t, rows, subject, outsideScopeEvidence(rows));
   const countGateFailures = (events: JournalEvent[], taskId: string, gate: string, normalized: string) =>
     conclusiveGateFailures(events, runId, taskId, gate, normalized, gate === "test" ? candidateTestEvidence(events) : undefined);
   const parkTestEvidence = (t: Task, subject: string): TestRedEvidence => {
@@ -4828,7 +5108,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     if (red?.data.gate !== "test" || round.some((e) => e.event === "worker-launch")) return reason;
     const subject = typeof red.data.commit === "string" ? red.data.commit : "";
     const tree = named(red.data.tree) ? red.data.tree : undefined;
-    const wording = testRedWording(parkTestEvidence(t, subject), allOutsideScopeReds(t, round, { commit: subject, tree }));
+    const wording = testRedWording(parkTestEvidence(t, subject), certifiedOutsideScope(t, round, { commit: subject, tree }));
     if (reason.includes(wording)) return reason;
     const at = reason.indexOf(" — release with `");
     return at < 0 ? `${reason} — ${wording}` : `${reason.slice(0, at)} — ${wording}${reason.slice(at)}`;
@@ -4957,7 +5237,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // force marker: the fresh re-execution sentence only for a full execution after the subject's force.
   const outsideScopePark = (t: Task, commit: string, round: readonly JournalEvent[], subject: OutsideScopeSubject) => ({
     reason: gateFailApprovalReason(t.id, testRedWording(parkTestEvidence(t, commit), true)),
-    ...splitRepairHints(t.id, testRedsOnSubject(round, subject), journal.read()),
+    ...splitRepairHints(t.id, testRedsOnSubject(round, subject).map((red) =>
+      keyedTest(red.data) ? { ...red, data: { ...red.data, disposition: "behavioral" } } : red), journal.read()),
   });
 
   // OBS-1106 residual: before a timeout or wall-budget red accompanied by runner infra diagnostics — or, rows 486 and
@@ -5505,6 +5786,9 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     let bootstrapExhausted: string | undefined;
     const contentDigest = taskContentDigest(t);
     const previousDispatch = lastRoutedDispatch(initialEvents, t.id);
+    // A later candidate-only round binds its own attempt without a worker dispatch.
+    const previousRound = initialEvents.slice(previousDispatch ? initialEvents.indexOf(previousDispatch) : 0).reverse()
+      .find((row) => row.taskId === t.id && row.event === "candidate-dispatch") ?? previousDispatch;
     const recordedGraphPath = join(journal.dir, "graph.json");
     const recordedTask = existsSync(recordedGraphPath)
       ? (JSON.parse(readFileSync(recordedGraphPath, "utf8")) as { tasks: Task[] }).tasks.find((task) => task.id === t.id)
@@ -5652,6 +5936,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // stale-proof replacement job adds another (runGates enforces it from this one flag).
       ctx.singleExecution = singleExecution ? true : undefined;
       ctx.reviewHead = gateSubject?.head;
+      const head = gateSubject?.head;
+      if (candidateProof && head) ctx.deferFullTest = () => ({ gatedHead: head, roundTree: readRawStackCommit(repoRoot, head).tree });
       ctx.authorizeInfraRetry = !singleExecution && cfg.executionPolicy?.boundedInfrastructure
         ? (subject, cause) => reserveInfrastructureRetry(journal.read(), task.id, subject, journal.append.bind(journal), cause) : undefined;
       if (repairSelection && allowSelection) {
@@ -6124,7 +6410,10 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // Legacy force handling can measure on readable identity. Known candidate spend needs a verified close.
       if (force.kind === "pending" || force.kind === "unprovable" && force.identity) {
         const closed = new Set([...(read.candidate?.executions.values() ?? [])].map(execution => execution.job.jobKey));
-        if (candidateReservations(read.events, t.id, subject).some(row => !closed.has(String(row.data.jobKey)))) {
+        // A later approval of this task funds its own execution; only spend under the decision in force counts.
+        const release = effectiveEvents(read.events).filter((row) => row.taskId === t.id && row.event === "task-approved").at(-1);
+        const releaseAt = release ? read.events.indexOf(release) : -1;
+        if (candidateReservations(read.events, t.id, subject).some(row => read.events.indexOf(row) > releaseAt && !closed.has(String(row.data.jobKey)))) {
           const refused = refusedLedger(read, t.id);
           if (refused?.state.kind === "unprovable") return { ...refused.state, identity: false };
           return { kind: "unprovable", identity: false, reason: "the candidate already reserved its full execution on this subject" };
@@ -6279,7 +6568,12 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       disposition: () => { author: Assignment; attempt: number };
       beforeMerge?: () => void; firstAttemptOk: boolean;
       metering: { tokens?: TokenUsage | undefined; meteredAttempts?: number | undefined };
-      ancestorOnly?: true; // no gates ran: mergeTask may only find the commit already in E, never publish it
+      ancestorOnly?: true;
+      candidateControl?: GateCandidateControl;
+      enterCandidateTest?: () => void;
+      witnessedCandidateRed?: true;
+      observeCandidate?: (gates: GateResult[]) => void;
+      recheckCandidate?: boolean;
       /** Row 337 (D-2181 D2): the one fresh, complete, test-only execution an interrupted full red may
        * buy. Absent on an operator recheck, which is its own single operator-funded execution. */
       retest?: () => Promise<GateResult | undefined>;
@@ -6300,7 +6594,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         await parkAs(testIntentRefusal, "infra", { gate: "test" });
         return { kind: "parked" };
       }
-      const owed = test && results.every(gateSatisfied) ? freshForce(p.commit) : undefined;
+      // With candidate proof on, the candidate's own full execution answers the force at publication.
+      const owed = !candidateProof && test && results.every(gateSatisfied) ? freshForce(p.commit) : undefined;
       if (owed && owed.kind !== "none" && (owed.kind === "pending" || !owed.identity
         || !executedFullTest({ ...test!.meta, gate: "test", pass: test!.pass, evidenceReceipt: test!.evidenceReceipt, evidenceReceipts: test!.evidenceReceipts }))) {
         await parkAs(`test: the subject's ${owed.kind === "pending" ? "pending fresh force" : `fresh-force accounting, which is unprovable (${owed.reason}),`}`
@@ -6321,7 +6616,36 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         // §7.2: the author fold is taken BEFORE the serializer; a throw here propagates before any publication.
         const authors = mergedAuthors(await subjectAuthors(journal.read(), t.id, p.wt, p.taskBase));
         const m = await mergeSerial(p.taskBranch, t, p.gated,
-          { attempts: p.attempts, assignment: p.author, taskContentDigest: contentDigest, authors }, p.ancestorOnly);
+          { attempts: p.attempts, assignment: p.author, taskContentDigest: contentDigest, authors }, {
+            subject: p.commit, attempt: gateSubject?.attempt ?? p.reobserve.attempt, base: p.taskBase, wt: p.wt, control: p.candidateControl,
+            enterTestPhase: p.enterCandidateTest, singleExecution: p.singleExecution || p.fundedRefresh || p.recheckCandidate,
+            recheck: p.recheckCandidate,
+            observe: (gates) => {
+              p.observeCandidate?.(gates);
+              graph = addEvidence(graph, t.id, { gateResults: gates });
+              saveProjection(graph);
+            },
+          }, p.ancestorOnly);
+        if ("settledPark" in m) return { kind: "parked" };
+        if ("candidateRed" in m) {
+          let red = m.candidateRed;
+          const events = journal.read();
+          const lender = m.lentBy === undefined ? undefined
+            : events.find((e) => e.taskId === t.id && e.event === "gate-result" && e.data.executionKey === m.lentBy);
+          if (lender && gateSubject) {
+            const restored = restoreGateRow(lendableRow(lender.data));
+            red = { ...restored, meta: { ...restored.meta,
+              originAttempt: replaySource(events, runId, events.indexOf(lender), candidateTestEvidence(events)) } };
+            journal.append("gate-replayed", t.id, { attempt: gateSubject.attempt, priorAttempt: lender.data.attempt, gate: "test",
+              commit: gateSubject.commit, pass: false, details: red.details });
+            const { replayedFromAttempt } = gateSubject;
+            gateSubject.replayedFromAttempt = Number(lender.data.attempt);
+            try { journalGateResult(red); } finally { gateSubject.replayedFromAttempt = replayedFromAttempt; }
+          }
+          if (m.unrecorded) journalGateResult(red);
+          const measured = [...results.filter(gate => gate.gate !== red.gate), red];
+          return settleResults(measured, { ...p, witnessedCandidateRed: red.gate === "test" ? true : undefined, singleExecution: true, retest: undefined });
+        }
         if ("tipMoved" in m) {
           journal.append("tip-moved", t.id, m.tipMoved);
           if (tipMoves++ === 0) return { kind: "regate" };
@@ -6345,7 +6669,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           return { kind: "parked" };
         }
         if ("infra" in m) {
-          await parkAs(`merge publication failed (${m.infra.step}): ${m.infra.message}`, "infra");
+          await parkAs(`merge publication failed (${m.infra.step}): ${m.infra.message}`, "infra", m.candidatePark);
           return { kind: "parked" };
         }
         // Published (or already merged through its own recorded merge): the serializer set the task done.
@@ -6477,12 +6801,12 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         await parkAs(hasActiveGrant(journal.read(), t.id) ? grantedDiffCapReason(capReason) : capReason, "diff-cap", { failedGate: capTrip.gate, ...capDenial });
         return { kind: "parked" };
       }
-      if (await adjudicateInfraShapedRed(t, results, p.wt, p.commit, p.reobserve.attempt, p.reobserve.replayed,
+      if (!p.witnessedCandidateRed && await adjudicateInfraShapedRed(t, results, p.wt, p.commit, p.reobserve.attempt, p.reobserve.replayed,
         (reason) => parkAs(reason, "infra", denial("test red left unresolved by isolated rerun settlement")), p.singleExecution)) return { kind: "parked" };
-      const outsideScopeCandidate = p.outsideScopeForced
+      const outsideScopeCandidate = p.witnessedCandidateRed && !hasActiveGrant(journal.read(), t.id) || p.outsideScopeForced
         || ((recheckBattery || p.fundedRefresh) && test && gateFailed(test) && parkTestEvidence(t, p.commit).kind === "fresh");
       const round = outsideScopeCandidate ? latestGateRound(t) : undefined;
-      if (round && allOutsideScopeReds(t, round, p)) {
+      if (round && certifiedOutsideScope(t, round, { ...p, attempt: gateSubject?.attempt })) {
         const { reason, repairHint, unattributedFiles } = outsideScopePark(t, p.commit, round, p);
         await parkAs(reason, "gate-fail", { repairHint, unattributedFiles, ...denial("fresh outside-scope test red") });
         return { kind: "parked" };
@@ -7314,12 +7638,12 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         // C: a crash after the forced re-execution journaled its red but before its park still owes that
         // park — restored from the journaled subject and result, never re-measured, replayed or repaired.
         // Infra adjudication stays authoritative, exactly as it is ahead of the live park.
-        if (!persisted && !recheck && !satisfiedGate && force.kind === "none" && allOutsideScopeReds(t, lastRound, subject)) {
+        if (!persisted && !recheck && !satisfiedGate && force.kind === "none" && certifiedOutsideScope(t, lastRound, { ...subject, gated: priorTaskTip, attempt: Number.isInteger(previousRound?.data.attempt) ? Number(previousRound?.data.attempt) : undefined })) {
           const latest = testRedsOnSubject(lastRound, subject).at(-1)!;
           const measuredCommit = String(latest.data.commit);
           const evidence = parkTestEvidence(t, measuredCommit);
-          if (sameRuntime(latest) && (lastRound.some((e) => outsideScopeForceOn(t, e, subject)) || (evidence.kind === "fresh" && evidence.funded))) {
-            if (await adjudicateInfraShapedRed(t, [restoreGateRow(latest.data)], wt, measuredCommit, rs?.attempts ?? 0, true, (reason) =>
+          if (sameRuntime(latest) && (keyedTest(latest.data) || lastRound.some((e) => outsideScopeForceOn(t, e, subject)) || (evidence.kind === "fresh" && evidence.funded))) {
+            if (!keyedTest(latest.data) && await adjudicateInfraShapedRed(t, [restoreGateRow(latest.data)], wt, measuredCommit, rs?.attempts ?? 0, true, (reason) =>
               park(t, reason, "infra", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode))) return;
             const { reason, repairHint, unattributedFiles } = outsideScopePark(t, measuredCommit, lastRound, subject);
             await park(t, reason, "gate-fail", gateAuthor, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode, { repairHint, unattributedFiles });
@@ -7440,15 +7764,16 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
             });
           },
         };
-        const recheckInterrupted = recheck && interruptedAccounting(gateSubject.commit).involved;
+        const recheckInterrupted = recheck && (candidateProof
+          ? interruptedAccounting(gateSubject.commit).observations.length > 0 : interruptedAccounting(gateSubject.commit).involved);
         const singleExecution = reservedRetry || persisted !== undefined || recheckInterrupted;
         // Row 337 (D-2181 D2): the durable claim precedes the recheck's one execution (see recheckClaim).
         if (!persisted && recheckInterrupted) journal.append(INTERRUPTED_RECHECK_EVENT, t.id, { commit: gateSubject.commit });
-        let { results } = persisted ? { results: persisted }
+        let { results, candidateControl } = persisted ? { results: persisted, candidateControl: undefined }
           : await withCommandContext(t.id, async () => runReviewRecovery(resumedTask, resumedCtx, false, singleExecution || fundedRefresh));
         checkNodeRuntimes();
         results.forEach(classifyInfraResult);
-        if (recheckInterrupted && !persisted && satisfiedGate !== "test") {
+        if (recheckInterrupted && !persisted && !candidateControl && satisfiedGate !== "test") {
           // Row 337 (D-2181 D2): the recheck's one execution must be an EXECUTED full test after its claim. A
           // skipped (no test command), absent or refused test is the missing-result cell — an infra red that
           // parks, never green proof, a merge or a worker charge — exactly as on restart (missingRecheck).
@@ -7459,7 +7784,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
             results = [missingRecheck("test"), ...results.filter((g) => g.gate !== "test")];
           }
         }
-        if (reservedRetry) {
+        if (reservedRetry && !candidateControl) {
           // Row 337 (D-2181 D2): the same post-reservation check the live retry makes — only an EXECUTED
           // full result consumes this reservation; a refusal that ran no test is the missing-result park.
           const after = interruptedAccounting(gateSubject.commit);
@@ -7469,13 +7794,15 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
             return;
           }
         }
-        if (pendingDaemonApprovalActions(journal.read()).get(t.id)?.authority === "battery") {
-          journal.append("recheck-battery", t.id, {
-            commit: gateSubject.commit,
-            gates: resumedTask.gates,
-            pass: results.every(gateSatisfied),
-          });
-        }
+        const recordRecheck = (measured: GateResult[]) => {
+          if (pendingDaemonApprovalActions(journal.read()).get(t.id)?.authority === "battery") {
+            journal.append("recheck-battery", t.id, {
+              commit: subject.commit, gates: resumedTask.gates, pass: measured.every(gateSatisfied),
+            });
+          }
+        };
+        // A green candidate battery is recorded once its own full test has run.
+        if (!candidateProof || !results.every(gateSatisfied)) recordRecheck(results);
         const approvedCommits = await commitsAheadOf(taskBase, wt);
         const persistGateEvidence = () => {
           checkNodeRuntimes();
@@ -7484,7 +7811,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         };
         const n = rs?.attempts ?? 0;
         const settled = await settleResults(results, {
-          wt, taskBase, taskBranch, gated, ...subject, outsideScopeForced, fundedRefresh,
+          wt, taskBase, taskBranch, gated, ...subject, outsideScopeForced, fundedRefresh, candidateControl, enterCandidateTest: reserveAtTest,
+          observeCandidate: recordRecheck, recheckCandidate: recheck,
           author: gateAuthor, attempts: n, infraReason: (g) => `${g.gate}: ${g.details}`,
           reobserve: { attempt: n, replayed: persisted !== undefined }, firstAttemptOk: false, metering: {},
           ...(recheck || reservedRetry || persisted || fundedRefresh ? {} : { retest: retestInterrupted(resumedTask, resumedCtx) }),
@@ -7526,7 +7854,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
             return;
           }
           const round = postWaive && failing.every((g) => g.gate === "test") ? latestGateRound(t) : undefined;
-          if (round && allOutsideScopeReds(t, round, subject)) {
+          if (round && certifiedOutsideScope(t, round, { ...subject, gated, attempt: gateSubject.attempt })) {
             const { reason, repairHint, unattributedFiles } = outsideScopePark(t, gateSubject.commit, round, subject);
             persistGateEvidence();
             await park(t, reason, "gate-fail", gateAuthor, rs?.attempts ?? 0,
@@ -9887,12 +10215,14 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         });
       };
       let results: GateResult[] = [];
+      let candidateControl: GateCandidateControl | undefined;
       let commits: string[] = [];
       let outsideScopeForced = false;
       gateLoop: while (true) {
         fatalStop.signal.throwIfAborted();
         executionSignal()?.throwIfAborted();
         const gated = await gitHead(wt);
+        candidateControl = undefined;
         gateSubject = { commit: await gateCommitSubject(taskBase, gated, wt), head: gated, attempt };
         await trackedDriver.project?.(t.id, "in-review");
         // Only the immediately preceding attempt can lend a red. Re-journal its results
@@ -9944,7 +10274,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         if (replay) {
           gateSubject.replayedFromAttempt = attempt - 1;
           results = previousRows.map((row) => {
-            const g = restoreGateRow({ ...row.data, gate: String(row.data.gate), details: String(row.data.details) });
+            const g = restoreGateRow({ ...lendableRow(row.data), gate: String(row.data.gate), details: String(row.data.details) });
             return { ...g, meta: { ...g.meta,
               ...(isSemanticGate(g.gate) && row.data.reused !== true && row.data.replayedFromAttempt === undefined
                 ? { sourceHead: row.data.subjectHead, sourceAttempt: row.data.attempt, sourceTs: row.ts } : {}),
@@ -10003,7 +10333,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
             onGate: (e) => onGate(e, reserveAtTest),
           };
           const ctx = roundCtx;
-          ({ results, commits } = await withCommandContext(t.id, async () => runReviewRecovery(t, ctx, !fundedRefresh, fundedRefresh)));
+          ({ results, commits, candidateControl } = await withCommandContext(t.id, async () => runReviewRecovery(t, ctx, !fundedRefresh, fundedRefresh)));
         }
         checkNodeRuntimes();
         results.forEach(classifyInfraResult);
@@ -10014,7 +10344,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
 
         const live = assignment;
         const settled = await settleResults(results, {
-          wt, taskBase, taskBranch, gated, ...subject, outsideScopeForced, fundedRefresh,
+          wt, taskBase, taskBranch, gated, ...subject, outsideScopeForced, fundedRefresh, candidateControl, enterCandidateTest: reserveAtTest,
           author: live, attempts: attempt + 1,
           infraReason: (g) => `${g.gate}: ${g.details}${g.meta?.recoveryBlocked ? ` — ${g.meta.recoveryBlocked}` : ""}`,
           reobserve: { attempt, replayed: gateSubject.replayedFromAttempt !== undefined },
@@ -10387,6 +10717,10 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
               }
             }
             if (fatalStop.signal.aborted) throw fatalStop.signal.reason;
+            if (err instanceof StackPublicationError || (candidateProof && journal.hasPendingPublication())) {
+              publicationFailure ??= { error: err };
+              throw err;
+            }
             if (!deliberateTermination) checkNodeRuntimes(childCouldNotStart(err));
             const cleanupEvidence = cleanupErrors.length ? { cleanupErrors } : {};
             // Row 412 (D-2187 add.67, add.159): every park below prints the creation's recovery record
@@ -10707,7 +11041,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       await retireFatalSlots?.();
       await Promise.allSettled(inflight.values());
       await baselineCapture.catch(() => {});
-      if (runStarted && !deliberateTermination && !settlingSplit) {
+      if (runStarted && !deliberateTermination && !settlingSplit
+        && !(err instanceof StackPublicationError) && !publicationFailure) {
         if (!runEnded) checkNodeRuntimes();
         // Row 396: the run ended first, so a deferred window counts; a dead sink never replaces the crash record.
         try { noTrailer?.flush(); } catch { /* recordFatalRunEnd reports the sink */ }

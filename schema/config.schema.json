@@ -799,6 +799,10 @@
               "default": 1,
               "type": "number",
               "const": 1
+            },
+            "candidateProof": {
+              "description": "Publish a task only after the full tests pass on its exact merged commit. Off unless true; needs a test command.",
+              "type": "boolean"
             }
           }
         },

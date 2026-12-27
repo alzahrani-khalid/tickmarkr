@@ -645,6 +645,24 @@ task dispatch, gate verdicts, worker status, and merges. Narration streams to st
 `--watch` or tail the journal directly. If interrupted, `tickmarkr resume <runId>` replays the journal
 and continues from the last stable state — deterministic, not ephemeral.
 
+### Test the exact merged result before it lands
+
+By default each task is tested on its own branch, merged, and the combined branch is tested once at the end.
+Two tasks can each pass alone and still break each other, which you then learn at the end of the run.
+Turn on candidate proof to test every task's exact merged commit before the integration branch moves:
+
+```yaml
+gates:
+  test: npm test
+  stack: { candidateProof: true }
+```
+
+When a merged result fails, the branch stays as it was. The task goes back for repair, or waits for your
+decision when the failure is outside its files. The final check still runs at the end. Full tests run one
+task at a time, so a project with a very short suite and several parallel tasks can finish later. It needs a
+test command, configured or detected: without one, no task can merge. Approving a task, including `--waive`,
+never skips this test.
+
 ### Recover space safely
 
 Preview abandoned checkouts with `tickmarkr clean`. Use `tickmarkr clean --run <run-id>` to narrow the list.
