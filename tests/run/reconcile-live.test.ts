@@ -7,6 +7,8 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { randomUUID } from "node:crypto";
+import { LOCAL_RUN, seedEngagement } from "../helpers/local-run.js";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { HerdrDriver } from "../../src/drivers/herdr.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
@@ -278,14 +280,24 @@ describe("cross-run reconciliation authority", () => {
     );
     const crashedRunId = "run-crashed-owner";
     const dead = spawnSync("true").pid!;
-    Journal.create(repo, crashedRunId).append("run-start", undefined, { pid: dead });
+    seedEngagement(Journal.create(repo, crashedRunId), "run-start", { ...LOCAL_RUN, pid: dead });
+    const foreign = Journal.create(repo, "run-foreign-owner");
+    seedEngagement(foreign, "run-start", { ...LOCAL_RUN, pid: dead });
+    seedEngagement(foreign, "run-resume", { pid: dead, host: { id: randomUUID(), name: "other" }, engagementId: randomUUID() });
+    const missing = Journal.create(repo, "run-unknown-owner");
+    seedEngagement(missing, "run-start", { ...LOCAL_RUN, pid: dead });
+    seedEngagement(missing, "run-resume", { ...LOCAL_RUN });
+    const foreignPane = owned("worker", "T8", 0, foreign.runId);
+    const unknownPane = owned("worker", "T7", 0, missing.runId);
     writeFileSync(join(tickmarkrDir(repo), "graph.lock"), JSON.stringify({ pid: dead, runId: crashedRunId, startedAt: Date.now() }));
     const orphan = owned("worker", "T9", 0, crashedRunId);
-    const world = paneWorld([orphan]);
+    const world = paneWorld([orphan, foreignPane, unknownPane]);
 
     await expect(runDaemon(repo, { adapters: [fake], runId: "run-dead-reclaimer", driver: world.driver })).resolves.toMatchObject({ done: ["T1"] });
     expect(Journal.open(repo, crashedRunId).read().some((event) => event.event === "run-end")).toBe(false);
     expect(world.live.has(orphan)).toBe(false);
+    expect(world.live.has(foreignPane)).toBe(true);
+    expect(world.live.has(unknownPane)).toBe(true);
   });
 });
 

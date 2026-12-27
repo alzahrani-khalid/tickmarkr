@@ -7,17 +7,17 @@ import { SEAT_MARKER_ENV } from "../../drivers/host-env.js";
 import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { decisionCommands, permittedDecisionVerbs } from "../../run/decision-verbs.js";
-import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, runHasEnded, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
+import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, supersededByRun, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
 import { runLockOwner } from "../../run/lock.js";
 import { commandHelp, hasHelpFlag } from "../help.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, foreignHostText, recordProjection, statusRecord, statusRunInputs } from "./status.js";
+import { daemonLiveness, observedSuccessor, foreignHostText, recordProjection, statusRecord, statusRunInputs } from "./status.js";
 import { StatusSnapshotSchema, type StatusSnapshot } from "./status-snapshot.js";
 
 export type WaitOpts = { now?: () => number; sleep?: (ms: number) => Promise<void>; env?: NodeJS.ProcessEnv };
-export type Cause = "run-end" | "park" | "task-failed" | "daemon-death" | "timeout";
-const EXIT = { "run-end": 0, park: 3, "task-failed": 4, "daemon-death": 5, timeout: 6 } as const;
+export type Cause = "run-end" | "park" | "task-failed" | "daemon-death" | "superseded" | "timeout";
+const EXIT = { "run-end": 0, park: 3, "task-failed": 4, "daemon-death": 5, superseded: 5, timeout: 6 } as const;
 const causes: Readonly<Record<string, Cause | undefined>> = { "run-end": "run-end", "task-human": "park", "task-failed": "task-failed" };
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -47,6 +47,10 @@ export class JournalTail {
   }
 
   get line(): number { return this.completeLines + (this.pending.length ? 1 : 0); }
+  get completeEvents(): JournalEvent[] {
+    return this.line === this.completeLineCount ? this.events
+      : this.events.filter(row => physicalLine([row], 0) <= this.completeLineCount);
+  }
   get completeLineCount(): number { return Math.min(this.completeLines, (this.snapshot?.pendingLine ?? Infinity) - 1); }
 
   read(): JournalEvent[] {
@@ -99,16 +103,17 @@ export class JournalTail {
 }
 
 /** Mutable cursor shared by wait and attached sessions. Only complete physical rows wake it. */
-export type WakeCursor = { after?: number; initial?: boolean };
-export type Wake = { cause: Exclude<Cause, "timeout">; line: number };
+export type WakeCursor = { after?: number; initial?: boolean; misses?: Map<string, string> };
+export type Wake = { cause: Exclude<Cause, "timeout">; line: number; supersededBy?: string };
 
 /** Classify the next unconsumed wake, including rows observed by the death-confirmation read.
  * Row order wins over kind; a newly recorded engagement gets its own liveness proof. */
-export function classifyWake(tail: JournalTail, cursor: WakeCursor, { skipRemovedTasks = false } = {}): Wake | undefined {
+export function classifyWake(tail: JournalTail, cursor: WakeCursor, {
+  skipRemovedTasks = false, cwd, runId,
+}: { skipRemovedTasks?: boolean; cwd?: string; runId?: string } = {}): Wake | undefined {
   const qualifying = () => {
     // Row 581: read removals over the complete rows in this observation before choosing a wake.
-    const removed = skipRemovedTasks ? removedTasks(tail.line === tail.completeLineCount ? tail.events
-      : tail.events.filter((row) => physicalLine([row], 0) <= tail.completeLineCount)) : undefined;
+    const removed = skipRemovedTasks ? removedTasks(tail.completeEvents) : undefined;
     return tail.events.find(row => {
       const line = physicalLine([row], 0);
       return line > cursor.after! && line <= tail.completeLineCount && Object.hasOwn(causes, row.event)
@@ -128,17 +133,25 @@ export function classifyWake(tail: JournalTail, cursor: WakeCursor, { skipRemove
     const first = qualifying();
     if (first) return wake(causes[first.event] as Wake["cause"], physicalLine([first], 0));
     const lifecycle = newestLifecycle();
-    if (cursor.initial !== false && lifecycle?.event === "run-end") return wake("run-end", physicalLine([lifecycle], 0));
-    // A superseded run is over whatever its pid or host says: only a dead daemon's run is superseded, and it never resumes.
-    const superseded = () => runHasEnded(tail.events.filter(row => physicalLine([row], 0) <= tail.completeLineCount));
-    if (lifecycle?.event !== "run-end" && (superseded() || daemonLiveness(tail.events).state === "dead")) {
+    const recorded = supersededByRun(tail.completeEvents);
+    const daemon = !recorded && lifecycle?.event !== "run-end" ? daemonLiveness(tail.completeEvents, cwd, runId) : undefined;
+    // A successor can die after its start synced but before it marked this predecessor.
+    // Reuse resume's validation. Never reopen the observed journal or spend a scan on a live daemon.
+    const supersededBy = recorded ?? (cwd && runId
+      ? observedSuccessor(cwd, runId, tail.completeEvents, daemon?.state === "alive", cursor.misses ??= new Map()) : undefined);
+    if (!supersededBy && cursor.initial !== false && lifecycle?.event === "run-end") return wake("run-end", physicalLine([lifecycle], 0));
+    if (supersededBy || daemon?.state === "dead") {
       // A dying daemon can append after the tick's stat. Never decide from that stale batch.
       tail.read();
       const final = qualifying();
       if (final) return wake(causes[final.event] as Wake["cause"], physicalLine([final], 0));
       const settledLifecycle = newestLifecycle();
-      if (settledLifecycle?.event === "run-end") return wake("run-end", physicalLine([settledLifecycle], 0));
-      if (settledLifecycle !== lifecycle) continue;
+      if (settledLifecycle !== lifecycle) {
+        if (settledLifecycle?.event === "run-end") return wake("run-end", physicalLine([settledLifecycle], 0));
+        continue;
+      }
+      const by = supersededByRun(tail.completeEvents) ?? supersededBy;
+      if (by) return { ...wake("superseded", tail.completeLineCount), supersededBy: by };
       return wake("daemon-death", tail.line);
     }
     cursor.after = tail.completeLineCount;
@@ -148,10 +161,12 @@ export function classifyWake(tail: JournalTail, cursor: WakeCursor, { skipRemove
 }
 
 /** Use the status authorities on the cursor's observation, without reopening or reparsing its journal. */
-function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: number): StatusSnapshot {
+function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: number, by?: string): StatusSnapshot {
   const loaded = loadGraph(cwd);
   const history = effectiveEvents(tail.events);
-  const daemon = daemonLiveness(history).state;
+  const liveness = by ? "unknown" : daemonLiveness(history, cwd, runId).state;
+  const supersededBy = by ?? observedSuccessor(cwd, runId, tail.completeEvents, liveness === "alive");
+  const daemon = supersededBy ? "unknown" : liveness;
   const source = join(cwd, stateDirName(cwd), "runs", runId, "journal.jsonl");
   const basis = createHash("sha256").update(tail.raw).digest("hex");
   const readable = tail.readable;
@@ -162,10 +177,10 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
   const { graph, record, removed, operator: operatorFold } = statusRunInputs(loaded, original, source);
   const events = record.events === tail.events ? history : effectiveEvents(record.events);
   const operator = operatorFold.snapshot({ graph, definitionGraph: loaded, sequence: tail.line, observedAt, readable,
-    daemonDead: daemon === "dead", owed: { basis, fold }, basis });
+    daemonDead: !!supersededBy || daemon === "dead", owed: { basis, fold }, basis });
   const states = new Map(operator.tasks.map(task => [task.id, task]));
-  const { summaries } = recordProjection(record, graph, () => daemon !== "dead");
-  const decisions = graph.tasks.flatMap(task => {
+  const { summaries } = recordProjection(record, graph, () => !supersededBy && daemon !== "dead", supersededBy);
+  const decisions = supersededBy ? [] : graph.tasks.flatMap(task => {
     const park = states.get(task.id)?.state === "human" ? newestPark(events, task.id) : undefined;
     return park ? [{ taskId: task.id, park, verbs: permittedDecisionVerbs(park), ...decisionCommands(runId, task.id, park) }] : [];
   });
@@ -185,14 +200,15 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
   }
   const last = (own: JournalEvent[], name: string) => [...own].reverse().find(row => row.event === name);
   return StatusSnapshotSchema.parse({
-    version: 1, runId, sequence: tail.line, observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: operator.lifecycle,
+    version: 1, runId, sequence: tail.line, observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: supersededBy ? "PARTIAL" : operator.lifecycle,
+    ...(supersededBy ? { supersededBy } : {}),
     verdict: {
-      green: operator.green, fatal: fatalRunEndCause(history) !== undefined, currentTip: operator.currentTip,
+      green: !supersededBy && operator.green, fatal: fatalRunEndCause(history) !== undefined, currentTip: operator.currentTip,
       buckets: Object.fromEntries(Object.entries(operator.buckets).map(([key, ids]) => [key, ids ?? null])),
       outstanding: !readable ? { known: false, reason: "complete journal holds an invalid line" }
         : operator.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
           : { known: true, debt: operator.debt, checks: operator.outstanding },
-    }, approvalWindow, parks,
+    }, approvalWindow: supersededBy ? null : approvalWindow, parks,
     tasks: graph.tasks.map(task => {
       const own = events.filter(row => row.taskId === task.id);
       const dispatch = last(own, "task-dispatch");
@@ -247,17 +263,19 @@ export async function wait(argv: string[], cwd = process.cwd(), opts: WaitOpts =
   const deadline = now() + timeout;
   const owner = positionals.length ? undefined : runLockOwner(cwd);
   const selected = positionals[0] ?? (owner?.live ? owner.runId : undefined);
+  if (owner?.unverified) return { out: "tickmarkr wait: graph lock belongs to another or unverifiable host — name the run and use --timeout", code: 7 };
   if (!selected) return { out: "tickmarkr wait: no live run holds the graph lock", code: 7 };
   const runId = parseRunId(selected);
   const path = join(cwd, stateDirName(cwd), "runs", runId, "journal.jsonl");
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const tail = new JournalTail(path, fd);
-    const finish = (cause: Cause, line: number) => {
-      const state = snapshot(cwd, runId, tail, now());
+    const finish = (cause: Cause, line: number, by?: string) => {
+      const state = snapshot(cwd, runId, tail, now(), by);
       const verdict = state.verdict;
       return { code: EXIT[cause], out: values.json ? JSON.stringify({ cause, line, snapshot: state }) : [
         `tickmarkr wait ${runId}: ${cause} at journal line ${line}`,
+        ...(state.supersededBy ? ["superseded by " + state.supersededBy] : []),
         `green ${verdict.green}; fatal ${verdict.fatal}; current tip ${verdict.currentTip}`,
         ...Object.entries(verdict.buckets).map(([name, ids]) => `${name}: ${ids === null ? "unknown" : ids.length ? ids.join(", ") : "0"}`),
         `outstanding: ${verdict.outstanding.known ? verdict.outstanding.debt : `unknown (${verdict.outstanding.reason})`}`,
@@ -268,10 +286,10 @@ export async function wait(argv: string[], cwd = process.cwd(), opts: WaitOpts =
     const cursor: WakeCursor = { after };
     let noted = -1;
     for (;;) {
-      const wake = classifyWake(tail, cursor, { skipRemovedTasks: true });
-      if (wake) return finish(wake.cause, wake.line);
+      const wake = classifyWake(tail, cursor, { skipRemovedTasks: true, cwd, runId });
+      if (wake) return finish(wake.cause, wake.line, wake.supersededBy);
       // Say on stderr, once per daemon, that its death cannot end this wait. A later start or resume can name a new one.
-      const daemon = daemonLiveness(tail.events);
+      const daemon = daemonLiveness(tail.completeEvents, cwd, runId);
       // Two daemons can share a pid and hostname (containers), so the start row is the key, not the pid.
       const started = tail.events.filter(row => row.event === "run-start" || row.event === "run-resume").length;
       if (daemon.state === "unknown" && daemon.pid !== undefined && started !== noted) {

@@ -13,6 +13,7 @@ import { plan } from "../../src/cli/commands/plan.js";
 import { report } from "../../src/cli/commands/report.js";
 import { resume } from "../../src/cli/commands/resume.js";
 import { run } from "../../src/cli/commands/run.js";
+import { wait } from "../../src/cli/commands/wait.js";
 import { status } from "../../src/cli/commands/status.js";
 import { allAdapters, writeDoctor } from "../../src/adapters/registry.js";
 import * as registry from "../../src/adapters/registry.js";
@@ -520,6 +521,29 @@ describe("durable supersession", () => {
     expect(result.code, result.stderr).toBe(1);
     expect(result.stderr).toContain(`superseded by ${id}`);
   }
+
+  test.each([true, false])("wait and status recognize a durable successor without a reverse row (open %s)", async (open) => {
+    const w = world();
+    if (open) {
+      // Reopen without a verifiable host. No pid probe can end this wait.
+      const resume = { ts: new Date().toISOString(), event: "run-resume", data: { pid: process.pid } };
+      writeFileSync(w.path, readFileSync(w.path, "utf8") + JSON.stringify(resume) + "\n");
+    }
+    expect((await w.start("start-sync").done).signal).toBe("SIGKILL");
+    const before = readFileSync(w.path);
+    const result = await wait([predecessor, "--json", "--timeout", "0s"], w.repo, { env: {} });
+    expect(JSON.parse(result.out)).toMatchObject({ cause: "superseded",
+      snapshot: { supersededBy: w.successor().id, verdict: { green: false }, parks: [],
+        tasks: [{ now: { nextAction: null, blocker: null } }] } });
+    const state = JSON.parse(await status([predecessor, "--json"], w.repo));
+    expect(state).toMatchObject({ supersededBy: w.successor().id, parks: [], tasks: [{ now: { nextAction: null } }] });
+    for (const args of [[predecessor], [predecessor, "--oneline"]]) {
+      const text = await status(args, w.repo);
+      expect(text).toContain("superseded by " + w.successor().id);
+      expect(text).not.toMatch(/tickmarkr (approve|resume)|abandoned|1 parked/);
+    }
+    expect(readFileSync(w.path)).toEqual(before);
+  }, 30_000);
 
   test("the real successor is killed after full start sync before the reverse append. Repeat at a proper-prefix cut containing the complete matching event and successor fields. On both cuts two real predecessor approvals refuse naming the successor without appending an approval or scope audit", async () => {
     for (const cut of ["start-sync", "reverse-prefix"]) {

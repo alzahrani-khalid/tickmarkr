@@ -3,7 +3,7 @@
 // approve command. Marked journals come from the production daemon or carry the marker by hand; unmarked ones are the
 // hand-written pre-2.8.1 shape.
 import { execSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
@@ -123,6 +123,24 @@ function written(name: string, { marked, baseRef, merge, ref }:
   return fx;
 }
 const at = (commit: (fx: Fixture) => string) => (fx: Fixture) => sh(`git update-ref refs/heads/${fx.branch} ${commit(fx)}`, fx.repo);
+
+test("a surviving Git lock changes the missing-ref remedy without deleting a writer's files", async () => {
+  const fx = fixture("run-leftover-lock", [T("T1", { humanGate: true })], { T1: [work("one")] });
+  await run(fx);
+  sh(`git update-ref -d refs/heads/${fx.branch} ${fx.base}`, fx.repo);
+  const lock = join(fx.repo, ".git", "refs", "heads", fx.branch + ".lock");
+  mkdirSync(dirname(lock), { recursive: true });
+  writeFileSync(lock, "possibly active writer");
+  const blocked = await refuses(fx, ".lock");
+  expect(blocked).toMatch(/no Git (?:writer|process)/i);
+  expect(blocked).toMatch(/preserve|move .*aside/i);
+  expect(blocked).not.toContain("`git update-ref");
+  expect(readFileSync(lock, "utf8")).toBe("possibly active writer");
+  renameSync(lock, join(fx.repo, ".git", "saved-lock"));
+  const repair = await refuses(fx, "missing");
+  expect(runRepair(fx.repo, repair)).toEqual({ ran: 1, status: 0 });
+  await resumes(fx, "journal");
+});
 
 test("test: through the production resume a marked resume whose ref moved or was made symbolic to main or deleted or reset to an older published tip refuses before run-resume with its leg and journals nothing and leaves the ref as found and the printed repair run verbatim restores the anchor regular with main untouched so the next resume proceeds versus a marked resume at its newest merge and one at its base with no merge and one after a delayed author fold resuming at that commit (R-F1 F2 F3 F4 R-P1 P2 P9)", async () => {
   // R-P9 (7.2 P-P4's journal): A's (T1's) author fold is delayed while B (T2) publishes M1; then A publishes M2 from M1.

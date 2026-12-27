@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { GLYPHS, LIVE } from "../../brand.js";
 import { bindHost } from "../../board/host.js";
-import { readerIdentity } from "../../board/read.js";
+import { lockState, readerIdentity } from "../../board/read.js";
 import { DEFAULT_CONFIG, loadConfig, type TickmarkrConfig } from "../../config/config.js";
 import { HerdrDriver } from "../../drivers/herdr.js";
 import {
@@ -45,6 +45,7 @@ import {
   fatalRunEndCause,
   recordedTaskFailureKind,
   runHasEnded,
+  supersededByRun,
   type TaskPhase,
   type LimitSource,
   gateRoundOutcomeLines,
@@ -841,7 +842,8 @@ const fmtAge = (ms: number): string => {
 const daemonStart = (events: JournalEvent[]): (JournalEvent & { data: { pid: number } }) | undefined => {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]!;
-    if ((e.event === "run-start" || e.event === "run-resume") && Number.isInteger(e.data.pid) && (e.data.pid as number) > 0) {
+    if (e.event === "run-start" || e.event === "run-resume") {
+      if (!Number.isInteger(e.data.pid) || (e.data.pid as number) <= 0) return undefined;
       return e as JournalEvent & { data: { pid: number } };
     }
   }
@@ -859,13 +861,20 @@ type DaemonLiveness =
   | { state: "dead"; pid: number }
   | { state: "unknown"; pid?: number; host?: { relation: "foreign" | "unknown"; name?: string } };
 
-export const daemonLiveness = (events: JournalEvent[]): DaemonLiveness => {
+const heldByOther = (lock: ReturnType<typeof lockState>, runId: string): boolean =>
+  lock.state === "present" && typeof lock.data.runId === "string" && lock.data.runId !== runId;
+
+export const daemonLiveness = (events: JournalEvent[], cwd?: string, runId?: string): DaemonLiveness => {
+  if (supersededByRun(events)) return { state: "unknown" };
   const start = daemonStart(events);
   if (start === undefined) return { state: "unknown" };
   const { pid } = start.data;
   if (currentRuntimeStop(events)) return { state: "dead", pid };
   const reader = readerIdentity();
-  const owner = bindHost({ state: "absent" }, { ...start, _line: 0 }, String(start.data.runId ?? ""), reader);
+  const held = cwd && runId ? lockState(join(cwd, stateDirName(cwd))) : { state: "absent" } as const;
+  // A lock another run holds says nothing about this one. Its journal still names its own daemon.
+  const lock = runId && heldByOther(held, runId) ? { state: "absent" } as const : held;
+  const owner = bindHost(lock, { ...start, _line: 0 }, runId ?? String(start.data.runId ?? ""), reader);
   if (owner.relation !== "local") {
     // A reader with no identity of its own cannot tell another machine from this one before it lost its identity file.
     const relation = reader.state === "identified" ? owner.relation : "unknown";
@@ -873,6 +882,16 @@ export const daemonLiveness = (events: JournalEvent[]): DaemonLiveness => {
   }
   return { state: isPidLive(pid) ? "alive" : "dead", pid };
 };
+
+/** The synced successor start can precede (or outlive) the reverse row.
+ * A prior run-end closes the engagement, but it does not prevent replacement. */
+export function observedSuccessor(cwd: string, runId: string, events: readonly JournalEvent[],
+  alive: boolean, misses?: Map<string, string>): string | undefined {
+  // A reused pid can read alive for a dead daemon. Only this run's own lock beside it saves the scan.
+  const running = () => { const lock = lockState(join(cwd, stateDirName(cwd))); return lock.state === "present" && lock.data.runId === runId; };
+  return supersededByRun(events) ?? ((!alive || runHasEnded(events) || !running()) && events.some(row => row.event === "run-start")
+    ? Journal.open(cwd, runId).successorFromStarts(misses, true)?.runId : undefined);
+}
 
 /** Where an unprobed daemon runs, for a person; undefined when its host is this one or was never recorded. */
 export const foreignHostText = (daemon: DaemonLiveness): string | undefined =>
@@ -1217,7 +1236,8 @@ const recordTaskRows = (record: RunRecord, graph: RunGraph, isDaemonAlive?: (pid
     : new Map();
 
 /** Adapt the single journal snapshot to the shared, evidence-only projections. */
-export const recordProjection = (record: RunRecord | undefined, graph: RunGraph, isDaemonAlive?: (pid: number) => boolean) => {
+export const recordProjection = (record: RunRecord | undefined, graph: RunGraph, isDaemonAlive?: (pid: number) => boolean,
+  supersededBy = record && supersededByRun(record.events)) => {
   const rows = record ? recordTaskRows(record, graph, isDaemonAlive) : new Map<string, TaskRow>();
   const events = record?.comparable ? record.events : [];
   // OBS-1178: a refused or unsound decision released nothing, so the activity fold never reads it.
@@ -1257,11 +1277,15 @@ export const recordProjection = (record: RunRecord | undefined, graph: RunGraph,
       } : undefined,
     };
   });
-  const decisions = tasks.flatMap(task => {
+  const decisions = supersededBy ? [] : tasks.flatMap(task => {
     const park = task.status === "human" ? newestPark(events, task.id) : undefined;
     return park ? [{ taskId: task.id, park, verbs: permittedDecisionVerbs(park), ...decisionCommands(record!.runId, task.id, park) }] : [];
   });
-  return { rows, activity, summaries: new Map(projectOperatorSummary(tasks, decisions).map(task => [task.taskId, task])) };
+  const summaries = new Map<string, OperatorTaskSummary>();
+  for (const task of projectOperatorSummary(tasks, decisions)) {
+    summaries.set(task.taskId, supersededBy ? { ...task, phase: "superseded", blocker: null } : task);
+  }
+  return { rows, activity, summaries };
 };
 
 export const OWNERLESS_RUNNING = "ownerless running";
@@ -1462,10 +1486,12 @@ const renderFrame = (
   const judgeNotes = statusNotes(events);
   // The header and every live-phase consumer share this exact process reading. Proved death retires
   // stale phase markers; unknown identity deliberately does not, preserving pre-identity journals.
-  const daemon = daemonLiveness(events);
+  const reading = daemonLiveness(events, cwd, runId);
+  const supersededBy = runId ? observedSuccessor(cwd, runId, events, reading.state === "alive") : undefined;
+  const daemon: DaemonLiveness = supersededBy ? { state: "unknown" } : reading; // as the JSON snapshot reads it
   // The lock line reads a local pid too, so it cannot call a run on another or an unverifiable host active or abandoned.
   const elsewhere = foreignHostText(daemon) ?? (daemon.state === "unknown" && daemon.pid !== undefined ? "liveness unknown" : undefined);
-  const runLine = !runId || !record ? null
+  const runLine = !runId || !record || supersededBy ? null
     : elsewhere ? (runHasEnded(events) ? null : `run ${runId} ${elsewhere}`) : runStatusLine(cwd, runId, events);
   const reruns = testRerunLines(original?.events ?? [], daemon);
   const gateOutcomes = gateRoundOutcomeLines(events);
@@ -1479,9 +1505,6 @@ const renderFrame = (
   const assignments = new Map<string, string>();
   const authorsByTask = new Map<string, readonly string[]>();
   const contexts = new Map<string, number>();
-  // v1.53 T5: this run is dead — a newer run replaced it
-  const supersededBy = [...events].reverse()
-    .find((e) => e.event === "superseded" && typeof e.data.by === "string")?.data.by as string | undefined;
   if (record && comparable) {
     for (const e of events) {
       if (!journalRowsOnly && e.event === "task-dispatch" && e.taskId) {
@@ -1499,9 +1522,9 @@ const renderFrame = (
       }
     }
   }
-  const projection = recordProjection(record, g, () => daemon.state !== "dead");
-  const ownerless = ownerlessRunningTasks(g, record, daemon, projection.activity);
-  const anomalies = [...runningAnomaly(ownerless), ...(comparable ? pendingScopeGrantLines(events) : [])].map(sanitizeTaskText);
+  const projection = recordProjection(record, g, () => !supersededBy && daemon.state !== "dead", supersededBy);
+  const ownerless = supersededBy ? new Set<string>() : ownerlessRunningTasks(g, record, daemon, projection.activity);
+  const anomalies = supersededBy ? [] : [...runningAnomaly(ownerless), ...(comparable ? pendingScopeGrantLines(events) : [])].map(sanitizeTaskText);
   const taskRows = projection.rows;
   // Preserve the plain table's compact status vocabulary using the same snapshot as its evidence.
   const replayed = new Map([...taskRows].flatMap(([id, row]) => row.state === undefined ? [] : [[id,
@@ -1540,14 +1563,14 @@ const renderFrame = (
     : effective.tasks.filter((task) => task.status === "done").length;
   const total = g.tasks.length;
   const ended = comparable && runHasEnded(events);
-  const tipPhase = comparable ? tipVerifyPhase(events) : undefined;
+  const tipPhase = !supersededBy && comparable ? tipVerifyPhase(events) : undefined;
   const verify = runId ? verifyClaim(events, comparable, tipPhase) : undefined;
   // Where an operator can still look: only panes this run's record leaves open (see workerPaneLocators).
-  const panes = runId && comparable
+  const panes = runId && !supersededBy && comparable
     ? workerPaneLocators(events, runId, keepPanesSetting(cwd))
     : new Map<string, string>();
   const taskIds = new Set(g.tasks.map((task) => task.id));
-  const phases = comparable && daemon.state !== "dead" ? livePhases(events) : new Map<string, Map<string, LivePhase>>();
+  const phases = !supersededBy && comparable && daemon.state !== "dead" ? livePhases(events) : new Map<string, Map<string, LivePhase>>();
   for (const taskId of phases.keys()) if (!taskIds.has(taskId) || ownerless.has(taskId)) phases.delete(taskId);
   const allPhases = [...phases.values()].flatMap(own => [...own.values()]);
   const hotPhase = [...allPhases].sort((a, b) => a.order - b.order).at(-1);
@@ -1560,7 +1583,7 @@ const renderFrame = (
       tally: comparable ? tipPhase ? `${done}/${total} tasks done` : `${done}/${total} done` : NOT_COMPARABLE_CLAIM,
       tip: verify?.startsWith("test ") ? verify : verify ? `tip ${verify}` : "tip verify pending",
       notes: supersededBy ? [`superseded by ${supersededBy}`] : [],
-    }).map(sanitizeTaskText)
+    }, supersededBy ? { human: 0, failed: 0 } : undefined).map(sanitizeTaskText)
     : [];
   // Row 581: each removed task named once, with its cause, beside the lead — never as a task-state row.
   const removedRows = removedLines(inputs?.removed ?? []).map(sanitizeTaskText);
@@ -1591,7 +1614,7 @@ const renderFrame = (
     else failureTokens.delete(event.taskId);
   });
   const recoveryLinesForTask = (taskId: string): string[] => [
-    ...(failureTokens.has(taskId) && runId
+    ...(!supersededBy && failureTokens.has(taskId) && runId
       ? [`failed — ${taskId} — failure ${failureTokens.get(taskId)!} — re-gate landed work with \`tickmarkr approve ${runId} ${taskId} --recheck --park ${failureTokens.get(taskId)!}\``]
       : []),
     ...(preservedRefs.get(taskId) ?? []).flatMap(({ ref, diffCommand }) => [
@@ -1913,7 +1936,7 @@ const renderFrame = (
   // The one next action, from facts this frame already holds: only the NEWEST run-end may name the
   // branch, and only while the run has ended — never an older run-end or an inferred branch.
   const endBranch = [...events].reverse().find((event) => event.event === "run-end")?.data.branch;
-  const next = storyNext({
+  const next = supersededBy ? undefined : storyNext({
     tasks: cells.map((cell) => ({ id: cell.t.id, merged: cell.merged, summary: cell.summary })),
     daemonAlive: daemon.state === "alive",
     ...(ended && typeof endBranch === "string" && endBranch !== "" ? { runEnd: { branch: endBranch } } : {}),
@@ -1999,9 +2022,10 @@ const oneLine = (cwd: string, namedRunId?: string): string => {
     return sanitizeTaskText([`tickmarkr · no runs yet · 0/${loaded.tasks.length} done`, ...runningAnomaly(ownerless)].join(" · "));
   }
   const { graph, record, removed } = statusRunInputs(loaded, original);
-  const daemon = daemonLiveness(record.events);
-  const { rows, activity } = recordProjection(record, graph, () => daemon.state !== "dead");
-  const anomalies = runningAnomaly(ownerlessRunningTasks(graph, record, daemon, activity));
+  const daemon = daemonLiveness(record.events, cwd, record.runId);
+  const supersededBy = observedSuccessor(cwd, record.runId, record.events, daemon.state === "alive");
+  const { rows, activity } = recordProjection(record, graph, () => !supersededBy && daemon.state !== "dead", supersededBy);
+  const anomalies = supersededBy ? [] : runningAnomaly(ownerlessRunningTasks(graph, record, daemon, activity));
   const claims = record.comparable
     ? [
       `${recordedDone(recordedTasks(graph, rows), rows)}/${graph.tasks.length} done`,
@@ -2015,8 +2039,8 @@ const oneLine = (cwd: string, namedRunId?: string): string => {
   const crash = fatalRunEndCause(events);
   const stop = currentRuntimeStop(events);
   return sanitizeTaskText([
-    record.runId, ...(stop ? [stop] : crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd)),
-    ...removedLines(removed), ...statusNotes(events), ...anomalies, ...(record.comparable ? pendingScopeGrantLines(events) : []),
+    record.runId, ...(supersededBy ? ["superseded by " + supersededBy] : []), ...(stop ? [stop] : crash ? [`run crashed — ${crash}`] : []), ...claims, firstPassText(endToEndFirstPass(events)), wallText(events), needsYouText(events, currentOwed(events, cwd), supersededBy ? { human: 0, failed: 0 } : undefined),
+    ...removedLines(removed), ...statusNotes(events), ...anomalies, ...(!supersededBy && record.comparable ? pendingScopeGrantLines(events) : []),
   ].join(" · "));
 };
 

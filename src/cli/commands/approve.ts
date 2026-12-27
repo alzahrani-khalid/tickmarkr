@@ -126,6 +126,7 @@ export interface ApprovalRunOwner {
   runId: string;
   live: boolean;
   blockingRunId?: string;
+  unverified?: boolean;
 }
 
 // THE liveness rule, written once. The lock is REPOSITORY-wide, so a live owner of some OTHER run is
@@ -133,7 +134,8 @@ export interface ApprovalRunOwner {
 // falsehood in a new shape. Liveness itself comes from lock.ts's runLockOwner (the same inspect() the
 // acquire/unlock decision table uses), never a second `process.kill(pid, 0)`, and never the lock
 // FILE's presence: a stale lock whose recorded pid is dead is not a live run.
-const ownedByLiveDaemon = (owner: { runId?: string; live: boolean } | undefined, runId: string): ApprovalRunOwner => {
+const ownedByLiveDaemon = (owner: { runId?: string; live: boolean; unverified?: boolean } | undefined, runId: string): ApprovalRunOwner => {
+  if (owner?.unverified) return { runId, live: false, unverified: true };
   const run: ApprovalRunOwner = { runId, live: owner?.live === true && owner.runId === runId };
   if (owner?.live === true && owner.runId !== undefined && owner.runId !== runId) {
     // Preserve the shipped enumerable { runId, live } shape while carrying the third state.
@@ -149,6 +151,7 @@ export function approvalRunOwner(cwd: string, runId: string): ApprovalRunOwner {
 
 /** The one sentence that says who enacts this release and what it buys. */
 export function approvalEnactment(token: ApprovalDisposition, run: ApprovalRunOwner, enacts = APPROVAL_ENACTS[token]): string {
+  if (run.unverified) return "daemon liveness unknown — check the owning host before resuming";
   if (run.live) {
     return `the live daemon enacts this at its next task boundary — it will ${enacts}, including in the approval window or by cancelling an in-progress tip verify`;
   }
@@ -590,7 +593,7 @@ function disposition(cwd: string, journal: Journal, token: ApprovalDisposition, 
     status,
     disposition: token,
     // Resume is safe to prescribe only when no live repository owner would contend with it.
-    ...(!run.live && !run.blockingRunId ? { resume: `tickmarkr resume ${runId}` } : {}),
+    ...(!run.live && !run.blockingRunId && !run.unverified ? { resume: `tickmarkr resume ${runId}` } : {}),
     ...(owner?.pid === undefined ? {} : { ownerPid: owner.pid }),
     ...(owner?.runId === undefined ? {} : { ownerRunId: owner.runId }),
   };

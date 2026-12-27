@@ -10,7 +10,7 @@ import { currentRuntimeStop } from "../../run/node-runtime.js";
 import { UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
-import { daemonLiveness, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, livePhases, readRunRecord, recordProjection, runningGateLimits, sanitizeTaskText, statusRunInputs } from "./status.js";
+import { daemonLiveness, observedSuccessor, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, livePhases, readRunRecord, recordProjection, runningGateLimits, sanitizeTaskText, statusRunInputs } from "./status.js";
 
 const instant = z.iso.datetime({ offset: true });
 const gate = z.enum(["unknown", "not-run", "disabled", "queued", "running", "passed", "failed"]);
@@ -25,6 +25,7 @@ export const StatusSnapshotSchema = z.strictObject({
   daemon: z.enum(["alive", "dead", "unknown"]),
   lifecycle: z.enum(["PENDING", "RUNNING", "PARTIAL", "APPROVED", "COMPLETE", "UNKNOWN"]),
   runtimeStop: z.string().optional(),
+  supersededBy: z.string().optional(),
   verdict: z.strictObject({
     green: z.boolean(),
     fatal: z.boolean(),
@@ -103,8 +104,9 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const { graph, record, operator, removed } = statusRunInputs(loaded, original, source);
   const events = effectiveEvents(record.events);
   const stop = currentRuntimeStop(events);
-  const liveness = daemonLiveness(events);
-  const daemon = liveness.state;
+  const liveness = daemonLiveness(events, cwd, original.runId);
+  const supersededBy = observedSuccessor(cwd, original.runId, events, liveness.state === "alive");
+  const daemon = supersededBy ? "unknown" : liveness.state;
   const sequence = original.raw.split("\n").length - (original.raw.endsWith("\n") ? 1 : 0);
   const observedAt = Date.now();
   const basis = createHash("sha256").update(original.raw).digest("hex");
@@ -112,12 +114,12 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const fold = currentOwed(events, cwd);
   // Both folds derive from the same journal read. A run-end's owedChecks copy is history.
   const state = operator.snapshot({
-    graph, definitionGraph: loaded, sequence, observedAt, readable, daemonDead: daemon === "dead",
+    graph, definitionGraph: loaded, sequence, observedAt, readable, daemonDead: daemon === "dead" || !!supersededBy,
     owed: { basis, fold }, basis,
   });
-  const projection = recordProjection(record, graph, () => daemon !== "dead");
+  const projection = recordProjection(record, graph, () => !supersededBy && daemon !== "dead", supersededBy);
   const ownerless = ownerlessRunningTasks(graph, record, liveness, projection.activity);
-  const phases = record.comparable && daemon !== "dead" ? livePhases(events) : undefined;
+  const phases = !supersededBy && record.comparable && daemon !== "dead" ? livePhases(events) : undefined;
   const tasksById = new Map(state.tasks.map(task => [task.id, task]));
   const parks: StatusSnapshot["parks"] = [];
   const tasks = graph.tasks.map(task => {
@@ -132,7 +134,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
     const state = tasksById.get(task.id);
     const runningGates = runningGateLimits(phases?.get(task.id));
     const summary = projection.summaries.get(task.id)!;
-    if (state?.state === "human") {
+    if (!supersededBy && state?.state === "human") {
       const park = newestPark(events, task.id);
       if (park) {
         const decision = decisionCommands(record.runId, task.id, park);
@@ -145,7 +147,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
     const phase = state?.gates.test?.testProof
       ? [summary.phase, `test ${UNCONFIGURED_PROOF_TEXT}`].filter(Boolean).join(" · ")
       : summary.phase;
-    const anomaly = ownerless.has(task.id);
+    const anomaly = !supersededBy && ownerless.has(task.id);
     return {
       id: task.id, title: task.title, deps: task.deps,
       state: anomaly && state?.state === "running" ? "unknown" : state?.state ?? "unknown",
@@ -159,7 +161,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
         ? `${assignment.adapter}:${assignment.model}` : null, judge, reviewer },
       startedAt: own.find(row => row.event === "task-dispatch")?.ts ?? null,
       endedAt: last(own, "merge")?.ts ?? null,
-      now: anomaly
+      now: supersededBy ? { phase: "superseded", since: summary.lastEvidenceAt, blocker: null, nextAction: null } : anomaly
         ? { phase: OWNERLESS_RUNNING, since: null, blocker: "ownerless-running", nextAction: STALE_RUNNING_RECOVERY }
         : { phase, since: summary.lastEvidenceAt, blocker: summary.blocker?.kind ?? null, nextAction: summary.blocker?.nextAction ?? null,
           ...(runningGates.length ? { runningGates } : {}) },
@@ -168,16 +170,17 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
   const degraded = newestDegradedCapture(events);
   return StatusSnapshotSchema.parse({
     version: 1, runId: record.runId, sequence: original.raw.length ? sequence : 0,
-    observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: stop === undefined ? state.lifecycle : "PARTIAL",
+    observedAt: new Date(observedAt).toISOString(), daemon, lifecycle: supersededBy || stop !== undefined ? "PARTIAL" : state.lifecycle,
+    ...(supersededBy ? { supersededBy } : {}),
     ...(stop === undefined ? {} : { runtimeStop: sanitizeTaskText(stop) }),
     verdict: {
-      green: stop === undefined && state.green, fatal: fatalRunEndCause(events) !== undefined, currentTip: state.currentTip,
+      green: !supersededBy && stop === undefined && state.green, fatal: fatalRunEndCause(events) !== undefined, currentTip: state.currentTip,
       buckets: Object.fromEntries(Object.entries(state.buckets).map(([name, ids]) => [name, ids ?? null])),
       outstanding: !readable ? { known: false, reason: "complete journal holds an invalid line" }
         : state.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
           : { known: true, debt: state.debt, checks: state.outstanding },
     },
-    approvalWindow: approvalWindow(events), tasks, parks,
+    approvalWindow: supersededBy ? null : approvalWindow(events), tasks, parks,
     ...(removed.length ? { removed } : {}),
     ...(degraded ? { degradedCapture: { ...degraded, line: degradedCaptureLine(degraded).trim() } } : {}),
   });

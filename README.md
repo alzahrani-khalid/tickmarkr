@@ -532,7 +532,19 @@ changed parks refuse; no success receipt is claimed without reading back the app
 unlocking or resetting history. Help flags are recognized before `--`; arguments after
 it are literal data. Help examples describe operations; printing them never executes them.
 
+For a run on another machine, name it explicitly and bound the wait with `--timeout`.
+The local process list cannot establish whether that daemon stopped. Exit 5 can also
+mean the run was replaced. Check `cause` in `wait --json`. When it is `superseded`,
+inspect `snapshot.supersededBy` with `tickmarkr status` before taking further action.
+A superseded run cannot resume.
+
 `tickmarkr unlock <runId>` targets a matching, provably dead run lock.
+A host-bound lock requires a verified local owner before removal. Check an unknown
+or remote lock on its owning host. If that daemon has stopped, for example because a
+Linux machine or container restarted and took its host identity with it, run
+`tickmarkr unlock <runId> --owner-stopped`. It asks you to confirm, refuses a lock
+refreshed within the last minute, and releases that run's repository claim too. A PID by itself is only evidence for older
+locks that carry neither host nor engagement metadata.
 `tickmarkr unlock --garbage` handles malformed run lock bytes.
 `tickmarkr unlock --runner-lease` previews a dead or released holder's repository runner lease
 and lists any protected processes by PID, executable and working directory. After confirmation,
@@ -548,6 +560,13 @@ counts/files; `doctor --fix-only` repairs locally without model probes or catalo
 Default doctor and `--fix` still probe. `doctor --refresh-catalog` refreshes only the catalog.
 `scope <intent-file> --preview` is a local, non-writing preview; authoring requires TTY
 confirmation or `--yes` and can make model calls.
+
+If resume reports a surviving integration ref lock, check for Git writers in every
+linked checkout. Leave an active writer alone. Only after confirming that the lock is
+abandoned, move it somewhere safe and retry resume. It will check the recorded tip
+again before suggesting a repair. For damaged `collateral.json`, preserve the file
+and restore this run's original copy from backup. Start a new run if you have no
+backup. Rebuilding predictions from already edited files changes the scope evidence.
 
 ## Choosing your fleet: `tickmarkr fleet`
 
@@ -794,8 +813,8 @@ removed checkout, and resume rebuilds from that work. Task branches and refs rem
 
 A crash or SIGTERM leaves checkouts until the next daemon start in the same checkout.
 After its lifecycle row and reconciliation, that start sweeps other runs in this
-checkout's runs directory only when their newest lifecycle row records a proven dead
-pid, regardless of how they ended. Recovery and removal rows go into the owning run's
+checkout's runs directory only when their newest lifecycle row names a verified
+local daemon whose PID is proven dead, regardless of how they ended. Recovery and removal rows go into the owning run's
 journal and name the sweeping run; outstanding checks and measured wall windows stay unchanged.
 Only journaled task checkouts are touched: there is no worktree directory listing or
 in-use check. Live or unrecorded pids, this run's checkouts, verification checkouts,

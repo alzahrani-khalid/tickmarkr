@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 import {
   appendFileSync,
   mkdirSync,
@@ -505,7 +507,7 @@ describe("live cockpit", () => {
       const done = "2026-07-28T09:00:02.000Z";
       const merged = "2026-07-28T09:00:03.000Z";
       const raw = rawOf([
-        ev("run-start", { branch: "spec/composed", pid: process.pid }, start),
+        ev("run-start", { ...LOCAL_RUN, branch: "spec/composed", pid: process.pid }, start),
         ev("task-dispatch", { assignment: { adapter: "fake", model: "worker" }, attempt: 0 }, dispatch, "T1"),
         ev("task-done", {}, done, "T1"),
         ev("merge", {}, merged, "T1"),
@@ -549,6 +551,21 @@ describe("live cockpit", () => {
     }
   });
 
+  test("foreign, incomplete and mismatched engagements cannot borrow a local PID in a cockpit capture", () => {
+    const kill = vi.spyOn(process, "kill");
+    try {
+      for (const data of [{ pid: process.pid }, { ...LOCAL_RUN, pid: process.pid, runId: "run-different" },
+        { ...LOCAL_RUN, pid: process.pid, host: { id: randomUUID(), name: "elsewhere" } }, { ...LOCAL_RUN }]) {
+        const raw = rawOf([
+          ev("run-start", { ...LOCAL_RUN, branch: "spec/old", pid: process.pid }, "2026-07-26T12:00:00.000Z"),
+          ev("run-resume", data, "2026-07-26T12:01:00.000Z"),
+        ]);
+        expect(deriveLiveRunCockpitData({ fileName: "run-live.journal.jsonl", raw }, "9.8.7").status).toBe("unknown");
+      }
+      expect(kill).not.toHaveBeenCalled();
+    } finally { kill.mockRestore(); }
+  });
+
   test("test: an engagement whose daemon is alive renders as running, and one whose daemon is gone renders as interrupted rather than as running", async () => {
     const start = Date.parse("2026-07-26T12:00:00.000Z");
     const at = (seconds: number) => new Date(start + seconds * 1_000).toISOString();
@@ -556,15 +573,15 @@ describe("live cockpit", () => {
       ev("task-dispatch", { assignment: { adapter: "codex", model: "gpt-9" } }, ts, "T1");
 
     const alive = await frameFor(rawOf([
-      ev("run-start", { branch: "spec/live", pid: process.pid }, at(0)),
+      ev("run-start", { ...LOCAL_RUN, branch: "spec/live", pid: process.pid }, at(0)),
       dispatch(at(5)),
     ]));
     expect(alive).toContain("running");
     expect(alive).not.toContain("interrupted");
 
-    const dead = spawnSync("true").pid!; // reaped-dead foreign pid → kill(pid,0) ESRCH
+    const dead = spawnSync("true").pid!; // reaped-dead local pid → kill(pid,0) ESRCH
     const gone = await frameFor(rawOf([
-      ev("run-start", { branch: "spec/live", pid: dead }, at(0)),
+      ev("run-start", { ...LOCAL_RUN, branch: "spec/live", pid: dead }, at(0)),
       dispatch(at(5)),
     ]));
     expect(gone).toContain("interrupted");

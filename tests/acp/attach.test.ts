@@ -194,3 +194,12 @@ test("a mistyped run id is answered as not a run id and ends the turn, never as 
     expect(messages(updates).map(update => update.content.text), typed).toEqual([`Not a run id: ${visibleControls(typed)}`]);
   }
 });
+
+test("supersession closes the attachment and names the successor without prescribing a refused resume", async () => {
+  const f = fixture();
+  f.append(row("superseded", undefined, { by: "run-successor" }));
+  await f.watch(() => { throw new Error("superseded run waited"); });
+  const final = messages(f.updates).at(-1)!.content.text;
+  expect(final).toContain("superseded by run-successor");
+  expect(final).not.toMatch(/daemon dead|tickmarkr resume/);
+});

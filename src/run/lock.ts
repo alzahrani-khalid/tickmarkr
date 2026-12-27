@@ -4,8 +4,9 @@ import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { tickmarkrDir, stateDirName } from "../graph/graph.js";
 import { GitTrustRefusal, trustedCommonDir } from "./git-trust.js";
-import type { HostIdentity } from "./host-identity.js";
-import { parseRunId } from "./journal.js";
+import { bindHost, qualifiedId, type ReaderIdentity } from "../board/host.js";
+import { readHostIdentity, type HostIdentity } from "./host-identity.js";
+import { parseRunId, runHasEnded } from "./journal.js";
 
 export const HEARTBEAT_MS = 10_000;
 export const STALE_MS = 60_000; // 6× heartbeat headroom; PITFALLS floor is ≥5s beat / ~30s staleness
@@ -16,7 +17,59 @@ export interface DaemonEngagement {
 }
 
 // T-10-01: validate the ownership fields and fail closed on garbage.
-const PayloadSchema = z.object({ pid: z.number().int().positive(), runId: z.string(), startedAt: z.number() });
+const PayloadSchema = z.object({
+  pid: z.number().int().positive(), runId: z.string(), startedAt: z.number(),
+  // Keep malformed identity evidence distinct from garbage. Garbage can be explicitly removed.
+  host: z.unknown().optional(), engagementId: z.unknown().optional(),
+});
+
+export function localReader(): ReaderIdentity {
+  const id = qualifiedId(readHostIdentity().id);
+  return id ? { state: "identified", id } : { state: "unverifiable" };
+}
+
+/** Only pre-engagement locks retain the legacy PID-only protocol. A partial or
+ * malformed claim must never downgrade to that protocol, even on explicit unlock. */
+export function lockLocality(data: { pid: number; runId: string; host?: unknown; engagementId?: unknown }, start?: RunLineEvent) {
+  if (!("host" in data || "engagementId" in data)) return "legacy";
+  return bindHost({ state: "present", data }, start && { ...start, _line: 0 }, data.runId, localReader()).relation;
+}
+
+/** Reclamation needs a known local owner on the most recent engagement. An
+ * incomplete resume invalidates the previous PID just as a complete one does. */
+export function recordedDaemonDead(events: readonly RunLineEvent[], runId: string): boolean {
+  const start = [...events].reverse().find(e => e.event === "run-start" || e.event === "run-resume");
+  if (!start) return false;
+  const owner = bindHost({ state: "absent" }, { ...start, _line: 0 }, runId, localReader());
+  return owner.relation === "local" && !isPidLive(owner.pid);
+}
+
+type RunObservation = { runId: string; start: RunLineEvent };
+
+/** The recorded host name, only when it is safe to print. */
+const ownerHost = (host: unknown): string | undefined => {
+  const name = host !== null && typeof host === "object" ? (host as { name?: unknown }).name : undefined;
+  return typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/.test(name) ? name : undefined;
+};
+
+/** Why an unverified owner refuses, and the one explicit way out. A Linux host identity holds the boot id and lives
+ * on tmpfs, so a restart leaves this machine's own dead lock unverifiable: only the operator can say it stopped. */
+export function unverifiedOwnerText(label: string, owner: { runId?: string; host?: string }, checkout?: string): string {
+  let run = "<run-id>";
+  try { run = parseRunId(owner.runId ?? ""); } catch { /* never print an invalid id inside a command */ }
+  return `${label} names run ${run} on ${owner.host ? `host ${owner.host}` : "an unidentified host"}, whose daemon cannot be verified from here — check the owning host. `
+    + `If that daemon has stopped (a restart also changes a Linux host's identity), run \`tickmarkr unlock ${run} --owner-stopped\`${checkout ? ` in ${checkout}, or here if that checkout is gone` : ""}`;
+}
+
+/** A graph lock's owner refreshes its mtime every HEARTBEAT_MS. A future mtime counts as beating. */
+const isBeating = (mtimeMs: number) => Date.now() - mtimeMs < STALE_MS;
+
+function lockLife(data: z.infer<typeof PayloadSchema> | undefined, observed?: RunObservation) {
+  if (!data) return { dead: true };
+  const relation = lockLocality(data, observed?.runId === data.runId ? observed.start : undefined);
+  if (relation === "unknown" || relation === "foreign") return { dead: false, unverified: true };
+  return { dead: !isPidLive(data.pid) };
+}
 
 // Queue row 194 (D-2102): graph.lock lives per CHECKOUT, so a run in a linked worktree (Claude Desktop
 // nests each session under <repo>/.claude/worktrees/) never saw a run in the main checkout. The daemon's
@@ -35,7 +88,7 @@ const approvalSerializationPath = (repoRoot: string) => join(realpathSync(tickma
 interface Generation { fd: number; stat: Stats; raw: Buffer }
 const heldGraphs = new Map<string, Generation & { heartbeat: NodeJS.Timeout }>();
 const heldApprovals = new Map<string, Generation & { runId: string }>();
-const heldClaims = new Map<string, { path: string; checkout: string }>();
+const heldClaims = new Map<string, { path: string; payload: string }>();
 const mutationPause = new Int32Array(new SharedArrayBuffer(4));
 const MUTATION_WAIT_MS = 10_000;
 const LOCK_POLL_MS = 5;
@@ -129,8 +182,8 @@ function publishGuard(marker: string): boolean {
   }
 }
 
-function inspectOwner(path: string): Inspection | undefined {
-  try { return inspect(path); }
+function inspectOwner(path: string, probe = true): Inspection | undefined {
+  try { return inspect(path, PayloadSchema, probe); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -170,8 +223,8 @@ function removeGeneration(path: string, owner: Generation): void {
   });
 }
 
-export interface Inspection { pid?: number; runId?: string; startedAt?: number; checkout?: string; garbage: boolean; dead: boolean; expired: boolean; mtimeMs: number; ino: number }
-export type RunLineEvent = { event: string; ts: string };
+export interface Inspection { unverified?: boolean; host?: string; hostId?: string; engagementId?: unknown; pid?: number; runId?: string; startedAt?: number; checkout?: string; garbage: boolean; dead: boolean; expired: boolean; mtimeMs: number; ino: number }
+export type RunLineEvent = { event: string; ts: string; data?: Record<string, unknown> };
 
 // LOCK-04: the ONE decision table. Both acquireRunLock and isRunLockLive consume this — the two
 // hand-maintained copies of the rule cannot drift. The table changes HERE, once. previewUnlock /
@@ -222,7 +275,7 @@ export function probePid(pid: number): boolean | null {
 // open descriptor reads.
 // Only ENOENT means "not held": a lock that exists but cannot be opened or read (EACCES, EISDIR, …) stays
 // garbage and refuses, exactly as the stat-then-read form did — the fix must never turn it into "absent".
-function inspect(p: string, schema: typeof PayloadSchema | typeof ClaimSchema = PayloadSchema): Inspection {
+function inspect(p: string, schema: typeof PayloadSchema | typeof ClaimSchema = PayloadSchema, probe: boolean | RunObservation = true): Inspection {
   let fd: number | undefined;
   // O_NONBLOCK, as every state read here: a FIFO planted at the lock path must never hang the open.
   // O_NOFOLLOW: tickmarkr writes every lock by link(2) of a regular file, never as a symlink, so a symlink
@@ -248,19 +301,14 @@ function inspect(p: string, schema: typeof PayloadSchema | typeof ClaimSchema = 
   const garbage = !parsed.success; // LOCK-01: its own state — shouldRefuse refuses it unconditionally; only `tickmarkr unlock` removes it
   const pid = parsed.success ? parsed.data.pid : undefined;
   // harmless fallback for the garbage row — garbage short-circuits shouldRefuse before this is read
-  const dead = pid === undefined ? true : !isPidLive(pid);
+  const life: { dead: boolean; unverified?: boolean } = probe ? lockLife(parsed.data, probe === true ? undefined : probe) : { dead: false };
   const checkout = parsed.success ? (parsed.data as { checkout?: string }).checkout : undefined;
-  return { pid, runId: parsed.success ? parsed.data.runId : undefined, startedAt: parsed.success ? parsed.data.startedAt : undefined, checkout, garbage, dead, expired, mtimeMs, ino: st.ino };
+  return { pid, runId: parsed.success ? parsed.data.runId : undefined, startedAt: parsed.success ? parsed.data.startedAt : undefined, checkout, garbage, ...life, ...(life.unverified ? { host: ownerHost(parsed.data?.host), hostId: qualifiedId((parsed.data?.host as { id?: unknown } | undefined)?.id) ?? undefined, engagementId: parsed.data?.engagementId } : {}), expired, mtimeMs, ino: st.ino };
 }
 
-function readPayload(p: string): unknown {
-  try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; }
-}
-
-function unlinkClaimIfOurs(claim: { path: string; checkout: string }): void {
+function unlinkClaimIfOurs(claim: { path: string; payload: string }): void {
   try {
-    const parsed = ClaimSchema.safeParse(readPayload(claim.path));
-    if (parsed.success && parsed.data.pid === process.pid && parsed.data.checkout === claim.checkout) unlinkSync(claim.path);
+    if (readFileSync(claim.path, "utf8") === claim.payload) unlinkSync(claim.path);
   } catch { /* ENOENT — nothing to release */ }
 }
 
@@ -278,17 +326,18 @@ export function repositoryClaimPath(repoRoot: string): string | undefined {
 // run id and pid; a provably dead holder is reclaimed, then the taker re-serializes through link(2);
 // garbage refuses and is removed by hand only. A holder in another repository never meets this path: its
 // common dir — and so its claim — differs.
-function takeRepositoryClaim(repoRoot: string, runId: string): void {
+function takeRepositoryClaim(repoRoot: string, runId: string, engagement?: DaemonEngagement): void {
   const p = repositoryClaimPath(repoRoot);
   if (!p) return;
   const checkout = realpathSync(repoRoot);
-  while (!linkExclusive(p, { pid: process.pid, runId, startedAt: Date.now(), checkout })) {
+  const payload = { ...engagement, pid: process.pid, runId, startedAt: Date.now(), checkout };
+  while (!linkExclusive(p, payload)) {
     const held = readClaim(p);
     if (!held) continue; // released between our link and our read
     if (shouldRefuse(held.insp)) refuseClaim(p, held.insp);
     reclaimDeadClaim(p, held.id);
   }
-  heldClaims.set(lockPath(repoRoot), { path: p, checkout });
+  heldClaims.set(lockPath(repoRoot), { path: p, payload: JSON.stringify(payload) });
   // While this live claim is the claim, every reclaim marker is keyed to a claim gone for good — moot,
   // guarding nothing — so the taker sweeps them all; a reclaimer that died holding one strands nothing.
   const prefix = `${basename(p)}.reclaim.`;
@@ -329,7 +378,7 @@ function readClaim(p: string): { insp: Inspection; id: string } | undefined {
 // two live owners never hold one identity at once — and recovers with no hand removal.
 // ponytail: a stranded marker whose dead pid is reused by an unrelated live process reads live and refuses
 // until the next successful taker sweeps it or it is removed by hand — the fail-closed direction, as graph.lock.
-function reclaimDeadClaim(p: string, id: string): void {
+function reclaimDeadClaim(p: string, id: string, ownerStopped = false): void {
   let marker = `${p}.reclaim.${id}.0`;
   for (let gen = 0; !linkExclusive(marker, { pid: process.pid, startedAt: Date.now() });) {
     if (markerStranded(p, marker)) marker = `${p}.reclaim.${id}.${++gen}`;
@@ -337,7 +386,7 @@ function reclaimDeadClaim(p: string, id: string): void {
   try {
     const now = readClaim(p);
     if (now?.id !== id) return; // replaced since our read: the caller re-serializes through link(2)
-    if (shouldRefuse(now.insp)) refuseClaim(p, now.insp);
+    if (shouldRefuse(now.insp) && !(ownerStopped && now.insp.unverified)) refuseClaim(p, now.insp);
     try { unlinkSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
   } finally {
     try { unlinkSync(marker); } catch { /* swept as moot by the claim's next taker */ }
@@ -363,6 +412,7 @@ function markerStranded(p: string, marker: string): boolean {
 }
 
 function refuseClaim(p: string, insp: Inspection): never {
+  if (insp.unverified) throw new Error(unverifiedOwnerText(`repository run claim ${p}`, insp, insp.checkout));
   if (insp.garbage) throw new Error(`repository run claim ${p} holds an unreadable/garbage payload — refusing to reclaim it; once no tickmarkr run is live in this repository, remove ${p} by hand`);
   throw new Error(`repository run claim ${p} held by pid ${insp.pid} (run ${insp.runId}) in checkout ${insp.checkout} — one live tickmarkr run per repository across its main checkout and linked worktrees; wait for that run to end`);
 }
@@ -372,7 +422,7 @@ function refuseClaim(p: string, insp: Inspection): never {
 export function acquireRunLock(repoRoot: string, runId: string, engagement?: DaemonEngagement): { reclaimed?: { pid: number; mtimeMs: number } } {
   const acquired = tryAcquireGraphLock(lockPath(repoRoot), runId, true, engagement)!;
   if (COMPILE_HOLDERS.has(runId)) return acquired;
-  try { takeRepositoryClaim(repoRoot, runId); }
+  try { takeRepositoryClaim(repoRoot, runId, engagement); }
   catch (e) { releaseRunLock(repoRoot); throw e; }
   return acquired;
 }
@@ -383,6 +433,7 @@ function tryAcquireGraphLock(path: string, runId: string, wait: boolean, engagem
     if (owner && shouldRefuse(owner)) {
       if (!wait) return undefined;
       const label = `${basename(dirname(path))}/graph.lock`;
+      if (owner.unverified) throw new Error(unverifiedOwnerText(label, owner));
       if (owner.garbage) throw new Error(`${label} holds an unreadable/garbage payload — refusing to reclaim it; run \`tickmarkr unlock --garbage\` to remove it`);
       throw new Error(`${label} held by pid ${owner.pid} (run ${owner.runId}) — another tickmarkr run? (operator escape: \`tickmarkr unlock ${owner.runId}\`)`);
     }
@@ -504,17 +555,23 @@ export function withApprovalRecoveryLock<T>(repoRoot: string, runId: string, ope
 // it from isPidLive above; a second `process.kill(pid, 0)` anywhere else would be a second copy of
 // that rule, free to drift — a caller holding only a pid consumes isPidLive, never its own probe.
 // undefined ⇒ no lock at all — never conflate that with a lock whose recorded owner is dead.
-export function runLockOwner(repoRoot: string): { pid?: number; runId?: string; live: boolean } | undefined {
+export interface RunLockOwner { pid?: number; runId?: string; live: boolean; unverified?: boolean; host?: string; identityless?: boolean }
+export function runLockOwner(repoRoot: string, observed?: RunObservation): RunLockOwner | undefined {
   let insp: Inspection;
-  try { insp = inspect(join(repoRoot, stateDirName(repoRoot), "graph.lock")); }
+  try { insp = inspect(join(repoRoot, stateDirName(repoRoot), "graph.lock"), PayloadSchema, observed); }
   catch { return undefined; } // statSync ENOENT ⇒ not held
   // `runId` is carried so a caller can name the run the live owner is actually executing — the lock is
   // REPOSITORY-wide, so a live pid here is not proof it is running the run the caller cares about.
+  if (insp.unverified) return { pid: insp.pid, runId: insp.runId, live: false, unverified: true, host: insp.host,
+    // Neither side can name a host, as opposed to a lock that names another one.
+    identityless: !insp.hostId && localReader().state === "unverifiable" };
   return { pid: insp.pid, runId: insp.runId, live: shouldRefuse(insp) };
 }
 
 export function runLockRunId(repoRoot: string): string | undefined {
-  const runId = runLockOwner(repoRoot)?.runId;
+  let runId: string | undefined;
+  try { runId = inspectOwner(join(repoRoot, stateDirName(repoRoot), "graph.lock"), false)?.runId; }
+  catch { return undefined; }
   if (runId === undefined) return undefined;
   try { return parseRunId(runId); } catch { return undefined; }
 }
@@ -522,17 +579,25 @@ export function runLockRunId(repoRoot: string): string | undefined {
 export function runStatusLine(repoRoot: string, runId: string, events: readonly RunLineEvent[]): string | null {
   let parsedRunId: string;
   try { parsedRunId = parseRunId(runId); } catch { return null; }
-  const owner = runLockOwner(repoRoot);
+  if (events.some(e => e.event === "superseded")) return null;
+  const start = [...events].reverse().find(e => e.event === "run-start" || e.event === "run-resume");
+  const owner = runLockOwner(repoRoot, start && !runHasEnded(events) ? { runId, start } : undefined);
   const ownerRunId = owner?.runId === undefined ? undefined : (() => {
     try { return parseRunId(owner.runId); } catch { return undefined; }
   })();
+  if (start?.data?.pid !== undefined && !runHasEnded(events)) {
+    const bound = bindHost({ state: "absent" }, { ...start, _line: 0 }, runId, localReader());
+    if (bound.relation === "foreign") return `run ${runId} on another host`;
+    if (bound.relation === "unknown") return `run ${runId} liveness unknown`;
+  }
   if (owner && ownerRunId === parsedRunId) {
+    if (owner.unverified) return `run ${runId} liveness unknown — check the owning host`;
     if (owner.live) return `run ${parsedRunId} active`;
     return owner.pid === undefined
       ? `run ${parsedRunId} stale lock`
       : `run ${parsedRunId} stale lock naming dead holder pid ${owner.pid}`;
   }
-  if (events.some((event) => event.event === "run-end")) return null;
+  if (runHasEnded(events)) return null;
   return `run ${parsedRunId} abandoned since ${events.at(-1)?.ts ?? "unknown"}`;
 }
 
@@ -540,7 +605,8 @@ export function runStatusLine(repoRoot: string, runId: string, events: readonly 
 // EPERM, or ANY garbage). A provably-dead holder (ESRCH) reads not-live (LOCK-02/OBS-05). Never
 // mutates the lock. compile now acquires via acquireRunLock; this remains for drift oracles/tests.
 export function isRunLockLive(repoRoot: string): boolean {
-  return runLockOwner(repoRoot)?.live ?? false;
+  const owner = runLockOwner(repoRoot);
+  return !!(owner?.live || owner?.unverified);
 }
 
 // LOCK-03/R16-17/R41: operator escape hatch, split into the two routes a snapshot's trustworthiness
@@ -551,7 +617,7 @@ export function isRunLockLive(repoRoot: string): boolean {
 //
 // Both routes split into preview (read-only) and commit (mutating): the CLI shows the preview,
 // gets TTY confirmation or --yes, then validates and removes under the graph mutation guard.
-export interface LockSnapshot { pid?: number; runId?: string; garbage: boolean; unreadable: boolean; dead: boolean; ino: number; mtimeMs: number; raw: Buffer }
+export interface LockSnapshot { unverified?: boolean; host?: string; pid?: number; runId?: string; garbage: boolean; unreadable: boolean; dead: boolean; ino: number; mtimeMs: number; raw: Buffer }
 
 // A content READ failure (stat succeeds, the bytes don't — e.g. EACCES) is its OWN `unreadable`
 // state, distinct from `garbage`: we never observed the bytes, so we cannot confirm the payload is
@@ -590,7 +656,8 @@ function readLockSnapshot(p: string): LockSnapshot | undefined {
     runId: parsed.success ? parsed.data.runId : undefined,
     garbage: !parsed.success,
     unreadable: false,
-    dead: pid === undefined ? true : !isPidLive(pid),
+    ...lockLife(parsed.data),
+    host: ownerHost(parsed.data?.host),
     ino: st.ino,
     mtimeMs: st.mtimeMs,
     raw,
@@ -600,7 +667,7 @@ function readLockSnapshot(p: string): LockSnapshot | undefined {
 export type UnlockPreview =
   | { held: false }
   | { held: true; eligible: false; reason: string; pid?: number; runId?: string }
-  | { held: true; eligible: true; pid: number; runId: string; ino: number; mtimeMs: number; raw: Buffer };
+  | { held: true; eligible: true; pid: number; runId: string; ino: number; mtimeMs: number; raw: Buffer; ownerStopped?: { host?: string } };
 
 type UnlockRefusal = { removed: false; reason: string };
 
@@ -624,7 +691,9 @@ function commitGraphUnlock(
 // signal-probe error all read `dead: false` through the one shared isPidLive predicate — never a
 // second copy that would treat an unknown errno as death. A different run ID refuses even when the
 // holder is dead: the operator named a run, and this is not it.
-export function previewUnlock(repoRoot: string, runId: string): UnlockPreview {
+// `ownerStopped` is the operator's word for the one owner this machine cannot check. It never overrides
+// a verified live holder, and a lock whose heartbeat is still advancing refuses it.
+export function previewUnlock(repoRoot: string, runId: string, ownerStopped = false): UnlockPreview {
   const snap = readLockSnapshot(lockPath(repoRoot));
   if (!snap) return { held: false };
   const stateDir = stateDirName(repoRoot);
@@ -637,21 +706,57 @@ export function previewUnlock(repoRoot: string, runId: string): UnlockPreview {
   if (snap.runId !== runId) {
     return { held: true, eligible: false, reason: `${stateDir}/graph.lock is held for run ${snap.runId ?? "?"}, not ${runId} — refusing to unlock a different run`, pid: snap.pid, runId: snap.runId };
   }
-  if (!snap.dead) {
+  const beating = snap.unverified && isBeating(snap.mtimeMs);
+  if (snap.unverified && (!ownerStopped || beating)) {
+    const label = `${stateDir}/graph.lock`;
+    return { held: true, eligible: false, pid: snap.pid, runId: snap.runId, reason: ownerStopped
+      ? `${label} was refreshed within the last ${STALE_MS / 1000} seconds, so its owning host may still be running it — stop that run first`
+      : unverifiedOwnerText(label, snap) };
+  }
+  if (!snap.dead && !snap.unverified) {
     return { held: true, eligible: false, reason: `${stateDir}/graph.lock held by LIVE pid ${snap.pid}${snap.runId ? ` (run ${snap.runId})` : ""} — refusing to unlock; stop that run first`, pid: snap.pid, runId: snap.runId };
   }
-  return { held: true, eligible: true, pid: snap.pid!, runId: snap.runId!, ino: snap.ino, mtimeMs: snap.mtimeMs, raw: snap.raw };
+  return { held: true, eligible: true, pid: snap.pid!, runId: snap.runId!, ino: snap.ino, mtimeMs: snap.mtimeMs, raw: snap.raw, ...(snap.unverified ? { ownerStopped: { host: snap.host } } : {}) };
+}
+
+export interface StoppedClaim { id: string; checkout: string; host?: string }
+
+/** The repository claim an unverifiable run left behind. It has no heartbeat of its own, so it goes only with the graph
+ * lock of the same engagement (`lock`, removed first), or alone once its checkout holds no lock for that run. */
+export function previewStoppedClaim(repoRoot: string, runId: string, lock?: { raw: Buffer }): StoppedClaim | undefined {
+  const p = repositoryClaimPath(repoRoot);
+  const held = p && readClaim(p);
+  if (!held || !held.insp.unverified || held.insp.runId !== runId) return undefined;
+  const checkout = held.insp.checkout!;
+  const found = { id: held.id, checkout, host: held.insp.host };
+  if (lock) {
+    const own = JSON.parse(lock.raw.toString("utf8")) as { pid?: unknown; engagementId?: unknown; host?: unknown };
+    return checkout === realpathSync(repoRoot) && own.pid === held.insp.pid
+      && !!own.engagementId && own.engagementId === held.insp.engagementId
+      && qualifiedId((own.host as { id?: unknown } | null | undefined)?.id) === (held.insp.hostId ?? null) ? found : undefined;
+  }
+  const beside = readLockSnapshot(join(checkout, stateDirName(checkout), "graph.lock"));
+  if (beside && (beside.unreadable || beside.garbage || beside.runId === runId)) {
+    throw new Error(`checkout ${checkout} still holds a graph lock for run ${runId} — run \`tickmarkr unlock ${runId} --owner-stopped\` there`);
+  }
+  return found;
+}
+
+export function commitStoppedClaim(repoRoot: string, runId: string, id: string): void {
+  if (previewStoppedClaim(repoRoot, runId)?.id !== id) throw new Error("repository run claim changed since preview — refusing to remove it");
+  reclaimDeadClaim(repositoryClaimPath(repoRoot)!, id, true);
 }
 
 export function commitUnlock(
   repoRoot: string,
-  target: { pid: number; runId: string; ino: number; mtimeMs: number; raw: Buffer },
+  target: { pid: number; runId: string; ino: number; mtimeMs: number; raw: Buffer; ownerStopped?: object },
 ): { removed: true; pid: number; runId: string } | { removed: false; reason: string } {
   const commit = commitGraphUnlock(repoRoot, (snap) => {
     if (snap.unreadable || snap.garbage || snap.ino !== target.ino || snap.mtimeMs !== target.mtimeMs || snap.pid !== target.pid || !snap.raw.equals(target.raw)) {
       return "graph.lock changed since preview — refusing to remove the new holder";
     }
     if (snap.runId !== target.runId) return `graph.lock now names run ${snap.runId ?? "?"}, not ${target.runId}`;
+    if (snap.unverified) return target.ownerStopped ? undefined : "lock host can no longer be verified";
     if (!snap.dead) return `holder pid ${snap.pid} is alive`;
   });
   if (!commit.removed) return commit;

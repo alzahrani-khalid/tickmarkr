@@ -5,7 +5,7 @@ import { graphPath, stateDirName } from "../../graph/graph.js";
 import { repoOverlayPath } from "../../config/config.js";
 import { validateGraph, type RunGraph } from "../../graph/schema.js";
 import { foldOwedChecks, parseJournalText, parseRunId, type JournalEvent, type OwedFold, type OwedProofMemo } from "../../run/journal.js";
-import { isPidLive, STALE_MS } from "../../run/lock.js";
+import { isPidLive, lockLocality, STALE_MS } from "../../run/lock.js";
 import { readTierLiveness, SUPERVISION_TIERS } from "../../run/supervision.js";
 import { OperatorStateFold, type OperatorRecord, type OwedAuthority } from "../../run/operator-state.js";
 
@@ -257,8 +257,17 @@ export function createLiveStore(options: LiveStoreOptions) {
   const now = options.now ?? Date.now;
   const state = join(options.cwd, stateDirName(options.cwd));
   let fold = new OperatorStateFold();
+  let engagement: JournalEvent | undefined;
   const tail = new JournalTail(join(state, "runs", parseRunId(options.runId), "journal.jsonl"), {
-    reset: () => { fold = new OperatorStateFold(); }, record: record => fold.apply(record),
+    reset: () => { fold = new OperatorStateFold(); engagement = undefined; },
+    record: record => {
+      const { event } = record;
+      if (event.event === "run-start" || event.event === "run-resume") {
+        const { pid, runId, host, engagementId } = event.data;
+        engagement = { event: event.event, ts: event.ts, data: { pid, runId, host, engagementId } };
+      }
+      fold.apply(record);
+    },
   });
   const graph = new JsonSource<RunGraph>(graphPath(options.cwd), raw => validateGraph(JSON.parse(raw)), STORE_LIMITS.graphBytes);
   // Queue row 195 / D-2102: the cockpit's live config source follows the ONE repo-layer path rule, re-resolved
@@ -314,8 +323,11 @@ export function createLiveStore(options: LiveStoreOptions) {
     const configReading = readConfig(observedAt);
     const cacheReading = cache.read(observedAt);
     const owner = lock.read(observedAt);
-    const alive = owner.status === "readable" && owner.value ? (options.isDaemonAlive ?? isPidLive)(owner.value.pid) : undefined;
-    const lockState = owner.status === "absent" ? "absent" : owner.status === "unreadable" ? "unreadable" : owner.value?.runId !== options.runId ? "foreign" : alive ? "alive" : "dead";
+    const matched = owner.status === "readable" && owner.value?.runId === options.runId ? owner.value : undefined;
+    const locality = matched && lockLocality(matched, engagement);
+    const alive = matched && (locality === "legacy" || locality === "local")
+      ? (options.isDaemonAlive ?? isPidLive)(matched.pid) : undefined;
+    const lockState = owner.status === "absent" ? "absent" : owner.status === "unreadable" ? "unreadable" : owner.value?.runId !== options.runId ? "foreign" : alive === undefined ? "unknown" : alive ? "alive" : "dead";
     const supervision = SUPERVISION_TIERS.map(t => readTierLiveness(options.cwd, t, observedAt));
     const errors: SourceError[] = [journal.error, ...journal.errors, ...[graphReading, configReading, cacheReading, owner].filter(s => s.error).map(s => ({ source: s.source, error: s.error! })), ...supervision.filter(s => s.state === "UNREADABLE").map(s => ({ source: join(state, "supervision", s.tier), error: "unreadable supervision" }))].filter((e): e is SourceError => !!e);
     metrics.push({ observedAt, bytesRead: journal.bytesRead });

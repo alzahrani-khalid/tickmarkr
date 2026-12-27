@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,8 @@ vi.mock("node:readline/promises", () => ({ createInterface: mockCreateInterface 
 import { unlock } from "../../src/cli/commands/unlock.js";
 import { processIdentity } from "../../src/run/git.js";
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_TOKEN_ENV, repositoryLeasePath, type RepositoryLeaseHolder } from "../../src/run/lease.js";
+import { acquireRunLock, releaseRunLock, repositoryClaimPath } from "../../src/run/lock.js";
+import { LOCAL_RUN } from "../helpers/local-run.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 // zero-token: real foreign pids only (spawnSync("true") = reaped-dead), no CLIs, no staleness wait —
@@ -308,6 +310,67 @@ describe("tickmarkr unlock --garbage — malformed-snapshot recovery (LOCK-03, R
     plantLock(dir, "not json {{{");
     await expect(unlock(["--garbage"], dir)).rejects.toThrow(/not confirmed/);
     expect(existsSync(lockOf(dir))).toBe(true);
+  });
+});
+
+describe("tickmarkr unlock <run-id> --owner-stopped", () => {
+  test("releases an interrupted run's lock and repository claim after its host identity changed, asking first", async () => {
+    const repo = realpathSync(makeRepo({ "a.txt": "a\n" }));
+    const claim = repositoryClaimPath(repo)!;
+    const owner = { host: { id: `linux:${randomUUID()}:4026531836:${randomUUID()}`, name: "builder-1" }, pid: 2_147_483_000,
+      engagementId: randomUUID(), runId: "run-cut", startedAt: 1 };
+    plantLock(repo, owner, 600_000);
+    writeFileSync(claim, JSON.stringify({ ...owner, checkout: repo }));
+    expect(() => acquireRunLock(repo, "run-cut")).toThrow("tickmarkr unlock run-cut --owner-stopped");
+    await expect(unlock(["run-cut", "--yes"], repo)).rejects.toThrow("--owner-stopped");
+    mockQuestion.mockResolvedValueOnce("n");
+    await withTTY(async () => { await expect(unlock(["run-cut", "--owner-stopped"], repo)).rejects.toThrow(/not confirmed/); });
+    expect(String(mockQuestion.mock.calls[0]![0])).toMatch(/host builder-1.*Has that daemon stopped/);
+    expect([existsSync(lockOf(repo)), existsSync(claim)]).toEqual([true, true]);
+    expect(await unlock(["run-cut", "--owner-stopped", "--yes"], repo)).toMatch(/on your word/);
+    expect([existsSync(lockOf(repo)), existsSync(claim)]).toEqual([false, false]);
+    acquireRunLock(repo, "run-cut");
+    releaseRunLock(repo);
+  });
+
+  test("a claim is never released from another checkout while its own still holds the run's lock, and is once that lock or checkout is gone", async () => {
+    const repo = realpathSync(makeRepo({ "a.txt": "a\n" }));
+    const other = realpathSync(tmp());
+    const claim = repositoryClaimPath(repo)!;
+    const owner = { host: { id: randomUUID(), name: "remote" }, pid: 2_147_483_000, engagementId: randomUUID(), runId: "run-far", startedAt: 1 };
+    const release = () => unlock(["run-far", "--owner-stopped", "--yes"], repo);
+    for (const checkout of [other, join(other, "removed")]) {
+      writeFileSync(claim, JSON.stringify({ ...owner, checkout }));
+      if (checkout === other) {
+        for (const lock of [owner, { ...LOCAL_RUN, pid: process.pid, runId: "run-far", startedAt: 1 }, "not json {{{"]) {
+          plantLock(other, lock, 600_000);
+          await expect(release()).rejects.toThrow(other);
+          expect(existsSync(claim)).toBe(true);
+        }
+        unlinkSync(lockOf(other));
+      }
+      expect(await release()).toMatch(/repository run claim/);
+      expect(existsSync(claim)).toBe(false);
+    }
+  });
+
+  test("confirming one stopped engagement never releases the claim of another engagement of the same run", async () => {
+    const repo = realpathSync(makeRepo({ "a.txt": "a\n" }));
+    const claim = repositoryClaimPath(repo)!;
+    const owner = { host: { id: randomUUID(), name: "remote" }, pid: 2_147_483_000, engagementId: randomUUID(), runId: "run-far", startedAt: 1 };
+    plantLock(repo, owner, 600_000);
+    const { engagementId: _none, ...partial } = owner;
+    for (const [lock, held] of [[owner, { ...owner, engagementId: randomUUID() }], [owner, { ...owner, host: { id: randomUUID(), name: "third" } }],
+      [partial, { ...partial, host: { id: randomUUID(), name: "third" } }]] as const) {
+      plantLock(repo, lock, 600_000);
+      writeFileSync(claim, JSON.stringify({ ...held, checkout: repo }));
+      await unlock(["run-far", "--owner-stopped", "--yes"], repo);
+      expect([existsSync(lockOf(repo)), existsSync(claim)]).toEqual([false, true]);
+    }
+  });
+
+  test("cannot be combined with the garbage or runner-lease route", async () => {
+    for (const flag of ["--garbage", "--runner-lease"]) await expect(unlock(["--owner-stopped", flag], tmp())).rejects.toThrow(/^usage/);
   });
 });
 

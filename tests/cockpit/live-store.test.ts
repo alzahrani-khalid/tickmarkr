@@ -598,3 +598,21 @@ test("test: production live store and decided wrapper satisfy every row of the g
   faulted.refresh();
   expect(faulted.read()).toEqual(allComplete);
 });
+
+test("a foreign host or a mismatched engagement cannot settle a running gate through a local pid", async () => {
+  const { randomUUID } = await import("node:crypto");
+  const { LOCAL_RUN } = await import("../helpers/local-run.js");
+  const f = fixture();
+  const start = { ...LOCAL_RUN, pid: 424242, runId: f.runId };
+  writeFileSync(f.path, rawOf([ev("run-start", start), ...UNFINISHED.slice(1)]));
+  for (const lock of [{ ...start, host: { id: randomUUID(), name: "elsewhere" } }, { ...start, engagementId: randomUUID() }]) {
+    writeFileSync(join(f.state, "graph.lock"), JSON.stringify({ ...lock, startedAt: Date.now() }));
+    const probe = vi.fn(() => false);
+    const store = createLiveStore({ ...f, isDaemonAlive: probe });
+    try {
+      expect(store.snapshot().lock.state).toBe("unknown");
+      expect(probe).not.toHaveBeenCalled();
+      expect(store.snapshot().operator.tasks.find(t => t.id === "T1")!.gates.acceptance!.state).toBe("running");
+    } finally { store.dispose(); }
+  }
+});

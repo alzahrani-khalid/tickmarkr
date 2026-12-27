@@ -1,5 +1,6 @@
 import { checkNodeRuntimes, childCouldNotStart, gateChildCouldNotStart, runtimeCheckedEvidence } from "./node-runtime.js";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { trustedCommonDir } from "./git-trust.js";
+import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { shq } from "../adapters/types.js";
@@ -109,7 +110,11 @@ export async function ensureIntegration(repo: string, branch: string, baseRef: s
   // nothing reads this reflog (X10) and run-end-integration's E-P10 builds its no-reflog legacy branch through a fresh
   // run with logging disabled. Add the flag back once that fixture builds its legacy branch by hand.
   const r = await shGit(`git update-ref --no-deref -m ${shq("tickmarkr: run start")} ${shq(`refs/heads/${branch}`)} ${shq(baseRef)} ""`, repo);
-  if (r.code !== 0) throw new Error(`integration branch ${branch} already exists or cannot be created: ${(r.stderr || r.stdout).trim()}`);
+  if (r.code !== 0) {
+    const remedy = integrationLockAdvice(repo, branch);
+    throw new Error(`integration branch ${branch} already exists or cannot be created: ${(r.stderr || r.stdout).trim()}`
+      + (remedy ? ` — ${remedy}` : ""));
+  }
   return baseRef;
 }
 
@@ -149,13 +154,34 @@ Promise<{ ok: true; state: IntegrationRefState } | { ok: false; leg: Integration
   return { ok: false, leg: state.kind === "regular" ? "value" : state.kind, state };
 }
 
+/** A loose lock can belong to a live Git writer. Inspect only trusted, real
+ * directories and never use a lock's bytes as the intended integration tip. */
+function integrationLockAdvice(repo: string, branch: string): string | undefined {
+  const parts = branch.split("/");
+  if (parts.some(part => !part || part === "." || part === ".." || /[\\\x00-\x1f]/.test(part))) return;
+  const leaf = parts.pop()!;
+  try {
+    let parent = trustedCommonDir(repo);
+    for (const part of ["refs", "heads", ...parts]) {
+      parent = join(parent, part);
+      if (!lstatSync(parent).isDirectory()) return;
+    }
+    const lock = join(parent, leaf + ".lock");
+    lstatSync(lock);
+    return `check ${lock}. Confirm no Git writer is active in any linked checkout. `
+      + "Only if abandoned, preserve the lock by moving it aside, then retry to recheck the ref";
+  } catch { return; }
+}
+
 /**
  * The repair text (shared by run end's failure row, the merge park and the resume refusal): backticked commands run
  * from the repository root in order, stopping at the first that fails. A found commit is preserved create-only under
  * refs/tickmarkr/found/<runId>/<F> before a no-deref compare-and-swap restores the ref; a symbolic found ref or one
  * already holding another commit stops the sequence before the restore. Dangling and unreadable print no command.
  */
-export function integrationRepairText(state: IntegrationRefState, branch: string, runId: string, expected: string): string {
+export function integrationRepairText(state: IntegrationRefState, branch: string, runId: string, expected: string, repo?: string): string {
+  const locked = repo && integrationLockAdvice(repo, branch);
+  if (locked) return locked;
   const ref = `refs/heads/${branch}`;
   const byHand = `inspect ${ref} and restore it to ${expected} by hand`;
   const found = state.kind === "regular" ? state.commit : state.kind === "symbolic" ? state.commit : undefined;

@@ -34,6 +34,7 @@ import { allAdapters, discoverChannelIdentities, getAdapter, modelAuthExclusions
 import { matchStartupBanner, startupBannersFor } from "../adapters/startup-banners.js";
 import { type Assignment, SettledTrailerTracker, addUsage, CAPACITY_RE, channelKey, matchesInputBox, matchesTrustDialog, quotaSignal, type TokenUsage, type WorkerAdapter, type WorkerResult } from "../adapters/types.js";
 import { bannerShell, paneDispatchCommand } from "../brand.js";
+import { readCollateralPin, writeCollateralPin } from "./collateral-pin.js";
 import { collateralHits, type ScopeCollateralVerdict } from "../compile/collateral.js";
 import {
   criticalPathHits, DEFAULT_DIFF_CAP, DEFAULT_REVIEW_CRITICAL_PATHS, declaredReviewPolicy, ExecutionPolicySchema,
@@ -87,7 +88,7 @@ import { grantedDiffCapReason, hasActiveGrant } from "../cli/files-flag.js";
 import { carriedAuthorVendors, changedPaths, gateReviewerFloor, isDiffCapPark, isGarbageReview, mirrorsVersionOnly, pickReviewer, type ReviewClosure } from "../gates/review.js";
 import { ensureHostIdentity } from "./host-identity.js";
 import { startQuietBeat, type QuietBeatClock } from "./quiet-beat.js";
-import { acquireApprovalSerialization, acquireRunLock, isPidLive, releaseRunLock } from "./lock.js";
+import { acquireApprovalSerialization, acquireRunLock, isPidLive, recordedDaemonDead, releaseRunLock } from "./lock.js";
 import { reconcileStackPublications, unresolvedStackPublication, type StackReconcileOutcome } from "./stack-publish.js";
 import { qualifyStackRefBackend, type StackRefQualification } from "./stack-ref-transaction.js";
 import { NoTrailerStreak } from "./no-trailer-streak.js";
@@ -2150,11 +2151,11 @@ async function proveDeclaredBase(repoRoot: string, runId: string, ref: string, r
 }
 
 /** The ref legs' details: the leg, both commits, the symbolic target and the repair text. */
-export function identityDetails(leg: IntegrationLeg, state: IntegrationRefState, branch: string, runId: string, expected: string | undefined): string {
+export function identityDetails(leg: IntegrationLeg, state: IntegrationRefState, branch: string, runId: string, expected: string | undefined, repo?: string): string {
   const found = state.kind === "regular" || state.kind === "symbolic" ? state.commit : undefined;
   const target = state.kind === "symbolic" ? ` (symbolic to ${state.target})` : "";
   return `integration identity moved (${leg}): expected ${short(expected)}, found ${short(found)}${target} — repair: `
-    + integrationRepairText(state, branch, runId, expected ?? "<expected commit>");
+    + integrationRepairText(state, branch, runId, expected ?? "<expected commit>", repo);
 }
 
 /**
@@ -2182,7 +2183,7 @@ Promise<{ ok: true; expected: string } | { ok: false; leg: IntegrationLeg; state
   const { repo, branch } = identity;
   const fail = (leg: IntegrationLeg, state: IntegrationRefState) => {
     const expected = identity.expected ?? journaledTip(journal.read());
-    return { ok: false as const, leg, state, expected, details: identityDetails(leg, state, branch, journal.runId, expected) };
+    return { ok: false as const, leg, state, expected, details: identityDetails(leg, state, branch, journal.runId, expected, repo) };
   };
   // One R(ref) read; with `expected` (2.8.1 T2: the daemon's E) it is I(expected) — regular at E, else the leg.
   const state = await readIntegrationRef(repo, branch);
@@ -3061,10 +3062,7 @@ function endedRunIdsForReconcile(repoRoot: string): Set<string> {
         ended.add(runId);
         continue;
       }
-      const lifecycle = [...events].reverse().find((event) =>
-        (event.event === "run-start" || event.event === "run-resume")
-        && Number.isInteger(event.data.pid) && (event.data.pid as number) > 0);
-      if (lifecycle && !isPidLive(lifecycle.data.pid as number)) ended.add(runId);
+      if (recordedDaemonDead(events, runId)) ended.add(runId);
     } catch { /* incomplete or foreign run directory — it proves nothing */ }
   }
   return ended;
@@ -3100,9 +3098,7 @@ async function sweepDeadRunWorktrees(repo: string, current: Journal): Promise<vo
     if (run === current.runId) continue;
     try {
       const owner = Journal.open(repo, run);
-      const lifecycle = [...owner.read()].reverse().find((e) => e.event === "run-start" || e.event === "run-resume");
-      const pid = lifecycle?.data.pid;
-      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || isPidLive(pid)) continue;
+      if (!recordedDaemonDead(owner.read(), run)) continue;
       await removeJournaledTaskWorktrees(repo, owner, current);
     } catch { /* Queue row 240 (D-2138): unreadable ownership proves nothing and never refuses a start. */ }
   }
@@ -3715,6 +3711,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   const reviewHistory = journal.read()
     .filter((event) => event.event === "gate-result" && event.data.gate === "review" && event.data.reused !== true && typeof event.data.reviewer === "string")
     .map((event) => event.data.reviewer as string);
+  const collateralPath = join(journal.dir, "collateral.json");
+  const pinnedCollateral = opts.resume ? readCollateralPin(collateralPath, runId) : undefined;
   // Capture this before this observer appends run-resume. A prior run-end belongs to a completed
   // lifecycle and must use the ordinary resume/redispatch rules; only an interrupted live attempt
   // owns reusable measurements or unclean-death residue.
@@ -3753,7 +3751,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         const at = found.kind === "regular" || found.kind === "symbolic" ? found.commit : undefined;
         throw refuse(`integration branch ${branch} does not hold its last published tip (${found.kind === "regular" ? "value" : found.kind}): `
           + `expected ${short(anchor.anchor)}, found ${short(at)}${found.kind === "symbolic" ? ` (symbolic to ${found.target})` : ""}`
-          + ` — repair: ${integrationRepairText(found, branch, runId, anchor.anchor)}, then resume`);
+          + ` — repair: ${integrationRepairText(found, branch, runId, anchor.anchor, repoRoot)}, then resume`);
       }
       resumedTip = anchor.anchor;
       resumeAnchor = "journal";
@@ -3762,7 +3760,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       resumeAnchor = "legacy-ref";
     } else {
       // A symbolic ref resolving to F is made regular at its own value; anything else has no trusted tip to print.
-      const repair = found.kind === "symbolic" && found.commit ? integrationRepairText(found, branch, runId, found.commit) : "restore the branch to the tip you trust";
+      const repair = found.kind === "symbolic" && found.commit ? integrationRepairText(found, branch, runId, found.commit, repoRoot) : "restore the branch to the tip you trust";
       throw refuse(`integration branch ${branch} is ${found.kind === "missing" ? "missing while the journal records merges"
         : found.kind === "symbolic" ? `symbolic to ${found.target}${found.commit ? ` at ${short(found.commit)}` : ", which names no commit"}`
           : `unreadable: ${found.read}`} (${found.kind}) — repair: ${repair}, then resume`);
@@ -4595,12 +4593,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // pre-dispatch state, and rescanning a repository the run has since edited would let an offender flip
   // between predicted and missed across stop/amend/resume. Missing file (pre-OBS-547 journal) ⇒ scan and
   // pin it now, so every later resume of this run agrees with this one.
-  const collateralPath = join(journal.dir, "collateral.json");
-  const pinnedCollateral = opts.resume && existsSync(collateralPath)
-    ? new Map<string, string[]>(Object.entries(JSON.parse(readFileSync(collateralPath, "utf8")) as Record<string, string[]>))
-    : null;
   const collateral = pinnedCollateral ?? collateralHits(graph.tasks, repoRoot);
-  if (!pinnedCollateral) writeFileSync(collateralPath, JSON.stringify(Object.fromEntries(collateral), null, 2));
+  if (!pinnedCollateral) writeCollateralPin(collateralPath, collateral);
 
   // 2.8.1 T2 (ANL-023 §7.2): the published tip E — a daemon-lifetime value, advanced only by this daemon's own
   // compare-and-swap publications. No checkout of the integration branch exists.
@@ -6281,7 +6275,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         if ("integrationMoved" in m) {
           const { leg, expected, found, target } = m.integrationMoved;
           await parkAs(`integration branch ${branch} moved (${leg}): expected ${short(expected)}, found ${short(found ?? undefined)}`
-            + `${target ? ` (symbolic to ${target})` : ""} — repair: ${integrationRepairText(m.state, branch, runId, expected)}, then approve a recheck`,
+            + `${target ? ` (symbolic to ${target})` : ""} — repair: ${integrationRepairText(m.state, branch, runId, expected, repoRoot)}, then approve a recheck`,
           "infra", { integrationMoved: m.integrationMoved });
           return { kind: "parked" };
         }
@@ -10581,7 +10575,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         const capacity = resolvedCapacity();
         const tipEnvironment = tipStarted ? tipClose.tipEnvironment : measureTipEnvironment(repoRoot, capacity);
         appendIdentityFailure(journal, { started: tipStarted, branch, expected: tipClose.expected, leg: closing.leg, state: closing.state,
-          details: identityDetails(closing.leg, closing.state, branch, runId, tipClose.expected), cmdHash: commandsHash(commands), capacity, tipEnvironment });
+          details: identityDetails(closing.leg, closing.state, branch, runId, tipClose.expected, repoRoot), cmdHash: commandsHash(commands), capacity, tipEnvironment });
         summary.tipVerify = "failed";
         summary.tipProof = runEndTipProof(journal.read());
       } else if (!tipStarted) {

@@ -124,6 +124,26 @@ const seedInterrupted = async (runId: string, offender: string, crashedAfterClas
 describe("OBS-547 — a scope red asks what the collateral map already predicted", () => {
   beforeEach(() => { vi.mocked(collateralHits).mockClear(); });
 
+  test("a torn or malformed pinned prediction refuses before resume and never rescans edited files", async () => {
+    const { repo, fake } = seed(`echo hidden >> ${HIDDEN}`);
+    const runId = "run-torn-map";
+    await runDaemon(repo, { adapters: [fake], runId });
+    const journal = Journal.open(repo, runId);
+    const path = join(journal.dir, "collateral.json");
+    const original = readFileSync(path);
+    const before = journal.read();
+    for (const bytes of ['{"T1":', '[]', '{"T1":"not-an-array"}', '{"T1":[false]}']) {
+      writeFileSync(path, bytes);
+      await expect(runDaemon(repo, { adapters: [fake], runId, resume: true }))
+        .rejects.toThrow(/refusing to resume.*collateral\.json.*restore.*original/i);
+      expect(readFileSync(path, "utf8")).toBe(bytes);
+      expect(journal.read()).toEqual(before);
+    }
+    writeFileSync(path, original);
+    await runDaemon(repo, { adapters: [fake], runId, resume: true });
+    expect(vi.mocked(collateralHits)).toHaveBeenCalledTimes(1);
+  });
+
   test("test: one full per-task collateral map is computed once at run start and the scope gate reads that same map; recomputing a second map at the red or passing only the displayed subset fails", async () => {
     const { repo, fake } = seed(`echo hidden >> ${HIDDEN}`);
     await runDaemon(repo, { adapters: [fake], runId: "run-one-map" });

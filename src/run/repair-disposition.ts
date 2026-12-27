@@ -65,10 +65,22 @@ export const lawfulInfeasiblePaths = (summary: string): string[] | undefined => 
   return list === undefined ? undefined : list.match(/[^\s,]+/g) ?? [];
 };
 
-/** Queue row 230: tsc's position, numeric or baseline-normalized (#), ends a path; named parentheses stay. */
-export const namedPaths = (text: string): string[] => [...text.matchAll(/(?:^|[\s`'"])((?:[A-Za-z0-9_@.()[\]-]+\/)+(?:[A-Za-z0-9_@.[\]-]|\([A-Za-z0-9_@.[\]-]*\))+|(?:[A-Za-z0-9_@-]|\([A-Za-z0-9_@.[\]-]*\))+(?:\.(?:[A-Za-z0-9_-]|\([A-Za-z0-9_@.[\]-]*\))+)+)(?=$|[\s`'"),:;.!?]|\((?:\d+|#),\s*(?:\d+|#)\))/g)]
-  .map((match) => match[1]!.replace(/^\.\//, "").replace(/\.$/, ""))
-  .filter((path) => !path.split("/").includes(".."));
+const conventionalFile = /^(?:LICEN[CS]E|README|COPYING|AUTHORS|CHANGELOG|CONTRIBUTING|CODEOWNERS|Makefile|Dockerfile|Containerfile|Procfile|Gemfile|Rakefile|Justfile|Jenkinsfile|Vagrantfile|CMakeLists)$/;
+
+/** Queue row 230: numeric or normalized (#) source positions end a path, named parentheses stay.
+ * Dotfiles and conventional names stand alone. Any other word, a log prefix such as NOTICE included, needs a
+ * quotation or a source position as well as an inventory match. */
+export function namedPaths(text: string): string[] {
+  const paths = [...text.matchAll(/(?:^|[\s`'"])((?:[A-Za-z0-9_@.()[\]-]+\/)+(?:[A-Za-z0-9_@.[\]-]|\([A-Za-z0-9_@.[\]-]*\))+|(?:[A-Za-z0-9_@-]|\([A-Za-z0-9_@.[\]-]*\))+(?:\.(?:[A-Za-z0-9_-]|\([A-Za-z0-9_@.[\]-]*\))+)+)(?=$|[\s`'"),:;.!?]|\((?:\d+|#),\s*(?:\d+|#)\))/g)]
+    .map((match) => match[1]!.replace(/^\.\//, "").replace(/\.$/, ""))
+    .filter((path) => !path.split("/").includes(".."));
+  for (const match of text.matchAll(/(?:^|\s)([\x60'"]?)(\.?[A-Za-z_][\w-]*(?:\.[\w-]+)*)\1(?=$|[\s),:;.!?])/g)) {
+    const name = match[2]!;
+    if (name.startsWith(".") || !name.includes(".") && (conventionalFile.test(name)
+      || match[1] || /^:\d+/.test(text.slice(match.index + match[0].length)))) paths.push(name);
+  }
+  return paths;
+}
 
 /** Binds candidates to the SUPPLIED inventory and nothing else: an exact path, else a unique
  * path-suffix. Anything unbound or bound twice comes back as a non-executable diagnostic. */
@@ -91,7 +103,8 @@ export function resolveScopeHints(candidates: Iterable<string>, inventory: Itera
  * under that exact name. A numeric path suffix (2024/01 for data/2024/01) reads the same as a ratio, so it needs its full path. */
 const QUANTITY_RE = new RegExp([
   /v?\d+(?:[./]\d+)*/, // count, ratio, decimal, version
-  /v?\d+(?:\.\d+){2,}-[0-9a-z-]+(?:\.\d+)*/, // prerelease version; 1.2.3-notes.md and 1.2-helper.ts are files
+  // Keep versioned documents and sources such as v2.35.1-notes.spec.md and 1.2.3-config.toml.
+  /(?!.*\.(?:md|txt|sql|jsonl?|ya?ml|toml|ini|cfg|conf|env|xml|csv|tsv|lock|snap|svg|[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|h|cpp|sh|html|css|scss)$)v?\d+(?:\.\d+){2,}-[0-9a-z-]+(?:\.[0-9a-z-]+)*/,
   /\d+(?:[./]\d+)*(?:ns|us|ms|s|m|h|d|w|x|b|k|kb|mb|gb|tb|kib|mib|gib|(?:milli|micro|nano)?sec(?:ond)?s?|msecs?|min(?:ute)?s?|h(?:ou)?rs?|days?|weeks?)/, // closed units
 ].map((form) => `^(?:${form.source})$`).join("|"), "i");
 const extensionOf = (path: string) => /[^/]\.([A-Za-z][A-Za-z0-9]*)$/.exec(path)?.[1];

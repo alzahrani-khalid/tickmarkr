@@ -2,6 +2,16 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.37.2 — know which run to recover
+
+- A graph lock with a foreign or unverifiable host blocks takeover. `init`, `plan`, the cockpit and `wait` check host evidence before interpreting a PID. For a remote lock, use `tickmarkr wait <run-id> --timeout 5m`. Older locks with neither host nor engagement metadata keep their original PID-only behavior.
+- **Behavior change:** on Linux, a restart of the machine or container also changes its host identity, so a run interrupted by one is no longer taken over automatically. Once you know its daemon stopped, run `tickmarkr unlock <run-id> --owner-stopped`, then resume. The refusal prints the command. A lock refreshed within the last minute still refuses.
+- `zod` 4.6.7 is now the minimum. The repository lockfile also moves `ws` and `es-toolkit` past published high-severity advisories. A fresh install already resolves fixed versions of those two.
+- A superseded run ends `wait` with exit 5 and the distinct cause `superseded`. The status snapshot can name the successor in `supersededBy`. ACP stops offering a resume of the replaced run.
+- Cleanup skips checkouts whose latest owner is remote or unverifiable. A crashed worker's pane also requires verified local death before reclamation.
+- Resume checks for surviving ref locks and damaged scope predictions before offering a repair. New runs save predictions atomically.
+- Scope suggestions recognize tracked dotfiles and names such as `LICENSE` and `Makefile`. Quote unusual extensionless names in diagnostics. Prerelease versions such as `v1.2.3-alpha.beta` no longer suggest a similarly named nested file.
+
 ## v2.37.1 — make the next action trustworthy
 
 - `status` and `wait` check which machine a run belongs to before looking for its daemon. A run from another computer reads "on another host" with its liveness unknown, instead of "abandoned". A recorded end still reads finished everywhere.

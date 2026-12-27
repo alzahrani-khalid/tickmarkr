@@ -26,6 +26,7 @@ test("a quantity never binds to a tracked path by suffix while its exact path st
 test("longer units and prerelease versions never bind by suffix", () => {
   for (const [token, path] of [["0.5sec", "config/0.5sec"], ["0.5seconds", "config/0.5seconds"], ["v1.2.3-rc.1", "config/v1.2.3-rc.1"],
     ["v1.2.3-preview.1", "config/v1.2.3-preview.1"], ["10/20", "data/10/20"],
+    ["v1.2.3-alpha.beta", "config/v1.2.3-alpha.beta"], ["1.2.3-alpha.beta.1", "config/1.2.3-alpha.beta.1"],
     ["1/2s", "config/1/2s"], ["v1.2.3-alpha--beta.1", "config/v1.2.3-alpha--beta.1"]] as const) {
     const at = (details: string) => classifyRepairDisposition({ results: [red("lint", details)], files, inventory: [...inventory, path] }).paths;
     expect(at(`failed after ${token} here`), token).toEqual([]);
@@ -63,4 +64,27 @@ test("an untracked path that looks like a path is still reported as unresolved",
 test("a path the worker names in the lawful infeasible form is reported whatever its shape", () => {
   const d = classifyRepairDisposition({ results: [], files, inventory, refusalSummary: "infeasible inside files[]: Dockerfile, 3/4" });
   expect(d.diagnostics.map((x) => x.candidate)).toEqual(["Dockerfile", "3/4"]);
+});
+
+test("bare tracked file names and dotfiles bind without turning ordinary prose into a grant", () => {
+  const tracked = [...inventory, "tools/.eslintrc", "tools/.env.example", "src/time", "src/ERROR", "src/README"];
+  const paths = (details: string) => classifyRepairDisposition({ results: [red("review", details)], files, inventory: tracked }).paths;
+  expect(paths("LICENSE:6, Makefile and .eslintrc are broken.")).toEqual(["LICENSE", "docker/app/Makefile", "tools/.eslintrc"]);
+  expect(paths("check `.env.example` and README.")).toEqual(["src/README", "tools/.env.example"]);
+  expect(paths("ERROR after some time")).toEqual([]);
+  expect(paths("could not open `time`")).toEqual(["src/time"]);
+  expect(paths("not ../LICENSE or ../.eslintrc")).toEqual([]);
+});
+
+test("a log prefix never names a tracked file of the same name, while its quoted or positioned form does", () => {
+  const tracked = [...inventory, "NOTICE", "docs/SECURITY"];
+  const paths = (details: string) => classifyRepairDisposition({ results: [red("lint", details)], files, inventory: tracked }).paths;
+  expect(paths("NOTICE: relation exists\nSECURITY warning")).toEqual([]);
+  expect(paths("`NOTICE` is stale and SECURITY:3 is wrong")).toEqual(["NOTICE", "docs/SECURITY"]);
+});
+
+test("a versioned document or config still binds by its bare name, with or without the v", () => {
+  for (const path of ["specs/v2.35.1-board-truth.spec.md", "config/1.2.3-config.toml", "docs/v1.2.3-notes.md"]) {
+    expect(classifyRepairDisposition({ results: [red("review", `${path.split("/")[1]}:12 is wrong`)], files, inventory: [...inventory, path] }).paths).toEqual([path]);
+  }
 });

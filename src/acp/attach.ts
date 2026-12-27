@@ -93,8 +93,8 @@ export async function attach(options: AttachOptions): Promise<{ stopReason: "end
         if (!warned) { message("Status unavailable; still watching."); warned = true; }
       }
       let terminal: Wake | undefined;
-      for (let wake = classifyWake(tail, cursor); wake; wake = classifyWake(tail, cursor)) {
-        if (wake.cause === "run-end" || wake.cause === "daemon-death") { terminal = wake; break; }
+      for (let wake = classifyWake(tail, cursor, { cwd, runId }); wake; wake = classifyWake(tail, cursor, { cwd, runId })) {
+        if (wake.cause === "run-end" || wake.cause === "superseded" || wake.cause === "daemon-death") { terminal = wake; break; }
       }
       parks.windows(tail.events, tail.completeLineCount);
       if (terminal) {
@@ -109,7 +109,7 @@ export async function attach(options: AttachOptions): Promise<{ stopReason: "end
         // receipt. Each park still gets one message, and the verdict remains the first line.
         const lastAlert = alerts.pop();
         flushAlerts();
-        message([finalMessage(final, terminal.cause === "daemon-death"
+        message([finalMessage(final, terminal.supersededBy ? "superseded by " + terminal.supersededBy : terminal.cause === "daemon-death"
           ? `daemon dead at journal line ${terminal.line}; tickmarkr resume ${runId}` : fault),
           ...(lastAlert === undefined ? [] : [lastAlert])].join("\n"));
         return { stopReason: "end_turn" };

@@ -315,7 +315,7 @@ describe("status board story: one next action after the lead rows", () => {
       "finished 1/4 done · tip verify pending · end-to-end first pass unknown (1 without lineage)",
       "time 0s wall, each instant once",
       "needs you: outstanding 0 · 3 parked · 0 failed",
-      "tickmarkr status / run run-story abandoned since 2026-11-01T08:00:00.000Z / last event 10m ago / daemon pid unknown / 1/4 done",
+      "tickmarkr status / run run-story liveness unknown / last event 10m ago / daemon pid unknown / 1/4 done",
       "  gates: B build / T test / L lint / E evidence / S scope / A acceptance / R review",
       "  supervision: orchestrator ABSENT / orchestrator-context ABSENT / overseer ABSENT / overseer-context ABSENT / watch ABSENT",
       "  [!] T1 Story task T1  B[ ] T[ ] L[ ] E[ ] S[ ] A. R.  parked parked (scope-request)  fake:fake-1",

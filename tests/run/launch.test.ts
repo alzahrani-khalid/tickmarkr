@@ -3,13 +3,19 @@ import { createHash } from "node:crypto";
 import fs, { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { expect, test, vi } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { HOST_SESSION_VARS, SEAT_MARKER_ENV } from "../../src/drivers/host-env.js";
 import { HERDR_CONTROL_VARS } from "../../src/drivers/subprocess.js";
 import { loadGraph, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { childEnv, launchDaemon } from "../../src/run/launch.js";
 import * as locks from "../../src/run/lock.js";
+
+const identity = vi.hoisted(() => ({ missing: false }));
+vi.mock("../../src/run/host-identity.js", async (original) => {
+  const real = await original<typeof import("../../src/run/host-identity.js")>();
+  return { ...real, readHostIdentity: () => identity.missing ? { id: null, name: "here" } : real.readHostIdentity() };
+});
 import { makeTestTempDir, T } from "../helpers/tmprepo.js";
 
 // Queue row 390 (D-2187 add.9): the Rex addressing names are named here, not only read from the list under test.
@@ -66,7 +72,8 @@ if (process.argv[2] === 'version') {
   console.error('child stderr');
   if (mode !== 'silent' && mode !== 'exit') {
     // Row 305 (D-2178 add.69): publish the lock whole, as the daemon does, so a polling launcher never reads it torn.
-    writeFileSync(lock+'.'+process.pid+'.tmp',JSON.stringify({pid:mode === 'competing' ? Number(process.env.HOLDER) : process.pid,runId,startedAt:Date.now()}));
+    writeFileSync(lock+'.'+process.pid+'.tmp',JSON.stringify({pid:mode === 'competing' ? Number(process.env.HOLDER) : process.pid,runId,startedAt:Date.now(),
+      ...(mode === 'no-identity' ? {host:{id:null,name:'here'},engagementId:'e-1'} : {})}));
     renameSync(lock+'.'+process.pid+'.tmp',lock);
     appendFileSync(journal,row('baseline-start'));
     writeFileSync(file('baseline-pending'),'yes');
@@ -205,6 +212,23 @@ test("the launch helper starts run or resume with the subprocess driver detached
       expect(env.CLAUDECODE).toBe(planted.CLAUDECODE);
     } finally { await f.finish(); }
   }
+});
+
+test("a machine that cannot verify its own identity still binds the child it spawned, while another owner's unverified lock refuses before the spawn", async () => {
+  identity.missing = true;
+  onTestFinished(() => { identity.missing = false; });
+  const f = fixture("no-identity");
+  const launching = launchDaemon({ cwd: f.cwd, self: f.entry, verb: "run" });
+  try {
+    await until(() => existsSync(f.file("partial")));
+    writeFileSync(f.file("row"), "yes");
+    expect(await launching).toMatchObject({ status: "bound", runId: "run-new" });
+  } finally { await f.finish(); await launching; }
+  const held = fixture();
+  writeFileSync(join(held.state, "graph.lock"), JSON.stringify({ pid: 7, host: { id: null, name: "there" }, engagementId: "e-2", runId: "run-far", startedAt: 1 }));
+  expect(await launchDaemon({ cwd: held.cwd, self: held.entry, verb: "run" }))
+    .toMatchObject({ status: "refused", message: expect.stringContaining("tickmarkr unlock run-far --owner-stopped") });
+  expect(held.records()).toHaveLength(1);
 });
 
 test("a failed version check or a live lock launches nothing, and a launch binds only after a complete new run-start or run-resume row names its child, the lock then still its own for the run asked, so a lock-only, historical-row or competing-holder binding fails", async () => {

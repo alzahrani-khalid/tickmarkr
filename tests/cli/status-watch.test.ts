@@ -1273,7 +1273,7 @@ describe("status checklist rendering", () => {
           "finished 1/3 done · tip verify pending · end-to-end first pass unknown (1 without lineage)\n" +
           "time 0s wall, each instant once\n" +
           "needs you: outstanding 0 · 0 parked · 1 failed\n" +
-          `tickmarkr status / run run-watch abandoned since ${lastRowTime} / last event 10m ago / daemon pid unknown / 1/3 done\n` +
+          `tickmarkr status / run run-watch liveness unknown / last event 10m ago / daemon pid unknown / 1/3 done\n` +
           "  gates: B build / T test / L lint / E evidence / S scope / A acceptance / R review\n" +
           "  supervision: orchestrator ABSENT / orchestrator-context ABSENT / overseer ABSENT / overseer-context ABSENT / watch ABSENT\n" +
           "  [x] T1 done  B[x] T[x] L[ ] E[ ] S[ ] A. R.  done  fake:fake-1\n" +

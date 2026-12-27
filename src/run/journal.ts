@@ -2295,7 +2295,17 @@ export function fatalRunEndCause(events: readonly JournalEvent[]): string | unde
   return undefined;
 }
 
-export function runHasEnded(events: JournalEvent[]): boolean {
+/** A superseded run cannot be resumed. Only display a validated successor id. */
+export function supersededByRun(events: readonly JournalEvent[]): string | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row = events[i]!;
+    if (row.event !== "superseded") continue;
+    try { return typeof row.data.by === "string" ? parseRunId(row.data.by) : "unknown"; } catch { return "unknown"; }
+  }
+  return undefined;
+}
+
+export function runHasEnded(events: readonly { event: string }[]): boolean {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]!.event;
     if (event === "run-end" || event === "superseded") return true;
@@ -4364,6 +4374,33 @@ const hasJournal = (dir: string): boolean => {
   return existsSync(path) || existsSync(stagePath(path));
 };
 
+/** Status may examine many older runs. Usually the first few lines already
+ * rule out a successor. Only a complete start can do that. Uncertain reads
+ * and possible matches still go through the full publication validator. */
+function maySupersede(path: string, predecessor: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const stat = fstatSync(fd);
+    // An unrelated directory or pipe cannot carry a published successor start.
+    if (!stat.isFile()) return false;
+    const prefix = Buffer.allocUnsafe(Math.min(64 * 1024, stat.size));
+    const bytes = prefix.subarray(0, readSync(fd, prefix));
+    const complete = bytes.lastIndexOf(10);
+    if (complete < 0) return true;
+    for (const raw of bytes.toString("utf8", 0, complete).split("\n")) {
+      if (!raw.includes("run-start")) continue;
+      let row: JournalEvent;
+      try { row = JSON.parse(raw); } catch { return true; }
+      if (row?.event === "run-start") return row.data?.supersedes === predecessor;
+    }
+    return true;
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  } finally { if (fd !== undefined) closeSync(fd); }
+}
+
 export class Journal {
   private constructor(
     public readonly dir: string,
@@ -4462,7 +4499,10 @@ export class Journal {
     return start;
   }
 
-  successor(): { runId: string; start?: JournalEvent } | undefined {
+  /** A durable successor may be the only record after a crash before the reverse append.
+   * A polling reader may memoize negative observations, never a positive decision or a write.
+   * A reader may also skip a sibling it cannot read. Resume must not: that sibling may be the successor. */
+  successorFromStarts(misses?: Map<string, string>, skipUnreadable = false): { runId: string; start: JournalEvent } | undefined {
     const runs = dirname(this.dir);
     const entries = readdirSync(runs, { withFileTypes: true });
     let successor: { runId: string; start: JournalEvent } | undefined;
@@ -4470,11 +4510,30 @@ export class Journal {
       const { name } = entry;
       if (!entry.isDirectory()
           || name === this.runId || !/^run-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) continue;
-      const start = new Journal(join(runs, name), name).supersessionStart(this.runId);
-      if (start && (!successor || start.ts > successor.start.ts)) {
-        successor = { runId: name, start };
-      }
+      const next = new Journal(join(runs, name), name);
+      try {
+        let stamp: string | undefined;
+        if (misses) {
+          const path = next.journalPath;
+          const parts = [path, stagePath(path), join(next.dir, "graph.json"), next.dir];
+          stamp = parts.map(part => {
+            const st = lstatSync(part, { bigint: true, throwIfNoEntry: false });
+            return st ? [st.dev, st.ino, st.size, st.ctimeNs].join("/") : "-";
+          }).join(":");
+          if (misses.get(name) === stamp) continue;
+        }
+        const start = maySupersede(next.journalPath, this.runId) ? next.supersessionStart(this.runId) : undefined;
+        if (!start && stamp) misses?.set(name, stamp);
+        if (start && (!successor || start.ts > successor.start.ts)) {
+          successor = { runId: name, start };
+        }
+      } catch (error) { if (!skipUnreadable) throw error; }
     }
+    return successor;
+  }
+
+  successor(): { runId: string; start?: JournalEvent } | undefined {
+    const successor = this.successorFromStarts();
     if (successor) return successor;
     const path = this.journalPath;
     const bytes = optionalBytes(path);

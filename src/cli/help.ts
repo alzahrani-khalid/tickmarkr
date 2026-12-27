@@ -180,7 +180,7 @@ export const COMMAND_HELP = {
   },
   wait: {
     usage: "wait [<run>] [--after <line>] [--timeout <n>s|m|h] [--json]",
-    description: "Wait once for a run to need attention or end. Without a run, attach to the live graph lock owner. Poll once per second; the earliest new run-end, task-human or task-failed row wins, then proven daemon death, then timeout. Exit codes: run-end 0 (including an already ended run), park 3, task-failed 4, daemon-death 5, timeout 6, no live lock unnamed 7, seat 8 (a nonblank TICKMARKR_SEAT returns at once: a seat never waits); unknown run, unreadable journal or bad flag 1. Prints the green-rule fields and each open park's admitted commands for you to run.",
+    description: "Wait once for a run to need attention or end. Without a run, attach to the live graph lock owner. Poll once per second; the earliest new run-end, task-human or task-failed row wins, then proven daemon death, then timeout. Exit codes: run-end 0 (including an already ended run that was not superseded), park 3, task-failed 4, daemon-death 5, superseded 5 (inspect the successor), timeout 6, no live lock unnamed 7, seat 8 (a nonblank TICKMARKR_SEAT returns at once: a seat never waits); unknown run, unreadable journal or bad flag 1. Prints the green-rule fields and each open park's admitted commands for you to run.",
     options: {
       "--after <line>": "Consider qualifying rows after this physical journal line; defaults to the line count when called.",
       "--timeout <n>s|m|h": "Exit once with code 6 after this duration unless a row or proven daemon death wins at that tick.",
@@ -237,8 +237,9 @@ export const COMMAND_HELP = {
     }, examples: ["ui", "ui run-example --view run", "ui run-example --view evidence", "ui --setup run-example"],
   },
   unlock: {
-    usage: "unlock <run-id> [--yes] | tickmarkr unlock --garbage [--yes] | tickmarkr unlock --runner-lease [--yes]", description: "Recover a run lock or a dead holder’s runner lease after confirmation. Recovery rereads the preview before acting.",
+    usage: "unlock <run-id> [--owner-stopped] [--yes] | tickmarkr unlock --garbage [--yes] | tickmarkr unlock --runner-lease [--yes]", description: "Recover a run lock or a dead holder’s runner lease after confirmation. Recovery rereads the preview before acting.",
     options: {
+      "--owner-stopped": "Confirm that a daemon this machine cannot verify has stopped, for example after its host restarted. Releases that run's lock and repository claim. A lock refreshed within the last minute still refuses.",
       "--garbage": "Recover an unparseable lock identified by its bytes/inode; no run ID is invented.",
       "--runner-lease": "Preview a dead holder’s runner lease and its protected processes. End proved processes and move the lease aside once they are all gone.",
       "--yes": "Confirm removal without a TTY prompt; all holder and race checks still apply.",

@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { LOCAL_RUN, seedEngagement } from "../helpers/local-run.js";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { approve } from "../../src/cli/commands/approve.js";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
@@ -29,7 +31,7 @@ async function leftover(repo: string, id: string, terminal?: string, pid: number
   const baseRef = git(repo, "rev-parse", "HEAD");
   git(repo, "branch", branch, baseRef);
   const journal = Journal.create(repo, id);
-  journal.append("run-start", undefined, { branch, baseRef, ...(pid === undefined ? {} : { pid }) });
+  seedEngagement(journal, "run-start", { ...LOCAL_RUN, branch, baseRef, ...(pid === undefined ? {} : { pid }) });
   journal.append("task-dispatch", "T1", { base: baseRef, assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" } });
   const dir = await createWorktree(repo, `${branch}--T1`, baseRef);
   writeFileSync(join(dir, "saved.txt"), id);
@@ -202,6 +204,10 @@ test("test: the start sweep leaves the resumed run's own checkouts, another run 
   const unknown = await leftover(repo, "run-unrecorded", "partial");
   unknown.journal.append("run-resume", undefined, {});
   unknown.before = unknown.journal.read();
+  const foreign = await leftover(repo, "run-foreign", "open");
+  seedEngagement(foreign.journal, "run-resume", { pid: deadPid, host: { id: randomUUID(), name: "other" }, engagementId: randomUUID() });
+  const unidentified = await leftover(repo, "run-no-identity", "open");
+  seedEngagement(unidentified.journal, "run-resume", { pid: deadPid });
   const dead = await leftover(repo, "run-dead", "stop");
   const undispatched = await createWorktree(repo, `${branchOf(dead.journal.runId)}--T2`, "HEAD");
   const detached = worktreePath(repo, "detached-hand-made");
@@ -211,7 +217,7 @@ test("test: the start sweep leaves the resumed run's own checkouts, another run 
   const sibling = join(makeTestTempDir("sibling-"), "checkout");
   git(repo, "worktree", "add", "--detach", sibling, "HEAD");
   const siblingOld = await leftover(sibling, "run-sibling", "stop");
-  const untouched = [own, alive.dir, unknown.dir, undispatched, detached, verify, siblingOld.dir];
+  const untouched = [own, alive.dir, unknown.dir, foreign.dir, unidentified.dir, undispatched, detached, verify, siblingOld.dir];
   const all = [...untouched, dead.dir];
   const bytes = all.map((dir) => readFileSync(join(dir, ".git"), "utf8"));
   await runDaemon(repo, { runId: id, resume: true, adapters: [fake] });

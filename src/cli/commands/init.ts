@@ -17,7 +17,7 @@ import { canonicalWorktreePath } from "../../drivers/orca.js";
 import { gitSync, WORKTREES_DIR } from "../../run/git.js";
 import { assertGitTrust, GitTrustRefusal } from "../../run/git-trust.js";
 import { Journal, type JournalEvent } from "../../run/journal.js";
-import { runLockOwner, runLockRunId, runStatusLine } from "../../run/lock.js";
+import { runLockOwner, runLockRunId, runStatusLine, unverifiedOwnerText } from "../../run/lock.js";
 import { doctor, hostRows, packageManagerFinding } from "./doctor.js";
 import { readinessCard } from "./init-card.js";
 import { loadFleetSource } from "../../fleet/load.js";
@@ -552,22 +552,24 @@ function isLinkedWorktree(cwd: string): boolean {
 
 function checkLiveLock(cwd: string): { pid?: number; live: boolean } | undefined {
   const localOwner = runLockOwner(cwd);
+  if (localOwner?.unverified) throw new Error(unverifiedOwnerText("Cannot remove tickmarkr: graph.lock", localOwner));
   if (localOwner?.live) return localOwner;
+  let mainRepo: string | undefined;
 
   try {
     const gitDir = removeGit(cwd, ["rev-parse", "--git-dir"]).trim();
     const gitCommonDir = removeGit(cwd, ["rev-parse", "--git-common-dir"]).trim();
     if (resolve(cwd, gitDir) !== resolve(cwd, gitCommonDir)) {
-      const mainRepo = dirname(resolve(cwd, gitCommonDir));
-      const mainOwner = runLockOwner(mainRepo);
-      if (mainOwner?.live) return mainOwner;
+      mainRepo = dirname(resolve(cwd, gitCommonDir));
     }
   } catch (error) {
     rethrowRefusal(error);
     // not a git repo
   }
 
-  return undefined;
+  const mainOwner = mainRepo ? runLockOwner(mainRepo) : undefined;
+  if (mainOwner?.unverified) throw new Error(unverifiedOwnerText("Cannot remove tickmarkr: the main checkout's graph.lock", mainOwner, mainRepo));
+  return mainOwner?.live ? mainOwner : undefined;
 }
 
 /**

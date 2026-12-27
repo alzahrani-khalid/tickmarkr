@@ -7,7 +7,8 @@ import { decisionCommands } from "../../run/decision-verbs.js";
 import { parseOwnedName } from "../../drivers/types.js";
 import { projectActivity, type TaskActivityProjection } from "../../run/activity.js";
 import { effectiveDecisions, withPhysicalLine } from "../../run/journal.js";
-import { isPidLive } from "../../run/lock.js";
+import { bindHost } from "../../board/host.js";
+import { isPidLive, localReader } from "../../run/lock.js";
 import { normalizeGateOutcome } from "../../run/outcome.js";
 import { projectOperatorSummary, type OperatorTaskSummary } from "../../run/operator-summary.js";
 import { trackJournalRows } from "../../run/protocol.js";
@@ -54,7 +55,7 @@ type MetricSample = number | null;
  * for the same fact stays `human` (TaskState): that is the event the journal
  * writes, and `parked` is what the fold of it means for the run.
  */
-export type RunStatus = "done" | "failed" | "interrupted" | "parked" | "running";
+export type RunStatus = "done" | "failed" | "interrupted" | "parked" | "running" | "unknown";
 
 export type RunCockpitData = {
   readonly binaryVersion: string;
@@ -352,19 +353,6 @@ function latestLifecycle(events: readonly CaptureEvent[]): RunLifecycle {
   return "active";
 }
 
-function daemonPid(events: readonly CaptureEvent[]): number | undefined {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
-    if (
-      (event.event === "run-start" || event.event === "run-resume")
-      && typeof event.data.pid === "number"
-    ) {
-      return event.data.pid;
-    }
-  }
-  return undefined;
-}
-
 /**
  * The state an event writes onto the task it names — the whole list of them, so
  * "did anything move this task" is asked in one place. `task-dispatch` and
@@ -656,6 +644,8 @@ function runPresentation(
   spotlight: TaskFact | undefined,
 ): { readonly state: ComponentState; readonly word: string } {
   switch (runStatus) {
+    case "unknown":
+      return { state: "neutral", word: "unknown" };
     case "failed":
       return { state: "fail", word: "failed" };
     case "parked":
@@ -1176,14 +1166,17 @@ export function deriveRunCockpitData(
   if (!start) throw new Error(`capture has no run-start: ${source.fileName}`);
 
   const lifecycle = latestLifecycle(events);
-  const pid = daemonPid(events);
-  const alive = lifecycle !== "active"
-    ? false
-    // lock.ts's isPidLive is the ONE pid-liveness table. The local copy this replaced treated ANY
-    // thrown probe error as death, so a daemon owned by another user (EPERM) read dead here and
-    // alive in the lock — the cockpit called a live run interrupted.
-    : pid !== undefined && (options.isDaemonAlive ?? isPidLive)(pid);
-  const interrupted = !alive;
+  const runId = source.fileName.replace(/(?:\.interrupted)?\.journal\.jsonl$/, "");
+  const current = [...events].reverse().find(row => row.event === "run-start" || row.event === "run-resume")!;
+  const pid = typeof current.data.pid === "number" && Number.isSafeInteger(current.data.pid) && current.data.pid > 0
+    ? current.data.pid : undefined;
+  const owner = lifecycle === "active" && !options.isDaemonAlive
+    ? bindHost({ state: "absent" }, { ...current, _line: 0 }, runId, localReader()) : undefined;
+  // Explicit projections supply their own recorded observation, never a process probe.
+  const alive = lifecycle !== "active" ? false
+    : options.isDaemonAlive ? pid !== undefined && options.isDaemonAlive(pid)
+      : owner?.relation === "local" ? isPidLive(owner.pid) : undefined;
+  const interrupted = alive === false;
   const decided = decidedEvents(events);
   const tasks = deriveTasks(decided, interrupted);
   const taskFacts = [...tasks.values()];
@@ -1224,9 +1217,8 @@ export function deriveRunCockpitData(
             ? outstanding ? "interrupted" : "done"
             : interrupted
               ? "interrupted"
-              : "running";
+              : alive === undefined ? "unknown" : "running";
 
-  const runId = source.fileName.replace(/(?:\.interrupted)?\.journal\.jsonl$/, "");
   return {
     binaryVersion,
     runId,

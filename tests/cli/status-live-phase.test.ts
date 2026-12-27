@@ -270,10 +270,10 @@ describe("status live phases require a daemon that is not proved dead", () => {
   test("the live-phase fold and the daemon liveness line read one derived liveness value, so a diff leaving each of them to probe the process id on its own fails", () => {
     const source = readFileSync(new URL("../../src/cli/commands/status.ts", import.meta.url), "utf8");
 
-    expect(source.match(/\bdaemonLiveness\(events\)/gu)).toHaveLength(1);
+    expect(source.match(/\bdaemonLiveness\(events, cwd, runId\)/gu)).toHaveLength(1);
     expect(source.match(/\bisPidLive\(/gu)).toHaveLength(1);
     expect(source).not.toMatch(/process\.kill\s*\(/u);
-    expect(source).toMatch(/const phases = comparable && daemon\.state !== "dead" \? livePhases\(events\)/u);
+    expect(source).toMatch(/const phases = !supersededBy && comparable && daemon\.state !== "dead" \? livePhases\(events\)/u);
     expect(source.match(/liveness\(events, daemon, now\)/gu)).toHaveLength(2);
   });
 });

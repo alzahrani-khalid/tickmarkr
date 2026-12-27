@@ -5,7 +5,7 @@ import { HOST_SESSION_VARS, SEAT_MARKER_ENV } from "../drivers/host-env.js";
 import { HERDR_CONTROL_VARS } from "../drivers/subprocess.js";
 import { loadGraph, tickmarkrDir, stateDirName } from "../graph/graph.js";
 import { parseRunId } from "./journal.js";
-import { isPidLive, runLockOwner } from "./lock.js";
+import { isPidLive, runLockOwner, unverifiedOwnerText } from "./lock.js";
 
 /** Exact-name subtraction only: no trusted-env bypass, prefix filtering or added defaults. */
 export function childEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -119,6 +119,7 @@ export async function launchDaemon(options: {
     if (cancelled()) return cancel;
     if (check.exitCode !== 0) return refuse(`version --check exited ${check.exitCode}\n${check.output}`);
     const owner = runLockOwner(cwd);
+    if (owner?.unverified) return refuse(unverifiedOwnerText("Launch refused: graph.lock", owner));
     if (owner?.live) return refuse(`Launch refused: live lock held by pid ${owner.pid ?? "unknown"} (run ${owner.runId ?? "unknown"})`);
     // Preflight before journal marks or state creation; keep the daemon's graph loader authoritative.
     if (verb === "run") loadGraph(cwd);
@@ -151,7 +152,10 @@ export async function launchDaemon(options: {
       if (exited || (pid !== undefined && !isPidLive(pid))) return refuse("Daemon exited before readiness");
       if (!heldRun && Date.now() >= deadline) return refuse("No child lock within 10 seconds");
       const lock = runLockOwner(cwd);
-      if (lock?.live) {
+      // Where neither side can name a host, the pid of the child this process just spawned is the evidence there is.
+      const own = (owner: typeof lock) => !!owner?.identityless && owner.pid === pid;
+      if (lock?.unverified && !own(lock)) return refuse("Launch refused: cannot verify child lock on this host");
+      if (lock && (lock.live || own(lock))) {
         if (lock.pid !== pid) return refuse(`Launch refused: live lock held by pid ${lock.pid ?? "unknown"} (run ${lock.runId ?? "unknown"})`);
         const namedRun = parseRunId(lock.runId ?? "");
         if ((runId && namedRun !== runId) || (heldRun && namedRun !== heldRun)) return refuse(`Child lock names run ${namedRun}, expected ${runId ?? heldRun}`);
@@ -160,7 +164,7 @@ export async function launchDaemon(options: {
           const child = pid, run = heldRun;
           const lost = (): DaemonLaunch | undefined => {
             const finalLock = runLockOwner(cwd);
-            if (!finalLock?.live || finalLock.pid !== child || finalLock.runId !== run) return refuse("Child lock released or changed before binding");
+            if (!finalLock || !(finalLock.live || own(finalLock)) || finalLock.pid !== child || finalLock.runId !== run) return refuse("Child lock released or changed before binding");
             return exited || !isPidLive(child) ? refuse("Daemon exited before binding") : undefined;
           };
           const before = lost();

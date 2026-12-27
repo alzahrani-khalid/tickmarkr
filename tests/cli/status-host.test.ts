@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -15,7 +15,7 @@ import { wait } from "../../src/cli/commands/wait.js";
 import { graphDefinitionHash, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { ensureHostIdentity } from "../../src/run/host-identity.js";
-import type { JournalEvent } from "../../src/run/journal.js";
+import { Journal, type JournalEvent } from "../../src/run/journal.js";
 import { makeTestTempDir, T } from "../helpers/tmprepo.js";
 
 ensureHostIdentity(); // a reader with no identity file calls no host foreign
@@ -133,6 +133,10 @@ test("a superseded run ends a wait that has no timeout, on another host or with 
     const cwd = seed(data, { event: "superseded", ts: "2026-12-24T01:00:00.000Z", data: { by: "run-next" } });
     const result = await wait([runId, "--json"], cwd, { env: {}, sleep: async () => { throw new Error("waited on a run that is over"); } });
     expect(result.code).toBe(5);
+    expect(JSON.parse(result.out)).toMatchObject({ cause: "superseded", snapshot: {
+      daemon: "unknown", lifecycle: "PARTIAL", supersededBy: "run-next", verdict: { green: false },
+    } });
+    expect(statusSnapshot(cwd, runId)).toMatchObject({ supersededBy: "run-next", daemon: "unknown", lifecycle: "PARTIAL" });
   }
 });
 
@@ -145,4 +149,64 @@ test("a run-end row still missing its newline ends no wait; the completed row do
   const result = await wait([runId, "--json"], cwd, { env: {}, sleep: async () => { if (++ticks === 1) appendFileSync(journal, "\n"); } });
   expect(ticks).toBe(1);
   expect(JSON.parse(result.out)).toMatchObject({ cause: "run-end" });
+});
+
+test("a new foreign resume lock masks a dead local journal owner until its matching row arrives", async () => {
+  const cwd = seed({ pid: DEAD_PID, host: ensureHostIdentity(), engagementId });
+  const lock = { pid: process.pid, host: FOREIGN, engagementId: randomUUID(), runId, startedAt: Date.now() };
+  writeFileSync(join(cwd, ".tickmarkr", "graph.lock"), JSON.stringify(lock));
+  const kill = vi.spyOn(process, "kill");
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  expect(statusSnapshot(cwd, runId).daemon).toBe("unknown");
+  expect(await status([runId], cwd)).not.toMatch(/abandoned|active|pid \d+ dead/);
+  const named = await wait([runId, "--timeout", "0s", "--json"], cwd, { env: {} });
+  expect(JSON.parse(named.out)).toMatchObject({ cause: "timeout", snapshot: { daemon: "unknown" } });
+  expect((await wait(["--timeout", "0s"], cwd, { env: {} })).code).toBe(7);
+  expect(kill).not.toHaveBeenCalled();
+});
+
+test("another run's lock never hides this run's dead daemon, whichever host holds it", async () => {
+  const cwd = seed({ pid: DEAD_PID, host: ensureHostIdentity(), engagementId });
+  for (const holder of [{ pid: process.pid, host: ensureHostIdentity(), engagementId: randomUUID() },
+    { pid: 7, host: FOREIGN, engagementId: randomUUID() }, { pid: process.pid }]) {
+    writeFileSync(join(cwd, ".tickmarkr", "graph.lock"), JSON.stringify({ ...holder, runId: "run-other", startedAt: Date.now() }));
+    expect(statusSnapshot(cwd, runId).daemon).toBe("dead");
+    const ended = await wait([runId, "--timeout", "0s", "--json"], cwd, { env: {} });
+    expect(ended.code).toBe(5);
+    expect(JSON.parse(ended.out)).toMatchObject({ cause: "daemon-death", snapshot: { daemon: "dead" } });
+  }
+});
+
+test("a reused pid cannot hide the successor that took the lock, while a live run holding its own lock is never scanned", async () => {
+  const start = { ts: "2026-12-24T01:00:00.000Z", event: "run-start", data: { supersedes: runId } };
+  const scan = vi.spyOn(Journal.prototype, "successorFromStarts").mockReturnValue({ runId: "run-other", start });
+  const own = { pid: process.pid, host: ensureHostIdentity(), engagementId };
+  const cwd = seed(own);
+  const lock = join(cwd, ".tickmarkr", "graph.lock");
+  writeFileSync(lock, JSON.stringify({ ...own, runId, startedAt: Date.now() }));
+  expect(statusSnapshot(cwd, runId).daemon).toBe("alive");
+  expect(scan).not.toHaveBeenCalled();
+  writeFileSync(lock, JSON.stringify({ ...own, engagementId: randomUUID(), runId: "run-other", startedAt: Date.now() }));
+  expect(statusSnapshot(cwd, runId)).toMatchObject({ supersededBy: "run-other" });
+  expect(JSON.parse((await wait([runId, "--timeout", "0s", "--json"], cwd, { env: {} })).out)).toMatchObject({ cause: "superseded" });
+  const text = await status([runId], cwd);
+  expect(text).toContain("superseded by run-other");
+  expect(text).not.toContain(`pid ${process.pid} alive`);
+  rmSync(lock); // the operator released the crashed successor's lock
+  expect(statusSnapshot(cwd, runId)).toMatchObject({ supersededBy: "run-other" });
+});
+
+test("a sibling journal that cannot be read never breaks status or wait, and still refuses a resume's successor check", async () => {
+  const cwd = seed({ pid: DEAD_PID, host: ensureHostIdentity(), engagementId });
+  const sibling = join(cwd, ".tickmarkr", "runs", "run-zz-sibling");
+  mkdirSync(sibling, { recursive: true });
+  symlinkSync(join(sibling, "elsewhere"), join(sibling, "journal.jsonl"));
+  expect(statusSnapshot(cwd, runId).daemon).toBe("dead");
+  expect((await wait([runId, "--timeout", "0s"], cwd, { env: {} })).code).toBe(5);
+  expect(() => Journal.open(cwd, runId).successor()).toThrow();
+});
+
+test("a newer resume without a pid cannot inherit an older daemon's liveness", () => {
+  expect(daemonLiveness([start({ pid: DEAD_PID, host: ensureHostIdentity(), engagementId }),
+    { ...start({}), event: "run-resume" }])).toEqual({ state: "unknown" });
 });

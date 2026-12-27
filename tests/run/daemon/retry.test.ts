@@ -1,3 +1,4 @@
+import { LOCAL_RUN, seedEngagement } from "../../helpers/local-run.js";
 import { afterEach } from "vitest";
 import { setAttemptHardTimeoutMsForTests, resetAttemptHardTimeoutMsForTests } from "../../../src/run/daemon.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
@@ -887,7 +888,7 @@ describe("v1.25 trust-auto-answer journal (fake adapter, zero tokens)", () => {
       const keptDirs = runWorktreeDirs(repo, partial.branch);
       expect(keptDirs.length).toBeGreaterThan(0);
       const manual = await new SubprocessDriver().worktree(repo, `${partial.branch}--undispatched`, "HEAD");
-      Journal.open(repo, partial.runId).append("run-resume", undefined, { pid: 2_000_000_000 });
+      seedEngagement(Journal.open(repo, partial.runId), "run-resume", { ...LOCAL_RUN, pid: 2_000_000_000 });
       writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\nconsult: { adapter: fake, model: fake-1 }\ngates: { test: 'test -f base.txt' }\n");
 
       saveGraph(repo, validateGraph({

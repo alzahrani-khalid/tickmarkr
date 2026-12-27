@@ -703,3 +703,86 @@ describe("LOCK-03 preview/commit primitives (C8, R16-17, R41)", () => {
     expect(JSON.parse(readFileSync(lockOf(dir2), "utf8")).runId).toBe("run-live");
   });
 });
+
+test("a foreign or unverifiable lock cannot authorize probing, automatic reclaim or explicit unlock", async () => {
+  const { randomUUID } = await import("node:crypto");
+  const { runLockOwner } = await import("../../src/run/lock.js");
+  const pid = 2_147_483_000;
+  for (const host of [{ id: randomUUID(), name: "remote" }, { id: null, name: "unknown" }, undefined, { id: "invalid" }]) {
+    const dir = tmp();
+    const lock = plantLock(dir, { host, pid, engagementId: randomUUID(), runId: "run-other", startedAt: Date.now() });
+    const original = readFileSync(lock);
+    const kill = vi.spyOn(process, "kill");
+    try {
+      expect(runLockOwner(dir)).toMatchObject({ live: false, unverified: true });
+      expect(isRunLockLive(dir)).toBe(true);
+      expect(previewUnlock(dir, "run-other")).toMatchObject({ held: true, eligible: false, reason: expect.stringMatching(/host/) });
+      expect(previewGarbageUnlock(dir)).toMatchObject({ held: true, eligible: false });
+      expect(() => acquireRunLock(dir, "run-new")).toThrow(/host/);
+      expect(readFileSync(lock)).toEqual(original);
+      expect(kill.mock.calls.filter(([p]) => p === pid)).toEqual([]);
+    } finally { kill.mockRestore(); releaseRunLock(dir); }
+  }
+});
+
+test("an owner no host check can reach is released only on the operator's word, never while its heartbeat advances", async () => {
+  const { randomUUID } = await import("node:crypto");
+  // A Linux restart: the same machine, a new boot id and a new tmpfs UUID. Then a machine that never had an identity.
+  for (const host of [{ id: `linux:${randomUUID()}:4026531836:${randomUUID()}`, name: "builder-1" }, { id: null, name: "builder-1" }]) {
+    const dir = tmp();
+    const payload = { host, pid: 2_147_483_000, engagementId: randomUUID(), runId: "run-other", startedAt: Date.now() };
+    plantLock(dir, payload);
+    expect(() => acquireRunLock(dir, "run-new")).toThrow("tickmarkr unlock run-other --owner-stopped");
+    expect(() => acquireRunLock(dir, "run-new")).toThrow("host builder-1");
+    expect(previewUnlock(dir, "run-other", true)).toMatchObject({ eligible: false, reason: expect.stringMatching(/refreshed within/) });
+    plantLock(dir, payload, STALE_PAST);
+    expect(previewUnlock(dir, "run-other")).toMatchObject({ eligible: false });
+    expect(previewUnlock(dir, "run-third", true)).toMatchObject({ eligible: false, reason: expect.stringMatching(/different run/) });
+    const eligible = () => {
+      const found = previewUnlock(dir, "run-other", true);
+      if (!found.held || !found.eligible) throw new Error("expected an eligible lock");
+      return found;
+    };
+    const stale = eligible();
+    expect(stale.ownerStopped).toEqual({ host: "builder-1" });
+    const beat = new Date(Date.now() - 1000);
+    utimesSync(lockOf(dir), beat, beat); // the daemon beats between the preview and the removal
+    expect(commitUnlock(dir, stale)).toMatchObject({ removed: false });
+    const old = new Date(Date.now() - STALE_PAST);
+    utimesSync(lockOf(dir), old, old);
+    const preview = eligible();
+    const { ownerStopped: _word, ...unconfirmed } = preview;
+    expect(commitUnlock(dir, unconfirmed)).toMatchObject({ removed: false });
+    expect(commitUnlock(dir, preview)).toMatchObject({ removed: true, runId: "run-other" });
+    acquireRunLock(dir, "run-new");
+    releaseRunLock(dir);
+  }
+});
+
+test("the operator's word never releases a verified live local holder", () => {
+  const dir = tmp();
+  plantLock(dir, { ...LOCAL_RUN, pid: process.pid, runId: "run-live", startedAt: 1 }, STALE_PAST);
+  expect(previewUnlock(dir, "run-live", true)).toMatchObject({ eligible: false, reason: expect.stringMatching(/LIVE/) });
+});
+
+test("init, plan and status report unknown liveness for foreign owners with or without their lock", async () => {
+  const { randomUUID } = await import("node:crypto");
+  const data = { pid: 2_147_483_000, host: { id: randomUUID(), name: "remote" }, engagementId: randomUUID() };
+  const repo = seedStatusRepo("run-remote", [{ ts: "2026-12-24T10:00:00.000Z", event: "run-start", data }]);
+  for (const locked of [false, true]) {
+    if (locked) plantLock(repo, { ...data, runId: "run-remote", startedAt: Date.now() });
+    const output = await surfaces(repo, "run-remote");
+    expectEverySurfaceToName(output, "run run-remote on another host");
+    for (const line of Object.values(output)) expect(line).not.toMatch(/stale lock|abandoned|run run-remote active/);
+  }
+});
+
+test("init, plan and status do not borrow liveness from a newer local lock before its resume is visible", async () => {
+  const { randomUUID } = await import("node:crypto");
+  const data = { ...LOCAL_RUN, pid: process.pid };
+  const repo = seedStatusRepo("run-interleaved", [{ ts: "2026-12-24T10:00:00.000Z", event: "run-start", data }]);
+  plantLock(repo, { ...data, engagementId: randomUUID(), runId: "run-interleaved", startedAt: Date.now() });
+  const output = await surfaces(repo, "run-interleaved");
+  expectEverySurfaceToName(output, "run run-interleaved liveness unknown");
+  for (const line of Object.values(output)) expect(line).not.toMatch(/stale lock|abandoned|run run-interleaved active/);
+});

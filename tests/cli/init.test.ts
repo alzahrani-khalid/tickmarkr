@@ -22,6 +22,7 @@ import { configTemplate, DEFAULT_CONFIG, loadConfig, renderFleetOverlayWrite, ty
 import { tickmarkrDir, stateDirName } from "../../src/graph/graph.js";
 import { Journal } from "../../src/run/journal.js";
 import { acquireRunLock, releaseRunLock } from "../../src/run/lock.js";
+import { LOCAL_RUN, seedEngagement } from "../helpers/local-run.js";
 import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 const ROOT = join(import.meta.dirname, "../..");
@@ -831,8 +832,8 @@ describe("T4 init closing block", () => {
     const repo = makeRepo({ "keep.txt": "x" });
     stampDoctor(repo, 5 * 60 * 1000);
     const runId = "run-20260717-120000";
-    Journal.create(repo, runId).append("run-start", undefined, { pid: process.pid });
-    acquireRunLock(repo, runId);
+    seedEngagement(Journal.create(repo, runId), "run-start", { ...LOCAL_RUN, pid: process.pid });
+    acquireRunLock(repo, runId, LOCAL_RUN);
     let out = "";
     try {
       out = await runInit(repo);

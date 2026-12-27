@@ -1,6 +1,6 @@
 {
   "name": "tickmarkr",
-  "version": "2.37.1",
+  "version": "2.37.2",
   "description": "Spec in, verified work out.",
   "types": "./hooks/board/state.d.ts",
   "author": {

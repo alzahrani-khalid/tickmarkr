@@ -288,7 +288,10 @@ describe("the real mount", () => {
         const asked = m.t.frame("q again quits without saving");
         m.t.input.write("q");
         await asked;
+        // the withdrawal is a repaint: wait for that frame, not for a fixed time a loaded machine can overrun
+        const withdrawn = raw === "\x1bq" ? m.t.shown(frameWords(w.src, w.yes)) : undefined;
         m.t.burst(raw);
+        await withdrawn;
         await settle();
         expect(m.ended(), JSON.stringify(raw)).toBe(false);
         // Esc+q (Alt+q) is Esc alone: the question is withdrawn; Ctrl+Q does nothing

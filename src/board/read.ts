@@ -433,7 +433,7 @@ function suiteProgress(runDir: string): Record<string, SuiteProgress> {
 
 const errno = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | null)?.code;
 
-function lockState(root: string): LockClaim {
+export function lockState(root: string): LockClaim {
   let fd: number;
   try {
     fd = openSync(join(root, "graph.lock"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
