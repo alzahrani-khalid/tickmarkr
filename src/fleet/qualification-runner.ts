@@ -9,6 +9,7 @@ import { resolveProbedSeatPermission, seatReadEnvironment, withSeatPermission } 
 import type { WorkerAdapter } from "../adapters/types.js";
 import { sealHerdrEnv } from "../drivers/subprocess.js";
 import type { Effort } from "../graph/schema.js";
+import { executionSignal } from "../run/execution-budget.js";
 import { ROUTING_ENV_SEAMS } from "../route/router.js";
 import { type Answer, challengePrompt, score } from "./qualification-challenge.js";
 
@@ -28,8 +29,10 @@ export function readEnvironment() {
 
 // One launch, no fallback or retry. Bound both pipes while receiving, not
 // after an unbounded capture. Never render or persist the CLI's diagnostics.
-export function readCommand(command: string, cwd: string, timeout: number, limit: number): Promise<{ stdout: string; validUtf8: boolean } | "failed" | "timeout" | "overflow"> {
-  return new Promise(resolve => {
+export async function readCommand(command: string, cwd: string, timeout: number, limit: number): Promise<{ stdout: string; validUtf8: boolean } | "failed" | "timeout" | "overflow"> {
+  const signal = executionSignal();
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
     const start = performance.now();
     const child = spawn("/bin/bash", ["--noprofile", "--norc", "-p", "-c", command], {
       cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: readEnvironment(),
@@ -39,12 +42,15 @@ export function readCommand(command: string, cwd: string, timeout: number, limit
       if (stopped) return;
       stopped = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       if (child.pid) {
         try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       }
       child.stdout.destroy(); child.stderr.destroy();
       resolve(reason);
     };
+    const abort = () => { reject(signal!.reason); stop("failed"); };
+    signal?.addEventListener("abort", abort, { once: true });
     const timer = setTimeout(() => stop("timeout"), timeout);
     const out: Buffer[] = [], err: Buffer[] = [];
     function collect(stream: typeof child.stdout, chunks: Buffer[], limit: number) {
@@ -60,6 +66,7 @@ export function readCommand(command: string, cwd: string, timeout: number, limit
     child.once("error", () => stop("failed"));
     child.once("close", code => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       if (stopped) return;
       if (performance.now() - start >= timeout) return resolve("timeout");
       const bytes = Buffer.concat(out);

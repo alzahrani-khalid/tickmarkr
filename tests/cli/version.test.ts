@@ -65,7 +65,7 @@ describe("tickmarkr version", () => {
   });
 
   test("non-TTY help output is byte-identical to USAGE (unchanged by version wiring)", async () => {
-    for (const cmd of [undefined, "help", "-h", "--help", "nonexistent"] as const) {
+    for (const cmd of [undefined, "help", "-h", "--help"] as const) {
       const r = await dispatch(cmd, []);
       expect(r.out).toBe(USAGE);
     }

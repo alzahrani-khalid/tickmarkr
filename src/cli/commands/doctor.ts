@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { Script } from "node:vm";
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { extname, join, normalize, resolve } from "node:path";
-import { detectPackageManager, turboContinueFindings } from "../../gates/baseline.js";
+import { detectGateCommands, detectPackageManager, turboContinueFindings } from "../../gates/baseline.js";
 import { version } from "./version.js";
 import { allAdapters, binaryShadowWarnings, detectCandidateClis, doctorAgeMs, flagDriftWarnings, formatDoctorProbeTimeoutNote, launchFaultFooters, modelAliasExclusions, modelAliasLine, probeAll, probeModels, probeScope, type ProbeScopeOpts, readDoctor, recordKimiDoctorTurn, resolveShellBinary, servableExclusions, servabilityLine, writeDoctor } from "../../adapters/registry.js";
 import { CLAUDE_ALIAS_IDENTITY_STAMPS, claudeCode, type ClaudeAlias, resolveClaudeAliasIdentity } from "../../adapters/claude-code.js";
@@ -33,8 +33,10 @@ import { codex } from "../../adapters/codex.js";
 import { denyPreferCollisionLine, denyPreferCollisions, disallowedBy, excludedChannels, exclusionLine, observedSeat, preferRanks } from "../../route/preference.js";
 import { type DeadPreference, deadPreferences } from "../../route/seat-resolver.js";
 import { CATALOG_REFRESH_TIMEOUT_MS, LIVEBENCH_TABLE_DATE, formatCatalogRefreshLegs, readCachedCatalog, type CatalogFetcher, type CatalogReadResult } from "../../adapters/catalog-remote.js";
+import { stopPoint, throwIfStopped, unattended } from "../../run/execution-budget.js";
 import { sh, type ShResult } from "../../run/git.js";
-import { auditNamedTestOracles, listVitestTests, type VitestListResult } from "../../gates/acceptance.js";
+import { slotRow } from "../../run/slots.js";
+import { auditNamedTestOracles, listNamedTests, type VitestListResult } from "../../gates/acceptance.js";
 import { readReviewDurationHistory, readReviewNoVerdictHistory, reviewDurationRows, reviewNoVerdictRows } from "../../run/journal.js";
 import { checkModelDiscovery } from "../../adapters/model-discovery-check.js";
 import { askArtificialAnalysisKey, recordKeyPromptSkip, refreshCatalogWithAskedKey, type AskKeyOptions, type AskKeyResult } from "../ask-keys.js";
@@ -1434,7 +1436,7 @@ export function cachedDoctorDiagnostics(
     `cache source: ${health ? `${state}/doctor.json` : "unavailable"}`,
     `cache age: ${cacheAge(age)}`,
     "cache policy: read-only; adapter and model probes were not called",
-    ...hostRows(process.env, cfg.visibility.llm, cfg.driver).map(row => `${row.key}: ${row.detail}`),
+    ...[...hostRows(process.env, cfg.visibility.llm, cfg.driver), slotRow(cfg.concurrency)].map(row => `${row.key}: ${row.detail}`),
     `disk: ${cleanupDiagnostic(cwd).detail}`,
     ...(rows.length ? ["configured model status:", ...rows] : ["configured model status: none (no configured models)"]),
   ].join("\n");
@@ -1605,14 +1607,17 @@ export async function doctor(
   // Fail OPEN — the inverse of gates' fail-closed: detection is advisory, so a broken list surface NEVER fails doctor.
   for (const a of adapters) {
     if (!a.listModels) continue;
+    await stopPoint();
     const h = health[a.id];
     h.models = [];
     delete h.modelsDetectedAt;
     h.modelListing = { status: "unavailable" };
     if (!h.installed) continue;
     try {
-      const listing = a.listModelsResult ? await a.listModelsResult() : undefined;
-      const models = listing?.models ?? await a.listModels();
+      const { listing, models } = await unattended(async () => {
+        const listing = a.listModelsResult ? await a.listModelsResult() : undefined;
+        return { listing, models: listing?.models ?? await a.listModels!() };
+      });
       h.modelListing = listing
         ? { status: listing.status, ...(listing.reason ? { reason: listing.reason } : {}) }
         : { status: models.length ? "succeeded" : "unavailable" };
@@ -1667,6 +1672,7 @@ export async function doctor(
       const stampedIdentity: string | undefined = Object.hasOwn(CLAUDE_ALIAS_IDENTITY_STAMPS, alias) ? CLAUDE_ALIAS_IDENTITY_STAMPS[alias] : undefined;
       const stamped = stampedIdentity !== undefined;
       let resolvedIdentity: string | undefined;
+      await stopPoint(); // each lookup may be a model turn that blocks
       try {
         resolvedIdentity = identityResolver(cwd, alias);
       } catch {
@@ -1699,6 +1705,7 @@ export async function doctor(
   // Only scoped runs merge with the prior report. A full refresh must not revive
   // adapters absent from this run (for example, a no-longer-registered CLI).
   let withheld: CredentialWithheld[] = [];
+  await stopPoint(); // a stopped probe says nothing of its model, so the last report stays
   writeDoctor(cwd, launchServices.health, explicitSelection && !scopeOpts.all ? scope : undefined, (report) => {
     const sunk = containReport(report, credential);
     withheld = sunk.withheld;
@@ -1758,8 +1765,11 @@ export async function doctor(
       const graph = loadGraph(cwd);
       const items = graph.tasks.flatMap((task) => task.acceptance);
       if (items.some((item) => typeof item === "object" && item.oracle === "test")) {
-        const listing = await (opts.listTests ?? listVitestTests)(cwd);
-        if (listing.status === "failed") {
+        const listing = await (opts.listTests ?? ((dir) => listNamedTests(dir, detectGateCommands(dir, cfg).test)))(cwd);
+        if (listing.status === "unlisted") {
+          rows.push(listing.problem ? alignedStatusRow("fail", "acceptance-oracles", listing.problem)
+            : alignedStatusRow("pass", "acceptance-oracles", `${listing.runner ?? "the test runner"} names its tests only while it runs them — each one is checked during the run`));
+        } else if (listing.status === "failed") {
           rows.push(alignedStatusRow("fail", "acceptance-oracles", `runner listing failed — ${listing.error.split("\n")[0]}`));
         } else {
           const audited = auditNamedTestOracles(items, listing.tests);
@@ -1773,6 +1783,7 @@ export async function doctor(
         }
       }
     } catch (error) {
+      throwIfStopped();
       rows.push(alignedStatusRow("fail", "acceptance-oracles", `graph unreadable — ${error instanceof Error ? error.message : String(error)}`));
     }
   }
@@ -1796,7 +1807,7 @@ export async function doctor(
   rows.push(alignedStatusRow(herdr ? "pass" : "fail", "herdr",
     herdrClaim.kind === "unselected" || herdrClaim.kind === "refused" ? `${herdrDetail} — ${herdrClaim.detail}` : herdrDetail));
   // Queue rows 196 and 197 (D-2102 add.1): where seats run, and the locale every gate inherits.
-  for (const row of hostRows(process.env, cfg.visibility.llm, cfg.driver)) rows.push(alignedStatusRow(row.verdict, row.key, row.detail));
+  for (const row of [...hostRows(process.env, cfg.visibility.llm, cfg.driver), slotRow(cfg.concurrency)]) rows.push(alignedStatusRow(row.verdict, row.key, row.detail));
   const rex = await rexRow(process.env, cfg);
   if (rex) rows.push(alignedStatusRow(rex.verdict, "rex", rex.detail));
   const disk = cleanupDiagnostic(cwd);
@@ -1815,6 +1826,7 @@ export async function doctor(
   const runnerIgnore = runnerIgnoreFinding(cwd);
   if (runnerIgnore) {
     if (_argv.includes("--fix") && runnerIgnore.verdict === "warn") {
+      await stopPoint();
       const fixed = applyRunnerIgnore(cwd);
       rows.push(fixed.action === "wrote"
         ? alignedStatusRow("pass", "test-runner", fixed.detail)
@@ -1841,6 +1853,7 @@ export async function doctor(
   // drowned the one action-required line. They compress to a single dim roster; actionable rows keep
   // their own verdict lines.
   const trustNa: string[] = [];
+  await stopPoint(); // trust() may write the CLI's own configuration
   for (const a of adapters) {
     if (!health[a.id]?.installed) continue;
     if (!a.trust) {
@@ -1892,7 +1905,8 @@ export async function doctor(
   if (servable.length) lintRows.push(attentionRow(servabilityLine(servable)));
   // v1.65 T3: hardcoded-flag drift — advisory warn rows only. Runs AFTER writeDoctor so the verdicts
   // can never leak into doctor.json, and discoverChannels/routing never read them.
-  lintRows.push(...flagDriftWarnings(adapters, health).map(attentionRow));
+  await stopPoint();
+  lintRows.push(...unattended(() => flagDriftWarnings(adapters, health)).map(attentionRow));
   // OBS-145: resolved-identity drift is advisory display warning.
   lintRows.push(...aliasDriftFindings.map(attentionRow));
   if (launchServices.line) lintRows.push(attentionRow(launchServices.line));

@@ -326,7 +326,7 @@ export function readVerificationCommandRecord(runDir: string) {
 
 /** Both the child's row and the parent's measured exit must earn the same forgiveness. */
 export function candidateForgiveness(
-  baseline: Baseline | undefined, gate: string, command: string, raw: string, exitCode: number, capacity: RunCapacity | undefined,
+  baseline: Baseline | undefined, gate: string, command: string, raw: string, exitCode: number, capacity: RunCapacity | undefined, cwd: string,
 ): string[] | undefined {
   const entry = baseline?.commands[gate];
   const provenance = baseline?.provenance;
@@ -334,7 +334,7 @@ export function candidateForgiveness(
     || (entry.commandIdentity !== undefined && entry.commandIdentity !== createHash("sha256").update(command).digest("hex"))
     || entry.missingCommand || entry.partial || entry.signalExit || !sameCapacity(entry.capacity, capacity)
     || exitCode <= 0 || exitCode === 127 || exitCode >= 128
-    || fileCountDeficit(entry, raw) || classifyFreshRunnerOutput(entry, raw, exitCode) === "infra") return undefined;
+    || fileCountDeficit(entry, raw, { cwd, base: provenance.baseRef }) || classifyFreshRunnerOutput(entry, raw, exitCode) === "infra") return undefined;
   const { baselineRed, failing, unreadable, forgiven, killLine } = freshFailures(entry, raw, true);
   return baselineRed && !failing.length && !unreadable && !killLine && forgiven.length ? forgiven : undefined;
 }
@@ -591,7 +591,7 @@ export async function verifyIntegrationTip(
     let raw = r.stdout + "\n" + r.stderr;
     let stripped = raw.split(intWt).join("");
     let rerun: string | undefined;
-    if (!candidate && evidenceReceipts.at(-1)?.termination.kind !== "not-started" && gate === "test" && !r.timedOut && !fileCountDeficit(entry, stripped)
+    if (!candidate && evidenceReceipts.at(-1)?.termination.kind !== "not-started" && gate === "test" && !r.timedOut && !fileCountDeficit(entry, stripped, { cwd: intWt, base: baseline?.provenance?.baseRef })
       && classifyFreshRunnerOutput(entry, stripped, r.code) === "infra") {
       const waitedMs = await waitForCalmWindow();
       rerun = `runner-infra rerun after waiting ${waitedMs}ms for a calm load window`;
@@ -632,10 +632,10 @@ export async function verifyIntegrationTip(
     const { failing, unreadable } = verdict;
     // S22: a missing or unreadable entry forgives nothing; the red names it rather than a bare exit code.
     const refusal = baselineEntryRefusal(gate, verdict);
-    const deficit = fileCountDeficit(entry, stripped);
+    const deficit = fileCountDeficit(entry, stripped, { cwd: intWt, base: baseline?.provenance?.baseRef });
     const cause = deficit ? "infra" : classifyFreshRunnerOutput(entry, stripped, r.code);
     const greenTeardown = !candidate && !r.signalExit && classifyRunnerOutput(stripped, r.code) === "green-teardown";
-    const signalled = !greenTeardown && signalExitResult(gate, r, verdict, cause);
+    const signalled = !greenTeardown && signalExitResult(gate, r, verdict, cause, stripped);
     if (signalled) {
       writeTipLog(artifact, raw);
       await record({ ...signalled, cmd, evidenceReceipt, evidenceReceipts, exitCode: r.code, fingerprints: fingerprint(stripped),
@@ -662,7 +662,7 @@ export async function verifyIntegrationTip(
     // often the previous session's — so a capture taken under a different resolved capacity forgives
     // nothing at the tip either. An absent capacity is a pre-T7 baseline and keeps today's verdict.
     const comparable = sameCapacity(entry?.capacity, r.capacity);
-    const candidateFingerprints = candidate ? candidateForgiveness(baseline, gate, cmd, stripped, r.code, r.capacity) : undefined;
+    const candidateFingerprints = candidate ? candidateForgiveness(baseline, gate, cmd, stripped, r.code, r.capacity, intWt) : undefined;
     const forgivable = candidate ? candidateFingerprints !== undefined
       : r.code !== 0 && baselineRed && failing.length === 0 && !unreadable && cause !== "infra" && comparable;
     // S19m4 (battery parity): kill text beside forgivable failures means the suite never completed — red, infra.

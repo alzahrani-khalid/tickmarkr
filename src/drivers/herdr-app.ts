@@ -13,6 +13,7 @@ import { tabLabelFor } from "./herdr.js";
 import { canonicalWorktreePath } from "./orca.js";
 import { herdrSealShellPrefix, MAX_BUF, SubprocessDriver } from "./subprocess.js";
 import { canonicalizeLegacyName, formatOwnedName, panesToClose, parseOwnedName, type ExecutorDriver, type NotificationPost, type NotifyOpts, type PanesToCloseOpts, type Slot, type SlotOpts, type TransportState } from "./types.js";
+import { throwIfStopped } from "../run/execution-budget.js";
 
 // Queue row 340; D-2180 — the Herdr app as an execution surface. Terminals are hc (herdr-core) terminals on the
 // launcher's core; tickmarkr keeps worktrees, routing, gates, journal and merges. Ownership is two labels written at
@@ -349,6 +350,7 @@ export class HerdrAppDriver implements ExecutorDriver {
     const core = await this.client.status();
     st.coreId = core.coreId; // the core the creation is issued on; owned() still refuses until `address` is confirmed
     const place = await this.placeBefore(st, core.coreId);
+    throwIfStopped();
     st.unresolved = "a creation was issued and has not answered; cleanup unresolved";
     let address: string;
     try {

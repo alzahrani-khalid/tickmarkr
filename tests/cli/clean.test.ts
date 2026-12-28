@@ -1,10 +1,10 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { clean } from "../../src/cli/commands/clean.js";
 import { cachedDoctorDiagnostics } from "../../src/cli/commands/doctor.js";
 import { status } from "../../src/cli/commands/status.js";
@@ -16,7 +16,7 @@ import { Journal } from "../../src/run/journal.js";
 import { acquireRunLock, releaseRunLock } from "../../src/run/lock.js";
 import { markScratch, type ScratchKind } from "../../src/run/scratch-owner.js";
 import { LOCAL_RUN, seedEngagement } from "../helpers/local-run.js";
-import { makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
+import { makeRepo, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
 const git = (repo: string, ...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
 const dead = () => spawnSync("true").pid;
@@ -299,4 +299,79 @@ test("a dead daemon leaves a launched worker's checkout alone until the matching
   journal.append("worker-process-reaped", "T1", { attempt: 1, slot: "open", survivors: [] });
   expect((await read(repo, "--apply")).items[0]).toMatchObject({ removed: true });
   expect(existsSync(dir)).toBe(false);
+});
+
+// Queue row 609. The home of these tests is a folder of their own: nothing here reads or removes a real session.
+afterEach(() => vi.unstubAllEnvs());
+
+test("session files of a removed task checkout are deleted once they are old, and only when all of the folder is that checkout's", async () => {
+  const home = makeTestTempDir("tickmarkr-sessions-home-");
+  vi.stubEnv("HOME", home);
+  const repo = makeRepo({ a: "base" });
+  const projects = join(home, ".claude", "projects");
+  const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  /** A task's sessions as Claude Code lays them out: a transcript and, for some, a folder of what it left out of it. */
+  const session = async (run: string, { ended = true, gone = true, cwd }: { ended?: boolean; gone?: boolean; cwd?: string } = {}) => {
+    const { journal, dir } = await task(repo, run);
+    const checkout = realpathSync(dir);
+    if (ended) journal.append("run-end", undefined, {});
+    const folder = join(projects, checkout.replace(/[^A-Za-z0-9]/g, "-"));
+    mkdirSync(join(folder, id(1), "subagents"), { recursive: true });
+    const files = [join(folder, id(1) + ".jsonl"), join(folder, id(1), "subagents", "agent-0a1b2c3d4e5f6a7b8.jsonl")];
+    writeFileSync(files[0]!, JSON.stringify({ type: "summary" }) + "\n" + JSON.stringify({ cwd: cwd ?? checkout }) + "\n");
+    writeFileSync(files[1]!, "{}\n");
+    for (const path of [...files, join(folder, id(1), "subagents"), join(folder, id(1)), folder]) utimesSync(path, 1, 1);
+    if (gone) git(repo, "worktree", "remove", "--force", dir);
+    return { folder, files, checkout };
+  };
+  const old = await session("run-old");
+  const fresh = await session("run-fresh");
+  utimesSync(fresh.files[1]!, new Date(), new Date());
+  const open = await session("run-open", { ended: false });
+  const present = await session("run-present", { gone: false });
+  const foreign = await session("run-foreign", { cwd: "/somewhere/else" });
+  const memory = await session("run-memory");
+  mkdirSync(join(memory.folder, "memory"));
+  const linked = await session("run-linked");
+  symlinkSync(repo, join(linked.folder, id(1), "subagents", "link"));
+  const notes = await session("run-notes");
+  writeFileSync(join(notes.folder, id(1), "notes.txt"), "mine\n");
+  // The user's own file can lie at any depth, or carry a name of Claude Code's in the wrong place.
+  const deep = await session("run-odd-1");
+  mkdirSync(join(deep.folder, id(1), "tool-results"));
+  writeFileSync(join(deep.folder, id(1), "tool-results", "notes.txt"), "mine\n");
+  const transcript = await session("run-odd-2");
+  writeFileSync(join(transcript.folder, id(1), "subagents", "other.jsonl"), "{}\n");
+  const titled = await session("run-odd-3");
+  mkdirSync(join(titled.folder, id(1), "custom-title.json"));
+  const plain = await session("run-odd-4");
+  writeFileSync(join(plain.folder, id(2)), "mine\n");
+  const moved = await session("run-moved"); // an old file came into it today
+  utimesSync(join(moved.folder, id(1), "subagents"), new Date(), new Date());
+  const own = join(projects, realpathSync(repo).replace(/[^A-Za-z0-9]/g, "-"));
+  mkdirSync(own);
+  writeFileSync(join(own, id(2) + ".jsonl"), JSON.stringify({ cwd: realpathSync(repo) }) + "\n");
+  const everything = [old, fresh, open, present, foreign, memory, linked, notes, deep, transcript, titled, plain, moved].map((entry) => entry.folder).concat(own);
+  const kept = () => everything.filter((folder) => !existsSync(folder));
+
+  const sessions = (report: { items: { kind: string; run: string }[] }) => report.items.filter((item) => item.kind === "agent-sessions");
+  expect(sessions(await read(repo))).toEqual([]);
+  expect(sessions(await read(repo, "--sessions-older-than", "7", "--run", "run-fresh"))).toEqual([]);
+  const preview = sessions(await read(repo, "--sessions-older-than", "7"));
+  expect(preview).toEqual([
+    { kind: "agent-sessions", run: "run-foreign", task: "T1", path: foreign.folder, action: "keep", bytes: 0, reason: `holds a session of another folder: ${id(1)}` },
+    { kind: "agent-sessions", run: "run-linked", task: "T1", path: linked.folder, action: "keep", bytes: 0, reason: "holds a link" },
+    { kind: "agent-sessions", run: "run-memory", task: "T1", path: memory.folder, action: "keep", bytes: 0, reason: "holds more than sessions: memory" },
+    { kind: "agent-sessions", run: "run-notes", task: "T1", path: notes.folder, action: "keep", bytes: 0, reason: `holds more than sessions: ${id(1)}/notes.txt` },
+    ...[[deep, "tool-results/notes.txt"], [transcript, "subagents/other.jsonl"], [titled, "custom-title.json"], [plain, ""]].map(([entry, part], i) => ({
+      kind: "agent-sessions", run: `run-odd-${i + 1}`, task: "T1", path: (entry as typeof deep).folder, action: "keep", bytes: 0,
+      reason: `holds more than sessions: ${part ? `${id(1)}/${part as string}` : id(2)}` })),
+    { kind: "agent-sessions", run: "run-old", task: "T1", path: old.folder, action: "remove", bytes: expect.any(Number) },
+  ]);
+  expect(kept()).toEqual([]);
+  expect(sessions(await read(repo, "--sessions-older-than", "7", "--apply", "--run", "run-old"))).toMatchObject([{ run: "run-old", removed: true }]);
+  expect(kept()).toEqual([old.folder]);
+  await read(repo, "--sessions-older-than", "7", "--apply");
+  expect(kept()).toEqual([old.folder]);
+  await expect(clean(["--sessions-older-than", "0"], repo)).rejects.toThrow("--sessions-older-than requires a positive whole number of days");
 });

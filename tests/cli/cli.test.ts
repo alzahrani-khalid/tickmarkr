@@ -84,9 +84,9 @@ describe("tickmarkr help", () => {
     expect(r.code).toBe(0);
   });
 
-  test("unknown command prints USAGE and exits 1", async () => {
+  test("an unknown command is named and exits 1", async () => {
     const r = await dispatch("nonexistent", []);
-    expect(r.out).toBe(USAGE);
+    expect(r.out).toBe('tickmarkr: unknown command "nonexistent"\nusage: tickmarkr <command>. tickmarkr --help lists the commands.');
     expect(r.code).toBe(1);
   });
 
@@ -99,10 +99,11 @@ describe("tickmarkr help", () => {
     }
   });
 
-  test("built CLI: unknown command exits 1 with USAGE on stdout", () => {
+  test("built CLI: an unknown command exits 1, named on stderr with nothing on stdout", () => {
     const r = spawnCli(["nonexistent"]);
     assertCliExit(r, 1, "unknown command");
-    expect(r.stdout).toBe(`${USAGE}\n`);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain('unknown command "nonexistent"');
   });
 });
 

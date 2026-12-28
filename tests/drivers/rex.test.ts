@@ -9,13 +9,12 @@ import { admitRex, RexError, REX_MIN_API_REVISION } from "../../src/drivers/rex-
 import { createSeatFiles, forbidStart, readLeader, readSeats, recordSeat, runRootOf, seatArgv, seatPayload, workerMayRun } from "../../src/drivers/rex-seat.js";
 import { endLeftSeats, requireWorkersEnded, RexDriver } from "../../src/drivers/rex.js";
 import { formatOwnedName, type OwnedRole, type Slot } from "../../src/drivers/types.js";
-import { WORKTREES_DIR } from "../../src/run/git.js";
+import { FORK_CAP_ENV, runWithForkBudget, WORKTREES_DIR } from "../../src/run/git.js";
 import { workerReapHost } from "../../src/run/stall.js";
 import { readWatchBoard } from "../../src/run/supervision.js";
-import { FAKE_ANCHOR, FAKE_SESSION, FakeRex, until } from "../helpers/fake-rex.js";
+import { FAKE_ANCHOR, FAKE_SESSION, FakeRex, groupLives, until } from "../helpers/fake-rex.js";
 
 const RUN = "run-rex";
-const groupLives = (pid: number): boolean => { try { process.kill(-pid, 0); return true; } catch { return false; } };
 const nameOf = (taskId: string, over: { role?: OwnedRole; attempt?: number; runId?: string } = {}): string =>
   formatOwnedName({ role: "worker", taskId, attempt: 0, runId: RUN, ...over });
 
@@ -74,6 +73,16 @@ describe("a seat", () => {
     expect(await d.read(slot, 10)).toBe(`${value}||${repo}`); // the seat does not inherit the launching pane's address
     expect(existsSync(readSeats(runDir)[0]!.files.env)).toBe(false);
     expect(readFileSync(join(rex.root, "calls"), "utf8")).not.toContain("second line");
+  });
+
+  test("keeps its share of the test forks after a login profile that exports its own", async () => {
+    const home = join(repo, "home");
+    mkdirSync(home);
+    writeFileSync(join(home, ".bash_profile"), `export ${FORK_CAP_ENV}=64 PROFILE_RAN=yes\n`);
+    const d = await driver({ HOME: home });
+    const slot = await runWithForkBudget(1000, () => seatOf(d, "T1", `printf '%s %s' "$PROFILE_RAN" "$${FORK_CAP_ENV}"`));
+    expect(await d.waitAgentStatus(slot, "done", 20_000)).toBe(true);
+    expect(await d.read(slot, 10)).toBe("yes 1");
   });
 
   test("finds a line while the seat is still running, and says no when the time is up", async () => {
@@ -348,9 +357,9 @@ describe("a later process of the same run", () => {
     await first.waitOutput(slot, "up", 20_000);
     await expect(requireWorkersEnded(runDir, "T1")).rejects.toThrow(/earlier worker of T1 \(process group \d+\) could not be proven ended/);
     await requireWorkersEnded(runDir, "T2");
-    process.kill(-rex.started()[0]!, "SIGKILL");
-    await until(() => !groupLives(rex.started()[0]!));
-    await requireWorkersEnded(runDir, "T1");
+    const asked = requireWorkersEnded(runDir, "T1");
+    process.kill(-rex.started()[0]!, "SIGKILL"); // killed while it is asked about: it gets a moment to be gone
+    await asked;
     writeFileSync(join(runDir, "rex-seats.json"), "{");
     await expect(requireWorkersEnded(runDir, "T1")).rejects.toThrow(/rex-seats\.json is unreadable/);
   }, 60_000);

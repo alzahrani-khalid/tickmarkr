@@ -216,7 +216,7 @@ describe("per-run fork budget (fake adapter, zero tokens)", () => {
     }
   }, 600000);
 
-  test("test: run two overlapping runDaemon calls at concurrency 2 and 8, first without an override and then with VITEST_MAX_FORKS=3; every shell in each run records its run-owned derived cap in the first pair and 3 in the override pair, while a mid-run overlay mutation changes neither", async () => {
+  test("test: run two overlapping runDaemon calls at concurrency 2 and 8, first without an override and then with VITEST_MAX_FORKS=3; every shell in each run records its run-owned derived cap in the first pair, and in the override pair 3 for gates and at most its share for workers, while a mid-run overlay mutation changes neither", async () => {
     const low = budgetRepo("ovr-off-2", { concurrency: 2 });
     const high = budgetRepo("ovr-off-8", { concurrency: 8 });
     const unoverridden = Promise.all([start(low), start(high)]);
@@ -228,7 +228,7 @@ describe("per-run fork budget (fake adapter, zero tokens)", () => {
     expectRun("no override, concurrency 2", low, expectedCap(2));
     expectRun("no override, concurrency 8", high, expectedCap(8));
 
-    // The operator's own export is the override, and it wins over both runs' derived caps at once.
+    // The operator's own export is the override: whole for gates, which go one at a time, and up to its share for a worker.
     process.env[FORK_CAP_ENV] = "3";
     const lowOverridden = budgetRepo("ovr-on-2", { concurrency: 2 });
     const highOverridden = budgetRepo("ovr-on-8", { concurrency: 8 });
@@ -238,8 +238,8 @@ describe("per-run fork budget (fake adapter, zero tokens)", () => {
     setOverlayConcurrency(highOverridden.repo, 1, logCmd(highOverridden.gateLog));
     await overridden;
     expect(caps(highOverridden.gateLog).length).toBeGreaterThan(beforeOverridden);
-    expectRun("VITEST_MAX_FORKS=3, concurrency 2", lowOverridden, 3);
-    expectRun("VITEST_MAX_FORKS=3, concurrency 8", highOverridden, 3);
+    expectRun("VITEST_MAX_FORKS=3, concurrency 2", lowOverridden, Math.min(3, expectedCap(2)));
+    expectRun("VITEST_MAX_FORKS=3, concurrency 8", highOverridden, Math.min(3, expectedCap(8)));
   }, 600000);
 });
 

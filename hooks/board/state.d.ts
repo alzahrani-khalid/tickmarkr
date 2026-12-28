@@ -25,6 +25,8 @@ export type TaskRow = {
   /** every worker the run started for this task, across resumes and upheld rounds (attempt restarts each round) */
   launches: number;
   gates: Record<string, GateMark>;
+  /** its spec calls it done, and this run merged nothing for it */
+  bySpec?: true;
   note: string;
   deps: string[];
   /** every task downstream of this one (graph.json deps, transitive) */

@@ -14,16 +14,19 @@ import { stateDirName, tickmarkrDir } from "../../graph/graph.js";
 import { captureHost, classifyHost, resolveDriver } from "../../drivers/index.js";
 import { protectedFolderFinding } from "../../drivers/host-env.js";
 import { canonicalWorktreePath } from "../../drivers/orca.js";
+import { throwIfStopped } from "../../run/execution-budget.js";
 import { gitSync, WORKTREES_DIR } from "../../run/git.js";
 import { assertGitTrust, GitTrustRefusal } from "../../run/git-trust.js";
 import { Journal, type JournalEvent } from "../../run/journal.js";
 import { runLockOwner, runLockRunId, runStatusLine, unverifiedOwnerText } from "../../run/lock.js";
 import { doctor, hostRows, packageManagerFinding } from "./doctor.js";
+import { repositoryGap } from "../repository-gap.js";
 import { readinessCard } from "./init-card.js";
 import { loadFleetSource } from "../../fleet/load.js";
 import { fleetScreenLoop } from "./fleet-screen.js";
 import { SHIPPED_DIGESTS, SHIPPED_SNAPSHOTS } from "../shipped-skill-files.js";
 import { askArtificialAnalysisKey, type AskKeyOptions } from "../ask-keys.js";
+import { confirmed } from "../confirm.js";
 
 const SCAFFOLD_SPEC = "tickmarkr.spec.md";
 
@@ -382,7 +385,7 @@ async function installAgentFiles(cwd: string, force: boolean, docs: boolean, not
     process.stdin.resume();
     process.stdin.ref();
     prompt ??= createInterface({ input: process.stdin, output: process.stdout });
-    return /^(?:y|yes)$/i.test((await prompt.question(`${question} [y/N] `)).trim());
+    return confirmed(prompt, question);
   };
 
   try {
@@ -494,7 +497,7 @@ async function runInitWizard(
   const result = await runInitWizardApp({
     fields: {
       driver: wizardDriverDefault(),
-      concurrency: DEFAULT_CONFIG.concurrency,
+      concurrency: DEFAULT_CONFIG.concurrency as number, // the built-in default is a count, never auto
       visibilityLlm: DEFAULT_CONFIG.visibility.llm,
       offerSkills: !skillsInstalled(cwd),
       skillsDefault: !guidanceLink(cwd, join(cwd, ".claude", "skills"))
@@ -877,6 +880,7 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
     if (interactive) {
       emitBanner();
       const wizard = await runInitWizard(cwd, input, output);
+      throwIfStopped();
       if (wizard === null) {
         // Operator field report 2026-08-13: quit means QUIT — no probe, no report wall, no fleet
         // act, one line out. Scaffolding above already happened (spec/global config), and saying
@@ -944,7 +948,8 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
   }
 
   if (values.agent) await installAgentFiles(cwd, values.force ?? false, values.docs ?? false, notes, env);
-  const next = nextSteps(cwd, SCAFFOLD_SPEC);
+  const gap = await repositoryGap(cwd);
+  const next = `${gap ? `next: ${gap}. Then: ` : "next: "}${nextSteps(cwd, SCAFFOLD_SPEC).replace(/^next:\s*/, "")}`;
   // Queue row 243 (D-2141; D-2152): explain skipped guidance after next steps on either surface.
   const guidedSetupHint = !interactive && !values.yes
     ? "guided setup skipped (no interactive terminal): run `! tkr init` yourself, or in a visible pane"

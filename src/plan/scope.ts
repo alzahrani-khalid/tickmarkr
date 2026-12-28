@@ -11,6 +11,7 @@ import { extractJson, runLlm } from "../gates/llm.js";
 import { type Task, TaskSchema } from "../graph/schema.js";
 import { route } from "../route/router.js";
 import { SCOPE_END, scopePrompt } from "./prompt.js";
+import { throwIfStopped } from "../run/execution-budget.js";
 
 // R11/R45 (C10): the drafting loop's hard ceiling — shared by the loop itself and the preview
 // disclosure so the two can never state different budgets.
@@ -261,6 +262,7 @@ export async function scopeIntent(intentFile: string, repoRoot: string, options:
       prompt = scopePrompt(intent, { draft, error: message });
       continue;
     }
+    throwIfStopped();
     writeFileSync(specFile, draft, options.force ? undefined : { flag: "wx" });
     return { specFile, tasks, attempts };
   }

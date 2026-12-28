@@ -10,6 +10,7 @@ import { agentEnv } from "../drivers/agent-env.js";
 import { parseWorkerResult } from "./prompt.js";
 import { decodeClaudeStream } from "./claude-stream.js";
 import { type Assignment, type AuthHealth, type BillingChannel, channelsFromConfig, type ContextUsage, declareInputBox, type Invocation, MODEL_ID_RE, promptFitsArgv, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type TrustDialog, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
+import { throwIfStopped } from "../run/execution-budget.js";
 
 /** Under VITEST, the process environment with no injected settings path names no gateway, so no suite
  *  reaches a real one. The one guard claudeBaseUrl and the cliproxy override share (queue row 392 R6). */
@@ -256,6 +257,7 @@ export function readClaudeAliasIdentity(cwd: string, alias: string, classified?:
 // a real agent CLI; tests inject the turn instead. Shared with the confirmed-proxy resolver (cliproxy.ts).
 export function statedClaudeIdentity(cwd: string, model: string): string | undefined {
   if (process.env.VITEST) return undefined;
+  throwIfStopped();
   try {
     const r = spawnSync("claude", [
       "-p",
@@ -315,7 +317,7 @@ export const claudeCode: WorkerAdapter = {
   channels: (cfg: TickmarkrConfig): BillingChannel[] => channelsFromConfig("claude-code", cfg),
   // v1.65 T3: every flag the command builders below hardcode — doctor checks `claude --help` still
   // lists each (all present on claude 2.x, verified 2026-07-22). Advisory only, never routing.
-  hardcodedFlags: { binary: "claude", flags: ["-p", "--model", "--permission-mode", "--strict-mcp-config", "--mcp-config", "--output-format", "-r", "--prompt-suggestions", "--settings", "--effort", "--verbose"] },
+  hardcodedFlags: { binary: "claude", flags: ["-p", "--model", "--permission-mode", "--strict-mcp-config", "--mcp-config", "--output-format", "-r", "--prompt-suggestions", "--settings", "--effort", "--verbose", "--no-session-persistence"] },
   // --strict-mcp-config --mcp-config '{"mcpServers":{}}': pin the MCP surface to empty so fresh-worktree
   // workers/gates don't load project .mcp.json servers (herdr scrapes dialogs as idle — v1.4 incident,
   // memory tickmarkr-worker-mcp-dialog-stall). Live-verified 2026-07-10 on claude 2.1.205 (operator check):
@@ -327,9 +329,11 @@ export const claudeCode: WorkerAdapter = {
   // flag must always follow the value, never the prompt.
   // The empty -p argument selects print mode while stdin carries the prompt, keeping its nonce out
   // of process argv. The redirect path is shell-quoted independently from the model.
+  // Row 609: the stream form is a judge's or reviewer's turn, which is never resumed and whose whole stream is kept with
+  // the run, so Claude keeps no copy of it. The text form is also a worker's: its usage is read from the session file.
   headlessCommand: (promptFile: string, model: string, effort?: Effort, output?: "stream") =>
     applySeatPermission("claude-code", promptFile, model, effort, () =>
-      `claude -p '' --model ${shq(model)}${claudeEffortFlag(effort)} --permission-mode bypassPermissions --strict-mcp-config --mcp-config '{"mcpServers":{}}' --output-format ${output === "stream" ? "stream-json --verbose" : "text"} < ${shq(promptFile)}`),
+      `claude -p '' --model ${shq(model)}${claudeEffortFlag(effort)} --permission-mode bypassPermissions --strict-mcp-config --mcp-config '{"mcpServers":{}}' --output-format ${output === "stream" ? "stream-json --verbose --no-session-persistence" : "text"} < ${shq(promptFile)}`),
   streamTurn: decodeClaudeStream,
   // HYG-03 / OBS-137: the residual first-entry dialog is workspace trust, not MCP config loading.
   // Claude's only store is global last-writer-wins ~/.claude.json, so tickmarkr still does not seed it;

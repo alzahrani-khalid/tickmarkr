@@ -180,10 +180,11 @@ test("a host failure before the recapture publishes keeps the old baseline byte-
 
 test("a mismatched resume whose commands changed or are masked journals the row with a null archive and no recapture and forgives no matching red when admission runs at the old cap", async () => {
   vi.stubEnv(FORK_CAP_ENV, undefined);
-  setLiveSuiteCountForTests(async () => 1);
+  const others = 3; // each suite gets an equal share, whatever the run's own count is
+  setLiveSuiteCountForTests(async () => others);
   setSuiteWaitCeilingForTests(0);
-  const concurrency = 4;
-  expect(deriveForkCap(concurrency)).toBe(oldCapacity.forkCap);
+  const concurrency = 1;
+  expect(deriveForkCap(others + 1)).toBe(oldCapacity.forkCap);
   const spy = vi.spyOn(baselines, "captureBaseline");
   for (const [label, recorded, effective] of [
     ["changed", command, "./jest"],

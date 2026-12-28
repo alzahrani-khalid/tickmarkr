@@ -1,6 +1,7 @@
 import { stagedCleanupAdvice } from "../../run/clean.js";
 import { DISK_PAUSE } from "../../run/disk-space.js";
 import { currentRuntimeStop, RUNTIME_CHANGED_EVENT } from "../../run/node-runtime.js";
+import { slotNews } from "../../run/slots.js";
 import { existsSync } from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
@@ -21,6 +22,7 @@ import { GATE_NAMES, type GateName, type RunGraph, type Task, type TaskStatus } 
 import { projectActivity } from "../../run/activity.js";
 import { STALE_RUNNING_RECOVERY } from "../../run/daemon.js";
 import { authorsNote, doneAuthors, foldOperatorState, type RemovedTask } from "../../run/operator-state.js";
+import { parkNow } from "../../run/newest-park.js";
 import { projectOperatorSummary, type OperatorTaskSummary } from "../../run/operator-summary.js";
 import { trackJournalRows } from "../../run/protocol.js";
 import { newestPark, permittedDecisionVerbs } from "./approve.js";
@@ -32,6 +34,7 @@ import {
   Journal,
   bindingToken,
   effectiveEvents,
+  RESUME_RELEASED_EVENT,
   readJournalSnapshot,
   hasAdjacentScopeAudit,
   pendingScopeGrantLines,
@@ -396,7 +399,7 @@ export const livePhases = (events: JournalEvent[]): Map<string, Map<string, Live
       phases.set(key, { taskId, phase, startedAt, order, attempt, gate, limitMs, limitSource });
       live.set(taskId, phases);
     } else if (own) {
-      if (["task-done", "task-failed", "task-human", "task-approved", "task-dispatch", "merge"].includes(event.event)) {
+      if (["task-done", "task-failed", "task-human", "task-approved", RESUME_RELEASED_EVENT, "task-dispatch", "merge"].includes(event.event)) {
         live.delete(taskId);
       } else if (event.event === "gate-result") {
         own.delete("gates");
@@ -559,6 +562,7 @@ const gateSnapshot = (task: Task, events: JournalEvent[], rehashAt?: number): Ga
   if (start >= 0) {
     for (let eventIndex = start; eventIndex < events.length; eventIndex++) {
       const e = events[eventIndex]!;
+      if (e.taskId === task.id && e.event === "task-done" && e.data.source === "spec") outcomes.clear(); // done by other means than these gates saw
       if (e.taskId !== task.id || e.event !== "gate-result" || typeof e.data.gate !== "string") continue;
       const state = hasUnconfiguredTestProof(e.data) ? UNCONFIGURED_PROOF_TEXT : GATE_OUTCOME_STATES[normalizeGateOutcome(e.data).kind];
       if (state) outcomes.set(e.data.gate, { state, eventIndex });
@@ -1279,8 +1283,9 @@ export const recordProjection = (record: RunRecord | undefined, graph: RunGraph,
       } : undefined,
     };
   });
-  const decisions = supersededBy ? [] : tasks.flatMap(task => {
-    const park = task.status === "human" ? newestPark(events, task.id) : undefined;
+  const decisions = supersededBy ? [] : tasks.flatMap((task, index) => {
+    const newest = task.status === "human" ? newestPark(events, task.id) : undefined;
+    const park = newest && parkNow(newest, graph.tasks[index]!);
     return park ? [{ taskId: task.id, park, verbs: permittedDecisionVerbs(park), ...decisionCommands(record!.runId, task.id, park) }] : [];
   });
   const summaries = new Map<string, OperatorTaskSummary>();
@@ -1432,7 +1437,7 @@ const judgeIndependenceNotes = (events: readonly JournalEvent[]): string[] => {
   for (const event of effectiveEvents(events)) {
     if (!event.taskId) continue;
     if (event.event === "gate-result" && event.data.gate === "acceptance") acceptance.set(event.taskId, event);
-    if (["task-human", "task-approved", "task-done", "task-failed", "task-dispatch"].includes(event.event)) {
+    if (["task-human", "task-approved", RESUME_RELEASED_EVENT, "task-done", "task-failed", "task-dispatch"].includes(event.event)) {
       parks.set(event.taskId, event);
     }
   }
@@ -1452,7 +1457,7 @@ const judgeIndependenceNotes = (events: readonly JournalEvent[]): string[] => {
 const workerProblemNotes = (events: readonly JournalEvent[]): string[] => {
   const parks = new Map<string, JournalEvent>();
   for (const event of effectiveEvents(events)) {
-    if (event.taskId && ["task-human", "task-approved", "task-done", "task-failed", "task-dispatch"].includes(event.event)) parks.set(event.taskId, event);
+    if (event.taskId && ["task-human", "task-approved", RESUME_RELEASED_EVENT, "task-done", "task-failed", "task-dispatch"].includes(event.event)) parks.set(event.taskId, event);
   }
   return [...parks].flatMap(([id, park]) => {
     const problem = park.event === "task-human" ? park.data.workerProblem as { kind?: unknown; detail?: unknown } | undefined : undefined;
@@ -1583,6 +1588,7 @@ const renderFrame = (
   const ended = comparable && runHasEnded(events);
   const tipPhase = !supersededBy && comparable ? tipVerifyPhase(events) : undefined;
   const verify = runId ? verifyClaim(events, comparable, tipPhase) : undefined;
+  const slotFact = supersededBy || daemon.state === "dead" ? undefined : slotNews(events, (ts) => localClockText(ts.slice(11, 19), new Date(ts)));
   // Where an operator can still look: only panes this run's record leaves open (see workerPaneLocators).
   const panes = runId && !supersededBy && comparable
     ? workerPaneLocators(events, runId, keepPanesSetting(cwd))
@@ -1630,7 +1636,7 @@ const renderFrame = (
   // effective decision consumes it — a refused or unsound recheck leaves the task failed and the token shown.
   const failureTokens = new Map<string, string>();
   decided.forEach((event, index) => {
-    if (!event.taskId || !["task-dispatch", "task-done", "task-failed", "task-human", "task-approved"].includes(event.event)) return;
+    if (!event.taskId || !["task-dispatch", "task-done", "task-failed", "task-human", "task-approved", RESUME_RELEASED_EVENT].includes(event.event)) return;
     if (event.event === "task-failed") failureTokens.set(event.taskId, bindingToken({ line: physicalLine(decided, index), ts: event.ts }));
     else failureTokens.delete(event.taskId);
   });
@@ -1725,7 +1731,7 @@ const renderFrame = (
     });
     const zone = journalRowsOnly ? `${divider}zone ${localZoneLabel(zoneReference)}` : "";
     const header = runId
-      ? `tickmarkr status${divider}${runLine ?? `run ${runId}`}${zone}${supersededBy ? `${divider}superseded by ${supersededBy}` : ""}${!comparable ? `${divider}${NOT_COMPARABLE_NOTICE}` : ""}${divider}${liveness(events, daemon, now).replaceAll(" · ", divider)}${verify ? `${divider}${verify}` : ""}${divider}${tipPhase ? `${done}/${total} tasks done${divider}run not verified` : `${done}/${total} done`}`
+      ? `tickmarkr status${divider}${runLine ?? `run ${runId}`}${zone}${supersededBy ? `${divider}superseded by ${supersededBy}` : ""}${!comparable ? `${divider}${NOT_COMPARABLE_NOTICE}` : ""}${divider}${liveness(events, daemon, now).replaceAll(" · ", divider)}${verify ? `${divider}${verify}` : ""}${slotFact ? `${divider}${slotFact}` : ""}${divider}${tipPhase ? `${done}/${total} tasks done${divider}run not verified` : `${done}/${total} done`}`
       : `tickmarkr status${zone}${divider}no runs yet${divider}${done}/${total} done`;
     const legendLine = `  gates: ${GATE_NAMES.map((gate) => `${GATE_KEYS[gate]} ${gate}`).join(divider)}`;
     // At its machine width and wider the plain print keeps each machine row whole — one row per task and
@@ -1781,6 +1787,7 @@ const renderFrame = (
         : tipFailed ? fail(`${GLYPHS.fail} ${verify}`) : warn(`${GLYPHS.attention} ${verify}`)]),
     ...(runId ? [live] : []),
     ...(runLine && runLine !== `run ${runId}` ? [runLine] : []),
+    ...(slotFact ? [slotFact] : []),
     ...(journalRowsOnly ? [`zone ${localZoneLabel(zoneReference)}`] : []),
   ].join(separator);
   // The brand lockup is two rows and stays two rows at every width: the muted chip, and the running
@@ -1810,7 +1817,8 @@ const renderFrame = (
   const lastEvent = comparable ? newestEvidence : undefined;
   const nowLine = lastEvent ? [legend(`   now: ${formatProofNarration(lastEvent)}`)] : [];
   const supervisionLegend = legend(`   ${supervisionText(supervision)}`);
-  const taskSectionSummary = `${done} of ${total} merged · rows in graph order · gates left→right in pipeline order`;
+  const doneWord = events.some((row) => row.event === "task-done" && row.data.source === "spec") ? "done" : "merged";
+  const taskSectionSummary = `${done} of ${total} ${doneWord} · rows in graph order · gates left→right in pipeline order`;
   const taskSection = `  ${ok("▌")} ${title("TASKS")}   ${dim(taskSectionSummary)}`;
   const effortByTask = new Map(foldTaskEffort(g.tasks, record && !comparable ? [] : events)
     .map((task) => [task.taskId, task]));

@@ -1,5 +1,7 @@
+import { readUsageLimit, type SeatEnd } from "./usage-limit.js";
+
 export type VerdictDiscriminator = "approve" | "pass" | "ok" | "action";
-export type VerdictUnparseableCause = "empty-output" | "no-verdict" | "malformed-verdict" | "timeout" | "startup-failure";
+export type VerdictUnparseableCause = "usage-limit" | "empty-output" | "no-verdict" | "malformed-verdict" | "timeout" | "startup-failure";
 
 export type ReviewActivityTimeout = "silent" | "unknown-timeout" | "progressing-timeout";
 
@@ -8,9 +10,8 @@ export function isSilentReviewFailure(cause: unknown, seatAuthoredBytes: unknown
   return cause === "silent" || cause === "launch-never-started" || seatAuthoredBytes === 0;
 }
 
-export interface VerdictProcessFacts {
+export interface VerdictProcessFacts extends SeatEnd {
   timedOut?: boolean;
-  exitCode?: number;
 }
 
 const MAX_WITNESS_BYTES = 4096;
@@ -86,6 +87,8 @@ export function classifyVerdictCause(
   if (process.timedOut) return "timeout";
   if (raw.trim().length === 0) return "empty-output";
   if (hasVerdictParticipationWitness(raw, nonce, discriminator)) return "malformed-verdict";
+  // A worker's output is long and quotes what it reads, and its quota has its own detection (adapters/types.ts, quotaSignal).
+  if (discriminator !== "ok" && readUsageLimit(raw, process)) return "usage-limit";
   if (process.exitCode !== undefined && process.exitCode !== 0) return "startup-failure";
   return "no-verdict";
 }

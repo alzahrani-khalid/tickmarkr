@@ -1,7 +1,10 @@
+import { writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { herdrSealShellPrefix, MAX_BUF, sealHerdrEnv, SubprocessDriver } from "../../src/drivers/subprocess.js";
 import { DEFAULT_FORK_CAP, FORK_CAP_ENV, runWithForkBudget } from "../../src/run/git.js";
+import { makeTestTempDir } from "../helpers/tmprepo.js";
 
 describe("SubprocessDriver", () => {
   test("run + waitOutput + read", async () => {
@@ -149,10 +152,28 @@ describe("SubprocessDriver", () => {
     }
   });
 
+  test("a login profile that exports its own cap does not raise a worker above its share", async () => {
+    const home = makeTestTempDir("tickmarkr-fork-profile-");
+    writeFileSync(join(home, ".bash_profile"), `export ${FORK_CAP_ENV}=64 PROFILE_RAN=yes\n`);
+    const before = process.env.HOME;
+    process.env.HOME = home;
+    const d = new SubprocessDriver();
+    const slot = await d.slot("/tmp", "profile-fork-cap");
+    try {
+      await runWithForkBudget(1000, () => d.run(slot, `printf '%s %s\n' "$PROFILE_RAN" "$${FORK_CAP_ENV}"`));
+      expect(await d.waitAgentStatus(slot, "done", 5000)).toBe(true);
+      expect((await d.read(slot, 10)).trim()).toBe("yes 1");
+    } finally {
+      await d.close(slot);
+      if (before === undefined) delete process.env.HOME;
+      else process.env.HOME = before;
+    }
+  });
+
   // T9: both worker-environment seals read the cap the ENCLOSING run resolved. The pane form is the
   // one herdr seeds its shells with, and herdr.ts only calls this helper — so pinning it here covers
   // the pane path without that file having to change.
-  test("both worker env seals carry the enclosing run's derived cap, and the operator's export still wins", async () => {
+  test("both worker env seals carry the enclosing run's derived cap, which the operator's export can lower and never raise", async () => {
     const before = process.env[FORK_CAP_ENV];
     delete process.env[FORK_CAP_ENV];
     try {
@@ -167,11 +188,15 @@ describe("SubprocessDriver", () => {
       });
       // outside any run the standalone default stands, so the budget is scoped, not latched
       expect(sealHerdrEnv(process.env)[FORK_CAP_ENV]).toBe(DEFAULT_FORK_CAP);
-      process.env[FORK_CAP_ENV] = "3";
-      await runWithForkBudget(4, async () => {
-        expect(sealHerdrEnv(process.env)[FORK_CAP_ENV]).toBe("3");
-        expect(herdrSealShellPrefix(process.env)).toMatch(new RegExp(`export ${FORK_CAP_ENV}='?3'?;`));
-      });
+      for (const [exported, given] of [["1", "1"], [String(cores), cap], ["many", cap]] as const) {
+        process.env[FORK_CAP_ENV] = exported;
+        await runWithForkBudget(4, async () => {
+          expect(sealHerdrEnv(process.env)[FORK_CAP_ENV]).toBe(given);
+          expect(herdrSealShellPrefix(process.env)).toMatch(new RegExp(`export ${FORK_CAP_ENV}='?${given}'?;`));
+        });
+        // outside any run the export stands as it is
+        expect(sealHerdrEnv(process.env)[FORK_CAP_ENV]).toBe(exported);
+      }
     } finally {
       if (before === undefined) delete process.env[FORK_CAP_ENV];
       else process.env[FORK_CAP_ENV] = before;

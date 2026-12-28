@@ -26,6 +26,7 @@ function nearestStop(t: TaskRow, byId: ReadonlyMap<string, TaskRow>): TaskRow | 
     const dep = byId.get(id);
     if (!dep) continue;
     if (stops(dep)) return dep;
+    if (dep.state === "done") continue; // it holds nothing up, whatever stands behind it
     for (const d of dep.deps) if (!seen.has(d)) queue.push(d);
   }
   return undefined;

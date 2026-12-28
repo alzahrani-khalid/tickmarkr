@@ -63,11 +63,13 @@ const fs = require('fs');
 fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify(process.argv.slice(2)));
 const mode = fs.readFileSync(${JSON.stringify(join(repo, "mode"))}, 'utf8').trim();
 const file = 'tests/a.test.ts', now = Date.now();
-const report = { nonce: mode === 'stale' ? 'another-invocation' : process.env.TICKMARKR_TEST_NONCE, requested: [file],
-  started: { [file]: now }, completed: { [file]: { at: now, status: 'passed', failures: [], tests: { passed: 1, failed: 0, skipped: 0 } } },
+const reporter = process.argv.find((a) => a.startsWith('--reporter=/'));
+const out = reporter ? JSON.parse(/this\\.path = (".*?");/.exec(fs.readFileSync(reporter.slice(11), 'utf8'))[1]) : '';
+const report = { nonce: mode === 'stale' ? 'another-invocation' : (/test-report-([0-9a-f]+)\\.json$/.exec(out) || [])[1], requested: [file],
+  started: { [file]: now }, completed: { [file]: { at: now, status: 'passed', failures: [], tests: { passed: 1, failed: 0, skipped: 0 }, passedTitles: [[mode === 'decoy' ? 'never ' + ${JSON.stringify(TITLE)} : ${JSON.stringify(TITLE)}]] } },
   certificate: { at: now, exitCode: 0, errors: 0, diagnostics: [] } };
 if (mode === 'uncertified') delete report.certificate;
-if (mode !== 'missing' && process.env.TICKMARKR_TEST_REPORT) fs.writeFileSync(process.env.TICKMARKR_TEST_REPORT, JSON.stringify(report));
+if (mode !== 'missing' && out) fs.writeFileSync(out, JSON.stringify(report));
 console.log(' Test Files  1 passed (1)\\n      Tests  1 passed (1)');
 `);
   chmodSync(join(repo, "node_modules/.bin/vitest"), 0o755);
@@ -174,7 +176,7 @@ test.skipIf(process.env.SKIP_DEEP === "1")(${JSON.stringify(TITLE)}, () => { app
       expect({ cmd, ...(await gate(s.repo, cmd, TITLE, "tests/a.test.ts")) }).toMatchObject({ cmd, pass: true });
       const argv = s.argv() ?? [];
       expect({ cmd, argv: argv.slice(0, 5) }).toEqual({ cmd, argv: ["run", "--globals", "tests/a.test.ts", "-t", testFilterPattern(TITLE)] });
-      expect(argv.slice(5).map((a) => a.split("=")[0])).toEqual(["--reporter", "--outputFile"]);
+      expect(argv.slice(5).map((a) => a.split("=")[0])).toEqual(["--coverage.enabled", "--reporter"]);
     }
 
     for (const mode of ["missing", "stale", "uncertified"]) {
@@ -185,15 +187,22 @@ test.skipIf(process.env.SKIP_DEEP === "1")(${JSON.stringify(TITLE)}, () => { app
       expect(r.details).toContain("unverified, failing closed");
       expect(r.meta).toMatchObject({ infra: true, classification: "infra" });
     }
-    // the printed count alone is what today's suite-wide selection reads, and it is there
+    // without a file the printed count is no proof either: "does not <title>" counts for "<title>"
     s.mode("missing");
-    expect((await gate(s.repo, "npm test", TITLE)).pass).toBe(true);
+    expect(await gate(s.repo, "npm test", TITLE)).toMatchObject({ pass: false, meta: { infra: true } });
+    // a title that only ends with the wanted one is another test, in the file as anywhere
+    for (const landing of ["tests/a.test.ts", undefined]) {
+      s.mode("decoy");
+      const decoy = await gate(s.repo, "npm test", TITLE, landing);
+      expect(decoy.pass).toBe(false);
+      expect(decoy.meta?.infra).not.toBe(true);
+    }
 
     const compound = stubRepo("vitest run --globals && echo done");
     compound.mode("good");
     const unforwardable = await gate(compound.repo, "npm test", TITLE, "tests/a.test.ts");
     expect(unforwardable.pass).toBe(false);
-    expect(unforwardable.details).toContain("reporter cannot be forwarded");
+    expect(unforwardable.details).toContain('starts vitest and then "echo done", which would get the name of the test. Put vitest last');
     expect(unforwardable.details).toContain("unverified, failing closed");
     expect(unforwardable.meta).toMatchObject({ infra: true });
     expect(compound.argv()).toBeUndefined();
@@ -248,9 +257,9 @@ console.log('      Tests  ' + n + ' passed (' + n + ')');
     expect(argv()).toEqual(["-t", pattern]);
 
     const s = stubRepo();
-    s.mode("missing");
+    s.mode("good");
     const vitestSuiteless = await gate(s.repo, "npm test", TITLE);
     expect(vitestSuiteless.pass).toBe(true);
-    expect(s.argv()).toEqual(["run", "--globals", "-t", pattern]);
+    expect(s.argv()!.slice(0, 6)).toEqual(["run", "--globals", "-t", pattern, "--coverage.enabled=false", "--reporter=default"]);
   }, 120_000);
 });

@@ -387,7 +387,7 @@ test("resume under invalid test intent reobserves a standing merge without gatin
     });
     try {
       const first = await runDaemon(repo, { adapters: [fake], runId, approvalWindowMs: 0 });
-      expect(first.failed).toEqual(["T1"]);
+      expect(first.done).toEqual(["T1"]);
     } finally {
       interrupted.mockRestore();
     }
@@ -396,8 +396,10 @@ test("resume under invalid test intent reobserves a standing merge without gatin
     const rows = readFileSync(file, "utf8").trimEnd().split("\n");
     const mergeIndex = rows.findIndex(line => JSON.parse(line).event === "merge");
     expect(mergeIndex).toBeGreaterThan(0);
-    const failureIndex = rows.findIndex(line => JSON.parse(line).event === "task-failed");
+    // Since v2.49.0 a failure after the merge leaves the task done. An earlier version wrote task-failed there.
+    const failureIndex = rows.findIndex(line => JSON.parse(line).event === "post-merge-failed");
     expect(failureIndex).toBeGreaterThan(mergeIndex);
+    rows[failureIndex] = JSON.stringify({ ...JSON.parse(rows[failureIndex]!), event: "task-failed" });
     const prefix = rows.slice(0, failureIndex + 1);
     if (intent === "mismatch") {
       const startIndex = prefix.findIndex(line => JSON.parse(line).event === "run-start");

@@ -182,11 +182,12 @@ test("also after", () => expect(existsSync("made.receipt")).toBe(true));\n` });
     const free = await chained.gate([named("one"), named("two")]);
     expect(free.pass, free.details).toBe(true);
     expect(free.launches).toBe(2);
-    // Titles that name no file run under the repository's own reporters, which may refuse the run themselves.
+    // What a reporter of the repository thinks of the run decides nothing, with a file or without one: the title does.
     const strict = repoOf({ "tests/a.test.ts": passing("one") + passing("two"),
       "strict.mjs": "export default class { onTestRunEnd() { process.exitCode = 1; } }\n",
       "vitest.config.mjs": 'export default { test: { reporters: ["default", "./strict.mjs"] } };\n' });
-    expect((await strict.gate([named("one"), named("two")])).pass).toBe(false);
+    expect(await strict.gate([named("one"), named("two")])).toMatchObject({ pass: true });
+    expect((await strict.gate([named("three")])).pass).toBe(false);
     const other = repoOf({ "run.sh": 'echo x >> calls.receipt\necho " Tests  1 passed (1)"\n' });
     const r = await other.gate([named("one"), named("two")], "sh run.sh");
     expect(r.pass, r.details).toBe(true);
@@ -200,7 +201,7 @@ test("also after", () => expect(existsSync("made.receipt")).toBe(true));\n` });
   const proved = async (change: (report: ReturnType<typeof whole>) => void) => {
     const { repo } = repoOf({ [file]: passing("alpha") });
     const result = await runSharedOracles("npm test", ["alpha", "beta", "gamma"], file, repo, async (command) => {
-      const path = /--outputFile='?([^' ]+)/.exec(command)![1]!;
+      const path = JSON.parse(/this.path = (".*?");/.exec(readFileSync(/--reporter='?([^' ]+)/.exec(command)![1]!, "utf8"))![1]!) as string;
       const report = whole();
       change(report);
       writeFileSync(path, JSON.stringify({ nonce: /test-report-([0-9a-f]+)\.json/.exec(path)![1], ...report }));
@@ -250,9 +251,11 @@ test("also after", () => expect(existsSync("made.receipt")).toBe(true));\n` });
       const reporter = new Reporter();
       reporter.onTestRunStart([]);
       reporter.onTestRunEnd([], [], reason);
-      return readTestReport(join(dir, "report.json"))!.certificate!.exitCode;
+      const { exitCode, interrupted } = readTestReport(join(dir, "report.json"))!.certificate!;
+      return [exitCode, interrupted];
     };
-    expect([ended("passed"), ended(), ended("interrupted"), ended("failed")]).toEqual([0, 0, 1, 1]);
+    // Vitest also says "interrupted" of a run that `--bail` ended.
+    expect([ended("passed"), ended(), ended("interrupted"), ended("failed")]).toEqual([[0, undefined], [0, undefined], [1, true], [1, undefined]]);
   });
 
   test("a launch bound to one file stops at the runner's first word about any other selection, or when the runner is too old to give one", async () => {

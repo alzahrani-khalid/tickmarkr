@@ -96,6 +96,12 @@ describe("blocked/pending buckets (closureReaches + blockedTasks + pendingTasks)
     expect(pendingTasks(g)).toEqual([]);
   });
 
+  test("a done task holds nothing up, whatever stands behind it", () => {
+    const g = setStatus(setStatus(setStatus(diamond(), "A", "human"), "B", "done"), "C", "done"); // somebody completed B and C
+    expect(readyTasks(g).map((t) => t.id)).toEqual(["D"]);
+    expect([blockedTasks(g), pendingTasks(g).map((t) => t.id), attributeBlocked(g).size]).toEqual([[], ["D"], 0]);
+  });
+
   test("pending behind human → blocked", () => {
     let g = g3();
     g = setStatus(g, "T1", "human");

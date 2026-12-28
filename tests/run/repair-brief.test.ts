@@ -14,6 +14,21 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 const failing = (count: number, text = "expected 1 to be 2") =>
   Array.from({ length: count }, (_, i) => ({ test: `tests/a.test.ts > case ${i}`, text: `${text} (${i})` }));
 
+test("what an interrupted test run said is dropped once the tests have run again, and not before", () => {
+  const row = (details: string, data: Record<string, unknown> = {}) =>
+    ({ ts: "2026-12-28T12:00:00.000Z", event: "gate-result", taskId: "T1", data: { gate: "test", pass: false, details, testExecution: "executed", ...data } }) as JournalEvent;
+  const interrupted = row("shaken", { disposition: "interrupted" });
+  expect(journaledFailureBrief([interrupted], "T1")).toEqual(["test: shaken"]);
+  expect(journaledFailureBrief([interrupted, row("no list of the tests", { infra: true, testExecution: "unexecuted" })], "T1")).toEqual(["test: shaken", "test: no list of the tests"]);
+  expect(journaledFailureBrief([interrupted, row("files left behind", { testExecution: "unexecuted" })], "T1")).toEqual(["test: shaken", "test: files left behind"]);
+  expect(journaledFailureBrief([interrupted, row("no database", { infra: true })], "T1")).toEqual(["test: shaken", "test: no database"]);
+  expect(journaledFailureBrief([interrupted, row("again", { infra: true, disposition: "interrupted" })], "T1")).toEqual(["test: again"]);
+  expect(journaledFailureBrief([interrupted, row("broken")], "T1")).toEqual(["test: broken"]);
+  expect(journaledFailureBrief([interrupted, row("green", { pass: true })], "T1")).toEqual([]);
+  expect(journaledFailureBrief([interrupted, row("stored green", { pass: true, testExecution: "reused" })], "T1")).toEqual([]);
+  expect(journaledFailureBrief([interrupted, row("stored red", { testExecution: "reused" })], "T1")).toEqual(["test: shaken", "test: stored red"]);
+});
+
 test("a short failure and every review are quoted whole", () => {
   expect(gateFailure("test", "FAIL tests/a.test.ts > one", failing(3), dir)).toBeUndefined();
   expect(gateFailure("review", "- [material] rule: x\n".repeat(2_000), undefined, dir)).toBeUndefined();

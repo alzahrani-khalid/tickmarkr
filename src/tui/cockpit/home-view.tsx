@@ -1,10 +1,11 @@
 import { Box, useInput } from "ink";
 import { useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { GLYPHS } from "../../brand.js";
-import type {
-  EvidenceIdentity,
-  OperatorSnapshot,
-  OperatorTask,
+import {
+  finishedTasks,
+  type EvidenceIdentity,
+  type OperatorSnapshot,
+  type OperatorTask,
 } from "../../run/operator-state.js";
 import {
   BodyText,
@@ -95,8 +96,9 @@ const parkLabel = (task: OperatorTask): string =>
 export function deriveHomeView(input: HomeViewInput): HomeViewModel {
   const { operator } = input;
   const hasRun = operator.lifecycle !== "UNKNOWN";
-  const humanTasks = operator.tasks.filter((t) => t.state === "human");
-  const blockedTasks = operator.tasks.filter((t) => t.state === "blocked");
+  const tasks = operator.tasks.filter((t) => !operator.removed?.some(({ id }) => id === t.id));
+  const humanTasks = tasks.filter((t) => t.state === "human");
+  const blockedTasks = tasks.filter((t) => t.state === "blocked");
   const parks: HomeNeedsYouTarget[] = [...humanTasks, ...blockedTasks].map((t) => ({
     kind: "park" as const,
     id: t.id,
@@ -111,7 +113,7 @@ export function deriveHomeView(input: HomeViewInput): HomeViewModel {
     : undefined;
   const runningTask = operator.tasks.find((t) => t.state === "running");
   const progressPercent = planned && planned > 0
-    ? Math.round((operator.merged / planned) * 100)
+    ? Math.round((finishedTasks(operator).length / planned) * 100)
     : undefined;
   const progressCaption = !hasRun
     ? ""

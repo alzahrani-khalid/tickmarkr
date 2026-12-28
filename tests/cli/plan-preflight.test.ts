@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { writeDoctor } from "../../src/adapters/registry.js";
 import type { BillingChannel, WorkerAdapter } from "../../src/adapters/types.js";
 import { doctor } from "../../src/cli/commands/doctor.js";
@@ -10,6 +10,7 @@ import { compileNative } from "../../src/compile/native.js";
 import { loadGraph, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph, type AcceptanceItem } from "../../src/graph/schema.js";
 import { makeRepo } from "../helpers/tmprepo.js";
+import { Stopped, withStopSignal } from "../../src/run/execution-budget.js";
 
 const channels: BillingChannel[] = [
   { adapter: "fake", vendor: "fake-a", model: "fake-1", channel: "sub", tier: "frontier" },
@@ -78,6 +79,11 @@ test("test: plan refuses a graph whose acceptance item matches zero of the runne
   expect(zero).toContain(`acceptance oracle ${JSON.stringify(criterion)} matches zero runner-listed test names`);
   expect(many).toContain("pre-dispatch refusal");
   expect(many).toContain(`acceptance oracle ${JSON.stringify(criterion)} matches 2 runner-listed test names`);
+
+  // v2.50.0: a title that only ends in the same words is another test, and the gate never takes it for this one.
+  const other = await planned(repo, [`test: ${criterion}`, `does not ${criterion}`]);
+  expect(other).not.toContain("pre-dispatch refusal");
+  expect(await planned(repo, [`does not ${criterion}`])).toContain("matches zero runner-listed test names");
 });
 
 function nativePreflightRepo(acceptance: string[], files: string[], repoFiles: Record<string, string> = {}): string {
@@ -171,6 +177,20 @@ test("test: a criterion matching exactly one runner listed test name plans witho
 
   expect(plannedOutput).not.toContain("pre-dispatch refusal");
   expect(doctorOutput).toMatch(/✓ acceptance-oracles\s+1\/1 resolved/);
+});
+
+test("a doctor that is stopped while it lists the tests trusts the folder for no CLI (row 607)", async () => {
+  const repo = preflightRepo([{ oracle: "test", test: "some oracle" }]);
+  const stop = new AbortController();
+  const trust = vi.fn(() => ({ status: "seeded" }));
+  const trusting = Object.assign(adapter, { trust });
+  try {
+    await doctor(["--"], repo, [adapter], { banner: false, listTests: listed("some oracle") });
+    expect(trust).toHaveBeenCalledTimes(1);
+    const listTests = async () => { stop.abort(new Stopped("SIGINT")); throw new Error("the listing was killed"); };
+    await expect(withStopSignal(stop.signal, () => doctor(["--"], repo, [adapter], { banner: false, listTests }))).rejects.toThrow("stopped by Ctrl-C");
+    expect(trust).toHaveBeenCalledTimes(1);
+  } finally { delete (trusting as { trust?: unknown }).trust; }
 });
 
 test("test: a graph whose test-oracle criterion matches no runner-listed test makes the doctor row report fail and name how many oracles resolved out of how many were audited; a row that reports pass whenever the listing itself succeeded fails", async () => {

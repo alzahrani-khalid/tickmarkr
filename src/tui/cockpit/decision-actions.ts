@@ -18,7 +18,7 @@ import {
 } from "../../cli/commands/approve.js";
 import { stateDirName } from "../../graph/graph.js";
 import type { RunGraph } from "../../graph/schema.js";
-import { bindingToken, effectiveDecisions, Journal, physicalLine, recordedBinding, type JournalEvent } from "../../run/journal.js";
+import { bindingToken, effectiveDecisions, Journal, physicalLine, recordedBinding, removedTasks, type JournalEvent } from "../../run/journal.js";
 
 /* ------------------------------------------------------------------------ */
 /* C4 — the Run view's one mutation boundary (FINAL §2, §3.3, R22/R23).      */
@@ -58,8 +58,10 @@ const parkDiagnostic = (park: NewestPark): string | undefined => {
 export function deriveRunDecisions(journal: Journal, graph?: RunGraph): readonly RunDecision[] {
   const { events, sourceIndexes } = readJournalEvents(journal);
   const decisions: RunDecision[] = [];
-  for (const [taskId, status] of journal.replayStatuses()) {
-    if (status !== "human") continue;
+  const statuses = journal.replayStatuses();
+  const removed = removedTasks(events);
+  for (const [taskId, status] of statuses) {
+    if (status !== "human" || removed.has(taskId)) continue;
     const park = newestPark(events, taskId, sourceIndexes);
     if (!park) continue; // a "human" status with no task-human row is not a park this surface can name
     const verbs = permittedDecisionVerbs(park);
@@ -70,7 +72,7 @@ export function deriveRunDecisions(journal: Journal, graph?: RunGraph): readonly
       attempts: events.filter((e) => e.event === "task-dispatch" && e.taskId === taskId).length,
       verbs,
       ...(diagnostic === undefined ? {} : { diagnostic }),
-      blocks: graph?.tasks.filter((t) => t.deps.includes(taskId)).map((t) => t.id) ?? [],
+      blocks: graph?.tasks.filter((t) => t.deps.includes(taskId) && statuses.get(t.id) !== "done").map((t) => t.id) ?? [],
     });
   }
   return decisions;

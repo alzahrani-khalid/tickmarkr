@@ -23,7 +23,8 @@ import {
 } from "../../report/operator-record.js";
 import { cellsOf, cellSummary } from "../../route/profile.js";
 import {
-  effectiveEvents, gateRoundOutcomeLines, fatalRunEndCause, foldOwedChecks, Journal, loadRoutingProfile, OWED_DISCHARGE_EVENT, removedTasks, TASK_REMOVED_EVENT,
+  effectiveEvents, gateRoundOutcomeLines, fatalRunEndCause, foldOwedChecks, Journal, loadRoutingProfile, OWED_DISCHARGE_EVENT, removedTasks,
+  RESUME_RELEASED_EVENT, TASK_REMOVED_EVENT, taskOutcomes,
   type JournalEvent, type OwedFold, type TelemetryRow,
 } from "../../run/journal.js";
 import {
@@ -182,6 +183,8 @@ export function endToEndFirstPass(events: readonly JournalEvent[]): FirstPass {
     ...events.flatMap((e) => e.taskId && (e.event === "task-done" || e.event === "merge") ? [e.taskId] : []),
     ...(Array.isArray(runEnd?.data.done) ? runEnd.data.done.map(String) : []),
   ]);
+  // Nothing of this run finished what its spec calls done.
+  for (const id of finished) if (!events.some((e) => e.taskId === id && e.event === "merge") && events.some((e) => e.taskId === id && e.data?.source === "spec")) finished.delete(id);
   const fp: FirstPass = { passed: 0, known: 0, unknown: 0 };
   const names = (e: JournalEvent, buckets: readonly string[], taskId: string): boolean => e.event === "run-end"
     && buckets.some((b) => Array.isArray(e.data[b]) && (e.data[b] as unknown[]).map(String).includes(taskId));
@@ -235,7 +238,7 @@ const lifecycleStates = (events: readonly JournalEvent[]): Map<string, string> =
       for (const [bucket, state] of Object.entries(SUMMARY_STATE)) {
         if (Array.isArray(e.data[bucket])) for (const id of e.data[bucket] as unknown[]) last.set(String(id), state);
       }
-    } else if (e.taskId && ["task-dispatch", "task-done", "task-failed", "task-human", "task-approved", "merge"].includes(e.event)) last.set(e.taskId, e.event);
+    } else if (e.taskId && ["task-dispatch", "task-done", "task-failed", "task-human", "task-approved", RESUME_RELEASED_EVENT, "merge"].includes(e.event)) last.set(e.taskId, e.event);
   }
   for (const id of removedTasks(events)) last.delete(id);
   return last;
@@ -360,8 +363,13 @@ const recordTally = (events: readonly JournalEvent[], removed = removedTasks(eve
   const all = new Set([...RUN_END_BUCKETS.flatMap(bucket), ...events.flatMap((e) =>
     e.taskId && (e.event.startsWith("task-") || e.event === "merge") ? [e.taskId] : [])]);
   for (const id of removed) all.delete(id);
-  const done = reportedDone ?? new Set([...bucket("done"), ...events.flatMap((e) =>
-    e.taskId && (e.event === "task-done" || e.event === "merge") ? [e.taskId] : [])].filter(id => !removed.has(id))).size;
+  const finished = new Set<string>();
+  for (const e of events) {
+    if (e === runEnd) for (const id of bucket("done")) finished.add(id);
+    else if (e.taskId && (e.event === "task-done" || e.event === "merge")) finished.add(e.taskId);
+    else if (e.taskId && e.event === RESUME_RELEASED_EVENT) finished.delete(e.taskId); // its spec opened it again
+  }
+  const done = reportedDone ?? [...finished].filter((id) => !removed.has(id)).length;
   return `${done}/${all.size} done`;
 };
 
@@ -378,21 +386,9 @@ const taskIds = (events: JournalEvent[]): string[] => {
 
 const CHECKOUT_EVENTS = new Set(["worktree-setup", "worktree-recreation", "worker-launch"]);
 
-const outcomeFor = (events: JournalEvent[], taskId: string, runEnd?: JournalEvent): string => {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e.taskId !== taskId) continue;
-    if (e.event === "task-done") return "unqualified opinion";
-    if (e.event === "task-failed") return "qualified opinion";
-    if (e.event === "task-human") return "human";
-  }
-  if (runEnd) {
-    const d = runEnd.data;
-    if (Array.isArray(d.done) && d.done.includes(taskId)) return "unqualified opinion";
-    if (Array.isArray(d.failed) && d.failed.includes(taskId)) return "qualified opinion";
-    if (Array.isArray(d.human) && d.human.includes(taskId)) return "human";
-  }
-  return "not recorded";
+const OPINION = {
+  done: "unqualified opinion", spec: "none — done in the spec, tickmarkr verified nothing of it",
+  failed: "qualified opinion", human: "human", none: "not recorded",
 };
 
 type Verification = "passed" | "cached" | "mixed" | "failed" | "absent";
@@ -494,7 +490,7 @@ function lastCompletedCycle(events: JournalEvent[]): CompletedCycle | undefined 
 
 const COUNT_LIFECYCLE = new Set([
   "merge", "task-done", "task-human", "task-failed", "task-blocked",
-  "task-approved", "task-dispatch", "repair-dispatch", "resume-restore", "run-resume",
+  "task-approved", RESUME_RELEASED_EVENT, "task-dispatch", "repair-dispatch", "resume-restore", "run-resume",
 ]);
 
 /** A current close owns its counts. On resume its lists seed the last effective state per task. */
@@ -596,6 +592,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
   const branch = typeof runEnd?.data.branch === "string" ? runEnd.data.branch : EM;
   const integration = typeof runStart?.data.branch === "string" ? runStart.data.branch : undefined;
   const counts = markdownCounts(events, endAt, removed);
+  const outcomes = taskOutcomes(events);
   const cycle = lastCompletedCycle(events);
   const verification = verificationReading(cycle, integration);
   const test = isUnconfiguredProof(currentRunEnd(events)?.data.testProof) ? `test ${UNCONFIGURED_PROOF_TEXT}` : undefined;
@@ -678,7 +675,7 @@ export function renderMarkdownRecord(runId: string, events: JournalEvent[], pric
       const removal = [...events].reverse().find(e => e.taskId === taskId && e.event === TASK_REMOVED_EVENT);
       lines.push(`## ${taskId} — removed — ${firstLine(removal?.data.cause)}`, "");
     } else {
-      lines.push(`## ${taskId}`, "", `- **opinion:** ${outcomeFor(events, taskId, runEnd)}`);
+      lines.push(`## ${taskId}`, "", `- **opinion:** ${OPINION[outcomes.get(taskId) ?? "none"]}`);
     }
     lines.push(`- **attempts:** ${dispatches.length || EM}`);
     lines.push(`- **channels tried:** ${channels.length ? channels.join(", ") : EM}`);

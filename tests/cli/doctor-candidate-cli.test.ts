@@ -191,7 +191,10 @@ describe("doctor candidate-CLI truth (v1.86 T12)", () => {
     expect(matrix.filter((row) => row.id === "disk")).toEqual([
       { id: "disk", value: expect.stringMatching(/^\d+ MiB free\b/) },
     ]);
-    const environmentRows = new Set(["herdr", "host", "visibility", "locale", "tickmarkr-binary", "disk"]);
+    expect(matrix.filter((row) => row.id === "concurrency")).toEqual([
+      { id: "concurrency", value: expect.stringMatching(/^\d+ at once\b/) },
+    ]);
+    const environmentRows = new Set(["concurrency", "herdr", "host", "visibility", "locale", "tickmarkr-binary", "disk"]);
     const rows = matrix.filter((row) => !environmentRows.has(row.id));
     const adapterIds = new Set(adapters.map((adapter) => adapter.id));
     const adapterRows = rows.filter((row) => adapterIds.has(row.id));

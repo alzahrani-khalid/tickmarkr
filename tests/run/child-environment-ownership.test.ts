@@ -239,7 +239,14 @@ if (phase === 'list') { console.log(JSON.stringify(files.map(f => ({ file: path.
 cp.execFileSync('git', ['-C', ${JSON.stringify(hookRepo)}, '-c', 'user.name=t', '-c', 'user.email=t@t.invalid', 'commit', '-q', '--no-gpg-sign', '--allow-empty', '-m', label + '-' + phase],
   { env: { ...process.env, TKR_ROW: label + '-' + phase }, stdio: 'ignore' });
 record({});
-if (phase === 'named') { console.log('Tests  1 passed (1)'); process.exit(0); }
+if (phase === 'named') {
+  const reporter = args.find(a => a.startsWith('--reporter=/')).slice('--reporter='.length), now = Date.now();
+  const out = JSON.parse(/this\\.path = (".*?");/.exec(fs.readFileSync(reporter, 'utf8'))[1]), file = files[0];
+  fs.writeFileSync(out, JSON.stringify({ nonce: /test-report-([0-9a-f]+)\\.json$/.exec(out)[1], requested: [file], started: { [file]: now },
+    completed: { [file]: { at: now, status: 'passed', failures: [], tests: { passed: 1, failed: 0, skipped: 0 }, passedTitles: [['fixture named test']] } },
+    certificate: { at: now, exitCode: 0, errors: 0, diagnostics: [] } }));
+  console.log('Tests  1 passed (1)'); process.exit(0);
+}
 const marker = ${JSON.stringify(survivorMarker ?? "")};
 if (marker && label === 'nested' && phase === 'run') {
   // a descendant left alive in this shell's group with NO token, so only that group's recorded root reaches it; it
@@ -975,6 +982,8 @@ setInterval(() => { const go = dir + '/go-' + n; if (!fs.existsSync(go)) return;
       const baseRef = git(root, "rev-parse", "HEAD");
       journal.append("baseline-start", undefined, { baseRef, commands: gates });
       journal.append("run-start", undefined, { baseRef, commands: gates, graphDefinitionHash: graphDefinitionHash(loadGraph(root)) });
+      // The run parked its task. A resume starts a task that its own journal does not name, whatever the graph says of it.
+      journal.append("task-human", "T1", { reason: "waits for a person" });
       return { journal, baseRef };
     };
     const recaptureLeft = (root: string) => readdirSync(join(tickmarkrDir(root), WORKTREES_DIR)).filter(d => d.startsWith("baseline-recapture-"));

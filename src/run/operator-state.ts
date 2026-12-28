@@ -1,7 +1,7 @@
 import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF } from "./outcome.js";
 import { graphDefinitionHash } from "../graph/graph.js";
 import { GATE_NAMES, type RunGraph } from "../graph/schema.js";
-import { engagementComparable, removedTasks, type JournalEvent, type OwedFold } from "./journal.js";
+import { engagementComparable, removedTasks, RESUME_RELEASED_EVENT, type JournalEvent, type OwedFold } from "./journal.js";
 
 /** An evidence identity is a physical journal line, never a filtered row ordinal. */
 export interface EvidenceIdentity { source: string; line: number; id: string; generation?: number }
@@ -24,6 +24,8 @@ export interface OperatorTask {
   /** Distinct producing channels of the merged subject from task-done; "unknown" names unattributed preserved work.
    * Kept apart from `channel`: the last-dispatched seat may have authored nothing. */
   authors?: readonly string[];
+  /** The spec called it done: somebody else completed it, and no gate or merge of this run speaks for it. */
+  bySpec?: true;
 }
 export interface OperatorSnapshot {
   sequence: number; observedAt: number; lastEventAt?: string; firstEventAt?: string;
@@ -43,6 +45,9 @@ export interface OperatorSnapshot {
   /** Row 581: tasks a task-removed row names — counted in no bucket and never unresolved; their task rows stay. */
   removed?: readonly RemovedTask[];
 }
+/** The tasks that count as finished: merged by the run, or done by their spec. */
+export const finishedTasks = ({ tasks, removed }: Pick<OperatorSnapshot, "tasks" | "removed">): OperatorTask[] =>
+  tasks.filter((task) => (task.merged || task.bySpec) && !removed?.some(({ id }) => id === task.id));
 /** Row 581: a removed task is its own fact beside the task states, never a task-state value. */
 export interface RemovedTask { id: string; cause: string | null; prior: string | null }
 /** I2: foldOwedChecks over the complete effective journal, tagged with the journal basis it read. A result
@@ -137,7 +142,7 @@ export class OperatorStateFold {
     const t = this.task(e.taskId);
     t.evidence = ref;
     if (e.event === "task-dispatch") {
-      t.state = "running"; t.dispatches++; t.parkKind = undefined; t.gates = emptyGates(); t.gateActivity = undefined;
+      t.state = "running"; t.dispatches++; t.parkKind = undefined; t.bySpec = undefined; t.gates = emptyGates(); t.gateActivity = undefined;
       t.attempt = typeof e.data.attempt === "number" ? e.data.attempt : undefined;
       // These are recorded values only: no guessed directory or universal silence threshold.
       t.path = typeof e.data.worktree === "string" ? e.data.worktree : typeof e.data.cwd === "string" ? e.data.cwd : undefined;
@@ -146,7 +151,8 @@ export class OperatorStateFold {
       const a = e.data.assignment as { adapter?: unknown; model?: unknown } | undefined;
       if (a && typeof a.adapter === "string" && typeof a.model === "string") t.channel = `${a.adapter}:${a.model}`;
     }
-    if (e.event === "task-done") { t.state = "completed"; t.authors = doneAuthors(e.data); }
+    if (e.event === "task-done") { t.state = "completed"; t.authors = doneAuthors(e.data); t.bySpec = e.data.source === "spec" ? true : undefined; if (t.bySpec) t.gates = emptyGates(); }
+    if (e.event === RESUME_RELEASED_EVENT) { t.state = "pending"; t.parkKind = undefined; t.gateActivity = undefined; t.bySpec = undefined; }
     if (e.event === "merge") { t.state = "merged"; t.merged = true; t.mergeEvidence = ref; t.parkKind = undefined; }
     if (e.event === "task-failed") t.state = "failed";
     if (e.event === "task-human") { t.state = "human"; t.parks++; t.parkKind = typeof e.data.kind === "string" ? e.data.kind : undefined; }
@@ -214,11 +220,11 @@ export class OperatorStateFold {
     const merged = tasks.filter(t => t.merged && (!comparable || graph!.tasks.some(g => g.id === t.id))).length;
     const planned = comparable ? graph!.tasks.length : undefined;
     const unresolved = tasks.some(t => !this.removed.has(t.id) && ["unknown", "failed", "human", "blocked", "pending", "running"].includes(t.state));
-    const allPlannedMerged = comparable && merged === planned;
+    const allPlannedDone = comparable && graph!.tasks.every(g => tasks.some(t => t.id === g.id && (t.merged || t.bySpec)));
     const currentTip = this.active ? "pending" : this.tipFailed ? "failed" : this.end?.tip ?? "unknown";
     const current = owed !== undefined && basis !== undefined && owed.basis === basis && owed.fold.known && typeof owed.fold.debt === "number";
     const debt = current ? owed!.fold.debt : "unknown";
-    const green = readable && comparable && allPlannedMerged && !!this.start && !!this.end && !this.approved && !unresolved
+    const green = readable && comparable && allPlannedDone && !!this.start && !!this.end && !this.approved && !unresolved
       && (currentTip === "passed" || currentTip === "not required")
       && bucketNames.every(k => buckets[k]?.length === 0) && debt === 0;
     const lifecycle: OperatorSnapshot["lifecycle"] = !readable || !this.start ? "UNKNOWN" : this.active ? "RUNNING" : this.approved ? "APPROVED" : green ? "COMPLETE" : this.end ? "PARTIAL" : "PENDING";

@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
-  CAPTURE_CEILING_MS, captureCeilingMs, classifiedFileDurations, effectiveCeilingMs, staleFileCountCommands,
+  CAPTURE_CEILING_MS, captureCeilingMs, classifiedFileDurations, effectiveCeilingMs, killedCapture, staleFileCountCommands, unlistedCommands,
   type Baseline, type BaselineCommand,
 } from "../gates/baseline.js";
 import type { GateResult } from "../gates/types.js";
@@ -14,7 +14,10 @@ import type { GateResult } from "../gates/types.js";
  */
 
 export const verdictlessCommands = (baseline: Baseline, commands: Record<string, string>): string[] =>
-  Object.keys(commands).filter((name) => baseline.commands[name]?.exitCode === undefined);
+  Object.keys(commands).filter((name) => {
+    const entry = baseline.commands[name];
+    return entry?.exitCode === undefined || killedCapture(entry);
+  });
 
 export type CeilingSource = "exact-base-cache" | "prior-measurement" | "floor-kill-equivalent";
 
@@ -46,7 +49,8 @@ function reusableExact(cachePath: string, subset: Record<string, string>, cwd: s
   const cached = readJson(cachePath);
   if (!isObject(cached) || !isObject(cached.commands)) return undefined;
   const baseline = cached as unknown as Baseline;
-  return verdictlessCommands(baseline, subset).length || staleFileCountCommands(baseline, subset, cwd).length ? undefined : baseline;
+  return verdictlessCommands(baseline, subset).length || staleFileCountCommands(baseline, subset, cwd).length
+    || unlistedCommands(baseline, subset, cwd).length ? undefined : baseline;
 }
 
 /** capturePriors' suffix match and order (mtime descending, then filename descending), over test only. */

@@ -102,68 +102,68 @@ test("the final check runs again when the published proof is gone, the npm setti
   expect(loggedIn(off)).toContain(off.git("rev-parse", off.ref));
 }, 300_000);
 
-test("the measured environment follows npm's user and global settings to wherever npm keeps them, and is unknown when npm cannot say", () => {
+test("the measured environment follows npm's user and global settings to wherever npm keeps them, and is unknown when npm cannot say", async () => {
   const dir = makeTestTempDir("candidate-npm-global-");
   const repo = join(dir, "repo");
   mkdirSync(repo);
   const env = { PATH: process.env.PATH, HOME: dir, npm_config_userconfig: join(dir, "npmrc") };
   // The user's own file moves the global one, which no variable shows.
   writeFileSync(join(dir, "npmrc"), `prefix=${join(dir, "global")}\n`);
-  const before = commandWorld(repo, env);
+  const before = await commandWorld(repo, env);
   expect(before).toBeDefined();
-  expect(commandWorld(repo, env)).toBe(before);
+  expect(await commandWorld(repo, env)).toBe(before);
   mkdirSync(join(dir, "global", "etc"), { recursive: true });
   writeFileSync(join(dir, "global", "etc", "npmrc"), "fund=false\n");
-  expect(commandWorld(repo, env)).not.toBe(before);
+  expect(await commandWorld(repo, env)).not.toBe(before);
   // So can the project's own file move the user's.
   const team = join(dir, "team-npmrc");
   const plain = { PATH: env.PATH, HOME: dir };
   writeFileSync(join(repo, ".npmrc"), `userconfig=${team}\n`);
   writeFileSync(team, "script-shell=/bin/sh\n");
-  const shared = commandWorld(repo, plain);
+  const shared = await commandWorld(repo, plain);
   expect(shared).toBeDefined();
   writeFileSync(team, "script-shell=/bin/false\n");
-  expect(commandWorld(repo, plain)).not.toBe(shared);
+  expect(await commandWorld(repo, plain)).not.toBe(shared);
   // And that file can in turn move the global one, whose later change counts from then on.
   writeFileSync(team, `prefix=${join(dir, "new")}\n`);
-  const redirected = commandWorld(repo, plain);
+  const redirected = await commandWorld(repo, plain);
   mkdirSync(join(dir, "new", "etc"), { recursive: true });
   writeFileSync(join(dir, "new", "etc", "npmrc"), "script-shell=/bin/false\n");
-  expect(commandWorld(repo, plain)).not.toBe(redirected);
+  expect(await commandWorld(repo, plain)).not.toBe(redirected);
   // A global file that itself names another prefix is still the one npm loaded.
   const own = join(dir, "own-npmrc");
   const managed = { ...env, npm_config_globalconfig: own };
   writeFileSync(own, `prefix=${join(dir, "elsewhere")}\nscript-shell=/bin/sh\n`);
-  const first = commandWorld(repo, managed);
+  const first = await commandWorld(repo, managed);
   writeFileSync(own, `prefix=${join(dir, "elsewhere")}\nscript-shell=/bin/false\n`);
-  expect(commandWorld(repo, managed)).not.toBe(first);
+  expect(await commandWorld(repo, managed)).not.toBe(first);
   // npm hides a token from its list, and an environment that asks for JSON would hide the file as well.
   const json = { ...managed, npm_config_json: "true" };
   writeFileSync(own, "//registry.example.test/:_authToken=one\n");
-  const signedIn = commandWorld(repo, json);
+  const signedIn = await commandWorld(repo, json);
   expect(signedIn).toBeDefined();
   writeFileSync(own, "//registry.example.test/:_authToken=two\n");
-  expect(commandWorld(repo, json)).not.toBe(signedIn);
+  expect(await commandWorld(repo, json)).not.toBe(signedIn);
   // One kept inside the checkout may differ on the merged commit, whether or not it is there yet.
-  expect(commandWorld(repo, { PATH: env.PATH, HOME: dir, npm_config_userconfig: ".ci/npmrc" })).toBeUndefined();
+  expect(await commandWorld(repo, { PATH: env.PATH, HOME: dir, npm_config_userconfig: ".ci/npmrc" })).toBeUndefined();
   writeFileSync(join(repo, ".npmrc"), "prefix=./tools\n");
-  expect(commandWorld(repo, plain)).toBeUndefined();
+  expect(await commandWorld(repo, plain)).toBeUndefined();
   // A check runs without some variables, so a place that one of them names may be another place there.
   writeFileSync(join(repo, ".npmrc"), `userconfig=${dir}/\${TEST?}team-npmrc\n`);
-  expect(commandWorld(repo, { ...plain, TEST: "ci-" })).toBeUndefined();
+  expect(await commandWorld(repo, { ...plain, TEST: "ci-" })).toBeUndefined();
   writeFileSync(join(repo, ".npmrc"), `"userconfig"=${dir}/\${TEST?}team-npmrc\n`);
-  expect(commandWorld(repo, { ...plain, TEST: "ci-" })).toBeUndefined();
+  expect(await commandWorld(repo, { ...plain, TEST: "ci-" })).toBeUndefined();
   rmSync(join(repo, ".npmrc"));
-  expect(commandWorld(repo, { ...plain, TEST: "ci-", NPM_CONFIG_USERCONFIG: `${dir}/\${TEST?}team-npmrc` })).toBeUndefined();
+  expect(await commandWorld(repo, { ...plain, TEST: "ci-", NPM_CONFIG_USERCONFIG: `${dir}/\${TEST?}team-npmrc` })).toBeUndefined();
   writeFileSync(join(repo, ".npmrc"), "userconfig=${HOME}/team-npmrc\n");
-  expect(commandWorld(repo, plain)).toBeDefined();
+  expect(await commandWorld(repo, plain)).toBeDefined();
   rmSync(join(repo, ".npmrc"));
-  expect(commandWorld(repo, plain)).toBeDefined();
+  expect(await commandWorld(repo, plain)).toBeDefined();
   mkdirSync(join(dir, "bin"));
   writeFileSync(join(dir, "bin", "npm"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-  expect(commandWorld(repo, { ...env, PATH: `${join(dir, "bin")}:/usr/bin:/bin` })).toBeUndefined();
+  expect(await commandWorld(repo, { ...env, PATH: `${join(dir, "bin")}:/usr/bin:/bin` })).toBeUndefined();
   // Without an npm on the path a check may still start one of its own.
-  expect(commandWorld(repo, { ...env, PATH: join(dir, "empty") })).toBeUndefined();
+  expect(await commandWorld(repo, { ...env, PATH: join(dir, "empty") })).toBeUndefined();
 });
 
 test.each(["test", "lint"])("a %s failure on the merged result is tested again when a sibling published while its repair ran", async (gate) => {

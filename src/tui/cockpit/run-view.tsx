@@ -10,7 +10,7 @@ import { projectOperatorSummary } from "../../run/operator-summary.js";
 import { decisionCommands } from "../../run/decision-verbs.js";
 import { trackJournalRows } from "../../run/protocol.js";
 import { normalizeGateOutcome, type GateOutcome } from "../../run/outcome.js";
-import type { OperatorGateState, OperatorSnapshot, OperatorTask } from "../../run/operator-state.js";
+import { finishedTasks, type OperatorGateState, type OperatorSnapshot, type OperatorTask } from "../../run/operator-state.js";
 import { BOARD_KEYS, boardFooter, clipBoard, renderBoardLines } from "./board.js";
 import { BodyText, Panel, ShellTheme } from "./components.js";
 import {
@@ -221,7 +221,8 @@ const UNRESOLVED = ["failed", "human", "blocked", "pending"] as const;
  * a closed run whose record lacks a bucket says so rather than reading absence as empty.
  */
 export function runSummaryLine(s: OperatorSnapshot): string {
-  const members = UNRESOLVED.map((k) => { const ids = s.tasks.filter((t) => t.state === k).map((t) => t.id); return ids.length === 0 ? "" : `${k} ${ids.join(",")}`; }).filter(Boolean);
+  const tasks = s.tasks.filter((t) => !s.removed?.some(({ id }) => id === t.id));
+  const members = UNRESOLVED.map((k) => { const ids = tasks.filter((t) => t.state === k).map((t) => t.id); return ids.length === 0 ? "" : `${k} ${ids.join(",")}`; }).filter(Boolean);
   const unknownBuckets = s.latestRunEnd === undefined ? [] : UNRESOLVED.filter((k) => s.buckets[k] === undefined);
   return [
     `${s.merged}/${s.planned ?? "?"} merged`,
@@ -505,7 +506,8 @@ export function RunView({ snapshot, rows, page, graph, decisions, session, colum
   const window = verdict.slice(from, from + VERDICT_WINDOW);
   const decision = task === undefined ? undefined : decisions.find((d) => d.taskId === task.id);
   const { menu, confirming, receipt, notice } = session.decisions;
-  const blocked = task === undefined ? [] : graph?.tasks.filter((g) => g.deps.includes(task.id)).map((g) => g.id) ?? decision?.blocks ?? [];
+  const finished = new Set(finishedTasks(snapshot).map((t) => t.id));
+  const blocked = task === undefined ? [] : graph?.tasks.filter((g) => g.deps.includes(task.id) && !finished.has(g.id)).map((g) => g.id) ?? decision?.blocks ?? [];
   const board = renderBoardLines({ runId: run.runId, snapshot, graph, now: now(), live: run.live, selection: task?.id, keys: false, colour }, width);
   return (
     <Box flexDirection="column" width={columns}>

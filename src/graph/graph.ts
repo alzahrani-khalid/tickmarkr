@@ -142,7 +142,13 @@ export function loadGraph(repoRoot: string): RunGraph {
 
 export function saveGraph(repoRoot: string, g: RunGraph): void {
   tickmarkrDir(repoRoot);
-  const p = graphPath(repoRoot);
+  writeGraph(graphPath(repoRoot), g);
+}
+
+/** In a run's folder: the graph its newest resume works on. graph.json beside it stays the one the run started on. */
+export const RESUMED_GRAPH = "graph.resumed.json";
+
+export function writeGraph(p: string, g: RunGraph): void {
   // Temp file MUST be a sibling of graph.json: rename(2) is atomic only within one filesystem
   // (never os.tmpdir()). pid-suffix so a racing writer can't clobber our in-flight temp (HARD-04).
   const tmp = `${p}.${process.pid}.tmp`;
@@ -268,7 +274,8 @@ const isParked = (t: Task) => t.status === "human" || t.status === "failed";
 
 // closureReaches: true iff the transitive dep-closure of `taskId` contains a task matching `pred`.
 // Walks FORWARD along Task.deps with an iterative stack + visited-set; cycles are impossible
-// (validateGraph rejects them at load), so a visited-set is for efficiency, not safety. Pure —
+// (validateGraph rejects them at load), so a visited-set is for efficiency, not safety. A done task holds nothing up, whatever
+// stands behind it, so the walk ends there, as readyTasks admits its dependents. Pure —
 // depends on RunGraph alone, never daemon/run state (D-06).
 export function closureReaches(g: RunGraph, taskId: string, pred: (t: Task) => boolean): boolean {
   const byId = new Map(g.tasks.map((t) => [t.id, t] as const));
@@ -281,6 +288,7 @@ export function closureReaches(g: RunGraph, taskId: string, pred: (t: Task) => b
     const t = byId.get(id);
     if (!t) continue; // unknown deps are rejected at validate; defensive only
     if (pred(t)) return true;
+    if (t.status === "done") continue;
     for (const d of t.deps) if (!visited.has(d)) stack.push(d);
   }
   return false;
@@ -315,6 +323,7 @@ export function attributeBlocked(g: RunGraph): Map<string, number> {
       const dep = byId.get(id);
       if (!dep) continue;
       if (isParked(dep)) { root = dep.id; break; }
+      if (dep.status === "done") continue;
       for (const d of dep.deps) if (!visited.has(d)) queue.push(d);
     }
     if (root) counts.set(root, (counts.get(root) ?? 0) + 1);

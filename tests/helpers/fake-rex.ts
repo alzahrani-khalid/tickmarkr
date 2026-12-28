@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,10 @@ export const until = async (what: () => boolean | Promise<boolean>, ms = 20_000)
     await new Promise((r) => setTimeout(r, 25));
   }
 };
+
+/** Whether a program of this process group still runs. Linux lists an ended one until its parent has asked for its result. */
+export const groupLives = (group: number): boolean => execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8" }).split("\n")
+  .some((line) => { const [id, state = "Z"] = line.trim().split(/\s+/); return Number(id) === group && !state.startsWith("Z"); });
 
 const SCRIPT = String.raw`#!/bin/bash
 S='@STATE@'

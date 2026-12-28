@@ -1,9 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, sep } from "node:path";
 import { shq } from "../adapters/types.js";
 import { readCapacity, type RunCapacity, sameCapacity, sameVerification, shGit, type VerificationProtocol } from "./git.js";
+import { executionSignal } from "./execution-budget.js";
 import type { JournalEvent } from "./journal.js";
 import { readVerificationCommandRecord } from "./merge.js";
 import { readCandidateHistory } from "./recovery.js";
@@ -58,12 +59,28 @@ export function publishedCandidateProof(runDir: string, history: JournalEvent[],
 /** Everything a command is handed besides the checkout: this process's whole environment and npm's project, user and
  * global settings. It can hold secrets, so its digest stays in memory and is never written. Undefined when npm is missing
  * or its settings cannot be placed: nothing is the same as an unknown world. */
-export function commandWorld(repo: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+export async function commandWorld(repo: string, env: NodeJS.ProcessEnv = process.env, signal = executionSignal()): Promise<string | undefined> {
   // Any of npm's files can move another one, so npm is asked every time, and names each file it really loaded.
-  let said: string;
-  try {
-    said = execFileSync("npm", ["config", "list", "--no-json", "--no-long"], { cwd: repo, env, encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "ignore"] });
-  } catch { return; }
+  // A busy machine takes its time, and a run goes on with its other tasks meanwhile. A stop does not wait for it.
+  if (signal?.aborted) return;
+  const said = await new Promise<string | undefined>((done) => {
+    const npm = execFile("npm", ["config", "list", "--no-json", "--no-long"], { cwd: repo, env, encoding: "utf8" }, (error, stdout) => {
+      clearTimeout(limit);
+      signal?.removeEventListener("abort", stop);
+      done(error ? undefined : stdout);
+    });
+    // An npm that is a script can ignore a polite end, or leave something behind that holds its output open. What it had
+    // said by then may not be all, so it is no answer.
+    const stop = () => {
+      done(undefined);
+      npm.kill("SIGKILL");
+      npm.stdout?.destroy();
+      npm.stderr?.destroy();
+    };
+    const limit = setTimeout(stop, 120_000);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+  if (said === undefined) return;
   if (!/^; cwd = /m.test(said)) return;
   const pathsIn = (line: RegExp) => [...said.matchAll(line)].map(([, path]) => path!);
   const loaded = pathsIn(/^; "\w+" config from (.+)$/gm);

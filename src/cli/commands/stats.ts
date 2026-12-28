@@ -148,6 +148,7 @@ export function collectChannelStats(cwd = process.cwd()): StatsReport {
       }
 
       if (event.event === "task-done") {
+        if (event.data.source === "spec") continue; // somebody else finished it
         const author = assignmentAuthor(event.data) ?? history.dispatches.at(-1)?.author;
         if (!author) continue;
         const channel = channelFor(author);

@@ -139,6 +139,7 @@ export const cellMarks = (t: TaskRow, halted = false): Mark[] => {
   const checksRed = CHECKS.some(k => g[k] === 'fail')
   const chk: Mark = checksRed ? 'fail' : CHECKS.some(k => g[k] !== undefined) || g.acceptance !== undefined || g.review !== undefined || g.test !== undefined ? 'pass' : 'pending'
   const marks: Mark[] = [chk, res('acceptance') ?? 'pending', res('review') ?? 'pending', res('test') ?? 'pending']
+  if (t.bySpec) return marks
   if (t.state === 'done') return marks.map(m => (m === 'pending' ? 'pass' : m))
   if (halted || t.state !== 'gates' || checksRed) return marks
   if (chk === 'pending') return ['running', ...marks.slice(1)]
@@ -237,9 +238,9 @@ const triesColor = (t: TaskRow): string => {
   return t.state === 'parked' || t.state === 'failed' ? INK.fail : INK.warn
 }
 
-/** The card's status word. tickmarkr merges green work, so a done task reads MERGED; QUEUED waits for a worker slot. */
+/** The card's status word. tickmarkr merges green work, so a done task reads MERGED, unless its spec calls it done; QUEUED waits for a worker slot. */
 const statusOf = (t: TaskRow): { word: string; color: string } =>
-  t.state === 'done' ? { word: 'MERGED', color: INK.pass }
+  t.state === 'done' ? { word: t.bySpec ? 'DONE' : 'MERGED', color: INK.pass }
   : t.state === 'parked' ? { word: 'PARKED', color: INK.park }
   : t.state === 'failed' ? { word: 'FAILED', color: INK.fail }
   : t.state === 'blocked' ? { word: 'BLOCKED', color: INK.fail } // row 398 (D-2187 add.24): stranded behind a stop
@@ -359,8 +360,11 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
       <Text color="subtle" wrap="truncate-end">{caption}</Text>
     </Box>
   )
+  const bySpec = s.tasks.filter(t => t.bySpec).map(t => t.id)
+  const doneWord = bySpec.length ? 'done' : 'merged'
   const timeOf = (t: TaskRow): string[] =>
-    t.startEpoch == null ? ['not started']
+    t.bySpec ? [nowOf(t)]
+    : t.startEpoch == null ? ['not started']
     : t.endEpoch != null ? [`started ${t.startedAt}`, `merged ${t.endedAt} after ${dur(t.endEpoch - t.startEpoch)}`]
     : [`started ${t.startedAt}`, `${dur(now - t.startEpoch)} elapsed`]
 
@@ -488,7 +492,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
         {(s.exclusions ?? []).map(x => <Text color={INK.warn}>{`excluded run-wide: ${x.channel} — ${x.cause} (journal line ${x.line})`}</Text>)}
         <Box key="head-2" flexDirection={layout === 'narrow' ? 'column' : 'row'} columnGap={1}>
           {[
-            <Text color={INK.pass} bold>{done} of {s.tasks.length} merged</Text>,
+            <Text color={INK.pass} bold>{done} of {s.tasks.length} {doneWord}</Text>,
             elapsed ? <Text color="subtle">{elapsed}</Text> : null,
             eta ? <Text color={halt || s.eta?.cannotFinish ? INK.fail : 'subtle'}>{eta}</Text> : null,
           ].filter(x => x !== null).flatMap((x, i) => (i && layout !== 'narrow' ? [<Text color={INK.chrome}>│</Text>, x] : [x]))}
@@ -503,7 +507,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
               : <Text backgroundColor={stopped(t) ? INK.fail : stateColor(t)} color={INK.ink} bold>{` ${stopped(t) ? '■' : pillGlyph(t)} ${t.id} `}</Text>}
           </Box>
         ))}
-        <Box key="strip-pct" flexShrink={0}><Text color="subtle">{`${s.tasks.length ? Math.round((100 * done) / s.tasks.length) : 0}% merged`}</Text></Box>
+        <Box key="strip-pct" flexShrink={0}><Text color="subtle">{`${s.tasks.length ? Math.round((100 * done) / s.tasks.length) : 0}% ${doneWord}`}</Text></Box>
       </Box>
 
       {s.needsYou.length || (halt && s.approvalWindow) ? (
@@ -546,7 +550,7 @@ const Board: ClientModule<JsonValue, BoardState> = (raw, surface: ClientSurface<
 
       {s.ended ? (
         <Text bold wrap="truncate-end">
-          {clip(`run-end · merged ${s.ended.done.join(', ') || '—'} · parked ${s.ended.human.join(', ') || '—'} · failed ${s.ended.failed.join(', ') || '—'} · blocked ${s.ended.blocked.join(', ') || '—'} · tip verify ${s.ended.tipVerify ?? '?'}`, TW)}
+          {clip(`run-end · merged ${s.ended.done.filter(id => !bySpec.includes(id)).join(', ') || '—'}${bySpec.length ? ` · done in the spec ${bySpec.join(', ')}` : ''} · parked ${s.ended.human.join(', ') || '—'} · failed ${s.ended.failed.join(', ') || '—'} · blocked ${s.ended.blocked.join(', ') || '—'} · tip verify ${s.ended.tipVerify ?? '?'}`, TW)}
         </Text>
       ) : null}
 

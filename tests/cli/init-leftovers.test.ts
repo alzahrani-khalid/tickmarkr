@@ -13,7 +13,7 @@ import { gitSync } from "../../src/run/git.js";
 import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 const { question } = vi.hoisted(() => ({ question: vi.fn() }));
-vi.mock("node:readline/promises", () => ({ createInterface: () => ({ question, close: vi.fn() }) }));
+vi.mock("node:readline/promises", () => ({ createInterface: () => ({ question, close: vi.fn(), on: vi.fn(), off: vi.fn() }) }));
 vi.mock("../../src/cli/shipped-skill-files.js", async (original) => {
   const real = await original<typeof import("../../src/cli/shipped-skill-files.js")>();
   return { ...real, SHIPPED_DIGESTS: [...real.SHIPPED_DIGESTS], SHIPPED_SNAPSHOTS: { ...real.SHIPPED_SNAPSHOTS } };

@@ -780,7 +780,7 @@ describe("diff cap — v1.82 T1 regenerable capture boundary", () => {
   });
 });
 
-// The judge run for every citation assertion above: runLlm is replaced, so the fake adapter — and with
+// The judge run for every citation assertion above: runLlmDetailed is replaced, so the fake adapter — and with
 // it llm.ts's legacy free-text evidence injection — is out of the test's reach entirely. Only a
 // structured {path, line} the change index knows can carry the verdict.
 async function judgeCiting(repo: string, base: string, path: string, line: number) {
@@ -788,9 +788,9 @@ async function judgeCiting(repo: string, base: string, path: string, line: numbe
   let servedLegacyEvidence = false;
   const fake = fakeWith({});
   fake.headlessCommand = () => { servedLegacyEvidence = true; return "true"; };
-  const spy = vi.spyOn(llm, "runLlm").mockImplementation(async (_a, _m, p) => {
+  const spy = vi.spyOn(llm, "runLlmDetailed").mockImplementation(async (_a, _m, p) => {
     prompt = p;
-    return JSON.stringify({ nonce: llm.extractPromptNonce(p)!, ...citing(path, line) });
+    return { output: JSON.stringify({ nonce: llm.extractPromptNonce(p)!, ...citing(path, line) }), timedOut: false };
   });
   try {
     const result = await runAcceptance(repo, base, fake, DEFAULT_DIFF_CAP);

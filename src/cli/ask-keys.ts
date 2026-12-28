@@ -21,6 +21,7 @@ import {
 import { SEAT_MARKER_ENV } from "../drivers/host-env.js";
 import { stateDirName, tickmarkrDir } from "../graph/graph.js";
 import { WORKTREES_DIR } from "../run/git.js";
+import { executionSignal, throwIfStopped } from "../run/execution-budget.js";
 
 /** The free key page the prompt names. */
 export const ARTIFICIAL_ANALYSIS_KEY_PAGE = "artificialanalysis.ai";
@@ -63,7 +64,7 @@ export function keyPromptInteractive(c: KeyPromptContext): boolean {
 /**
  * Reads one line with the terminal in raw mode, so the typed key is never echoed: only the prompt and the
  * closing newline are written. Echo goes off BEFORE the first prompt byte: a key pasted the instant the prompt
- * appears must never reach a terminal that still echoes. Enter ends the line; Ctrl-C, Ctrl-D, end of input, a
+ * appears must never reach a terminal that still echoes. Enter ends the line; Ctrl-C stops the command; Ctrl-D, end of input, a
  * stream error, a failed prompt write or a SIGINT skip (no key), and every one of them restores the prior mode.
  * A stream without raw mode is never read, since its input would echo.
  */
@@ -80,6 +81,7 @@ export function readHiddenLine(input: NodeJS.ReadStream, output: NodeJS.WriteStr
       input.off("end", onEnd);
       input.off("error", onEnd);
       process.off("SIGINT", onSignal);
+      stop?.removeEventListener("abort", onEnd);
       try {
         input.setRawMode(wasRaw);
         input.pause();
@@ -88,6 +90,7 @@ export function readHiddenLine(input: NodeJS.ReadStream, output: NodeJS.WriteStr
         done(answer);
       }
     };
+    const stop = executionSignal();
     const onEnd = () => finish("");
     // A delivered SIGINT restores the terminal, then keeps its default (exit) when nothing else listens for it.
     const onSignal = () => {
@@ -97,8 +100,9 @@ export function readHiddenLine(input: NodeJS.ReadStream, output: NodeJS.WriteStr
     const onData = (chunk: Buffer | string) => {
       for (const ch of typeof chunk === "string" ? chunk : chunk.toString("utf8")) {
         if (ch === "\r" || ch === "\n") return finish(value);
-        // ponytail: raw mode swallows SIGINT, so Ctrl-C skips the key instead of killing the command.
-        if (ch === "\u0003" || ch === "\u0004") return finish("");
+        // Raw mode hands Ctrl-C over as a key. It stops the command, as it does everywhere else: onSignal hears it.
+        if (ch === "\u0003") return void process.kill(process.pid, "SIGINT");
+        if (ch === "\u0004") return finish("");
         if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
         else if (ch >= " ") value += ch;
       }
@@ -106,6 +110,7 @@ export function readHiddenLine(input: NodeJS.ReadStream, output: NodeJS.WriteStr
     try {
       input.setRawMode(true);
       process.once("SIGINT", onSignal);
+      stop?.addEventListener("abort", onEnd, { once: true });
       input.on("data", onData);
       input.once("end", onEnd);
       input.once("error", onEnd);
@@ -294,6 +299,7 @@ export async function askArtificialAnalysisKey(argv: readonly string[], opts: As
     return { prompted: false, error: found.error, ...held };
   }
   const key = (await read(ARTIFICIAL_ANALYSIS_KEY_PROMPT)).trim();
+  throwIfStopped();
   if (!key) {
     const skipped = { prompted: true, error: found.error, skippedAt: (opts.now?.() ?? new Date()).toISOString() };
     recordKeyPromptSkip(cwd, skipped);
@@ -313,7 +319,9 @@ export async function askArtificialAnalysisKey(argv: readonly string[], opts: As
     say("Artificial Analysis key not saved: the key or account contains a newline, carriage return or NUL — used for this command only");
     return { prompted: true, key, ...held };
   }
-  if (!/^y(es)?$/i.test((await read(ARTIFICIAL_ANALYSIS_SAVE_PROMPT)).trim())) return { prompted: true, key, ...held };
+  const save = (await read(ARTIFICIAL_ANALYSIS_SAVE_PROMPT)).trim();
+  throwIfStopped();
+  if (!/^y(es)?$/i.test(save)) return { prompted: true, key, ...held };
   // Queue row 367 (D-2187 add.21 (1)): a failed save or confirmation names its reason once, keeps the entered key for
   // this command only and returns: the prompt is never asked again, and no reason carries the key.
   const failure = await saveToKeychain(saver, keychainAddCommand(account, key)) ?? confirmSave(env, lookup, key);

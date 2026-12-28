@@ -239,7 +239,7 @@ test("test: a claude judge or review seat launched through the gates' instrument
     expect(a.calls).toHaveLength(2);
     for (const call of a.calls) {
       expect(call.output).toBe("stream");
-      expect(call.command).toContain("--output-format stream-json --verbose");
+      expect(call.command).toContain("--output-format stream-json --verbose --no-session-persistence < ");
       expect(call.effort).toBe("high");
     }
     if (paneMode) {
@@ -255,6 +255,7 @@ test("test: a claude judge or review seat launched through the gates' instrument
     const worker = a.value.invoke(task, ctx.worktree, seat, { promptFile });
     expect(worker.command).toContain("--output-format text");
     expect(worker.command).not.toContain("--verbose");
+    expect(worker.command).not.toContain("--no-session-persistence"); // its usage is read from the session file
     expect((await sh(worker.command, ctx.worktree)).stdout).not.toContain('"type":"result"');
     ctx.cfg.consult = { ...ctx.cfg.consult, adapter: seat.adapter, model: seat.model };
     ctx.cfg.visibility.llm = paneMode ? "pane" : "headless";

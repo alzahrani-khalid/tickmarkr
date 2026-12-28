@@ -1,6 +1,7 @@
 import { nodeVersions, readNodeRuntimes, type NodeVersions } from "../run/node-runtime.js";
 import { describeTimeout } from "../run/host-interruption.js";
 import { isNpmCacheAccessDenial, splitNpmCacheAccessDenial } from "./host-fault.js";
+import { type ListedFailure, type Listing, ranToTheEnd, readListing } from "./listed-failures.js";
 import { createHash, randomUUID } from "node:crypto";
 import { type EvidenceArtifact, type GateEvidenceReceipt, type ShellReceipt } from "../run/protocol.js";
 import { EVICTION_TOMBSTONE_LIMIT, EVICTION_TOMBSTONES_FILE, type EvictionTombstone, parseEvictionTombstones } from "../run/receipt-resolver.js";
@@ -10,7 +11,7 @@ import { basename, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { DEFAULT_EVIDENCE_QUOTA_BYTES, type TickmarkrConfig } from "../config/config.js";
 import type { AcceptanceItem } from "../graph/schema.js";
-import { dependencyLinkRefusal, gitSync, DEFAULT_SHELL_TIMEOUT_MS, describeCapacity, gateInvocationId, GateInvocationRefusal, type GateInvocationHook, type GateInvocationRole, type RunCapacity, sameCapacity, sh, type ShellOptions, type ShResult } from "../run/git.js";
+import { KILLED_EXITS, dependencyLinkRefusal, gitSync, DEFAULT_SHELL_TIMEOUT_MS, describeCapacity, gateInvocationId, GateInvocationRefusal, type GateInvocationHook, type GateInvocationRole, type RunCapacity, sameCapacity, sh, type ShellOptions, type ShResult } from "../run/git.js";
 import { executionSignal } from "../run/execution-budget.js";
 import type { GateOutcome } from "../run/outcome.js";
 import type { GateResult } from "./types.js";
@@ -274,6 +275,10 @@ export interface BaselineCommand {
    * earlier and every hand-built entry (LEGACY, compared exactly as 2.7.8 did); any other value is unreadable.
    */
   fingerprintVersion?: number;
+  /** v2.50.0: the failed tests that the runner listed by name (listed-failures.ts). Absent on earlier entries, which then compare as before. */
+  listedFailures?: string[];
+  /** The fingerprints of what was printed apart from those tests: an error there is not an old test's message. Only beside a listed test. */
+  unlistedFingerprints?: string[];
   missingCommand?: boolean;
   /** Why a capture returned no verdict. */
   invalidCause?: "ceiling-kill" | "resource-exhaustion" | "infra";
@@ -319,8 +324,9 @@ export interface BaselineCommand {
   invalidatingLines?: string[];
   /** Row 570: sha256 of the command this entry measured, so a later capture knows the prior measured the same thing. */
   commandIdentity?: string;
-  /** A signalled shell cannot supply a slowdown reference, even when its exit code is synthetic. */
-  signalExit?: true;
+  /** A signalled shell cannot supply a slowdown reference, even when its exit code is synthetic. False: the exit code is a
+   *  signal's, but the output names what failed. */
+  signalExit?: boolean;
   /** File counts for the one recovery of a manifested red capture. */
   recovery?: {
     rerunFiles: number;
@@ -604,6 +610,7 @@ export function classifyFailureOutput(output: string): FailureClassification | u
   const lines = withoutVitestEchoBlocks(output).map((l) => l.replace(ANSI_RE, "")).filter((l) => !PASS_LINE_RE.test(l) && !OPERATOR_LINE_RE.test(l));
   const evidence = lines.map((line) => stripTurboPrefix(line) ?? line).filter((line) => !PASS_LINE_RE.test(line) && !OPERATOR_LINE_RE.test(line));
   const infra = withNpmCacheDiagnostic(evidence).some(isInfraLine);
+  if (listingOf(output).failures.length) return "regression";
   // A diagnostic section heading names no failing test. It cannot outvote the RPC death
   // beneath it, but an actual FAIL/AssertionError anywhere still takes precedence.
   if (evidence.some((line) => !(infra && UNHANDLED_HEADER_RE.test(line)) && namesRegression(line))) return "regression";
@@ -809,19 +816,51 @@ function stylishHeaders(lines: string[]): Map<number, string> {
   return headers;
 }
 
+/** The runner's own lines, past colours and Vitest's echo of test output, each with the package that a workspace runner puts before it. */
+const labelledLines = (output: string) => withoutVitestEchoBlocks(output).map((line) => splitLabel(line.replace(ANSI_RE, "")));
+const runnerLines = (output: string): string[] => labelledLines(output).map(({ content }) => content);
+/** The failed tests that a runner lists in a form of its own. The packages of a workspace print at the same time, so each is read by itself. */
+function listingOf(output: string): Listing {
+  const packages = new Map<string, { index: number; content: string }[]>();
+  labelledLines(output).forEach(({ label, content }, index) => {
+    const lines = packages.get(label) ?? [];
+    lines.push({ index, content });
+    packages.set(label, lines);
+  });
+  const failures: ListedFailure[] = [], own = new Set<number>();
+  for (const [label, lines] of packages) {
+    const read = readListing(lines.map(({ content }) => content));
+    failures.push(...read.failures.map(({ id, line }) => ({ id: label ? `${label}: ${id}` : id, line })));
+    for (const at of read.lines) own.add(lines[at]!.index);
+  }
+  return { failures, lines: own };
+}
+const listedIn = (output: string): ListedFailure[] => listingOf(output).failures;
+/** What a capture keeps of them. */
+function listedEntry(output: string, red: boolean): Pick<BaselineCommand, "listedFailures" | "unlistedFingerprints"> {
+  const { failures, lines } = red ? listingOf(output) : { failures: [], lines: undefined };
+  return { listedFailures: failures.map(({ id }) => id).sort(),
+    ...(failures.length ? { unlistedFingerprints: fingerprintOccurrences(output, lines).map(({ id }) => id).filter((id) => id !== UNRECOGNIZED_FAILURE).sort() } : {}) };
+}
+/** v2.50.0: before, the runner listed the tests that failed; now the command ends before it has run any, so nothing is an old failure. */
+const NOT_RUN = "the command failed before it had run the tests";
+
 interface Occurrence { id: string; line: string; unattributed?: true }
 
 /**
  * S22: one identity per failure OCCURRENCE (never deduplicated), each kept beside the original line it came
  * from. Same filters as `fingerprint`; a stylish error ROW is emitted once, as its layout-L tuple.
  */
-function fingerprintOccurrences(output: string): Occurrence[] {
+/** Jest gives the time of a slow file only, so the same old failure came with it in one run and without it in the next. */
+const lineId = (line: string): string => untimed(normalizeV2(line));
+const untimed = (id: string): string => id.replace(/^(FAIL \S.*\.[cm]?[jt]sx?) \(# m?s\)$/, "$1");
+function fingerprintOccurrences(output: string, omit?: ReadonlySet<number>): Occurrence[] {
   const all = withNpmCacheDiagnostic(withoutVitestEchoBlocks(output).map((l) => l.replace(ANSI_RE, "")));
   const headers = stylishHeaders(all);
   const occurrences: Occurrence[] = [];
   let printed = false;
   all.forEach((l, index) => {
-    if (PASS_LINE_RE.test(l) || OPERATOR_LINE_RE.test(l)) return;
+    if (omit?.has(index) || PASS_LINE_RE.test(l) || OPERATOR_LINE_RE.test(l)) return;
     printed ||= l.trim() !== "";
     const stripped = stripTurboPrefix(l);
     if (stripped !== undefined && OPERATOR_LINE_RE.test(stripped)) return; // OBS-888: operator prose under a turbo prefix
@@ -831,8 +870,8 @@ function fingerprintOccurrences(output: string): Occurrence[] {
       occurrences.push({ id: JSON.stringify(["stylish", label, header, normalizeV2(content)]), line: l, ...(header === null ? { unattributed: true as const } : {}) });
       return;
     }
-    if (isFingerprintShaped(l)) occurrences.push({ id: normalizeV2(l), line: l });
-    if (stripped !== undefined && !PASS_LINE_RE.test(stripped) && isFingerprintShaped(stripped)) occurrences.push({ id: normalizeV2(stripped), line: stripped });
+    if (isFingerprintShaped(l)) occurrences.push({ id: lineId(l), line: l });
+    if (stripped !== undefined && !PASS_LINE_RE.test(stripped) && isFingerprintShaped(stripped)) occurrences.push({ id: lineId(stripped), line: stripped });
   });
   if (!occurrences.length && printed) return [{ id: UNRECOGNIZED_FAILURE, line: UNRECOGNIZED_FAILURE }];
   return occurrences;
@@ -872,6 +911,24 @@ export interface FreshFailureVerdict {
   killLine?: string;
 }
 
+/**
+ * A line that reports only that the command failed, or how it ended (make, npm, pnpm, yarn, bun, node's `Command failed: …`).
+ * A stored fingerprint has # for the number.
+ */
+const statusLine = (line: string, code: number): boolean => /\bterminated by signal\b|\bcommand failed\b/i.test(line)
+  || new RegExp(`(?:\\b(?:exit(?:ed)?(?: with)?|code|status|errno)[ :=(]*|\\*\\*\\*.*\\bError )(?:${code}\\b|#)`, "i").test(line);
+const killedWith = (code: number, failures: readonly { id: string; line: string }[]): boolean => KILLED_EXITS.has(code)
+  && !failures.some(({ id, line }) => id !== UNRECOGNIZED_FAILURE && rejects(id) && !statusLine(line, code));
+
+/**
+ * A signal ended the command's child: a script in between passes that on as exit 128 + n. A linter can exit with its number of
+ * errors, so this holds only where the output names nothing that failed, apart from that exit itself.
+ */
+export const killedChild = (code: number, output: string): boolean => killedWith(code, [...fingerprintOccurrences(output), ...listedIn(output)]);
+/** The base's command was killed. An entry of an earlier version does not say so: it is read by its fingerprints. */
+export const killedCapture = (entry: BaselineCommand): boolean => entry.signalExit
+  ?? (Array.isArray(entry.fingerprints) && killedWith(entry.exitCode ?? 0, entry.fingerprints.map((f) => ({ id: f, line: String(f) }))));
+
 const entryState = (entry: BaselineCommand | undefined): { state: BaselineEntryState; why?: string } => {
   if (entry === undefined) return { state: "missing" };
   if (entry === null || typeof entry !== "object") return { state: "unreadable", why: "entry is not an object" };
@@ -882,7 +939,7 @@ const entryState = (entry: BaselineCommand | undefined): { state: BaselineEntryS
   if ((fps !== undefined || version === 2) && !(Array.isArray(fps) && fps.every((f) => typeof f === "string"))) {
     return { state: "unreadable", why: "fingerprints is not an array of strings" };
   }
-  if (entry.infra === true) return { state: "no-verdict" };
+  if (entry.infra === true || killedCapture(entry)) return { state: "no-verdict" };
   return { state: version === 2 ? "v2" : "legacy" };
 };
 
@@ -918,17 +975,35 @@ export function freshFailures(entry: BaselineCommand | undefined, raw: string, r
   const baselineRed = (state === "legacy" || state === "v2") && (entry!.exitCode ?? 1) !== 0;
   if (state === "v2") {
     const recorded = new Map<string, number>();
-    for (const f of entry!.fingerprints) recorded.set(f, (recorded.get(f) ?? 0) + 1);
+    for (const f of entry!.fingerprints.map(untimed)) recorded.set(f, (recorded.get(f) ?? 0) + 1);
     const occurrences = fingerprintOccurrences(raw);
     const seen = new Map<string, number>();
     for (const o of occurrences) seen.set(o.id, (seen.get(o.id) ?? 0) + 1);
+    // Row by row above, a failure is a line. These are the tests themselves, where the runner lists them. What it prints about a
+    // listed test decides nothing beside that: a message changes, and a run of many files prints every failure twice.
+    const { failures: listed, lines: about } = entry!.listedFailures === undefined ? { failures: [], lines: undefined } : listingOf(raw);
+    const apart = new Map<string, number>();
+    for (const f of (entry!.unlistedFingerprints ?? entry!.fingerprints).map(untimed)) apart.set(f, (apart.get(f) ?? 0) + 1);
+    const deciding = listed.length ? fingerprintOccurrences(raw, about) : occurrences;
+    const decisive = new Map<string, number>();
+    for (const o of deciding) decisive.set(o.id, (decisive.get(o.id) ?? 0) + 1);
     const isFresh = (o: Occurrence) => o.id !== UNRECOGNIZED_FAILURE && rejects(o.id)
-      && (o.unattributed === true || seen.get(o.id)! > (recorded.get(o.id) ?? 0));
-    const fresh = occurrences.filter(isFresh);
+      && (o.unattributed === true || decisive.get(o.id)! > (apart.get(o.id) ?? 0));
+    const before = new Map<string, number>();
+    for (const id of entry!.listedFailures ?? []) before.set(id, (before.get(id) ?? 0) + 1);
+    const newlyListed = listed.filter(({ id }) => {
+      const left = before.get(id) ?? 0;
+      before.set(id, left - 1);
+      return left <= 0;
+    });
+    const notRun = entry!.listedFailures?.length && !listed.length && killLine === undefined && !ranToTheEnd(runnerLines(raw));
+    const fresh: Occurrence[] = [...deciding.filter(isFresh), ...newlyListed,
+      ...(notRun ? [{ id: NOT_RUN, line: `${NOT_RUN}:\n${runnerLines(raw).filter((l) => l.trim() && !l.startsWith("> ")).slice(0, 10).join("\n")}` }] : [])];
     return {
       failing: [...new Set(fresh.map((o) => o.id))],
-      unreadable: seen.has(UNRECOGNIZED_FAILURE),
-      forgiven: [...new Set(occurrences.filter((o) => o.unattributed !== true && seen.get(o.id)! <= (recorded.get(o.id) ?? 0)).map((o) => o.id))],
+      unreadable: seen.has(UNRECOGNIZED_FAILURE) && !listed.length && !notRun,
+      forgiven: [...new Set([...occurrences.filter((o) => o.unattributed !== true && seen.get(o.id)! <= (recorded.get(o.id) ?? 0)),
+        ...listed.filter((o) => !newlyListed.includes(o))].map((o) => o.id))],
       failingLines: fresh.map((o) => o.line),
       state, baselineRed, ...kill,
     };
@@ -1083,7 +1158,11 @@ export function ceilingKillResult(gate: string, r: ShResult, ceilingMs: number):
 
 /** Signal evidence belongs to the runner result. A diagnostic heading can label output as a
  * regression without supplying a fresh failure identity. */
-export function signalExitResult(gate: string, run: ShResult, verdict: FreshFailureVerdict, classification: FailureClassification | undefined): GateResult | undefined {
+export function signalExitResult(gate: string, run: ShResult, verdict: FreshFailureVerdict, classification: FailureClassification | undefined, output?: string): GateResult | undefined {
+  // Behind a red base, a killed command of the branch looks like the old failure. Its own exit line is no new one.
+  if (output !== undefined && verdict.baselineRed && !run.signalExit && killedChild(run.code, output)) {
+    return signalExitResult(gate, { ...run, signalExit: true }, { ...verdict, failing: [] }, classification);
+  }
   const test = gate === "test";
   const signalStatus = test && (run.code === 137 || run.code === 143);
   // A red baseline's forgiveness path retains the matched fingerprints beside the kill.
@@ -1165,6 +1244,13 @@ export function staleFileCountCommands(baseline: Baseline, commands: Record<stri
     })
     .map(([name]) => name);
 }
+
+/** v2.50.0: a red test entry of an earlier version says nothing of the failed tests its runner listed, so a newly broken one would pass as an
+ * old one. Vitest is read through its report and lists nothing here. */
+export const unlistedCommands = (baseline: Baseline, commands: Record<string, string>, cwd: string): string[] => ["test", "tipTest"].filter((name) => {
+  const entry = baseline.commands[name];
+  return commands[name] !== undefined && !!entry?.exitCode && entry.listedFailures === undefined && !isVitestTestCommand(commands[name], cwd);
+});
 
 export interface BaselineReceiptOptions {
   evidence?: GateEvidenceOptions;
@@ -1289,6 +1375,7 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
     entry: {
       ...count, recovery, exitCode: result.code, fingerprintVersion: 2,
       fingerprints: result.code === 0 ? [] : fingerprintOccurrences(raw).map(o => o.id).sort(),
+      ...listedEntry(raw, result.code !== 0),
       ...recordedCaptureTests(recordedTests, cwd, env),
     },
     receipt,
@@ -1412,6 +1499,8 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       // compare step then has to forgive. S22: one v2 identity per occurrence, sorted.
       fingerprints: r.code === 0 || runnerVerdict === "green-teardown" ? [] : fingerprintOccurrences(raw).map((o) => o.id).sort(),
       fingerprintVersion: 2,
+      ...(name === "test" || name === "tipTest" ? listedEntry(raw, r.code !== 0 && runnerVerdict !== "green-teardown") : {}),
+      ...(KILLED_EXITS.has(r.code) ? { signalExit: killedChild(r.code, raw) } : {}),
       ...(env && vitest && captureCanRecordTests(r, combinedOutput)
         ? recordedCaptureTests(reportedTestFailures(report, receipt.nonce, r.code), cwd, env) : {}),
       missingCommand: missingConfiguredCommand(cmd, r),
@@ -1535,7 +1624,7 @@ async function compareToBaselineFresh(
   commands: Record<string, string>,
   baseline: Baseline,
   enabled: string[],
-  opts: RetryOptions & BaselineReceiptOptions & { rerunOf?: HostStarvedRerun; infraRerun?: HostStarvedRerun; selected?: readonly string[] } = {},
+  opts: RetryOptions & BaselineReceiptOptions & { rerunOf?: HostStarvedRerun; infraRerun?: HostStarvedRerun; selected?: readonly string[]; /** Where the baseline does not say which commit it measured. */ baseRef?: string } = {},
 ): Promise<GateResult[]> {
   const results: GateResult[] = [];
   const rerunOf = opts.rerunOf;
@@ -1647,7 +1736,7 @@ async function compareToBaselineFresh(
       continue;
     }
     const raw = (r.stdout + "\n" + r.stderr).split(cwd).join("");
-    const deficit = fileCountDeficit(entry, raw, { name, selected: opts.selected });
+    const deficit = fileCountDeficit(entry, raw, { name, selected: opts.selected, cwd, base: baseline.provenance?.baseRef ?? opts.baseRef });
     if (deficit) {
       record({ gate: name, pass: false, details: deficit, meta: { classification: "infra", infra: true } });
       continue;
@@ -1680,7 +1769,7 @@ async function compareToBaselineFresh(
     // `classifyRunnerOutput` remains the single discriminator. When there is no fresh fingerprint,
     // retain the whole-output read so a repeated infra abort can never be baseline-forgiven as green.
     const classification = classifyFreshRunnerOutput(entry, raw, r.code);
-    const signalled = signalExitResult(name, r, verdict, classification);
+    const signalled = signalExitResult(name, r, verdict, classification, raw);
     if (signalled) {
       record(signalled);
       continue;
@@ -1739,6 +1828,8 @@ async function compareToBaselineFresh(
         : "was killed at its ceiling";
       const closed = refusal
         ? `exit ${r.code}; ${refusal} — nothing is forgiven, failing closed`
+        : entry && killedCapture(entry)
+        ? `the command was killed while it ran on the baseline and recorded no verdict, so nothing here is forgivable — it now exits ${r.code} with no recognizable failure lines — failing closed`
         : entry?.infra === true
         ? `the baseline capture for this command ${recordedCause} and recorded no verdict, so nothing here is forgivable — it now exits ${r.code} with no recognizable failure lines — failing closed`
         : `command was green at baseline but now exits ${r.code} with no recognizable failure lines — failing closed`;
@@ -1879,16 +1970,25 @@ export function runnerFileCount(raw: string): number | null {
   return counts.length ? counts.reduce((sum, count) => sum + count, 0) : null;
 }
 
+/** How many test files the work since `base` took away. The runner then rightly reports fewer. */
+function removedTestFiles(cwd: string, base: string): number {
+  const r = gitSync(cwd, ["diff", "--name-status", "--no-renames", "-z", base, "HEAD", "--"]);
+  if (r.status !== 0) return 0;
+  const parts = r.stdout.split("\0");
+  return parts.filter((path, i) => i % 2 === 1 && parts[i - 1] === "D" && /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path)).length;
+}
+
 export function fileCountDeficit(
   entry: BaselineCommand | undefined,
   raw: string,
-  opts?: { name?: string; selected?: readonly string[] },
+  opts?: { name?: string; selected?: readonly string[]; cwd?: string; base?: string },
 ): string | undefined {
   // OBS-985: only a real, named selected-test run of the TEST gate is exempt — a truthy flag or an
   // empty list named no selection and let a full-suite call opt itself out of the deficit guard.
   if (opts?.name === "test" && opts.selected !== undefined && opts.selected.length > 0) return undefined;
   const actual = runnerFileCount(raw);
   return entry?.fileCount != null && actual !== null && actual < entry.fileCount
+    && actual < entry.fileCount - (opts?.cwd && opts.base ? removedTestFiles(opts.cwd, opts.base) : 0)
     ? `infra; runner reported ${actual} test files, below baseline ${entry.fileCount} — suite incomplete`
     : undefined;
 }

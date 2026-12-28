@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import type { EvidenceCitation } from "../gates/acceptance.js";
 import type { RunEnvironment } from "../run/environment.js";
-import type { JournalEvent } from "../run/journal.js";
+import { taskOutcomes, type JournalEvent } from "../run/journal.js";
 import { redactSecrets } from "../run/redact.js";
 import { normalizeGateOutcome } from "../run/outcome.js";
 import { recordedEnvironment, recordedEnvironments, type SessionEnvironment } from "./compare.js";
@@ -56,6 +56,8 @@ export interface BundleGateResult {
 export interface BundleTask {
   taskId: string;
   outcome: "done" | "failed" | "human" | "not-recorded";
+  /** Somebody marked the task as done in its spec: tickmarkr did not do it and verified nothing of it. */
+  source?: "spec";
   gates: BundleGateResult[];
   /** Judge criteria with evidence citations, when the journal recorded them structured. */
   judgeCriteria: BundleJudgeCriterion[];
@@ -102,27 +104,6 @@ function taskIds(events: JournalEvent[]): string[] {
     out.push(e.taskId);
   }
   return out;
-}
-
-function outcomeFor(
-  events: JournalEvent[],
-  taskId: string,
-  runEnd?: JournalEvent,
-): BundleTask["outcome"] {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e.taskId !== taskId) continue;
-    if (e.event === "task-done") return "done";
-    if (e.event === "task-failed") return "failed";
-    if (e.event === "task-human") return "human";
-  }
-  if (runEnd) {
-    const d = runEnd.data;
-    if (Array.isArray(d.done) && d.done.includes(taskId)) return "done";
-    if (Array.isArray(d.failed) && d.failed.includes(taskId)) return "failed";
-    if (Array.isArray(d.human) && d.human.includes(taskId)) return "human";
-  }
-  return "not-recorded";
 }
 
 // Parse a structured evidence citation without rewriting path/line — unaltered copy.
@@ -174,11 +155,11 @@ function redactValue(v: unknown): unknown {
  * Pure: no filesystem, no network. Caller writes the result.
  */
 export function buildProofBundle(runId: string, events: JournalEvent[]): ProofBundle {
-  const runEnd = [...events].reverse().find((e) => e.event === "run-end");
   const environment = recordedEnvironment(events);
   const journalHash = contentHash(events);
   const gHash = graphHash(events);
 
+  const outcomes = taskOutcomes(events);
   const tasks: BundleTask[] = taskIds(events).map((taskId) => {
     const gateEvents = events.filter((e) => e.taskId === taskId && e.event === "gate-result");
     const gates: BundleGateResult[] = [];
@@ -196,9 +177,10 @@ export function buildProofBundle(runId: string, events: JournalEvent[]): ProofBu
         for (const c of parseJudgeCriteria(g.data)) judgeCriteria.push(c);
       }
     }
+    const outcome = outcomes.get(taskId) ?? "not-recorded";
     return {
       taskId,
-      outcome: outcomeFor(events, taskId, runEnd),
+      ...(outcome === "spec" ? { outcome: "done", source: "spec" } : { outcome }),
       gates,
       judgeCriteria,
     };

@@ -21,7 +21,9 @@ import { doctor } from "../../src/cli/commands/doctor.js";
 import { plan } from "../../src/cli/commands/plan.js";
 import { saveGraph } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
+import { isAgentEnv } from "../../src/drivers/agent-env.js";
 import * as diskSpace from "../../src/run/disk-space.js";
+import { slotRow } from "../../src/run/slots.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 const stub = (id: string) =>
@@ -31,7 +33,8 @@ const QWEN_PROBE_CAPTURE_DIR = join(import.meta.dirname, "../../.planning/assess
 
 // Pinned at v1.34 T3 (re-pinned v1.92: trust n/a roster + counted attention section; re-pinned for
 // queue rows 196 and 197: the host and locale rows beside herdr, under a fixed environment; queue row 340, D-2180: the
-// herdr-app runtime row, unselected and absent here, so never probed): non-TTY
+// herdr-app runtime row, unselected and absent here, so never probed; v2.44.0: the concurrency row, which names this machine's
+// cores): non-TTY
 // doctor stdout must stay byte-identical when probe progress is stderr-only.
 const NON_TTY_DOCTOR_PIN = `tickmarkr doctor — capability matrix:
   ✓ claude-code    installed
@@ -41,6 +44,7 @@ const NON_TTY_DOCTOR_PIN = `tickmarkr doctor — capability matrix:
   ✓ pi             installed
   ✗ herdr          not detected — subprocess driver will be used
   ✓ host           no herdr, Herdr app, Orca or Rex host — seats run headless on the subprocess driver with no daemon board
+  ${slotRow(3).verdict === "pass" ? "✓" : "!"} concurrency    ${slotRow(3).detail}
   ✓ disk           4096 MiB free, 0 bytes reclaimable (estimate)
   ✓ locale         LANG=en_US.UTF-8
 workspace trust:
@@ -937,12 +941,14 @@ describe("OBS-31 probeCwd", () => {
     const health = await probeAll([fake]);
     const cwds: string[] = [];
     const cwdContents: string[][] = [];
+    const skipsHistory: unknown[] = [];
     const gitMock = await import("../../src/run/git.js");
     const shMock = gitMock.sh as unknown as ReturnType<typeof vi.fn>;
     const priorImpl = shMock.getMockImplementation();
-    shMock.mockImplementation(async (_cmd: string, cwd: string) => {
+    shMock.mockImplementation(async (_cmd: string, cwd: string, _ms: number, opts: { env: NodeJS.ProcessEnv }) => {
       cwds.push(cwd);
       cwdContents.push(readdirSync(cwd));
+      skipsHistory.push(opts.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY, isAgentEnv(opts.env));
       return { code: 0, stdout: "OK", stderr: "", timedOut: false };
     });
 
@@ -954,6 +960,7 @@ describe("OBS-31 probeCwd", () => {
 
     expect(cwds).toHaveLength(1);
     expect(cwds[0]).not.toBe(repo);
+    expect(skipsHistory).toEqual(["1", true]); // row 609: Claude Code keeps no session of a folder that is gone right after
     expect(cwdContents).toEqual([[]]);
     expect(existsSync(cwds[0]!)).toBe(false);
   });
@@ -1083,7 +1090,7 @@ describe("hardcoded flag drift (v1.65 T3)", () => {
     expect(asked).toEqual(["help"]);
     // this direction is the one that catches it: a used-but-undeclared flag
     const undeclared = [...used].filter((f) => !UNCHANGED.includes(f));
-    expect(undeclared).toEqual(["--settings", "--prompt-suggestions", "--effort", "--verbose"]);
+    expect(undeclared).toEqual(["--settings", "--prompt-suggestions", "--effort", "--verbose", "--no-session-persistence"]);
   });
 
   test("every adapter whose command strings hardcode flags declares those flags for the probe", () => {

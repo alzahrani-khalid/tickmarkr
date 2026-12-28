@@ -230,7 +230,7 @@ function assessGate(row: TipVerifyResult, invocations: Map<string, Execution>, m
   const manifest = plan?.manifest ?? { kind: "not-required" };
   let fingerprints: string[] | undefined;
   if (row.forgiven || !row.pass) {
-    if (!hasManifest) fingerprints = candidateForgiveness(baseline, row.gate, row.cmd, raw, row.exitCode, final.invocation.capacity);
+    if (!hasManifest) fingerprints = candidateForgiveness(baseline, row.gate, row.cmd, raw, row.exitCode, final.invocation.capacity, checkoutRoot);
     else if (plan && entry && !baseline?.refusal) {
       const verdict = compareManifestFailures(plan.verdict, {
         baseline: { entry, provenance: baseline?.provenance }, command: row.cmd, checkout: checkoutRoot, env: process.env,
@@ -250,7 +250,7 @@ function assessGate(row: TipVerifyResult, invocations: Map<string, Execution>, m
     if (row.exitCode <= 0 || (hasManifest && plan?.verdict.kind !== "work")) return { kind: "unproved", details: row.details };
     return { kind: "failed", phases, retain: plan?.retain, decision: { manifest, verdict: { kind: "failed" } } };
   }
-  if (row.forgiven || (hasManifest ? !plan?.verdict.pass : row.exitCode !== 0 || fileCountDeficit(entry, raw))) {
+  if (row.forgiven || (hasManifest ? !plan?.verdict.pass : row.exitCode !== 0 || fileCountDeficit(entry, raw, { cwd: checkoutRoot, base: baseline?.provenance?.baseRef }))) {
     return { kind: "unproved", details: "candidate passing row disagrees with its completion" };
   }
   return { kind: "green", phases, retain: plan?.retain, decision: { manifest, verdict: { kind: "green" } } };

@@ -476,7 +476,7 @@ test("through runGates a test command whose package script invokes vitest fails 
     const f = fixture(false);
     if (mode !== "missing-binary") fault(f,mode,mode);
     if (mode === "compound") {
-      writeFileSync(join(f.repo,"package.json"),JSON.stringify({scripts:{test:"vitest run && echo second"}})); commit(f.repo);
+      writeFileSync(join(f.repo,"package.json"),JSON.stringify({scripts:{test:"vitest run; echo second"}})); commit(f.repo);
     }
     expect(existsSync(receipt(f,mode))).toBe(false);
     expect(isVitestTestCommand("npm test",f.repo)).toBe(true);

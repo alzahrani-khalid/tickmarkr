@@ -78,7 +78,8 @@ test("over a red baseline captured from the same failures without the Watchman b
     expect(result.details).toBe("exit 1 but only pre-existing failures (forgiven)");
     expect(await tip(repo, baseline)).toMatchObject({ pass: true, forgiven: true });
   }
-  const onlyA = `${FAIL_A}\n${ID_A}\n\n${MESSAGE}\n`;
+  // One of the two is repaired. Jest still prints its summary; without it, the run counts as broken off (v2.50.0).
+  const onlyA = `${FAIL_A}\n${ID_A}\n\n${MESSAGE}\n\nTest Suites: 1 failed, 1 passed, 2 total\nTests:       1 passed, 1 total\nRan all test suites.\n`;
   expect((await gate(repo, without, WATCHMAN, onlyA)).pass).toBe(true);
   expect((await gate(repo, withBlock, "", onlyA)).pass).toBe(true);
 });

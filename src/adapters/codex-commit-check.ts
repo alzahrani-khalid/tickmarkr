@@ -10,6 +10,7 @@ import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
 import { renderCodexGitGrant, codex } from "./codex.js";
 import { type AuthHealth, type CodexCommitStatus, shq, type WorkerAdapter } from "./types.js";
+import { executionSignal, stoppedByUser, withoutExecutionBudget } from "../run/execution-budget.js";
 
 export type { CodexCommitStatus };
 
@@ -105,6 +106,7 @@ export async function probeCodexCommit(repoRoot: string, sandbox: CodexSandbox =
 }
 
 async function probeFixture(repoRoot: string, sandbox: CodexSandbox, signal: AbortSignal | undefined, refused: (e: GitTrustRefusal) => void): Promise<CodexCommitResult> {
+  const always = withoutExecutionBudget; // the user's stop does not stop the cleanup
   /** A cleanup git's ordinary failure is `fallback`; its trust refusal is reported to the caller, then `fallback`. */
   const cleanup = <T>(fallback: T) => (e: unknown): T => { if (e instanceof GitTrustRefusal) refused(e); return fallback; };
   const token = randomUUID();
@@ -118,6 +120,7 @@ async function probeFixture(repoRoot: string, sandbox: CodexSandbox, signal: Abo
   let base: string | undefined;
   let hostile: string[] = [];
   let sandboxed = false;
+  let adding = false;
   try {
     const commonDir = await hostGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     lock = join(commonDir, "worktrees", basename(worktree), "index.lock");
@@ -126,7 +129,9 @@ async function probeFixture(repoRoot: string, sandbox: CodexSandbox, signal: Abo
     if (hostile.some((m) => existsSync(m))) return unknown("a foreign file already holds a hostile probe path");
     base = await hostGit(repoRoot, ["rev-parse", "--verify", "HEAD^{commit}"]);
     // the add declares the branch capability: a result refused after its child ran is rolled back (checkout and branch)
+    adding = true;
     await hostGit(repoRoot, ["worktree", "add", "-b", branch, worktree, base], { createsWorktree: "branch", rollback: { dir: worktree, branch: { name: branch } } });
+    adding = false;
     if (join(await hostGit(worktree, ["rev-parse", "--absolute-git-dir"]), "index.lock") !== lock) return unknown("the fixture worktree metadata is not where git was expected to put it");
     const control = join(worktree, CONTROL);
     if (existsSync(lock)) return unknown("a foreign index.lock already holds the fixture worktree");
@@ -167,12 +172,14 @@ async function probeFixture(repoRoot: string, sandbox: CodexSandbox, signal: Abo
     // only files holding this probe's token are ours to remove; a foreign occupant is never touched
     for (const m of hostile) if (holds(m, token)) rmSync(m, { force: true });
     if (lock && holds(lock, token)) rmSync(lock, { force: true });
+    // Row 607: a stop ends that git while it fills the checkout, and the lock it held is left. Nobody else knew the folder's name.
+    if (lock && adding && stoppedByUser()) rmSync(lock, { force: true });
     // a foreign lock lives in the fixture's metadata directory, which `worktree remove` would delete with
     // it: drop only the checkout and leave that metadata to the lock's owner. Never a repository-wide
     // prune — that would take an earlier probe's preserved foreign lock (or anyone's prunable worktree).
     const foreign = lock !== undefined && existsSync(lock);
     if (lock && !foreign) {
-      await hostGit(repoRoot, ["worktree", "remove", "--force", worktree]).catch(cleanup(undefined));
+      await always(() => hostGit(repoRoot, ["worktree", "remove", "--force", worktree])).catch(cleanup(undefined));
       // a failed `worktree add` leaves metadata git no longer removes by path: drop this probe's own directory
       rmSync(dirname(lock), { recursive: true, force: true });
       try { rmdirSync(dirname(dirname(lock))); } catch { /* other worktrees live there */ }
@@ -180,9 +187,9 @@ async function probeFixture(repoRoot: string, sandbox: CodexSandbox, signal: Abo
     // The fixture branch and its reflog go only while the tip is still this probe's (the base or its own
     // commit), and update-ref's old-value check refuses if anyone moves it between this read and the delete.
     // Metadata preserved for a foreign lock keeps its branch too: that checkout's HEAD still names it.
-    const tip = base === undefined || foreign ? undefined : await tipOf(repoRoot, ref).catch(cleanup(undefined));
-    if (tip && base && (tip === base || await isProbeCommit(repoRoot, tip, base, token).catch(cleanup(false)))) {
-      await hostGit(repoRoot, ["update-ref", "-d", ref, tip]).catch(cleanup(undefined));
+    const tip = base === undefined || foreign ? undefined : await always(() => tipOf(repoRoot, ref)).catch(cleanup(undefined));
+    if (tip && base && (tip === base || await always(() => isProbeCommit(repoRoot, tip, base!, token)).catch(cleanup(false)))) {
+      await always(() => hostGit(repoRoot, ["update-ref", "-d", ref, tip])).catch(cleanup(undefined));
     }
     rmSync(parent, { recursive: true, force: true });
   }
@@ -213,7 +220,7 @@ export async function recordCodexCommit(adapters: WorkerAdapter[], health: Recor
   const adapter = adapters.find((a) => a.id === codex.id);
   const h = health[codex.id];
   if (!adapter || (adapter !== codex && !sandbox) || !h?.installed) return;
-  const r = await probeCodexCommit(cwd, sandbox);
+  const r = await probeCodexCommit(cwd, sandbox, executionSignal());
   const say = `${NOTE[r.status]} — ${r.detail}${CONSEQUENCE[r.status]}`;
   health[codex.id] = { ...h, codexCommit: r.status, note: `${h.note ? `${h.note}; ` : ""}${say}` };
 }

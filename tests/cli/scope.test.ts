@@ -9,7 +9,7 @@ import { expect, test, vi } from "vitest";
 // (src/cli/commands/scope.ts); tests/plan/scope.test.ts keeps the lower-level scopeIntent coverage.
 const { mockCreateInterface, mockQuestion } = vi.hoisted(() => {
   const mockQuestion = vi.fn();
-  const mockCreateInterface = vi.fn(() => ({ question: mockQuestion, close: vi.fn() }));
+  const mockCreateInterface = vi.fn(() => ({ question: mockQuestion, close: vi.fn(), on: vi.fn(), off: vi.fn() }));
   return { mockCreateInterface, mockQuestion };
 });
 vi.mock("node:readline/promises", () => ({ createInterface: mockCreateInterface }));

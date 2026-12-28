@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Baseline } from "./baseline.js";
 import type { GateResult } from "./types.js";
-import { checkoutIncarnation, describeCapacity, inPlainShell, inventoryDependencyLinks, type RunCapacity, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
+import { checkoutIncarnation, describeCapacity, inPlainShell, inventoryDependencyLinks, KILLED_EXITS, type RunCapacity, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
 import { shq } from "../adapters/types.js";
 import { trustedCommonDir } from "../run/git-trust.js";
 import { titleEnvironment } from "../run/title-environment.js";
@@ -484,6 +484,8 @@ export class VerdictStore {
         if (!sameNodeVersions(pair, VerdictStore.runtime(id))) return undefined;
         const verdict = raw?.verdict;
         if (!verdict || isInterruptedResult(verdict)) return undefined;
+        // Row 607: earlier versions forgave a killed command on a red base. A pass with such an exit is measured again.
+        if (verdict.pass && KILLED_EXITS.has(verdict.evidenceReceipt?.termination.exitCode ?? 0)) return undefined;
         // The lookup key describes the intended environment. The verdict describes what ran.
         if (id.gate === "test" && !sameGateCapacity(verdict, id.envParts?.capacity)) return undefined;
         return verdict;

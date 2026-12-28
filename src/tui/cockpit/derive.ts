@@ -6,7 +6,7 @@ import { newestPark, permittedDecisionVerbs } from "../../cli/commands/approve.j
 import { decisionCommands } from "../../run/decision-verbs.js";
 import { parseOwnedName } from "../../drivers/types.js";
 import { projectActivity, type TaskActivityProjection } from "../../run/activity.js";
-import { effectiveDecisions, withPhysicalLine } from "../../run/journal.js";
+import { effectiveDecisions, RESUME_RELEASED_EVENT, withPhysicalLine } from "../../run/journal.js";
 import { bindHost } from "../../board/host.js";
 import { isPidLive, localReader } from "../../run/lock.js";
 import { answeredByCandidate, normalizeGateOutcome } from "../../run/outcome.js";
@@ -372,6 +372,7 @@ const TASK_STATE_BY_EVENT: ReadonlyMap<string, TaskState> = new Map<string, Task
   ["task-failed", "failed"],
   ["task-human", "human"],
   ["task-approved", "pending"],
+  [RESUME_RELEASED_EVENT, "pending"],
 ]);
 
 /** Only task identities the summary actually records can enter its fold. */

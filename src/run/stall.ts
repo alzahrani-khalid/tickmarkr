@@ -82,6 +82,13 @@ export function readOwnedProcessGroup(path: string): number | undefined {
   } catch { return undefined; }
 }
 
+/** The birth of the group's leader, in `ps`'s words, as the dispatch shell saw it: "" when it had ended already, undefined when nobody recorded it. */
+export function readGroupLeader(path: string): string | undefined {
+  try { return readFileSync(`${path}.leader`, "utf8").trim().replace(/^\d+\s+/, "").replace(/\s+/g, " "); } catch { return undefined; }
+}
+/** One process: Linux works a birth out anew each time, so it can come out a second apart. */
+const sameBirth = (a: string, b: string): boolean => a === b || Math.abs(Date.parse(a) - Date.parse(b)) <= 2_000;
+
 /** Never infer ownership from a task name or scan another attempt's marker when reaping. */
 export async function reapOwnedProcessGroup(group: number | undefined, cwd: string, ownership?: WorkerReapOwnership): Promise<number[] | null> {
   if (ownership) return reapWorkerProcesses(group, cwd, ownership);
@@ -116,6 +123,8 @@ export interface ReapProcess {
 
 export interface WorkerReapOwnership {
   marker: string;
+  /** The birth of the group's leader (`readGroupLeader`). Without it the number alone speaks for the group. */
+  leader?: string;
   /** Session recorded by the dispatch shell before its children can detach. */
   session?: string;
   parent?: { pid: number; startedAt: string };
@@ -360,6 +369,10 @@ async function reapWorkerProcesses(group: number | undefined, cwd: string, owner
   } catch { return null; }
   let rows = await workerReapHost.snapshot();
   if (!rows) return null;
+  // Row 638: the number of a group that has ended can be given to another one, which has another leader. Nothing in that one is the
+  // worker's. A group whose leader is gone keeps its number while it has a member, so that one is still ours.
+  const leader = rows.find((row) => row.pid === group)?.startedAt;
+  if (ownership.leader !== undefined && leader !== undefined && !sameBirth(leader, ownership.leader)) group = undefined;
   const roots = rows.filter((row) => row.command === `bash ${ownership.marker}` || row.command === `/bin/bash ${ownership.marker}`);
   // Ownership evidence: the recorded group, a live dispatch root, or descendants observed while it
   // lived. cwd alone is never authority, and neither is the session id (OBS-1170): on Linux a

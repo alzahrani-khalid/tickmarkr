@@ -14,7 +14,7 @@ import { evalCommand } from "./commands/eval.js";
 import { fleetCommand as fleet } from "./commands/fleet-screen.js";
 import { focusedVerify } from "./commands/focused-verify.js";
 import { init } from "./commands/init.js";
-import { plan } from "./commands/plan.js";
+import { planCommand } from "./commands/plan.js";
 import { profile } from "./commands/profile.js";
 import { report } from "./commands/report.js";
 import { resume } from "./commands/resume.js";
@@ -29,16 +29,19 @@ import { unlock } from "./commands/unlock.js";
 import { verify } from "./commands/verify.js";
 import { version } from "./commands/version.js";
 import { wait } from "./commands/wait.js";
-import { commandHelp, hasHelpFlag } from "./help.js";
+import { commandHelp, commandOptions, hasHelpFlag } from "./help.js";
+import { letItPrint, stoppable } from "./interrupt.js";
+import { didYouMean } from "./nearest.js";
 
-export type CommandResult = string | { out: string; code: number };
+/** `report`: the output is the command's answer and goes to stdout whatever its exit code. */
+export type CommandResult = string | { out: string; code: number; report?: true };
 export type CommandMap = Record<string, (argv: string[]) => Promise<CommandResult>>;
 
-const normalize = (r: CommandResult): { out: string; code: number } =>
+const normalize = (r: CommandResult): { out: string; code: number; report?: true } =>
   typeof r === "string" ? { out: r, code: 0 } : r;
 
 export const COMMANDS = {
-  acp, init, doctor, clean, fleet, route: routeCommand, do: doCommand, start, compile, scope, plan, run, status, wait, board, stats, resume, report, profile, ui, unlock, approve, beat, version, verify, "focused-verify": focusedVerify, eval: evalCommand,
+  acp, init, doctor, clean, fleet, route: routeCommand, do: doCommand, start, compile, scope, plan: planCommand, run, status, wait, board, stats, resume, report, profile, ui, unlock, approve, beat, version, verify, "focused-verify": focusedVerify, eval: evalCommand,
 } satisfies CommandMap;
 export type RegisteredCommand = keyof typeof COMMANDS;
 
@@ -69,7 +72,7 @@ usage: tickmarkr <command>
   scope <intent> preview locally with --preview; draft after confirmation or --yes (--force to overwrite)
   plan          dry-run routing table + cost estimate + floor lints
   eval          discover and validate fixtures, seed isolated temp repos, then clean them up
-  run           execute the graph (--concurrency N --driver auto|herdr|subprocess|orca|herdr-app|rex --route-strict; auto: herdr, herdr-app, orca, rex, else subprocess)
+  run           execute the graph (--concurrency N|auto --driver auto|herdr|subprocess|orca|herdr-app|rex --route-strict; auto: herdr, herdr-app, orca, rex, else subprocess)
   status        live run state (--watch --events: JSON documents on stdout, keepalives on stderr; 2>&1 corrupts the stream)
   wait [<run>]  block until attention or run end (--after <line> --timeout <n>s|m|h --json)
   board --json  print the newest run as one JSON line for the Claude Code board pane (--root <dir|glob> --release <dir|glob>, each repeatable). --remote=COMMAND prefers a remote run (10 s bound, one board JSON line), e.g. '--remote=ssh board.example tickmarkr board --json'
@@ -89,18 +92,20 @@ Use tickmarkr <command> --help (or -h) for all options and examples.
 Use tickmarkr profile <operation> --help for nested profile help.`;
 
 // pure, testable dispatcher: resolves a command, forwards argv, shapes the result — no side effects.
-// unknown/missing cmd → USAGE (exit 1 if a cmd was typed, 0 for bare `tickmarkr`); a handler throw becomes
+// missing cmd → USAGE, exit 0; an unknown one is named, with the command it most likely meant, exit 1; a handler throw becomes
 // a one-line `tickmarkr <cmd>: <message>` (never a raw stack) at exit 1.
 export async function dispatch(
   cmd: string | undefined,
   argv: string[],
   commands: CommandMap = COMMANDS,
-): Promise<{ out: string; code: number }> {
+): Promise<{ out: string; code: number; report?: true }> {
   const usage = process.stdout.isTTY ? BANNER + USAGE : USAGE;
   if (!cmd || HELP_CMDS.has(cmd)) return { out: usage, code: 0 };
   if (VERSION_FLAGS.has(cmd)) cmd = "version";
   const fn = Object.hasOwn(commands, cmd) ? commands[cmd] : undefined;
-  if (!fn) return { out: usage, code: 1 };
+  if (!fn) {
+    return { out: `tickmarkr: unknown command ${JSON.stringify(cmd)}${didYouMean(cmd, Object.keys(commands)) ?? ""}\nusage: tickmarkr <command>. tickmarkr --help lists the commands.`, code: 1 };
+  }
   if (hasHelpFlag(argv)) return { out: commandHelp(cmd, argv), code: 0 };
   try {
     // These two legacy handlers scan the entire argv for help before parsing. Preserve their
@@ -113,9 +118,17 @@ export async function dispatch(
     }
     return normalize(await fn(argv));
   } catch (err) {
+    // Node explains here how to pass a dash as text, which a misspelled option does not need.
+    const [, option] = (err as { code?: unknown }).code === "ERR_PARSE_ARGS_UNKNOWN_OPTION" ? /^Unknown option '(-[^']*)'/.exec((err as Error).message) ?? [] : [];
+    if (option) {
+      return { out: `tickmarkr ${cmd}: Unknown option '${option}'${didYouMean(option, commandOptions(cmd, argv)) ?? "."} tickmarkr ${cmd} --help lists the options.`, code: 1 };
+    }
     return { out: `tickmarkr ${cmd}: ${(err as Error).message}`, code: err instanceof DiskSpacePause ? 2 : 1 };
   }
 }
+
+/** What was written to it so far is out, or nobody reads it any more. */
+const drained = (stream: NodeJS.WriteStream): Promise<void> => new Promise((done) => { stream.on("error", () => done()); stream.write("", () => done()); });
 
 /* v8 ignore start -- binary entry: printing + process.exit side effects, not unit-testable (ROADMAP crit 2) */
 // node realpaths the main module (import.meta.url) but argv[1] keeps the symlink path —
@@ -123,15 +136,18 @@ export async function dispatch(
 const argv1Real = (() => { try { return process.argv[1] ? realpathSync(process.argv[1]) : ""; } catch { return ""; } })();
 if (argv1Real && import.meta.url === pathToFileURL(argv1Real).href) {
   const [cmd, ...argv] = process.argv.slice(2);
-  dispatch(cmd, argv).then(({ out, code }) => {
+  stoppable(process.argv.slice(2), () => dispatch(cmd, argv)).then(({ out, code, report }) => {
+    const written = letItPrint(process.argv.slice(2), code);
     // byte-identical streams: usage + success → stdout; a handler throw → stderr (original behavior).
     // A focused-verify verdict is JSON on stdout whatever its exit; only its thrown errors use stderr.
     // So is a clean report: a partly failed cleanup still names the recovery refs of what it removed.
-    const verdict = (cmd === "focused-verify" || cmd === "clean") && out.startsWith("{");
-    if (out) (code === 1 && !out.endsWith(USAGE) && !verdict ? console.error : console.log)(out);
-    // A failed `do --json` or `clean --json` can carry a large report. Drain stdout before exiting.
-    if (cmd === "do" || cmd === "clean") process.exitCode = code;
-    else if (code !== 0) process.exit(code);
+    const verdict = report || (cmd === "focused-verify" || cmd === "clean" || code > 128) && out.startsWith("{");
+    if (out) ((code === 1 || code > 128) && !out.endsWith(USAGE) && !verdict ? console.error : console.log)(out);
+    // A report can be larger than a pipe takes at once (a red `verify --json`), and leaving at once would cut it off.
+    const all = () => Promise.all([process.stdout, process.stderr].map(drained)).then(written);
+    if (cmd === "do" || cmd === "clean") { process.exitCode = code; void all(); }
+    else if (code !== 0) void all().then(() => process.exit(code));
+    else void all();
   });
 }
 /* v8 ignore stop */

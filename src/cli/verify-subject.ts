@@ -54,7 +54,8 @@ export function stageVerdicts(root: string, artifactDir: string, head: string, c
   for (const { file, record } of storedRows(shared.dir)) {
     if (typeof record.verdict.meta?.validatedSubject === "string") copyFileSync(join(shared.dir, file), join(staged.dir, file));
   }
-  return { stateDir, async finish(rows: GateResult[]) {
+  const discard = () => rmSync(stateDir, { recursive: true, force: true });
+  return { stateDir, discard, async finish(rows: GateResult[]) {
     const changed = await check();
     try {
       if (changed) return { changed, rows: rows.map(row => withdraw(row, changed)) };
@@ -62,6 +63,6 @@ export function stageVerdicts(root: string, artifactDir: string, head: string, c
         if (record.verdict.meta?.runDir === artifactDir) shared.set(record.identity, { ...record.verdict, meta: { ...record.verdict.meta, validatedSubject: head } });
       }
       return { changed, rows };
-    } finally { rmSync(stateDir, { recursive: true, force: true }); }
+    } finally { discard(); }
   } };
 }

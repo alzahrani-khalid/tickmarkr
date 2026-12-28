@@ -82,6 +82,19 @@ test("test: two worktrees with identical trees whose admitted links target diffe
   expect(after[1]).not.toBe(before[1]);
 });
 
+test("a stored pass whose command a signal ended is measured again (row 607)", () => {
+  const store = new VerdictStore(makeTestTempDir("tickmarkr-killed-verdict-"));
+  const stored = (gate: string, exitCode: number, pass = true) => {
+    const id = { gate, tree: `${gate}-${exitCode}-${pass}`, command: "npm run build", baseline: "red", environment: "env" };
+    const evidenceReceipt = { termination: { kind: "exit", exitCode } } as unknown as NonNullable<Parameters<typeof store.set>[1]["evidenceReceipt"]>;
+    expect(store.set(id, { gate, pass, details: "only pre-existing failures (forgiven)", evidenceReceipt })).toBe(true);
+    return store.get(id)?.pass;
+  };
+  // Earlier versions forgave a build that was killed, as they did any silent failure on a red base.
+  expect([stored("build", 143), stored("lint", 137)]).toEqual([undefined, undefined]);
+  expect([stored("build", 0), stored("build", 1), stored("build", 143, false)]).toEqual([true, true, false]);
+});
+
 test("test: a verdict write whose final replacement fails after its temp file was written leaves the previous record readable at the final path, so a store that unlinks the final file before copying fails", () => {
   const dir = makeTestTempDir("tickmarkr-atomic-verdict-");
   const id = { gate: "test", tree: "tree", command: "npm test", baseline: "none", environment: "env" };

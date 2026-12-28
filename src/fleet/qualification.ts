@@ -6,6 +6,7 @@ import type { WorkerAdapter } from "../adapters/types.js";
 import { loadConfigWithMode } from "../config/config.js";
 import { stateDirName } from "../graph/graph.js";
 import { inspectFleet, type Inventory } from "./inventory.js";
+import { executionSignal } from "../run/execution-budget.js";
 import type { FleetModel } from "./model.js";
 import { currentReceipt, digest, MAX_LAUNCHES, saveReceipt } from "./qualification-receipts.js";
 import { challenge, type Outcome, TIMEOUT_MS } from "./qualification-runner.js";
@@ -99,7 +100,7 @@ export async function qualificationCommand(argv: string[], repo: string, adapter
       const report = (status: string) => results.push({ key, billing: binding.billing, status });
       const prior = currentReceipt(binding, clock());
       if (prior && Array.isArray(prior.outcome)) { report("cached pass"); continue; }
-      if (!budget) { report(target.needsPaidConsent ? "requires --allow-paid" : prior ? "previous failure" : "not tested"); continue; }
+      if (!budget) { report(target.needsPaidConsent ? "requires --allow-paid" : !prior ? "not tested" : prior.outcome === "pending" ? "started earlier, no result" : "previous failure"); continue; }
       if (prior && (automatic || (prior.outcome === "pending" && clock() - prior.at <= prior.timeoutMs))) {
         report(`cached ${prior.outcome}`); error = true; continue;
       }
@@ -113,6 +114,7 @@ export async function qualificationCommand(argv: string[], repo: string, adapter
       let outcome: Outcome;
       try { outcome = await challenge(repo, target.adapter, binding.model, binding.effort ?? undefined, timeoutMs); }
       catch { outcome = "failed"; }
+      executionSignal()?.throwIfAborted(); // a stopped challenge says nothing of the model
       const elapsedMs = Math.floor(performance.now() - start);
       if (elapsedMs >= timeoutMs) outcome = "timeout";
       const stable = clock() >= attempt.at && unchanged(target);

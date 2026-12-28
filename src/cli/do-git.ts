@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { withoutExecutionBudget } from "../run/execution-budget.js";
 import { addDetachedWorktree, gitSync, PRESERVE_PRODUCER_TRAILER, rawGitBytes, removeWorktree } from "../run/git.js";
 import type { Replacement } from "./do-model.js";
 
@@ -101,7 +102,7 @@ export async function isolated<T>(repo: string, head: string, run: (cwd: string)
     try {
       if (cleanHead(cwd) !== head) throw new Error("Wrong isolated checkout.");
       return await run(cwd);
-    } finally { await removeWorktree(repo, cwd); }
+    } finally { await withoutExecutionBudget(() => removeWorktree(repo, cwd)); }
   } finally { rmSync(parent, { recursive: true, force: true }); }
 }
 

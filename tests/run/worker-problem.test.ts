@@ -150,6 +150,19 @@ test("a repair is told which attempt it is, how many review rounds are left, and
   expect(first).not.toContain("yours is"); // nothing committed yet, so there is no size to state
 }, 120_000);
 
+test("a worker is told to write its named tests for the runner that the repository uses", async () => {
+  const told = async (runId: string, config: string) => {
+    const { repo, fake } = setupRepo([T("T1", { files: ["t1.txt"], acceptance: [{ oracle: "command", command: "true" }] })], {
+      review: { approve: true, issues: [] },
+      tasks: { T1: [{ shell: `echo one > t1.txt && ${COMMIT} v1`, result: { ok: true, summary: "v1" } }] },
+    }, config);
+    await runDaemon(repo, { runId, adapters: [fake] });
+    return /criterion must exist as a (.*?) test whose OWN title/.exec(readFileSync(join(repo, ".tickmarkr", "runs", runId, "prompts", "T1-a0.md"), "utf8"))?.[1];
+  };
+  expect(await told("run-node-tests", "gates: { test: 'node --test' }\n")).toBe("node --test");
+  expect(await told("run-vitest-tests", "")).toBe("vitest");
+}, 120_000);
+
 test("a repair is told the size the judge measures, files outside the task's scope included", async () => {
   const { repo, fake } = setupRepo([T("T1", { files: ["t1.txt"], acceptance: [{ oracle: "judge", text: "t1.txt says one" }] })], {
     consult: { action: "retry", notes: "again" },

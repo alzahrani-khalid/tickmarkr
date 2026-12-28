@@ -300,11 +300,22 @@ describe("acceptanceGate", () => {
     expect(capturedPrompt).toContain("[c2] second");
   });
 
+  test("a judge that ran out of time is recorded so, whatever it had printed", async () => {
+    const { repo, base } = repoWithDiff();
+    for (const output of ["", "still working", "You've hit your usage limit."]) {
+      const spy = vi.spyOn(llm, "runLlmDetailed").mockResolvedValue({ output, exitCode: 1, timedOut: true });
+      const r = await acceptanceGate(task, repo, base, { adapter: fakeWithJudge({}), model: "fake-1" });
+      spy.mockRestore();
+      expect(r.meta, output).toMatchObject({ cause: "timeout", infra: true });
+      expect(r.meta, output).not.toHaveProperty("limited");
+    }
+  });
+
   test("the acceptance judge invocation uses a 900000ms timeout", async () => {
     const { repo, base } = repoWithDiff();
-    const spy = vi.spyOn(llm, "runLlm").mockImplementation(async (_a, _m, prompt) => {
+    const spy = vi.spyOn(llm, "runLlmDetailed").mockImplementation(async (_a, _m, prompt) => {
       const n = llm.extractPromptNonce(prompt)!;
-      return JSON.stringify({ nonce: n, pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] });
+      return { output: JSON.stringify({ nonce: n, pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] }), timedOut: false };
     });
     await acceptanceGate(task, repo, base, { adapter: fakeWithJudge({}), model: "fake-1" });
     expect(spy).toHaveBeenCalledWith(
@@ -604,9 +615,9 @@ describe("acceptanceGate — adversarial judge rubric (v1.64)", () => {
   test("a judge verdict missing the evidence field entirely fails closed", async () => {
     const { repo, base } = repoWithDiff();
     // spy bypasses the fake adapter's zero-token evidence-injection seam: the gate itself must reject
-    const spy = vi.spyOn(llm, "runLlm").mockImplementation(async (_a, _m, prompt) => {
+    const spy = vi.spyOn(llm, "runLlmDetailed").mockImplementation(async (_a, _m, prompt) => {
       const n = llm.extractPromptNonce(prompt)!;
-      return JSON.stringify({ nonce: n, pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] });
+      return { output: JSON.stringify({ nonce: n, pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] }), timedOut: false };
     });
     const r = await acceptanceGate(task, repo, base, { adapter: fakeWithJudge({}), model: "fake-1" });
     spy.mockRestore();
@@ -686,9 +697,9 @@ describe("acceptanceGate — evidence-addressed citation (v1.70)", () => {
   test("a criterion marked met with no citation at all fails the same way a malformed verdict shape fails today", async () => {
     const { repo, base } = repoWithDiff();
     // spy bypasses the fake seam's evidence injection: a met criterion returned with NO evidence field
-    const spy = vi.spyOn(llm, "runLlm").mockImplementation(async (_a, _m, prompt) => {
+    const spy = vi.spyOn(llm, "runLlmDetailed").mockImplementation(async (_a, _m, prompt) => {
       const n = llm.extractPromptNonce(prompt)!;
-      return JSON.stringify({ nonce: n, pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] });
+      return { output: JSON.stringify({ nonce: n, pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] }), timedOut: false };
     });
     const r = await acceptanceGate(task, repo, base, { adapter: fakeWithJudge({}), model: "fake-1" });
     spy.mockRestore();

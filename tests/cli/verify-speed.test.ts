@@ -9,6 +9,7 @@ import { CAPTURE_CEILING_MS, CAPTURE_HARD_MAX_MS, captureCeilingMs, effectiveCei
 import { baselineIdentity } from "../../src/gates/cache.js";
 import * as gates from "../../src/gates/run-gates.js";
 import type { GateResult } from "../../src/gates/types.js";
+import { Stopped, withStopSignal } from "../../src/run/execution-budget.js";
 import { COMMIT, makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 // Queue row 300 / D-2182: contracts V, C and U of the standalone verify's manifested Vitest branch.
@@ -96,6 +97,18 @@ const write = (path: string, body: unknown, mtimeSeconds: number) => {
 };
 const marker = (durationMs: number, ceilingMs = effectiveCeilingMs({ durationMs })) =>
   ({ base: "b".repeat(40), commands: ["test"], measurements: { test: { durationMs, ceilingMs } } });
+
+test("a manifested suite that the user stopped is announced as neither red nor green (row 607)", async () => {
+  const f = fixture();
+  writeFileSync(f.mode, "hang");
+  const stop = new AbortController();
+  const stopped = expect(withStopSignal(stop.signal, () => verify(["--no-review", "--verbose"], f.repo))).rejects.toThrow("stopped by Ctrl-C");
+  await vi.waitFor(() => expect(runCount(f)).toBe(1), { timeout: 30_000 });
+  stop.abort(new Stopped("SIGINT"));
+  await stopped;
+  expect(errors().filter((l) => l.includes("→ test"))).toHaveLength(1);
+  expect(errors().filter((l) => /[✓✗·] test/.test(l))).toEqual([]);
+}, 60_000);
 
 test("contract V green ordinary red exact-base cache candidate killed or infra and cached full green rows use the candidate verdict without a base suite and heal only prior-measurement or floor-kill-equivalent ceiling kills", async () => {
   const f = fixture();

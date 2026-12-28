@@ -4,31 +4,13 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { shq } from "../adapters/types.js";
 import type { ShResult } from "../run/git.js";
-import { isVitestTestCommand, manifestChildEnv, mayStartSeveral, readTestReport, singleForkRetryCommand, toManifestPath, type TestReport } from "./test-manifest.js";
+import { isVitestTestCommand, manifestChildEnv, mayStartSeveral, npmForwarded, readTestReport, singleForkRetryCommand, toManifestPath, withoutCoverage, type TestReport } from "./test-manifest.js";
 import { testReporterSource } from "./test-reporter.js";
 
-// npm/yarn/pnpm/npx script wrappers need `--` to forward -t to the underlying vitest/jest runner; a bare
-// runner (vitest/jest) takes -t directly. -t is the shared testNamePattern shorthand both honor.
+// -t is the shared testNamePattern shorthand both honor.
 // OBS-62: vitest -t treats the name as a regex — escape metachars so a verbatim-titled test matches.
 export function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-// The forwarding separator, decided on shell WORDS — the test gate's tokenizer (test-manifest.ts shellTokens/words,
-// unexported) beside its unquoting — never on the raw text: behind any `NAME=value` assignments (whose value, even
-// ` -- `, is not a word of the command), an npm manager word, bare, quoted or escaped, gets ONE `--` unless a later
-// word already is `--` (bare, quoted or escaped). npx, pnpm, yarn and a direct runner forward their arguments as they
-// are. Both runners' branches append through it; the Vitest branch asks the gate's parser only whether the reporter
-// can be forwarded at all (V5), since that parser's own separator reads the raw text.
-const SHELL_TOKEN = /(?:[^\s'"\\&|;<>]+|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+|[&|;<>]+/g;
-const unquoted = (token: string): string => token.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
-  (_all, single, double, escaped) => single ?? (double !== undefined ? double.replace(/\\(["\\$`])/g, "$1") : escaped));
-export function npmForwarded(testCmd: string): string {
-  const raw = testCmd.match(SHELL_TOKEN) ?? [];
-  let manager = 0;
-  while (/^[A-Za-z_]\w*=/.test(raw[manager] ?? "")) manager++;
-  const argv = raw.slice(manager).map(unquoted);
-  return argv[0] === "npm" && !argv.includes("--") ? `${testCmd} --` : testCmd;
 }
 
 /** The suite file's path inside the worktree, or undefined when it is absent, outside or not a regular file. */
@@ -70,9 +52,11 @@ function wholeGreenRun(report: TestReport, nonce: string, file: string): boolean
     && Object.values(completed).every((module) => module.status !== "failed" && !module.tests?.failed && !module.failures?.length);
 }
 
-/** The single-title filter's rule, held at real boundaries: the title is the test's own name, or ends with it from some enclosing suite on. */
-const carriesTitle = (path: unknown, title: string): boolean =>
-  Array.isArray(path) && path.every((name) => typeof name === "string") && path.some((_, from) => path.slice(from).join(" ") === title);
+/** The single-title filter's rule, held at real boundaries: the title is the test's own name, or ends with it from some enclosing suite on.
+ * A test can also carry the criterion's line as its name, "test: " included: agents often copy it so. */
+export const carriesTitle = (path: unknown, title: string): boolean =>
+  Array.isArray(path) && path.every((name) => typeof name === "string")
+  && (path.at(-1) === `test: ${title}` || path.some((_, from) => path.slice(from).join(" ") === title));
 
 /**
  * ORACLE-BATCH: run several named tests of one suite file in one launch of the runner. It can only ever prove passes. A
@@ -81,8 +65,8 @@ const carriesTitle = (path: unknown, title: string): boolean =>
  * evidence decides nothing: its titles run alone, as they always did, and that result stands. Titles that name no file
  * are never shared: their launch uses the repository's own reporters, and this one has to replace them.
  *
- * NAMED RESIDUAL: the titles of one launch are judged together. One that needs another before it, or a limit the runner
- * applies to a whole launch, such as a coverage threshold, can pass here and fail alone. What a launch that decided
+ * NAMED RESIDUAL: the titles of one launch are judged together. One that needs another before it can pass here and fail
+ * alone. A limit on coverage is for the whole suite, so no launch of named tests measures any. What a launch that decided
  * nothing left in the checkout stays there for the ones that follow. The full test gate also judges them together, so
  * nothing merges on less than it did.
  */
@@ -114,8 +98,8 @@ export async function runSharedOracles(
       const reportPath = join(dir, `test-report-${nonce}.json`);
       // Bound to this launch in its own source, so no test it runs, and no runner such a test starts, inherits the sink.
       writeFileSync(reporterPath, testReporterSource({ path: reportPath, nonce, titles: true, only: join(realpathSync(worktree), key) }));
-      const filter = `-t ${shq(`(^| )(?:${group.map(escapeRegExp).join("|")})$`)} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
-      const r = await run(`${npmForwarded(testCmd)} ${shq(landing)} ${filter}`, manifestChildEnv(worktree));
+      const filter = `-t ${shq(`(^| )(?:${group.map(escapeRegExp).join("|")})$`)}${withoutCoverage(testCmd, worktree)} --reporter=${shq(reporterPath)}`;
+      const r = await run(`${npmForwarded(testCmd, worktree)} ${shq(landing)} ${filter}`, manifestChildEnv(worktree));
       if (r.oracleCleanup) return { blocked: r };
       if (r.cancelled) return { passed };
       if (r.code !== 0 || r.timedOut || r.signalExit) continue;

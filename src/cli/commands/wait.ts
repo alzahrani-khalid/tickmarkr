@@ -7,11 +7,12 @@ import { SEAT_MARKER_ENV } from "../../drivers/host-env.js";
 import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { decisionCommands, permittedDecisionVerbs } from "../../run/decision-verbs.js";
-import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, supersededByRun, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
+import { classifyJournalCursor, journalPublicationMetadata, effectiveEvents, fatalRunEndCause, parseJournalText, parseRunId, physicalLine, removedTasks, scopeDefinitionHash, supersededByRun, visibleControls, withPhysicalLine, type JournalEvent, type JournalSnapshot } from "../../run/journal.js";
 import { DISK_PAUSE } from "../../run/disk-space.js";
 import { currentRuntimeStop, currentStop } from "../../run/node-runtime.js";
 import { runLockOwner } from "../../run/lock.js";
 import { commandHelp, hasHelpFlag } from "../help.js";
+import { parkNow } from "../../run/newest-park.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
 import { daemonLiveness, observedSuccessor, foreignHostText, recordProjection, statusRecord, statusRunInputs, sanitizeTaskText } from "./status.js";
@@ -185,12 +186,13 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
   const states = new Map(operator.tasks.map(task => [task.id, task]));
   const { summaries } = recordProjection(record, graph, () => !supersededBy && daemon !== "dead", supersededBy);
   const decisions = supersededBy ? [] : graph.tasks.flatMap(task => {
-    const park = states.get(task.id)?.state === "human" ? newestPark(events, task.id) : undefined;
-    return park ? [{ taskId: task.id, park, verbs: permittedDecisionVerbs(park), ...decisionCommands(runId, task.id, park) }] : [];
+    const newest = states.get(task.id)?.state === "human" ? newestPark(events, task.id) : undefined;
+    const park = newest && parkNow(newest, task);
+    return park ? [{ taskId: task.id, definition: scopeDefinitionHash(task), park, verbs: permittedDecisionVerbs(park), ...decisionCommands(runId, task.id, park) }] : [];
   });
-  const parks = decisions.map(({ taskId, park, commands, noDecision }) => ({
+  const parks = decisions.map(({ taskId, definition, park, commands, noDecision }) => ({
     taskId, kind: park.kind ?? null, reason: park.reason ?? null, token: parkToken(park) ?? null,
-    commands: [...commands], noDecision,
+    commands: [...commands], noDecision, definition,
   }));
   let approvalWindow: StatusSnapshot["approvalWindow"] = null;
   for (const row of events) {
@@ -214,7 +216,7 @@ function snapshot(cwd: string, runId: string, tail: JournalTail, observedAt: num
       outstanding: !readable ? { known: false, reason: "complete journal holds an invalid line" }
         : operator.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
           : { known: true, debt: operator.debt, checks: operator.outstanding },
-    }, approvalWindow: supersededBy || stop !== undefined ? null : approvalWindow, parks,
+    }, approvalWindow: supersededBy || stop !== undefined ? null : approvalWindow, parks, comparable: record.comparable,
     tasks: graph.tasks.map(task => {
       const own = events.filter(row => row.taskId === task.id);
       const dispatch = last(own, "task-dispatch");

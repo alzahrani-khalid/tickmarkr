@@ -4,14 +4,13 @@
 // rows, the loaded tasks (after the resume's scope-amendment replay) and a read of each parked task's work
 // in; the data of the rows the resume appends out. The daemon (which already exceeds the file-size bound)
 // only reads the work, appends these rows and lets its ordinary boundary sweep enact them.
-import { newestPark, type NewestPark } from "../cli/commands/approve.js";
 import { taskDefinitionFingerprint } from "../graph/graph.js";
 import type { Task } from "../graph/schema.js";
 import { decisionCommands } from "./decision-verbs.js";
-import { effectiveDecisions, PARK_KINDS, physicalLine, RECHECK_RELEASE, type JournalEvent } from "./journal.js";
+import { effectiveDecisions, heldSplitParks, PARK_KEPT_EVENT, PARK_KINDS, physicalLine, RECHECK_RELEASE, RESUME_RELEASED_EVENT, type JournalEvent } from "./journal.js";
+import { isTombstonePark, isTombstoneTask, newestPark, type NewestPark } from "./newest-park.js";
 
-/** The kept-park row the resume appends where it may not release (row 372, D-2186). */
-export const PARK_KEPT_EVENT = "graph-change-park-kept";
+export { PARK_KEPT_EVENT };
 export const RELEASED_BY = "resume --graph-changed";
 export const ENDED_PATH = "the run had ended";
 export const STOPPED_PATH = "the run was stopped before it ended";
@@ -41,9 +40,9 @@ export type SplitDecision =
   // pending — execTask's humanGate guard would open a second park over an exempt one, an attempt-cap park's gate
   // replay would run before the cap check (D-2186 add.7, add.11), and an unproved change would run as if released
   // (row 389, D-2186 add.18, D-2187: kept means kept until an operator decision on the park).
-  | { taskId: string; event: typeof PARK_KEPT_EVENT; data: { park: number; reason: string }; hold: true };
+  | { taskId: string; event: typeof PARK_KEPT_EVENT; data: { park: number; reason: string; tombstone?: boolean }; hold: true };
 
-const CLOSES_PARK = new Set(["task-dispatch", "task-done", "task-failed"]);
+const CLOSES_PARK = new Set(["task-dispatch", "task-done", "task-failed", RESUME_RELEASED_EVENT]);
 
 interface Releasable { taskId: string; park: NewestPark & { ts: string }; from: ParkDefinition; to: ParkDefinition; path: string; next: string }
 
@@ -54,46 +53,57 @@ const recordOf = (value: unknown): ParkDefinition | undefined => {
     ? { fingerprint, files: [...files] } : undefined;
 };
 
-const kept = (taskId: string, park: number, reason: string): SplitDecision =>
-  ({ taskId, event: PARK_KEPT_EVENT, data: { park, reason: `park at journal line ${park} kept — ${reason}` }, hold: true });
+/** Records whether the task is a tombstone now where the park itself says otherwise (`newestPark` reads it). */
+const kept = (taskId: string, park: NewestPark, reason: string): SplitDecision => ({
+  taskId, event: PARK_KEPT_EVENT, hold: true, data: {
+    park: park.line, reason: `park at journal line ${park.line} kept — ${reason}`,
+    ...(park.tombstone === isTombstonePark(park.kind, park.reason) ? {} : { tombstone: park.tombstone }),
+  },
+});
 
 /** Every open park's decision, with the releasable ones still waiting on their work read. */
 function classify({ runId, events, tasks, rehash }: SplitReleaseInput): Array<SplitDecision | Releasable> {
   if (!rehash) return [];
   const effective = effectiveDecisions(events);
+  const held = heldSplitParks(events);
   const out: Array<SplitDecision | Releasable> = [];
   for (const task of tasks) {
-    const park = newestPark(events, task.id);
-    if (!park || park.ts === undefined) continue; // no park, or one no decision can bind to: base behaviour
+    const newest = newestPark(events, task.id);
+    if (!newest || newest.ts === undefined) continue; // no park, or one no decision can bind to: base behaviour
+    const from = recordOf(events[newest.index]!.data.definition);
+    const to = parkDefinition(task);
+    const unchanged = from?.fingerprint === to.fingerprint && JSON.stringify(from.files) === JSON.stringify(to.files);
+    // A human-gate park says whether the task it was written for is a tombstone; a task that changed since says it itself.
+    const tombstone = isTombstoneTask(task) || (isTombstonePark(newest.kind, newest.reason) && !(from && !unchanged && task.humanGate));
+    const park = { ...newest, ts: newest.ts, tombstone };
     const after = events.slice(park.index + 1);
     const closed = after.some((e, k) => e.taskId === task.id
       && (CLOSES_PARK.has(e.event) || (e.event === "task-approved" && effective.has(physicalLine(events, park.index + 1 + k)))));
     if (closed) continue; // not an open park — a pending decision or a later dispatch already moved it
     const { commands, noDecision } = decisionCommands(runId, task.id, park);
     const next = commands.length ? `release with ${commands.map(({ command }) => `\`${command}\``).join(" or ")}` : noDecision ?? "no decision is available";
-    const from = recordOf(events[park.index]!.data.definition);
     if (!from) {
-      out.push(kept(task.id, park.line, `the definition at park is unrecorded (the park predates definition records), so no change is proved — ${next}`));
+      out.push(kept(task.id, park, `the definition at park is unrecorded (the park predates definition records), so no change is proved — ${next}`));
       continue;
     }
-    const to = parkDefinition(task);
     // Row 415 (D-2187 add.73): an unchanged definition — fingerprint AND files — keeps its park, of every kind,
     // before the exempt-kind branches. Under a graph-changed resume the recompile's `pending` cannot be told
     // from an operator's graph.json release, so only an operator decision on the park releases it.
-    if (from.fingerprint === to.fingerprint && JSON.stringify(from.files) === JSON.stringify(to.files)) {
-      out.push(kept(task.id, park.line, `definition unchanged — ${next}`));
+    if (unchanged) {
+      out.push(kept(task.id, park, `definition unchanged — ${next}`));
       continue;
     }
     // D-2186 add.7: the spec's approval-before-dispatch gate and an exhausted attempt budget (queue row 388 owns
     // any automatic reset) are operator decisions whatever the definition change. D-2186 add.11: a human-gate park
     // is exempt only while the loaded definition still sets humanGate; one that turns it off is the operator's own
-    // release and dispatches as at the base, with no kept or released row.
-    if (park.kind === "human-gate") {
-      if (task.humanGate) out.push(kept(task.id, park.line, `human-gate park: the spec's approval-before-dispatch gate is never released automatically, whatever its definition change — ${next}`));
+    // release and dispatches as at the base, with no kept or released row. A park that an earlier resume kept is held
+    // until a decision, so that one is released here.
+    if (park.kind === "human-gate" && (task.humanGate || !held.has(task.id))) {
+      if (task.humanGate) out.push(kept(task.id, park, `human-gate park: the spec's approval-before-dispatch gate is never released automatically, whatever its definition change — ${next}`));
       continue;
     }
     if (park.kind === "attempt-cap") {
-      out.push(kept(task.id, park.line, `attempt-cap park: its exhausted attempt budget is refilled only by the operator's fresh-budget approve decision, never by a definition change — ${next}`));
+      out.push(kept(task.id, park, `attempt-cap park: its exhausted attempt budget is refilled only by the operator's fresh-budget approve decision, never by a definition change — ${next}`));
       continue;
     }
     if (!(PARK_KINDS as readonly string[]).includes(park.kind ?? "")) continue; // an unlisted kind keeps the base
@@ -121,7 +131,7 @@ export function decideSplitRelease(input: SplitReleaseInput, work: ReadonlyMap<s
     const read = work.get(c.taskId);
     if (!read || "error" in read || (read.commits > 0 && !read.head)) {
       const why = !read ? "no read was taken" : "error" in read ? read.error : "the read counted commits but named no head";
-      return kept(c.taskId, c.park.line, `reading the task work failed (${why}), so neither a committed head nor its absence is proved — ${c.next}`);
+      return kept(c.taskId, c.park, `reading the task work failed (${why}), so neither a committed head nor its absence is proved — ${c.next}`);
     }
     const recheck = read.commits > 0;
     return {

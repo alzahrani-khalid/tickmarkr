@@ -19,6 +19,8 @@ import { cellWidth, fitCells } from "../../tui/cockpit/width.js";
 import { currentOwed, outstandingText } from "./report.js";
 
 import { assertRefsWritable } from "../../run/git.js";
+import { slotRequestOf } from "../../run/slots.js";
+import { setOnLiveRun } from "./run-set.js";
 // ── the operator event rail (v1.99 T2) ──────────────────────────────────────────────────────────
 // A run's TTY narration is an operator EVENT RAIL, not the journal dump it used to echo. The
 // repetitive worker-contact / worker-status polls and the ungated phase-start rows are the bulk of
@@ -86,6 +88,9 @@ export const RAIL_ROWS: Record<string, { label: string; tone: RailTone }> = {
   "watch-board-lost": { label: "board lost", tone: "attention" },
   "watch-board-reopened": { label: "board reopened", tone: "pass" },
   "watch-board-reopen-failed": { label: "board reopen failed", tone: "fail" },
+  "post-merge-failed": { label: "after the merge", tone: "attention" },
+  "concurrency-changed": { label: "concurrency", tone: "attention" },
+  "concurrency-set-refused": { label: "concurrency kept", tone: "attention" },
   "run-end": { label: "finished", tone: "neutral" },
   "tip-verify": { label: "tip verify", tone: "pass" },
   "tip-verify-failed": { label: "tip verify", tone: "fail" },
@@ -361,6 +366,7 @@ const RAIL_PROJECTION: Record<string, (data: Record<string, unknown>) => string 
   "scope-request": (d) => Array.isArray(d.paths) ? `files[]: ${d.paths.join(", ")}` : undefined,
   // queue row 363 (D-2187 add.3): the pool that had no other eligible channel for the consult reroute
   "reroute-unavailable": (d) => (typeof d.pool === "string" ? `no other eligible channel in ${d.pool}` : undefined),
+  "concurrency-changed": (d) => `to ${d.to}`,
   "graph-rehash": (d) => (typeof d.to === "string" ? `to ${d.to.slice(0, 12)}` : undefined),
   // Queue row 372 (D-2186): the resume's release names the park it ended, the stop path and what it does next
   "task-approved": (d) => {
@@ -563,6 +569,7 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
     args: argv,
     options: {
       concurrency: { type: "string" },
+      set: { type: "string" },
       driver: { type: "string" },
       "route-strict": { type: "boolean" },
       "no-explore": { type: "boolean" },
@@ -571,10 +578,12 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
       supersedes: { type: "string" },
     },
   });
-  if (values.concurrency !== undefined) {
-    const n = Number(values.concurrency);
-    if (!Number.isInteger(n) || n <= 0) throw new Error(`--concurrency must be a positive integer (got ${values.concurrency})`);
+  if (values.set !== undefined) {
+    const other = Object.keys(values).find((name) => name !== "set");
+    if (other) throw new Error(`--set changes the live run and starts none, so it takes no --${other}`);
+    return { out: await setOnLiveRun(values.set, cwd), code: 0 };
   }
+  const concurrency = values.concurrency === undefined ? undefined : slotRequestOf(values.concurrency);
   // Keep invalid input at the argv boundary. In particular, do not cast a string into the closed
   // driver union and accidentally turn an unknown explicit choice into auto-selection.
   const driverOverride = parseDriverOverride(values.driver);
@@ -659,7 +668,7 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
     const narrate = await endpointPreflight(driver, narrationSink(runId));
     const s = await runDaemon(cwd, {
       runId,
-      concurrency: values.concurrency ? Number(values.concurrency) : undefined,
+      concurrency,
       driver: bindNarration(driver, narrate),
       inheritedHcScope: snapshot.inheritedScope,
       mode: flagMode,

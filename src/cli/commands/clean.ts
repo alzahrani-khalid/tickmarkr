@@ -8,17 +8,22 @@ export async function clean(argv: string[], cwd = process.cwd()) {
     options: {
       apply: { type: "boolean" }, json: { type: "boolean" }, run: { type: "string" },
       "archive-staged": { type: "boolean" }, "logs-older-than": { type: "string" },
+      "sessions-older-than": { type: "string" },
     },
   });
   const options = tokens.flatMap(token => token.kind === "option" ? [token.name] : []);
   if (new Set(options).size !== options.length) throw new Error("each option can be supplied only once");
-  const age = values["logs-older-than"];
-  if (age !== undefined && (!/^[1-9]\d*$/.test(age) || !Number.isSafeInteger(Number(age) * 86_400_000))) {
-    throw new Error("--logs-older-than requires a positive whole number of days");
-  }
+  const days = (option: "logs-older-than" | "sessions-older-than") => {
+    const age = values[option];
+    if (age === undefined) return undefined;
+    if (!/^[1-9]\d*$/.test(age) || !Number.isSafeInteger(Number(age) * 86_400_000)) {
+      throw new Error(`--${option} requires a positive whole number of days`);
+    }
+    return Number(age);
+  };
   const result = await cleanRepository(cwd, {
     apply: values.apply, archiveStaged: values["archive-staged"],
-    logDays: age === undefined ? undefined : Number(age),
+    logDays: days("logs-older-than"), sessionDays: days("sessions-older-than"),
     run: values.run === undefined ? undefined : parseRunId(values.run),
   });
   const code = result.items.some(i => i.error) ? 1 : 0;

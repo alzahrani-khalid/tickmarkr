@@ -64,6 +64,8 @@ test("test: build receipts project started completed spawn-failed timed-out canc
     const rows = [dispatch, start("build"), receipt("started"), end];
     expect(project(rows)).toMatchObject({ state: "unconfirmed", phases: [], build: { state: "unresolved" } });
     expect(project([...rows, receipt("completed")]).build.state).toBe("completed");
+    expect(project([...rows, receipt("completed"), event("task-done")]).build.state).toBe("completed");
+    expect(project([...rows, receipt("completed"), event("task-done", { source: "spec" })]).build).toEqual({ state: "start-unrecorded" });
     if (boundary === "run-resume") {
       const resumed = [...rows, event("resume-restore", { attempts: 1 }),
         event("phase-start", { phase: "gates" }), start("build")];

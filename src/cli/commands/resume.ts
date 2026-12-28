@@ -7,6 +7,7 @@ import { formatSummary, runDaemon } from "../../run/daemon.js";
 import { denyPreferCollisionLine, denyPreferCollisions } from "../../route/preference.js";
 import { endpointPreflight, finalRail, narrationSink, bindNarration, summaryGreen } from "./run.js";
 import { assertRefsWritable } from "../../run/git.js";
+import { slotRequestOf } from "../../run/slots.js";
 
 export async function resume(argv: string[], cwd = process.cwd()): Promise<{ out: string; code: number }> {
   const { values, positionals } = parseArgs({
@@ -16,12 +17,14 @@ export async function resume(argv: string[], cwd = process.cwd()): Promise<{ out
       "retry-failed": { type: "boolean" },
       readmit: { type: "string", multiple: true },
       driver: { type: "string" },
+      concurrency: { type: "string" },
     },
     allowPositionals: true,
   });
   const runId = positionals[0];
-  if (!runId) throw new Error("usage: tickmarkr resume <run-id> [--graph-changed] [--retry-failed] [--readmit <adapter:model>]... [--driver <auto|herdr|subprocess|orca|herdr-app|rex>]");
+  if (!runId) throw new Error("usage: tickmarkr resume <run-id> [--graph-changed] [--retry-failed] [--readmit <adapter:model>]... [--driver <auto|herdr|subprocess|orca|herdr-app|rex>] [--concurrency <N|auto>]");
   const driverOverride = parseDriverOverride(values.driver);
+  const concurrency = values.concurrency === undefined ? undefined : slotRequestOf(values.concurrency);
   // T3: --graph-changed is the operator's audited release of the engagement-identity guard (Sol #2 /
   // Fable F2) — the daemon refuses a mismatched/unbound journal unless this is set, then journals a
   // graph-rehash event naming both hashes. Strip the flag before runId resolution so a bare id still wins.
@@ -54,6 +57,7 @@ export async function resume(argv: string[], cwd = process.cwd()): Promise<{ out
     graphChanged,
     retryFailed,
     readmit,
+    concurrency,
     // bound to the same sink the daemon gets, so a driver-journaled recovery reaches this rail too
     driver: bindNarration(driver, narrate),
     inheritedHcScope: snapshot.inheritedScope,

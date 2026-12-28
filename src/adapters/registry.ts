@@ -18,6 +18,7 @@ import { KIMI_DOCTOR_TURN_MODEL, KIMI_DOCTOR_TURN_TIMEOUT_MS, type KimiDoctorTur
 import { sealHerdrEnv } from "../drivers/subprocess.js";
 import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv, agentShellCommand } from "../drivers/agent-env.js";
+import { throwIfStopped, unattended } from "../run/execution-budget.js";
 import {
   catalogEntries, isNativeCliDrive, projectCliEntries, SHIPPED_CLI_CATALOG,
   type CatalogEntriesOptions, type CliEntry, type DeclarativeCliDrive, type ModelIdField,
@@ -506,7 +507,8 @@ export function offlineAdapters(adapters: WorkerAdapter[]): WorkerAdapter[] {
 export async function probeAll(adapters: WorkerAdapter[], opts: { cwd?: string } = {}): Promise<Record<string, AuthHealth>> {
   const cwd = opts.cwd ?? process.cwd();
   const out: Record<string, AuthHealth> = {};
-  await Promise.all(adapters.map(async (a) => {
+  // Version and model listings block the event loop for seconds each, and a signal with it. They ask no model.
+  await unattended(() => Promise.all(adapters.map(async (a) => {
     let h = await a.probe();
     const bin = a.hardcodedFlags?.binary;
     if (bin) {
@@ -517,13 +519,15 @@ export async function probeAll(adapters: WorkerAdapter[], opts: { cwd?: string }
       if (!shell.installed) h = { ...h, installed: false, authed: false, note: shell.note };
     }
     out[a.id] = h;
-  }));
+  })));
   return out;
 }
 
 const MODEL_PROBE_PROMPT = "Reply with exactly OK and nothing else.";
 // 60s: a healthy MCP-free codex probe measured 29.9s round-trip (2026-07-15) — 30s had zero headroom.
 const MODEL_PROBE_TIMEOUT_MS = 60000;
+// Row 609: Claude Code keeps no session file of a probe, whose folder is gone when it ends. Other CLIs do not read this.
+const NO_SESSION_FILES = { CLAUDE_CODE_SKIP_PROMPT_HISTORY: "1" };
 // Auth-words only match when tied to a failure word; bare "auth"/"OAuth"/"authored" never fail (v1.27 T2).
 // OBS-150: the 4xx alternative must refuse digit-group context. Bare `\b4\d\d\b` matched "485" inside the
 // token footer "tokens used 26,485" and failed a HEALTHY probe closed — a ~1-in-10 dice roll on EVERY model
@@ -654,7 +658,7 @@ export async function probeModels(
   // model (e.g. opencode glm-5.2) costs one 30s attempt instead of two every run.
   const priorHealth = readDoctor(repoRoot);
   const scope = probeScope(cfg, opts, priorHealth);
-  await Promise.all(adapters.map(async (a) => {
+  await allDone(adapters.map(async (a) => {
     const h = health[a.id];
     if (!h?.installed) return;
     const eligible = a.id === "freehand" ? new Set(a.channels(cfg).map((c) => c.model)) : undefined;
@@ -667,6 +671,7 @@ export async function probeModels(
     const runProbes = async (probeRoot: string) => {
       const verdicts: Record<string, ProbedModelAuth> = {};
       const store = (model: string, verdict: ProbedModelAuth) => {
+        throwIfStopped(); // a probe that was cut short failed for no reason of the model's
         verdicts[model] = verdict;
         onProgress?.(a.id, model, probeModelStatus(verdict), verdict.durationMs);
       };
@@ -684,7 +689,7 @@ export async function probeModels(
           try {
             const promptFile = join(promptDir, "probe.md");
             writeFileSync(promptFile, MODEL_PROBE_PROMPT);
-            const r = await sh(a.headlessCommand(promptFile, model), probeRoot, MODEL_PROBE_TIMEOUT_MS, { env: agentEnv() }); // queue row 367
+            const r = await sh(a.headlessCommand(promptFile, model), probeRoot, MODEL_PROBE_TIMEOUT_MS, { env: agentEnv({ ...process.env, ...NO_SESSION_FILES }) }); // queue row 367
             // T2 rule unchanged: a prior doctor.json timeout skips the retry — a persistently dead
             // model (e.g. opencode glm-5.2) costs one attempt instead of two every run.
             if (r.timedOut && !retry && priorModelAuth?.[model]?.reason?.includes("timed out") === true) {
@@ -756,7 +761,13 @@ async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<v
       await fn(item);
     }
   });
-  await Promise.all(workers);
+  await allDone(workers);
+}
+
+/** Like Promise.all, but a failure waits for the others: each removes what it made. */
+async function allDone(work: Promise<void>[]): Promise<void> {
+  const failed = (await Promise.allSettled(work)).find((end) => end.status === "rejected");
+  if (failed) throw failed.reason;
 }
 
 const doctorPath = (repoRoot: string) => join(repoRoot, stateDirName(repoRoot), "doctor.json");

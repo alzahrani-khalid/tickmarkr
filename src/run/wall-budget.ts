@@ -57,7 +57,7 @@ const invocationsOf = (data: Record<string, unknown>) =>
 // Rows another process writes around a restart — the operator's approval, the resuming daemon's
 // reclaim and rehash audit — so the prior engagement's own last row is the one before them.
 // ponytail: a closed list; a new out-of-engagement writer lengthens the interruption it precedes.
-const OUTSIDE_ENGAGEMENT = new Set(["task-approved", "graph-rehash", "lock-reclaimed", "superseded", "worktree-removed", "worktree-removal-failed"]);
+const OUTSIDE_ENGAGEMENT = new Set(["task-approved", "concurrency-set", "graph-rehash", "lock-reclaimed", "superseded", "worktree-removed", "worktree-removal-failed"]);
 const outsideEngagement = (e: JournalEvent): boolean =>
   OUTSIDE_ENGAGEMENT.has(e.event) || (e.event === "worktree-preserved" && e.data.by !== undefined)
   || (e.event === "exit-cause" && e.data.cause === "unclean");

@@ -591,6 +591,9 @@
               "string",
               "null"
             ]
+          },
+          "definition": {
+            "type": "string"
           }
         },
         "required": [
@@ -603,6 +606,9 @@
         ],
         "additionalProperties": false
       }
+    },
+    "comparable": {
+      "type": "boolean"
     },
     "removed": {
       "type": "array",

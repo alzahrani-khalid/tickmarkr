@@ -29,8 +29,11 @@ describe("test criterion landing suite (OBS-1064, T8)", () => {
     expect(graphPath(dir)).toContain(dir);
   });
 
-  test("a landing naming a path outside the collectable test glob refuses the compile naming the task plus the item, so a landing no runner could collect compiled as valid fails", () => {
-    expect(() => compileSpec("src/x.spec.ts")).toThrow(CompileError);
-    expect(() => compileSpec("src/x.spec.ts")).toThrow(/T1.*item 1.*src\/x\.spec\.ts.*tests\/\*\*\/\*\.test\.ts/s);
+  test("a landing that no runner could collect refuses the compile naming the task plus the item, so a landing in another language or a pattern compiled as valid fails", () => {
+    expect(() => compileSpec("src/x.spec.py")).toThrow(CompileError);
+    expect(() => compileSpec("src/x.spec.py")).toThrow(/T1.*item 1.*src\/x\.spec\.py.*no JavaScript or TypeScript file/s);
+    for (const pattern of ["tests/**/*.test.ts", "tests/price?.test.ts"]) expect(() => compileSpec(pattern)).toThrow(/T1.*item 1.*which is a pattern/s);
+    // v2.50.0: the project's own layout counts, not tickmarkr's.
+    expect(compileSpec("src/x.spec.ts").graph.tasks[0].acceptance[0]).toMatchObject({ landing: "src/x.spec.ts" });
   });
 });

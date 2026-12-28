@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { allAdapters, discoverChannelIdentities, discoverChannels, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
 import { globalConfigDir, loadConfigWithMode, parseVerifyOverlay, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig, type VerifyOverlay, type VerifyOverlayRecord } from "../../config/config.js";
-import { captureBaseline, staleFileCountCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
+import { captureBaseline, staleFileCountCommands, unlistedCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
 import { getVerdictStore, lockfileKeyBytes, runnerInputsHash } from "../../gates/cache.js";
 import { gateReviewerFloor, modelProvider } from "../../gates/review.js";
 import { runGates } from "../../gates/run-gates.js";
@@ -18,16 +18,17 @@ import { getTask, loadGraph } from "../../graph/graph.js";
 import { GATE_NAMES, validateGraph, type AcceptanceItem, type GateName, type RunGraph, type Task } from "../../graph/schema.js";
 import { exclusionCollector } from "../../route/preference.js";
 import { effectiveReviewPool } from "../../route/seat-resolver.js";
-import { executionSignal } from "../../run/execution-budget.js";
+import { executionSignal, pastStopping, throwIfStopped, withoutExecutionBudget } from "../../run/execution-budget.js";
 import { assertCheckoutRefStore } from "../../run/git-trust.js";
 import { addDetachedWorktree, gitSync, linkNodeModules, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
 import {
-  effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
+  decidedOn, effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
   supersedeContainment, type JournalEvent, type OwedCheck, type OwedFold, type OwedSupersede,
 } from "../../run/journal.js";
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
 import { withApprovalRecoveryLock } from "../../run/lock.js";
-import { LAUNCHSERVICES_PORT_STOP, probeLaunchServicesPorts, recordLaunchServices } from "../../run/launchservices-check.js";
+import { defaultBase, repositoryGap } from "../repository-gap.js";
+import { LAUNCHSERVICES_PORT_ADVISORY, LAUNCHSERVICES_PORT_STOP, probeLaunchServicesPorts, recordLaunchServices } from "../../run/launchservices-check.js";
 import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF } from "../../run/outcome.js";
 import { recordedTestIntent, resolveTestIntent } from "../../run/test-intent.js";
 import { withRulings } from "../../run/rulings.js";
@@ -160,11 +161,11 @@ function originalClosure(events: JournalEvent[], cwd: string, id: string, supers
       && Array.isArray(row.data.ids) && row.data.ids[0] === id
       && row.data.artifactPath === superseded.artifactPath && row.data.artifactSha256 === superseded.artifactSha256);
   }
-  // The fold exposes discharge IDs. Find the first row that actually closed this ID, even if
-  // an earlier attempted discharge named it but failed the fold's proof checks.
-  return events.find((row, index) => row.event === OWED_DISCHARGE_EVENT
-    && Array.isArray(row.data.ids) && row.data.ids.includes(id)
-    && foldOwedChecks(events.slice(0, index + 1), cwd).discharged.includes(id));
+  // The fold exposes discharge IDs. Find the row that actually closed this ID: an earlier attempted discharge can have
+  // named it but failed the fold's proof checks, or closed it for a task that has changed since.
+  const closed = (end: number) => foldOwedChecks(events.slice(0, end), cwd).discharged.includes(id);
+  return events.filter((row, index) => row.event === OWED_DISCHARGE_EVENT
+    && Array.isArray(row.data.ids) && row.data.ids.includes(id) && closed(index + 1) && !closed(index)).at(-1);
 }
 
 const isScopedClosure = (row: JournalEvent) => Boolean(row.data.configOverlay)
@@ -334,12 +335,17 @@ async function warnWideTaskRange(cwd: string, stateRoot: string, taskId: string,
 
 export const SUPERSEDE_RECOVERY = "compile the run's spec as it was when the check was waived, so the current graph carries the task, then run supersede again";
 
+/** The waiver a check is owed for: the same work can be waived again after its task changed, for the same check, and the last one that counts is it. */
+const waiverOf = (id: string, events: readonly JournalEvent[]): JournalEvent | undefined =>
+  effectiveEvents(events).filter((e) => e.event === "task-approved" && (e.data.obligation as { id?: unknown } | undefined)?.id === id).at(-1);
+
 /**
  * Row 339 (D-2181 D5): the owed task's definition from the FIRST source whose criteria digest AND files equal the
  * obligation's — the run's start snapshot with its journal's approved scope amendments replayed, then the current
  * compiled graph. A source never relaxes the match; each that fails is named. Returns the task, or every failure.
+ * A waiver that named its task's definition is matched on that too: its goal and rulings are what the check owes.
  */
-function supersedeSource(o: OwedCheck, journal: Journal, graphRoot: string): Task | string[] {
+function supersedeSource(o: OwedCheck, journal: Journal, graphRoot: string, events: readonly JournalEvent[]): Task | string[] {
   const snapshot = join(journal.dir, "graph.json");
   const sources: Array<[string, () => RunGraph]> = [
     [`run snapshot ${snapshot} (approved scope amendments replayed)`, () => {
@@ -351,11 +357,13 @@ function supersedeSource(o: OwedCheck, journal: Journal, graphRoot: string): Tas
     ["current compiled graph", () => loadGraph(graphRoot)],
   ];
   const failures: string[] = [];
+  const waiver = waiverOf(o.id, events);
   for (const [name, read] of sources) {
     let task: Task | undefined;
     try { task = read().tasks.find((t) => t.id === o.taskId); } catch (error) { failures.push(`${name}: ${(error as Error).message.split("\n")[0]}`); continue; }
     const why = !task ? `no task ${o.taskId}` : [owedCriteria(task.acceptance) !== o.criteria ? "criteria digest differs" : "",
-      JSON.stringify(task.files) !== JSON.stringify(o.files) ? "files differ" : ""].filter(Boolean).join(" and ");
+      JSON.stringify(task.files) !== JSON.stringify(o.files) ? "files differ" : "",
+      waiver && !decidedOn(waiver, task, events) ? "it is not the task the check was waived for" : ""].filter(Boolean).join(" and ");
     if (task && !why) return task;
     failures.push(`${name}: ${why}`);
   }
@@ -477,9 +485,18 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
 
   const overlayPath = values["config-overlay"];
   const verifyOverlay = overlayPath === undefined ? undefined : readVerifyOverlay(overlayPath, cwd, noLazy);
+  if (!routed) {
+    const gap = await repositoryGap(cwd);
+    if (gap) throw new Error(`${gap}. verify checks what a branch adds to another one.`);
+    if (!values.record && !argv.some((arg) => arg === "--base" || arg.startsWith("--base="))) {
+      const base = await defaultBase(cwd);
+      if (base !== values.base) console.error(`verify: no branch main here; comparing with ${base} (--base names another)`);
+      values.base = base;
+    }
+  }
   const portProbe = await probeLaunchServicesPorts({ requireTop: true });
   const ports = portProbe.ports;
-  if (!routed && (ports.status === "read" || ports.status === "unknown")) {
+  if (!routed && (ports.status === "read" ? ports.count >= LAUNCHSERVICES_PORT_ADVISORY : ports.status === "unknown")) {
     console.error(`verify: ports ${ports.status === "read" ? ports.count : "unknown"}`);
   }
   if (ports.status === "read" && ports.count >= LAUNCHSERVICES_PORT_STOP) {
@@ -527,7 +544,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   };
   // Row 339 (D-2181 D5): bind the one owed check before any seat or capture is spent. A closed check answers with its
   // own closure; anything else that cannot bind refuses with the run journal untouched.
-  let sup: { journal: Journal; fold: OwedFold; o: OwedCheck; task: Task } | undefined;
+  let sup: { journal: Journal; fold: OwedFold; o: OwedCheck; task: Task; waiver?: JournalEvent } | undefined;
   const supRefuse = (fold: OwedFold, why: string, recover: string[] = []) => supersedeExit(2, [`verify --supersede refused: ${why}`, ...recover, debtLine(fold)],
     { debt: fold.debt, refused: why, ...(recover.length ? { recover } : {}) });
   if (values.supersede !== undefined) {
@@ -549,9 +566,9 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     if (!fold.known) return refuse("the run's owed-check debt is unknown (legacy, missing or malformed evidence)");
     if (values.files?.length) return refuse(`a supersede gates the recorded scope of ${o.taskId}; --files cannot replace it`);
     if (values.baseline) return refuse("a supersede captures its own baseline; --baseline cannot supply one");
-    const source = supersedeSource(o, journal, fileRoot("graph.json"));
+    const source = supersedeSource(o, journal, fileRoot("graph.json"), events);
     if (Array.isArray(source)) return refuse(`no task definition binds check ${o.id}'s criteria digest and files — ${source.join("; ")}\n${SUPERSEDE_RECOVERY}`);
-    sup = { journal, fold, o, task: source };
+    sup = { journal, fold, o, task: source, waiver: waiverOf(o.id, events) };
   }
   const head = (await ownGitOk("git rev-parse HEAD", cwd, noLazy)).trim();
   // The latch reads HEAD's reflog through git as a validated witness, refuses before capture when it
@@ -611,6 +628,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     goal = t.goal;
     outOfScope = t.outOfScope;
   } else if (values.criteria) {
+    if (routed?.criteria === undefined && !existsSync(values.criteria)) throw new Error(`--criteria ${values.criteria}: no such file`);
     acceptance = parseCriteria(routed?.criteria ?? readFileSync(values.criteria, "utf8"));
     if (!acceptance.length) throw new Error(`--criteria ${values.criteria}: no criteria found (bullets or command:/test:/judge: lines)`);
   }
@@ -640,7 +658,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // Row 419: only `--record <run>` binds a run, so only then does the brief carry that run's rulings for
   // the task — with or without --supersede. A task id alone never guesses a run (runs reuse task ids).
   const ruled = values.record && values.task
-    ? withRulings(task, (sup?.journal ?? Journal.open(stateRoot, values.record)).read(), values.task) : task;
+    ? withRulings(task, (sup?.journal ?? Journal.open(stateRoot, values.record)).read(), values.task, sup?.task ?? compiledTask) : task;
 
   const resolvedTest = resolveTestIntent(cwd, cfg);
   const { commands } = resolvedTest;
@@ -727,7 +745,10 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     }
     if (!owed.length) return refuseDischarge(`${mergeBase.slice(0, 12)}..${head.slice(0, 12)} is neither an owed check's exact range nor a validated integration merge of it (ambiguous or rewritten history is refused)`);
   }
+  const owedFor = new Map<string, unknown>(); // the definition of the task that each check was waived for
+  if (sup) owedFor.set(sup.o.id, sup.waiver?.data.definition);
   if (owed.length && !sup) {
+    const waivers = recordEvents!;
     // The evidence is the obligation's own: its task's scope against a baseline this invocation captures.
     if (values.files?.length) return refuseDischarge(`a discharge gates the recorded scope of ${values.task}; --files cannot replace it`);
     if (values.baseline) return refuseDischarge("a discharge captures its own baseline; --baseline cannot supply one");
@@ -735,6 +756,9 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       if (JSON.stringify(files) !== JSON.stringify(o.files)) return refuseDischarge(`check ${o.id} bound another file scope than ${values.task}'s current one`);
       if (!gates.includes(o.gate)) return refuseDischarge(`check ${o.id} requires the ${o.gate} gate, which this invocation skips`);
       if (owedCriteria(acceptance) !== o.criteria) return refuseDischarge(`check ${o.id} bound other acceptance criteria than ${values.task}'s current ones`);
+      const waiver = waiverOf(o.id, waivers);
+      if (waiver && !decidedOn(waiver, compiledTask, waivers)) return refuseDischarge(`check ${o.id} was waived for ${values.task} before it changed — compile the run's spec as it was then, and run this again`);
+      owedFor.set(o.id, waiver?.data.definition);
     }
   }
 
@@ -926,6 +950,11 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
         console.error(`verify: cached baseline's file count for ${stale.join(", ")} is not manifest-derived; it will be recaptured`);
         cached = undefined;
       }
+      const unlisted = cached ? unlistedCommands(cached, subset, cwd) : [];
+      if (unlisted.length) {
+        console.error(`verify: cached baseline for ${unlisted.join(", ")} was taken before tickmarkr read the failed tests by name; it will be recaptured`);
+        cached = undefined;
+      }
       if (!cached) rmSync(cachePath, { force: true });
     }
     if (cached) {
@@ -951,6 +980,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       linkNodeModules(cwd, baseDir, { force: true });
       const baseline = await captureBaseline(baseDir, subset, { priors });
       if (baseline.refusal) return baseline;
+      throwIfStopped();
       const missing = verdictlessCommands(baseline, subset);
       if (missing.length) {
         const measurements = Object.fromEntries(missing.map(name => [name, {
@@ -964,7 +994,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       }
       return baseline;
     } finally {
-      await removeWorktree(cwd, baseDir);
+      await withoutExecutionBudget(() => removeWorktree(cwd, baseDir));
     }
   }
 
@@ -988,6 +1018,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     verificationScope: "standalone", testProof, artifactDir, stateDir: stage.stateDir,
     ...(reviewerKey !== undefined ? { reviewHead: head } : {}),
     onGate: async (e) => {
+      throwIfStopped(); // before a stopped gate is announced as red
       // Every gate boundary re-validates (and latches) the subject: see subjectChange below.
       if (e.phase !== "note") {
         const changed = await subjectChange();
@@ -1019,52 +1050,59 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   });
   const stage = stageVerdicts(stateRoot, artifactDir, head, subjectChange);
   const cheapGates = gates.filter((g) => !leased.includes(g));
-  const changedBefore = await subjectChange();
-  let results: GateResult[] = changedBefore
-    ? [{ gate: cheapGates[0]!, pass: false, details: refusedSubject(changedBefore), meta: { subjectChanged: changedBefore } }]
-    : await gateRun(cheapGates, cheapBaseline);
-  // Latch a change before the leased phase. The final boundary withdraws all affected rows.
-  const changedBetween = await subjectChange();
+  let results: GateResult[] = [];
+  try {
+    const changedBefore = await subjectChange();
+    results = changedBefore
+      ? [{ gate: cheapGates[0]!, pass: false, details: refusedSubject(changedBefore), meta: { subjectChanged: changedBefore } }]
+      : await gateRun(cheapGates, cheapBaseline);
+    // Latch a change before the leased phase. The final boundary withdraws all affected rows.
+    const changedBetween = await subjectChange();
 
-  if (leased.length && !changedBetween && complete(results, cheapGates)) {
-    // ...and the suite must measure those same bytes: its green may only join the AND verdict if they still hold.
-    const refused = (why: string) => `refusing the suite verdict: the candidate changed between semantic completion and suite completion, so no one subject carries every gate — ${why}`;
-    // OBS-1042: one runner root per repository across every linked worktree — the suite baseline and
-    // the candidate suite run under a reservation keyed on the common git dir; a waiter says who holds it.
-    const suite = await withRepositoryLease(cwd, async (): Promise<GateResult[]> => {
-      const before = await subjectChange();
-      if (before) return [{ gate: "test", pass: false, details: refused(before), meta: { subjectChanged: before } }];
-      let rows: GateResult[];
-      if (manifested) {
-        // Contract C resolves here, inside the reservation, immediately before the candidate job.
-        const cachePath = baselineCachePath(cwd, mergeBase, suiteCommands);
-        const ceiling = resolveManifestedCeiling(cachePath, suiteCommands, cwd);
-        if (!routed) console.error(ceilingLine(ceiling));
-        rows = (await gateRun(leased, manifestedBaseline(ceiling))).map((row) => manifestedRow(row, ceiling, cachePath, mergeBase));
-      } else {
-        const baseline = await baselineFor(suiteCommands);
-        // The earlier gates already answered: a refused suite baseline is the test gate's red, and it
-        // joins their rows in the one verdict and artifact rather than discarding them.
-        if (baseline.refusal) return [{ gate: "test", pass: false, details: baseline.refusal, meta: { infra: true, classification: "infra", retryable: false, kind: "workspace-dependency" } }];
-        rows = await gateRun(leased, baseline);
-      }
-      const after = await subjectChange();
-      return after ? rows.map((r) => ({ ...r, pass: false, details: `${refused(after)}\n${r.details}`, meta: { ...r.meta, subjectChanged: after } })) : rows;
-    }, {
-      signal: executionSignal(),
-      orphanBoundMs: REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: REPOSITORY_LEASE_WAIT_REPEAT_MS,
-      onWait: (holder, blockers) => {
-        console.error(`verify: waiting for the repository's runner lease ${describeLeaseWait(holder, blockers)}`);
-        const wait = { holderPid: holder.pid, holderCwd: holder.cwd, ...(blockers ? { blockers } : {}), ...overlayEvidence };
-        // Row 339 (D-2181 D5): a supersede's audit rows wait for its closure; a refusal leaves the journal byte-identical.
-        if (sup || reviewerKey !== undefined || (verifyOverlay && owed.length)) deferred.push(["suite-wait", wait]);
-        else recordJournal?.append("suite-wait", values.task ?? "VERIFY", wait);
-      },
-    }).catch((error: unknown): GateResult[] => {
-      if (!(error instanceof LeaseOrphanTimeout)) throw error;
-      return [{ gate: "test", ...leaseOrphanFailure(error) }];
-    });
-    results = [...results, ...suite].sort((a, b) => GATE_NAMES.indexOf(a.gate as GateName) - GATE_NAMES.indexOf(b.gate as GateName));
+    if (leased.length && !changedBetween && complete(results, cheapGates)) {
+      // ...and the suite must measure those same bytes: its green may only join the AND verdict if they still hold.
+      const refused = (why: string) => `refusing the suite verdict: the candidate changed between semantic completion and suite completion, so no one subject carries every gate — ${why}`;
+      // OBS-1042: one runner root per repository across every linked worktree — the suite baseline and
+      // the candidate suite run under a reservation keyed on the common git dir; a waiter says who holds it.
+      const suite = await withRepositoryLease(cwd, async (): Promise<GateResult[]> => {
+        const before = await subjectChange();
+        if (before) return [{ gate: "test", pass: false, details: refused(before), meta: { subjectChanged: before } }];
+        let rows: GateResult[];
+        if (manifested) {
+          // Contract C resolves here, inside the reservation, immediately before the candidate job.
+          const cachePath = baselineCachePath(cwd, mergeBase, suiteCommands);
+          const ceiling = resolveManifestedCeiling(cachePath, suiteCommands, cwd);
+          if (!routed) console.error(ceilingLine(ceiling));
+          rows = (await gateRun(leased, manifestedBaseline(ceiling))).map((row) => manifestedRow(row, ceiling, cachePath, mergeBase));
+        } else {
+          const baseline = await baselineFor(suiteCommands);
+          // The earlier gates already answered: a refused suite baseline is the test gate's red, and it
+          // joins their rows in the one verdict and artifact rather than discarding them.
+          if (baseline.refusal) return [{ gate: "test", pass: false, details: baseline.refusal, meta: { infra: true, classification: "infra", retryable: false, kind: "workspace-dependency" } }];
+          rows = await gateRun(leased, baseline);
+        }
+        const after = await subjectChange();
+        return after ? rows.map((r) => ({ ...r, pass: false, details: `${refused(after)}\n${r.details}`, meta: { ...r.meta, subjectChanged: after } })) : rows;
+      }, {
+        signal: executionSignal(),
+        orphanBoundMs: REPOSITORY_LEASE_ORPHAN_BOUND_MS, waitRepeatMs: REPOSITORY_LEASE_WAIT_REPEAT_MS,
+        onWait: (holder, blockers) => {
+          console.error(`verify: waiting for the repository's runner lease ${describeLeaseWait(holder, blockers)}`);
+          const wait = { holderPid: holder.pid, holderCwd: holder.cwd, ...(blockers ? { blockers } : {}), ...overlayEvidence };
+          // Row 339 (D-2181 D5): a supersede's audit rows wait for its closure; a refusal leaves the journal byte-identical.
+          if (sup || reviewerKey !== undefined || (verifyOverlay && owed.length)) deferred.push(["suite-wait", wait]);
+          else recordJournal?.append("suite-wait", values.task ?? "VERIFY", wait);
+        },
+      }).catch((error: unknown): GateResult[] => {
+        if (!(error instanceof LeaseOrphanTimeout)) throw error;
+        return [{ gate: "test", ...leaseOrphanFailure(error) }];
+      });
+      results = [...results, ...suite].sort((a, b) => GATE_NAMES.indexOf(a.gate as GateName) - GATE_NAMES.indexOf(b.gate as GateName));
+    }
+    pastStopping(); // row 607: a stop before this publishes nothing, for a stopped gate's row is no verdict
+  } catch (error) {
+    stage.discard();
+    throw error;
   }
 
   // The last boundary. A change latched anywhere above refuses every row (so nothing is discharged) and
@@ -1107,6 +1145,9 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // already accepts it: verify never writes a proof that would turn known debt into unknown debt.
   let dischargeRefusal: string | undefined;
   let priorClosure = false;
+  /** Set when a check has another waiver now than the one this invocation read. */
+  const waivedAgain = (events: readonly JournalEvent[]) => owed.some(({ id }) => (sup ? JSON.stringify(waiverOf(id, events)) !== JSON.stringify(sup.waiver)
+    : waiverOf(id, events)?.data.definition !== owedFor.get(id))) ? `the check was waived again since, so run ${sup ? "supersede" : "this"} again` : undefined;
   let published = false;
   if (recordJournal && owed.length) {
     const facts = (key: string) => channels.find((c) => channelKey(c) === key);
@@ -1122,6 +1163,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       ...(reviewer ? { reviewer: { key: channelKey(reviewer), vendor: reviewer.vendor } } : {}),
       authorChannels: authorChannels.map((c) => ({ key: channelKey(c), vendor: c.vendor })),
       ...(fixAuthors ? { fixAuthors } : {}),
+      definitions: Object.fromEntries([...owedFor].map(([id, definition]) => [id, definition ?? null])),
       ...overlayEvidence,
     };
     const event = sup ? OWED_SUPERSEDE_EVENT : OWED_DISCHARGE_EVENT;
@@ -1131,6 +1173,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       : undefined;
     if (!green) dischargeRefusal = "the verdict is not green";
     else if (!candidate) dischargeRefusal = "the results artifact is unavailable";
+    else if (waivedAgain(recordJournal.read())) dischargeRefusal = waivedAgain(recordJournal.read());
     else if (!candidate.known || !closes(candidate)) dischargeRefusal = candidate.unknown.at(-1)?.reason ?? `the proof does not ${sup ? "supersede" : "discharge"} the check`;
     else {
       // Queue row 31 / D-2134: validate before writing under the run, then retain the exact bytes.
@@ -1157,6 +1200,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
           const row = { ts: new Date().toISOString(), event, taskId: values.task, data: { ...data, artifactPath: relativePath } };
           if (now.superseded?.some((c) => c.id === sup.o.id) || now.discharged.includes(sup.o.id)) priorClosure = true;
           else if (!now.known || !now.outstanding.some((o) => o.id === sup.o.id)) dischargeRefusal = "stale final reread: the check is no longer known outstanding";
+          else if (waivedAgain(current)) dischargeRefusal = `stale final reread: ${waivedAgain(current)}`;
           else if (!closes(foldOwedChecks([...current, row], cwd))) dischargeRefusal = "the durable proof does not supersede the check";
           // An interrupted earlier append left an incomplete last line: this closure would join it and read as torn, so
           // the re-run the publication boundary promises refuses here instead of publishing into it.
@@ -1199,6 +1243,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   }
   const finalEvents = recordJournal?.read();
   const owedAfter = finalEvents ? foldOwedChecks(finalEvents, cwd) : undefined;
+  if (finalEvents && !sup && !dischargeRefusal) dischargeRefusal = waivedAgain(finalEvents);
   if (verifyOverlay && priorClosure && owedAfter && owed.length) {
     const id = owed[0]!.id;
     const original = owedAfter.superseded?.find((c) => c.id === id);

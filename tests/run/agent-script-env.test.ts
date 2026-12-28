@@ -112,7 +112,7 @@ beforeAll(async () => {
   resumed = scripts.find((s) => s.label === "resume")!;
 }, 120_000);
 
-const BASE_ORDER = [/^cd '/, /^export /, /^unset TICKMARKR_SEAT/, /^worker_pgid=/, /^if \[ -n "\$worker_pgid"/, /^ps -o sess=/,
+const BASE_ORDER = [/^cd '/, /^export /, /^export VITEST_MAX_FORKS=/, /^unset TICKMARKR_SEAT/, /^worker_pgid=/, /^if \[ -n "\$worker_pgid"/, /^ps -o sess=/,
   /^ps -o pid=,lstart=/, /^export BASH_SILENCE_DEPRECATION_WARNING=1$/, /./, /TICKMARKR_DISPATCH_/];
 
 describe("worker dispatch script", () => {

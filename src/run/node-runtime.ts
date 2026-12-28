@@ -69,7 +69,7 @@ function shellPath(env: NodeJS.ProcessEnv): string {
   if (env.PATH !== undefined) return env.PATH;
   // Bash supplies its compiled-in PATH when the shell receives none.
   return defaultPath ??= spawnSync("bash", ["-c", 'printf "%s" "$PATH"'], {
-    env: {}, encoding: "utf8", timeout: 1_000, killSignal: "SIGKILL", maxBuffer: 4096,
+    env: {}, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 4096,
   }).stdout || "/usr/bin:/bin";
 }
 
@@ -92,7 +92,7 @@ export function readNodeRuntimes(cwd: string, env: NodeJS.ProcessEnv = process.e
   const own = fileStat(daemon.path);
   const found = gateExecutable(cwd, shellPath(env));
   const same = own && found && own.dev === found.file.dev && own.ino === found.file.ino;
-  const gate = found ? { path: found.path, version: same ? daemon.version : probeVersion(found.path, cwd, env) } : { version: "absent" };
+  const gate = found ? { path: found.path, version: same ? daemon.version : probeVersion(found.path, cwd, env) ?? "unknown" } : { version: "absent" };
   const result = { daemon, gate };
   initialIdentities.set(result, { daemon: fileIdentity(own), gate: fileIdentity(found?.file) });
   cache?.set(key, result);
@@ -115,12 +115,21 @@ function gateExecutable(cwd: string, path: string) {
   return undefined;
 }
 
-function probeVersion(path: string, cwd: string, env: NodeJS.ProcessEnv): string {
-  const probe = spawnSync(path, ["--version"], {
-    cwd, env, encoding: "utf8", timeout: 1_000, killSignal: "SIGKILL", maxBuffer: 4096,
-  });
-  const version = probe.stdout?.trim();
-  return probe.status === 0 && version && versionPattern.test(version) ? version : "unknown";
+/** A busy machine may take seconds to start Node, or refuse a new process for a moment. */
+let probeLimitsMs = [2_000, 5_000, 10_000];
+export const setNodeProbeLimitsForTests = (limits: number[] = [2_000, 5_000, 10_000]): void => { probeLimitsMs = limits; };
+const NO_ANSWER = ["ETIMEDOUT", "EAGAIN", "EMFILE", "ENFILE", "ENOMEM"];
+
+/** What this Node says its version is: "unknown" when it does not run or says something else, undefined when the machine gave no answer. */
+function probeVersion(path: string, cwd: string, env: NodeJS.ProcessEnv): string | undefined {
+  for (const [i, timeout] of probeLimitsMs.entries()) {
+    if (i > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    const probe = spawnSync(path, ["--version"], { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4096 });
+    if (NO_ANSWER.includes((probe.error as NodeJS.ErrnoException | undefined)?.code ?? "")) continue;
+    const version = probe.stdout?.trim();
+    return probe.status === 0 && version && versionPattern.test(version) ? version : "unknown";
+  }
+  return undefined;
 }
 
 const fileIdentity = (file: ReturnType<typeof fileStat>): string | undefined => file &&
@@ -160,13 +169,16 @@ export function monitorNodeRuntimes(
     const removedGate = gatePath !== undefined && !fileStat(gatePath);
     if (!launchFailed && daemonFile && daemonFile === daemonIdentity && !removedGate && gateFile === gateIdentity) return;
 
-    const daemonVersion = !daemonFile ? "absent" : launchFailed || daemonFile !== daemonIdentity
+    const daemonAnswer = !daemonFile ? "absent" : launchFailed || daemonFile !== daemonIdentity
       ? probeVersion(recorded.daemon.path, cwd, process.env) : recorded.daemon.version;
-    const gateVersion = !found ? "absent" : launchFailed || gateFile !== gateIdentity
-      ? gateFile === daemonFile ? daemonVersion : probeVersion(found.path, cwd, process.env)
+    const gateAnswer = !found ? "absent" : launchFailed || gateFile !== gateIdentity
+      ? gateFile === daemonFile ? daemonAnswer : probeVersion(found.path, cwd, process.env)
       : recorded.gate.version;
+    // Without an answer the same file still is the same Node.
+    const daemonVersion = daemonAnswer ?? (daemonFile === daemonIdentity ? recorded.daemon.version : "unknown");
+    const gateVersion = gateAnswer ?? (gateFile === gateIdentity ? recorded.gate.version : "unknown");
     if (removedGate || daemonVersion !== recorded.daemon.version || gateVersion !== recorded.gate.version
-      || (launchFailed || gateFile !== gateIdentity) && gateVersion === "unknown") {
+      || launchFailed && gateAnswer === "unknown" || gateFile !== gateIdentity && (gateAnswer ?? "unknown") === "unknown") {
       try {
         onChanged({ daemon: { path: recorded.daemon.path, version: daemonVersion }, gate: { path: found?.path, version: gateVersion } });
       } catch (error) {

@@ -17,6 +17,7 @@ import { cleanHead, commitProposal, git, isolated } from "../do-git.js";
 import { boundAdapters, requestProposal } from "../do-model.js";
 import { type Plan, prepare } from "../do-plan.js";
 import { verify } from "./verify.js";
+import { confirmed } from "../confirm.js";
 
 const describe = (plan: Plan) => [
   `${plan.action} · ${plan.grounds}`, plan.request, plan.effect,
@@ -66,8 +67,7 @@ export async function doCommand(argv: string[], cwd = process.cwd(), injected?: 
       }
       const rl = createInterface({ input: process.stdin, output: process.stderr });
       try {
-        const answer = await rl.question(`${summary}\nProceed with this action? [y/N] `);
-        if (!/^y(es)?$/i.test(answer.trim())) return result("declined", 2, "Declined. No action taken.");
+        if (!await confirmed(rl, `${summary}\nProceed with this action?`)) return result("declined", 2, "Declined. No action taken.");
       } finally { rl.close(); }
     }
     if (!valid()) throw new Error("Expired or mismatched confirmation. Preview again.");

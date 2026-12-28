@@ -1,15 +1,17 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
-import { doctorAgeMs, initDoctorReuse, readDoctor, writeDoctor } from "../../src/adapters/registry.js";
+import { doctorAgeMs, initDoctorReuse, probeModels, readDoctor, writeDoctor } from "../../src/adapters/registry.js";
 import { channelsFromConfig, type AuthHealth } from "../../src/adapters/types.js";
 import { doctor, doctorProbePreflight, probeScope } from "../../src/cli/commands/doctor.js";
 import { fleet, type FleetIO } from "../../src/cli/commands/fleet.js";
 import { commandHelp } from "../../src/cli/help.js";
 import { DEFAULT_CONFIG, loadConfig } from "../../src/config/config.js";
+import { Stopped, withStopSignal } from "../../src/run/execution-budget.js";
+import { runningShells } from "../../src/run/git.js";
 
 const roots: string[] = [];
 const old = "2020-01-02T03:04:05.000Z";
@@ -109,6 +111,47 @@ test("plain doctor discloses, probes and resolves an unknown opus alias whose ob
   expect.soft(f.alias.headlessCommand).toHaveBeenCalledTimes(1);
   expect.soft(resolveIdentity).toHaveBeenCalledExactlyOnceWith(f.repo, "opus");
   expect.soft(readDoctor(f.repo)!["claude-code"].modelAuth?.opus).toMatchObject({ authed: true, identity: "claude-opus-5-5" });
+});
+
+test("a signal that comes during one identity lookup, which blocks, prevents the next one, and the last report stays (row 607)", async () => {
+  const f = aliasFixture();
+  f.cfg.tiers["claude-code"].models = { opus: "frontier", sonnet: "mid" };
+  f.save();
+  const before = readFileSync(f.path, "utf8");
+  const stop = new AbortController();
+  const heard = () => stop.abort(new Stopped("SIGTERM"));
+  const resolveClaudeAliasIdentity = vi.fn(() => { process.kill(process.pid, "SIGTERM"); return undefined; });
+  process.on("SIGTERM", heard);
+  try {
+    await expect(withStopSignal(stop.signal, () => runDoctor(f, [], { resolveClaudeAliasIdentity }))).rejects.toThrow("stopped by SIGTERM");
+  } finally { process.off("SIGTERM", heard); }
+  expect(resolveClaudeAliasIdentity).toHaveBeenCalledTimes(1);
+  expect(readFileSync(f.path, "utf8")).toBe(before);
+});
+
+test("a stop waits for the probes of every CLI, which remove what they made (row 607)", async () => {
+  const f = fixture();
+  const stop = new AbortController();
+  const left: string[] = [];
+  f.adapters.slice(0, 2).forEach((adapter, i) => vi.mocked(adapter.headlessCommand).mockImplementation((promptFile) => {
+    left.push(promptFile);
+    return i ? "trap 'sleep 1; exit 1' TERM; sleep 60 & wait" : "sleep 60";
+  }));
+  const stopped = expect(withStopSignal(stop.signal, () => probeModels(f.cfg, f.repo, f.adapters.slice(0, 2), f.health))).rejects.toThrow("stopped by Ctrl-C");
+  await vi.waitFor(() => expect(runningShells().length).toBeGreaterThanOrEqual(2), { timeout: 10_000 });
+  stop.abort(new Stopped("SIGINT"));
+  await stopped;
+  expect(runningShells()).toEqual([]);
+  expect(left.length).toBeGreaterThanOrEqual(2);
+  expect(left.filter((path) => existsSync(path))).toEqual([]);
+});
+
+test("a model whose probe the user stopped is not reported as failed (row 607)", async () => {
+  const f = fixture();
+  const stop = new AbortController(), progress = vi.fn();
+  vi.mocked(f.adapters[0].headlessCommand).mockImplementation(() => { setTimeout(() => stop.abort(new Stopped("SIGINT")), 200); return "sleep 60"; });
+  await expect(withStopSignal(stop.signal, () => probeModels(f.cfg, f.repo, [f.adapters[0]], f.health, progress))).rejects.toThrow("stopped by Ctrl-C");
+  expect(progress).not.toHaveBeenCalled();
 });
 
 test("recorded routable opus identities keep init reuse and fleet pick stale and the fleet consent count includes their old verdict", async () => {

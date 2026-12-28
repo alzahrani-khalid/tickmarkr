@@ -160,6 +160,21 @@ describe("tickmarkr approve — fail-closed human gate approval (GATE-08, zero-t
     expect(countApproved(repo, "run-a")).toBe(0);
   }, 120_000);
 
+  test.each([
+    ["a mistyped decision", ["--wave"], "approve does not know --wave"],
+    ["an option joined to its value", ["--by=Ann"], "approve does not know --by=Ann"],
+    ["a second task", ["T2"], "approve takes one task, and was also given T2"],
+  ])("%s is refused and records no approval of the parked task", async (_name, extra, words) => {
+    const { repo } = setupRepo([T("T1")], {});
+    const journal = Journal.create(repo, "run-unknown-option");
+    journal.append("run-start", undefined, {});
+    journal.append("task-human", "T1", { kind: "human-gate", reason: "asked for" });
+    await expect(approve(["run-unknown-option", "T1", ...extra], repo)).rejects.toThrow(words);
+    expect(countApproved(repo, "run-unknown-option")).toBe(0);
+    await approve(["run-unknown-option", "T1"], repo);
+    expect(countApproved(repo, "run-unknown-option")).toBe(1);
+  });
+
   test("not-parked task is a loud refusal naming the actual status; zero events appended", async () => {
     const { repo, fake } = setupRepo(
       [T("T1")],

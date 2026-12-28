@@ -1,7 +1,7 @@
-import { GATE_NAMES } from "../graph/schema.js";
+import { GATE_NAMES, type Task } from "../graph/schema.js";
 import type { DecisionPark } from "./decision-verbs.js";
 import {
-  failedGateRowBeforePark, foldDecisions, GATE_SATISFIED_RELEASE, physicalLine, RECHECK_RELEASE, type JournalEvent,
+  failedGateRowBeforePark, foldDecisions, GATE_SATISFIED_RELEASE, PARK_KEPT_EVENT, physicalLine, RECHECK_RELEASE, type JournalEvent,
 } from "./journal.js";
 import { waiveProof } from "./waive-proof.js";
 
@@ -66,6 +66,19 @@ export function isTombstonePark(kind: string | undefined, reason: string | undef
     && /(?:\s—\s+tombstone\b|\btombstone,\s*never dispatched\b)/iu.test(reason ?? "");
 }
 
+/** What the daemon records when `title`'s human gate parks. */
+export const humanGateReason = (title: string): string => `humanGate: "${title}" requires approval before dispatch`;
+
+/** A task whose spec retired it. It never runs, whatever was decided on a park of the task that had its id before. */
+export const isTombstoneTask = (task: Pick<Task, "humanGate" | "title">): boolean =>
+  task.humanGate === true && isTombstonePark("human-gate", humanGateReason(task.title));
+
+/** `park` as it stands for `task` now: the task can have been recompiled since it parked, into another one or into a tombstone. */
+export const parkNow = (park: NewestPark, task: Pick<Task, "humanGate" | "title">): NewestPark => ({
+  ...park, tombstone: park.tombstone || isTombstoneTask(task),
+  ...(park.reason === undefined ? {} : { reason: park.reason.replace(/^humanGate: ".*?" requires approval before dispatch/s, () => humanGateReason(task.title)) }),
+});
+
 export function newestPark(
   events: readonly JournalEvent[],
   taskId: string,
@@ -81,10 +94,13 @@ export function newestPark(
     const failed = kind === "diff-cap" ? undefined : failedGateRowBeforePark(events, taskId, i);
     const failedGate = kind === "diff-cap" && (e.data.failedGate === "acceptance" || e.data.failedGate === "review")
       ? e.data.failedGate : failed?.gate;
+    // A graph-changed resume that kept this park recorded whether the task it is now is a tombstone, where the park says otherwise.
+    const keptAs = events.slice(i + 1).filter((row) => row.event === PARK_KEPT_EVENT && row.taskId === taskId
+      && row.data.park === physicalLine(events, i)).at(-1)?.data.tombstone;
     return {
       index: i, line: sourceIndexes?.[i] === undefined ? physicalLine(events, i) : sourceIndexes[i]! + 1, ts: typeof e.ts === "string" ? e.ts : undefined, kind, reason,
       approveCommand: typeof e.data.approveCommand === "string" ? e.data.approveCommand : undefined,
-      failedGate, tombstone: isTombstonePark(kind, reason),
+      failedGate, tombstone: typeof keptAs === "boolean" ? keptAs : isTombstonePark(kind, reason),
       ...(kind === "stall" && typeof e.data.reapFailure === "string" ? { reapFailure: e.data.reapFailure } : {}),
       // Row 418 (D-2187 add.84): the proof reader decides whether this infra review park admits a waive.
       // Only the row the park's failed gate was read from, and only a no-verdict one (a pass:false review

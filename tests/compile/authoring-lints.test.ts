@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { CompileError } from "../../src/compile/common.js";
 import { compileSource } from "../../src/compile/index.js";
+import { compileNative } from "../../src/compile/native.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 const CORPUS = "fixtures/authoring-lints";
@@ -136,4 +137,67 @@ test("test: a task whose criteria cite a preservation fence and whose files matc
   expect(message).toContain("files[] matched zero files on disk (src/missing-*.ts)");
   expect(message).toContain("OBS-604");
   expect(compileSource(join(repo, "present.spec.md"), "native", repo).tasks).toHaveLength(1);
+});
+
+test("a task that refers to a section before the first task is told that nobody is shown it, and --strict refuses the spec (row 619)", () => {
+  const compiled = (preamble: string, goal: string, criterion = "the bounded behavior is observable", strict = false) => {
+    const spec = join(mkdtempSync(join(tmpdir(), "tickmarkr-unseen-section-")), "table.spec.md");
+    writeFileSync(spec, `# Release\n\n${preamble}\n\n## T1: First\n- goal: ${goal}\n- acceptance:\n  - judge: ${criterion}\n\n## T2: Second\n- goal: Ship another behavior\n- acceptance:\n  - judge: it is observable\n`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(compileNative(spec, { strict }).tasks).toHaveLength(2);
+      return warn.mock.calls.map(([message]) => String(message)).filter((message) => message.includes("unseen-section"));
+    } finally { warn.mockRestore(); }
+  };
+  const notes = "NOTES (closed tables). REFRESH: every 24 hours.";
+  const section = "## Refresh table\n\n| age | action |";
+  for (const [preamble, goal, criterion, name] of [
+    [notes, "Follow the closed table in NOTES (REFRESH)", undefined, "NOTES"],
+    ["## Notes\n\nREFRESH: every 24 hours.", "Refresh as NOTES says", undefined, "Notes"],
+    [section, "Refresh ages", "every row of the refresh table above holds", "Refresh table"],
+    [section, "Refresh as the section \"Refresh table\" says", undefined, "Refresh table"],
+    [section, "Refresh by \"Refresh table\"", undefined, "Refresh table"],
+    ["API: return JSON.", "Follow the API section above", undefined, "API"],
+    ["## API", "Follow the **API** section above", undefined, "API"],
+    ["## Notes", "Refresh ages\n- outOfScope:\n  - any path that NOTES names", undefined, "Notes"],
+    ["## API_V2", "Follow the API_V2 section above", undefined, "API_V2"],
+    ["## Limits", "Follow the [Limits](#limits) section", undefined, "Limits"],
+    [section, "Refresh [as agreed](#refresh-table)", undefined, "Refresh table"],
+    ["## Limits", "Refresh [as agreed](#limits \"Rate limits\")", undefined, "Limits"],
+    ["## Limits", "Refresh [as agreed](<#limits>)", undefined, "Limits"],
+    ["API_V2: return JSON.", "Follow the API_V2 section above", undefined, "API_V2"],
+    ["## Limits", "Refresh ages within the Limits above.", undefined, "Limits"],
+    ["## API\n\n## API Limits", "Follow section \"API Limits\"", undefined, "API Limits"],
+    ["## API\n\n## API Limits", "Follow the API Limits section", undefined, "API Limits"],
+    ["## API limits\n\n## Limits", "Apply the API Limits section", undefined, "API limits"],
+    ["## Limits", "Follow the `Limits` section", undefined, "Limits"],
+  ] as const) {
+    const found = compiled(preamble, goal, criterion);
+    expect(found, goal).toHaveLength(1);
+    expect(found[0]).toContain(`task T1: refers to "${name}", which stands before the first task.`);
+    expect(() => compiled(preamble, goal, criterion, true), goal).toThrow(CompileError);
+  }
+  // Controls: ordinary words, a file, a comment and code are no reference to a section.
+  for (const [preamble, goal] of [
+    [notes, "Write the release notes to NOTES.md and docs/NOTES"],
+    ["## Status", "Show the \"Status\" column in the current status"],
+    [section, "Refresh the table every 24 hours"],
+    ["<!--\nNOTES: for authors\n-->\n\n```\n## NOTES\n```", "Follow NOTES"],
+    ["Plain prose without a heading.", "Follow NOTES"],
+    ["## Notes", "Refresh ages <!-- see NOTES -->"],
+    ["## Notes", "Export the constant `NOTES`"],
+    ["## Notes", "Keep the `NOTES` section above the footer"],
+    ["## Notes", "Keep the ``NOTES`` section collapsed"],
+    ["## Notes", "Translate the string `See NOTES above.` and keep `NOTES section`"],
+    ["## Notes", "Move `NOTES` above `SUMMARY` in the output"],
+    ["## API", "Follow section \"API Limits\" of the guide"],
+    ["## Status", "Add a section\n- outOfScope:\n  - Status of a closed account"],
+    ["## Notes", "Refresh ages\n- outOfScope:\n  - the example:\n    ```js\n    const NOTES = [];\n    ```"],
+    ["## Notes", "Keep this:\n  ```js\n  const NOTES = [];\n  ```"],
+    ["## Notes", "Refresh ages\n- files: a.txt\n- acceptance:\n  - command: grep -q NOTES README.md"],
+  ]) expect(compiled(preamble!, goal!), goal).toEqual([]);
+  for (const heading of ["## Limits", "  ## Limits"]) expect(compiled(heading, "Follow the ``Limits`` section")).toHaveLength(1);
+  // Two sections with the same words in their names are two references when each has its own.
+  expect(compiled("## API\n\n## API Limits", "Follow [the interface](#api).", "it respects [the caps](#api-limits)").map((line) => line.match(/refers to "([^"]+)"/)?.[1]))
+    .toEqual(["API", "API Limits"]);
 });

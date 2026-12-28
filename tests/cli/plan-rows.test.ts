@@ -1,13 +1,16 @@
-import { writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import { writeDoctor } from "../../src/adapters/registry.js";
 import type { BillingChannel, WorkerAdapter } from "../../src/adapters/types.js";
-import { plan, type PlanTaskRow } from "../../src/cli/commands/plan.js";
+import { plan, planCommand, type PlanTaskRow } from "../../src/cli/commands/plan.js";
 import type { VitestListResult } from "../../src/gates/acceptance.js";
-import { saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
+import { graphDefinitionHash, loadGraph, saveGraph, tickmarkrDir } from "../../src/graph/graph.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { RoutingError } from "../../src/route/router.js";
+import { Journal } from "../../src/run/journal.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 const channels: BillingChannel[] = [
@@ -57,6 +60,71 @@ function rowsRepo(): string {
 
 const planned = (repo: string, onTask?: (row: PlanTaskRow) => void) =>
   plan([], repo, [adapter], undefined, { listTests: noTests, ...(onTask ? { onTask } : {}) });
+
+test("the plan command exits 1 and names the tasks that cannot start, unless their run has already ended them (row 598)", async () => {
+  const command = (repo: string) => planCommand([], repo, [adapter], { listTests: noTests });
+  const repo = rowsRepo();
+  const stuck = await command(repo);
+  expect(stuck.code).toBe(1);
+  expect(stuck.out).toContain("not ready: 2 of 3 tasks cannot start (T2, T3). The lines with !! say why.");
+  expect(stuck.out).not.toContain("no doctor results");
+
+  // A task that its run already ended does not start again, so it holds nothing up.
+  const graph = loadGraph(repo);
+  const journal = Journal.create(repo, "run-20261228-100000-0000000000000598");
+  journal.append("run-start", undefined, { runId: journal.runId, graphDefinitionHash: graphDefinitionHash(graph) });
+  for (const id of ["T2", "T3"]) journal.append("task-failed", id, { error: "stopped" });
+  saveGraph(repo, { ...graph, tasks: graph.tasks.map((task) => (task.id === "T1" ? task : { ...task, status: "failed" })) });
+  const ended = await command(repo);
+  expect([ended.code, ended.out.includes("not ready:")]).toEqual([0, false]);
+
+  const routed = { ...graph, tasks: graph.tasks.slice(0, 1) };
+  saveGraph(repo, routed);
+  expect(await command(repo)).toEqual({ out: await planned(repo), code: 0, report: true });
+
+  // A checked box in the spec says that a task is done, and no run knows of it.
+  const boxed = { ...graph, tasks: graph.tasks.map((task) => (task.id === "T1" ? task : { ...task, goal: `${task.goal} again`, status: "done" as const })) };
+  saveGraph(repo, boxed);
+  expect((await command(repo)).code).toBe(0);
+
+  // Compiled again after a run that finished everything, the tasks are for a new run.
+  // T1 is a checked box, which leaves no row in the journal.
+  const over = Journal.create(repo, "run-20261228-110000-0000000000000598");
+  over.append("run-start", undefined, { runId: over.runId, graphDefinitionHash: graphDefinitionHash(boxed) });
+  for (const id of ["T2", "T3"]) over.append("task-done", id, {});
+  saveGraph(repo, { ...boxed, tasks: boxed.tasks.map((task) => ({ ...task, status: task.id === "T1" ? "done" as const : "pending" as const })) });
+  const anew = await command(repo);
+  expect(anew.code).toBe(1);
+  expect(anew.out).toContain("not ready: 2 of 3 tasks cannot start (T2, T3).");
+  // The same holds when T1's box is no longer checked: the run says itself that nothing was left.
+  over.append("run-end", undefined, { done: ["T1", "T2", "T3"], failed: [], human: [], blocked: [], pending: [] });
+  saveGraph(repo, { ...boxed, tasks: boxed.tasks.map((task) => ({ ...task, status: "pending" as const })) });
+  expect((await command(repo)).out).toContain("not ready: 2 of 3 tasks cannot start (T2, T3).");
+  saveGraph(repo, routed);
+
+  // Without doctor results nothing can be routed, and the plan says what is missing.
+  rmSync(join(tickmarkrDir(repo), "doctor.json"));
+  const blind = await command(repo);
+  expect(blind.code).toBe(1);
+  expect(blind.out).toContain("not ready: 1 of 1 task cannot start (T1). The lines with !! say why. This folder has no doctor results: run `tickmarkr doctor`.");
+});
+
+test("a plan that cannot start is printed to standard output like any other, and an error is not", () => {
+  const root = join(import.meta.dirname, "../..");
+  const cli = (cwd: string) => spawnSync(process.execPath, ["--import", pathToFileURL(join(root, "node_modules/tsx/dist/loader.mjs")).href, join(root, "src/cli/index.ts"), "plan"],
+    { cwd, encoding: "utf8", timeout: 60_000 });
+  const repo = makeRepo({ "keep.txt": "x\n" });
+  const nothing = cli(repo);
+  expect([nothing.status, nothing.stdout], nothing.stderr).toEqual([1, ""]);
+  expect(nothing.stderr).toContain("tickmarkr plan:");
+  saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["fixture"], hash: "fixture" },
+    tasks: [{ id: "T1", title: "t", goal: "g", shape: "chore", complexity: 2, acceptance: ["a"] }] }));
+  writeDoctor(repo, {});
+  const stuck = cli(repo);
+  expect(stuck.status, stuck.stderr).toBe(1);
+  expect(stuck.stdout).toContain("not ready: 1 of 1 task cannot start (T1).");
+  expect(stuck.stderr).not.toContain("not ready");
+}, 120_000);
 
 describe("plan per-task callback", () => {
   test("plan given a per-task callback over a graph holding a routed task, an unroutable task and a pre-dispatch refusal calls it once per task in graph order, with the routed worker and the exact printed judge and review seat strings on the routed task, and with no worker and the printed reason on the other two, so a callback that skips a branch or reorders tasks fails", async () => {

@@ -316,19 +316,19 @@ describe("row 396: a harvested no-trailer window counts unless its gate round en
 
   test("a harvested window that merges all green is discharged at publication before a completed projection that rejects", async () => {
     // Streak 1, then a harvested window merges all green; the host's completed projection then rejects
-    // and fails the task. The merged window was all green: nothing may count it at run-end.
+    // which takes nothing back from the merged task. The window was all green: nothing may count it at run-end.
     const { repo, fake } = setupRepo([T("T1")], { consult: RETRY, tasks: { T1: [STALL, harvest("a")] } });
     const refused = new Error("host refused the completed projection");
     const driver = { ...refusingDriver(() => false),
       project: async (_taskId: string, state: string) => { if (state === "completed") throw refused; } };
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-396-projection", driver });
-    expect(s.failed).toEqual(["T1"]);
+    expect(s.done).toEqual(["T1"]);
     const rows = rowsOf(repo, "run-396-projection");
     expect(of(rows, "worker-result-harvested")).toHaveLength(1);
     expect(of(rows, "gate-result").every((e) => e.data.pass !== false)).toBe(true);
     const merge = of(rows, "merge");
     expect(merge).toHaveLength(1);
-    const failed = of(rows, "task-failed");
+    const failed = of(rows, "post-merge-failed");
     expect(failed.map((e) => e.data.error)).toEqual([String(refused)]);
     expect(rows.indexOf(failed[0]!)).toBeGreaterThan(rows.indexOf(merge[0]!));
     expect(rows.filter((e) => e.event === "channel-demotion")).toEqual([]);

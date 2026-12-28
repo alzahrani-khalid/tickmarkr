@@ -12,6 +12,7 @@ import { GLYPHS, dim, rule, title, warn } from "../../brand.js";
 import { collateralLints, sourceScopeLints } from "../../compile/collateral.js";
 import { classifyContextPath } from "../../compile/native.js";
 import { DEFAULT_CONFIG, effectiveReviewPolicy, overlayPreferShapes, ROUTING_MODES, type RoutingMode, TIER_RANK, type TickmarkrConfig } from "../../config/config.js";
+import { concurrencyProfile } from "../../graph/concurrency.js";
 import { batteryPriority, chainDepth, dispatchWaves, graphDefinitionHash, loadGraph, stateDirName } from "../../graph/graph.js";
 import { filesGlob } from "../../graph/files-glob.js";
 import { renderAcceptanceItem, type RunGraph, type Task, type TaskStatus } from "../../graph/schema.js";
@@ -19,17 +20,20 @@ import { pendingDaemonApprovalActions, replayedReviewNoVerdicts, replayedReviewe
 import { excludedChannels, exclusionLine, routingEntrySeatLines } from "../../route/preference.js";
 import { decayWeight, HALF_LIFE_RUNS, staffLedEvidence } from "../../route/profile.js";
 import { channelExclusion, inTaskPool, resolvedFloor, route, RoutingError } from "../../route/router.js";
-import { auditNamedTestOracles, listVitestTests, type VitestListResult } from "../../gates/acceptance.js";
+import { detectGateCommands } from "../../gates/baseline.js";
+import { auditNamedTestOracles, listNamedTests, type VitestListResult } from "../../gates/acceptance.js";
 import { deadPreferences, effectiveReviewPool, isIndependentJudge, resolveSeats, reviewEntryMatcher, reviewPreferenceFallback, type SeatSkip } from "../../route/seat-resolver.js";
 import { deadPreferenceLine } from "./doctor.js";
 import { carriedAuthorVendors, gateReviewerFloor, modelId, modelProvider } from "../../gates/review.js";
-import { Journal, pendingScopeGrantLines, loadRoutingProfile, readProfileCursor, readReviewDurationHistory, recordedGraphDefinitionHash, replayScopeAmendments, scopeAdmissionApproval, RUNS_WINDOW, type JournalEvent } from "../../run/journal.js";
+import { Journal, pendingScopeGrantLines, loadRoutingProfile, readProfileCursor, readReviewDurationHistory, recordedGraphDefinitionHash, replayScopeAmendments, runHasEnded, scopeAdmissionApproval, RUNS_WINDOW, type JournalEvent } from "../../run/journal.js";
 import { harnessLine, resolveHarness } from "../harness.js";
 import { codexCommitHeadline, codexEscapeRoleLine } from "../../adapters/codex-commit-check.js";
 import { codex } from "../../adapters/codex.js";
 import { claudeGatewayHost } from "../../adapters/claude-code.js";
 import { channelKey, shq, type Assignment, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
 import { shGit } from "../../run/git.js";
+import { decideSlots, hostSlots, type HostSlots, slotLines, slotRequestOf, toldSlots } from "../../run/slots.js";
+import { resumeStatuses } from "../../run/resume-statuses.js";
 import { retiredSeats } from "../../run/seat-readmit.js";
 import { runLockRunId, runStatusLine } from "../../run/lock.js";
 import { admitRexHost, captureHost, driverEvidence, pickDriver } from "../../drivers/index.js";
@@ -98,11 +102,15 @@ export type PlanTaskRow = {
   judge?: string;
   review?: string;
   blocked?: string;
+  /** Its run has already ended or parked it: nothing starts it again before a decision. */
+  settled?: true;
 };
 
 export type PlanOpts = {
   listTests?: (cwd: string) => Promise<VitestListResult>;
   onTask?: (row: PlanTaskRow) => void;
+  /** The machine the run would work on; a test states its own. */
+  host?: HostSlots;
 };
 
 // Planning can defer authorship only to this criterion's explicitly owned landing.
@@ -116,6 +124,10 @@ export function plannedOracleDisposition(
   const items = task.acceptance.filter((item) => typeof item === "object" && item.oracle === "test");
   if (listing.status === "failed") {
     if (items.length) refusals.push(`acceptance oracle unresolved — runner listing failed: ${listing.error.split("\n")[0]}`);
+    return { refusals, advisories };
+  }
+  if (listing.status === "unlisted") {
+    if (items.length && listing.problem) refusals.push(`acceptance oracle unresolved — ${listing.problem}`);
     return { refusals, advisories };
   }
   const owns = filesGlob(task.files.map((path) => path.replace(/^\.\//, "")));
@@ -206,6 +218,12 @@ async function taskInputFindings(tasks: readonly Task[], cwd: string): Promise<T
  * or failed-over author, a tier climb, carried commits, a parked recheck) picks the author — fail closed.
  * ponytail: unknown, not exact; call production's own resume functions once daemon.ts can export them (POOL).
  */
+/** Whether the run has ended with every task done. A spec can reopen one of them later. */
+const finishedAll = (events: readonly JournalEvent[]): boolean => {
+  const end = runHasEnded(events) ? events.filter((event) => event.event === "run-end").at(-1)?.data : undefined;
+  return !!end && end.fatal !== true && ["failed", "human", "blocked", "pending"].every((bucket) => Array.isArray(end[bucket]) && !end[bucket].length);
+};
+
 const resumeDecidesAuthor = (events: readonly JournalEvent[], taskId: string): boolean =>
   events.some((row) => row.taskId === taskId && row.event === "task-dispatch");
 
@@ -226,11 +244,13 @@ export async function plan(
   const DOCTOR_STALE_MS = 24 * 60 * 60 * 1000;
   // v1.51 T2: plan previews any mode without a config edit — same source precedence as run
   // (flag > spec front-matter > repo > global > default), same preset compiler.
-  const { values } = parseArgs({ args: argv, options: { mode: { type: "string" }, driver: { type: "string" } }, allowPositionals: true });
+  const { values } = parseArgs({ args: argv, options: { mode: { type: "string" }, driver: { type: "string" }, concurrency: { type: "string" } }, allowPositionals: true });
+  const asked = values.concurrency === undefined ? undefined : slotRequestOf(values.concurrency);
   if (values.mode !== undefined && !(ROUTING_MODES as readonly string[]).includes(values.mode)) {
     throw new Error(`--mode must be one of ${ROUTING_MODES.join(" | ")} (got ${values.mode})`);
   }
   let g = loadGraph(cwd);
+  let taskStatuses = new Map<string, TaskStatus>();
   const gHash = graphDefinitionHash(g);
   const runsRoot = join(cwd, stateDirName(cwd), "runs");
   let matchingEvents: JournalEvent[] | undefined;
@@ -245,11 +265,18 @@ export async function plan(
       : candidates.reverse();
     for (const runId of ordered) {
       try {
-        const events = Journal.open(cwd, runId).read();
+        const journal = Journal.open(cwd, runId);
+        const events = journal.read();
         const recorded = recordedGraphDefinitionHash(events);
         const candidate = recorded !== gHash && events.some((row, index) => scopeAdmissionApproval(events, row, index))
           ? replayScopeAmendments(g, events) : g;
         if (recorded === graphDefinitionHash(candidate)) {
+          if (journal.successor()) break; // another run took over from it: nobody resumes it, and this graph's next run starts anew
+          const resumed = resumeStatuses({ graph: candidate, events, actions: pendingDaemonApprovalActions(events) });
+          const statuses = new Map([...resumed].map(([id, { status }]) => [id, status]));
+          // It has nothing left, so nobody resumes it either: the same tasks compiled again are for a new run.
+          if (g.tasks.every((task) => (statuses.get(task.id) ?? task.status) === "done") || finishedAll(events)) break;
+          taskStatuses = statuses;
           g = candidate;
           matchingEvents = events;
           matchingRunId = runId;
@@ -261,6 +288,7 @@ export async function plan(
     }
   }
   const hasRun = matchingEvents !== undefined;
+  const statusOf = new Map(g.tasks.map((task) => [task.id, taskStatuses.get(task.id) ?? task.status]));
   const reviewMedians = new Map([...readReviewDurationHistory(cwd, { runId: matchingRunId }).channels]
     .map(([key, { medianMs }]) => [key, medianMs]));
   const reviewHistory: string[] = matchingEvents
@@ -274,16 +302,17 @@ export async function plan(
   // daemon.ts demotedChannels: the resumed run's worker exclusions (journal replayExcludedChannels).
   const runJournal = matchingRunId ? Journal.open(cwd, matchingRunId) : undefined;
   const demotedWorkers = runJournal?.replayExcludedChannels() ?? new Set<string>();
-  const retiredReviewers = retiredSeats(replayedReviewNoVerdicts(matchingEvents ?? []));
   // OBS-947 repair: a resumed run re-dispatches only tasks whose replayed status is pending (or that the
   // journal never mentions). done, failed and human are all skipped alike, so rendering their preview
   // picks must not advance the shared reviewHistory — a phantom draw wraps the LRU and makes a later
   // pending task print the ranked-first seat while the journal's actual next draw is a later channel.
-  const taskStatuses = matchingRunId ? Journal.open(cwd, matchingRunId).replayStatuses() : new Map<string, TaskStatus>();
   const oracleRefusals = new Map<string, string[]>();
   const oracleAdvisories = new Map<string, string[]>();
+  const { cfg, mode, source } = resolveRunMode(cwd, { flag: values.mode as RoutingMode | undefined, spec: g.mode });
+  let unlistedBy: string | undefined;
   if (g.tasks.some((task) => task.acceptance.some((item) => typeof item === "object" && item.oracle === "test"))) {
-    const listing = await (opts.listTests ?? listVitestTests)(cwd);
+    const listing = await (opts.listTests ?? ((dir) => listNamedTests(dir, detectGateCommands(dir, cfg).test)))(cwd);
+    if (listing.status === "unlisted" && !listing.problem) unlistedBy = listing.runner;
     for (const task of g.tasks) {
       const { refusals, advisories } = plannedOracleDisposition(task, listing);
       if (refusals.length) oracleRefusals.set(task.id, refusals);
@@ -296,13 +325,13 @@ export async function plan(
     if (finding.severity !== "refuse") continue;
     inputRefusals.set(finding.taskId, [...(inputRefusals.get(finding.taskId) ?? []), finding.detail]);
   }
-  const { cfg, mode, source } = resolveRunMode(cwd, { flag: values.mode as RoutingMode | undefined, spec: g.mode });
   // A preview refuses nothing: Rex is asked only where auto would pick it, so the driver line says what the run will use.
   const host = captureHost();
   const auto = (values.driver ?? cfg.driver) === "auto";
   const selectedDriver = pickDriver(cfg, values.driver, host, auto ? await admitRexHost(cfg, values.driver, host.host) : {});
   const { cached, health, inventory } = await routingEvidence(cwd, cfg, adapters);
   const { pools, snapshot: team } = admitFleet(cwd, { cfg, mode }, adapters, health, inventory, g.tasks, matchingEvents);
+  const retiredReviewers = retiredSeats(replayedReviewNoVerdicts(matchingEvents ?? [], pools.review));
   const authorChannels = discoverChannelIdentities(cfg, adapters, health);
   const channels = pools.worker;
   const workerExcluded = channelExclusion(channels, demotedWorkers);
@@ -330,6 +359,7 @@ export async function plan(
     ...pendingScopeGrantLines(matchingEvents ?? []),
     "",
   ];
+  const slotsAt = lines.length - 1;
   // Queue row 624(b): use the runtime's J1–J4 decision with doctor's cached identity.
   const judgePool = resolveSeats({ role: "judge", cfg, pool: pools.judge, authorChannels, health, authors: [] });
   if (judgePool.disallowed?.by === "deny") {
@@ -528,8 +558,7 @@ export async function plan(
     // Advance the simulated rotation only for tasks the run would actually dispatch next — the same
     // rule as readyTasks (src/graph/graph.ts): pending, with every dependency already done. A pending
     // task behind a parked/failed/pending dependency cannot run, so it consumes no draw (RULING-229-14).
-    const isPending = (id: string) => { const s = taskStatuses.get(id); return s === undefined || s === "pending"; };
-    const ready = isPending(task.id) && task.deps.every((d) => taskStatuses.get(d) === "done");
+    const ready = statusOf.get(task.id) === "pending" && task.deps.every((d) => statusOf.get(d) === "done");
     if (hasRun && ready) reviewHistory.push(channelKey(reviewer));
     const rotationNote = rotationCount > 1
       ? (hasRun ? ` (seat ${rotationSeat} of ${rotationCount})` : ` (seat ${rotationSeat} of ${rotationCount} — rotation applies at run time)`)
@@ -542,17 +571,26 @@ export async function plan(
   // OBS-1158: waves simulate the graph the daemon would admit on resume — the journal's replayed
   // statuses (an approval releases its park to pending) and its pending recheck approvals ranked
   // through the same seam the daemon admits by.
-  const projected: RunGraph = { ...g, tasks: g.tasks.map((t) => ({ ...t, status: taskStatuses.get(t.id) ?? t.status })) };
-  const waves = dispatchWaves(projected, cfg.concurrency, batteryPriority(pendingDaemonApprovalActions(matchingEvents ?? []).values()));
-  const byId = new Map(g.tasks.map((t) => [t.id, t]));
+  const projected: RunGraph = { ...g, tasks: g.tasks.map((t) => ({ ...t, status: statusOf.get(t.id)! })) };
+  const priority = batteryPriority(pendingDaemonApprovalActions(matchingEvents ?? []).values());
+  // The daemon takes the same decision over the same graph when it starts (src/run/slots.ts).
+  const width = concurrencyProfile(projected, priority);
+  // Work is left of the run whose statuses these are, so what follows is its resume, and that keeps the run's own count.
+  const kept = asked === undefined && width.pending > 0 ? toldSlots(matchingEvents ?? []) : undefined;
+  const slotDecision = decideSlots({
+    ...(asked !== undefined ? { requested: asked, source: "flag" } : kept ?? { requested: cfg.concurrency, source: "config" }), profile: width, host: opts.host ?? hostSlots(), workerChannels: new Set(pools.worker.map(channelKey)).size,
+  });
+  lines.splice(slotsAt, 0, ...slotLines(slotDecision, kept && matchingRunId));
+  const waves = dispatchWaves(projected, slotDecision.chosen, priority);
+  const byId = new Map(projected.tasks.map((t) => [t.id, t]));
   const chainLine = (t: Task) => {
     const wave = waves.get(t.id);
     // Map absence never implies status: a pending task stays wave-less when a dependency is
     // running/gated/failed/human, so render the real status and name the blocking deps.
     const tail = wave !== undefined
-      ? `wave ${wave} at concurrency ${cfg.concurrency}`
-      : t.status !== "pending"
-        ? `no wave (${t.status})`
+      ? `wave ${wave} at concurrency ${slotDecision.chosen}`
+      : byId.get(t.id)!.status !== "pending"
+        ? `no wave (${byId.get(t.id)!.status})`
         : `no wave (pending; blocked by ${t.deps.filter((d) => byId.get(d)?.status !== "done").map((d) => `${d}:${byId.get(d)?.status ?? "missing"}`).join(", ")})`;
     return `    chain: depth ${depths.get(t.id)} · ${tail}`;
   };
@@ -605,10 +643,14 @@ export async function plan(
     "",
   );
   const routed: RoutedAssignment[] = [];
+  const stuck: string[] = [];
   for (const t of g.tasks) {
     const refusals = [...(oracleRefusals.get(t.id) ?? []), ...(inputRefusals.get(t.id) ?? [])];
-    const base: PlanTaskRow = { id: t.id, title: t.title, shape: t.shape, acceptance: t.acceptance.length };
+    // A task can also come done from its spec (a checked box), which no journal knows.
+    const settled = !["pending", "running"].includes(statusOf.get(t.id)!);
+    const base: PlanTaskRow = { id: t.id, title: t.title, shape: t.shape, acceptance: t.acceptance.length, ...(settled ? { settled } : {}) };
     if (refusals.length) {
+      if (!settled) stuck.push(t.id);
       const blocked = refusals.join("; ");
       lines.push(`  ${t.id.padEnd(6)} ${t.shape.padEnd(10)} !! pre-dispatch refusal — ${blocked}`, chainLine(t));
       opts.onTask?.({ ...base, blocked });
@@ -661,6 +703,7 @@ export async function plan(
       if (d) lines.push(d);
       lints.push(`${t.id}: unroutable — ${msg}`);
       row = { ...base, blocked: msg };
+      if (!settled) stuck.push(t.id);
     }
     // Outside the catch: a callback's throw (a RoutingError included) propagates, never an unroutable row.
     opts.onTask?.(row);
@@ -677,6 +720,7 @@ export async function plan(
       ? `learned routing (preview — currently OFF): ${deviations}/${g.tasks.length} tasks would deviate from static (set routing.learned: on to adopt)`
       : `learned routing: ${deviations}/${g.tasks.length} tasks deviate from static (routing.learned: off to disable)`);
   }
+  if (unlistedBy) lines.push("", `named tests: ${unlistedBy} names them only while it runs them, so a misspelled one shows during the run`);
   if (lints.length) lines.push("", "routing lints:", ...lints.map((l) => `  ! ${l}`));
   // v1.47 T3: advisory only — never blocks plan or --route-strict (run refuses on route().lints only)
   const windowLints = contextWindowLints(g.tasks, routed, cfg, cwd);
@@ -691,7 +735,21 @@ export async function plan(
     ...permissions("consult", consultPool.ranked),
   ];
   if (permissionRows.length) lines.push("", "seat permissions:", ...permissionRows);
+  if (stuck.length) {
+    lines.push("", `not ready: ${stuck.length} of ${g.tasks.length} task${g.tasks.length === 1 ? "" : "s"} cannot start (${stuck.join(", ")}). The lines with !! say why.${cached ? "" : " This folder has no doctor results: run `tickmarkr doctor`."}`);
+  }
   return stylizePlan(lines.join("\n"));
+}
+
+/** Row 598: the command a script or an agent gates on. It fails when a run would leave a task unstarted. */
+export async function planCommand(argv: string[], cwd?: string, adapters?: WorkerAdapter[], opts: PlanOpts = {}): Promise<{ out: string; code: number; report: true }> {
+  let ready = true;
+  const onTask = (row: PlanTaskRow) => {
+    if (row.blocked && !row.settled) ready = false;
+    opts.onTask?.(row);
+  };
+  const out = await plan(argv, cwd, adapters, undefined, { ...opts, onTask });
+  return { out, code: ready ? 0 : 1, report: true };
 }
 
 function extractClimb(event: Record<string, unknown>, taskShapeMap: Map<string, string>): { shape: string; fromTier: string; toTier: string } | undefined {

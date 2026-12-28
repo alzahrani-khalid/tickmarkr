@@ -1,6 +1,8 @@
 import { enabledByShape, gateSatisfied } from "./satisfaction.js";
 import { checkNodeRuntimes, checkRuntimeReceipt, gateChildCouldNotStart, runtimeCheckedEvidence, withRuntimeCommandCleanup } from "../run/node-runtime.js";
 import { isSilentReviewFailure } from "./verdict-cause.js";
+import { verdictStrikes, whyRetired } from "./usage-limit.js";
+import { strikesOf } from "../run/seat-readmit.js";
 import { isUnconfiguredProof, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../run/outcome.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ChildProcess } from "node:child_process";
@@ -24,7 +26,7 @@ import type { Slot } from "../drivers/types.js";
 import { isIndependentJudge, type JudgeStage, resolveSeats, unresolvedAuthorKeys } from "../route/seat-resolver.js";
 import { carriedAuthorVendors, gateReviewerFloor, pickReviewer, type PriorReviewer, type ReviewClosure, reviewGate } from "./review.js";
 import { scopeGate } from "./scope.js";
-import { candidateChangedPaths, discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv } from "./test-manifest.js";
+import { candidateChangedPaths, discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv, npmForwarded } from "./test-manifest.js";
 import { meanLoadReached, RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "./timeout-shaped.js";
 import { buildTestCostRow, persistTestCost } from "./test-cost.js";
 import type { GateResult } from "./types.js";
@@ -433,14 +435,10 @@ async function coveringTests(worktree: string, baseRef: string, tracked: string[
 }
 
 /**
- * The configured test command narrowed to these files. Mirrors testFiltered's `--` rule (acceptance.ts:104):
- * npm/yarn/pnpm/npx script wrappers need one `--` to forward positional filters to the underlying runner;
- * a command that already has `--` takes them directly. Every path is quoted — config flows into a shell.
+ * The configured test command narrowed to these files. Every path is quoted — config flows into a shell.
  */
-export function testCommandForFiles(testCmd: string, files: string[]): string {
-  const wrapped = /^\s*(?:npm|yarn|pnpm|npx)\b/.test(testCmd);
-  const fwd = wrapped && !/\s--\s/.test(testCmd) ? " --" : "";
-  return `${testCmd}${fwd} ${files.map(shq).join(" ")}`;
+export function testCommandForFiles(testCmd: string, files: string[], cwd?: string): string {
+  return `${npmForwarded(testCmd, cwd)} ${files.map(shq).join(" ")}`;
 }
 
 /** v2.6.7 T1 (closed order table): an attributed test-red diagnostic is admitted only when BOTH hold. */
@@ -700,16 +698,18 @@ export const REOBSERVATION_RETRY_BASE = "tickmarkr-reobservation-refuses-strande
  * keeps the original red and reads this only to decide whether that red is chargeable. Exactly one
  * execution — the bounded infra/host-starved retries and the stranded single-fork recovery are all
  * refused, so a diagnostic never buys more. */
-export async function reobserveTestFiles(worktree: string, testCmd: string, baseline: Baseline, files: string[], artifactDir?: string): Promise<GateResult> {
-  const cmd = testCommandForFiles(testCmd, files);
+export async function reobserveTestFiles(worktree: string, testCmd: string, baseline: Baseline, files: string[], artifactDir?: string,
+  evidence?: GateEvidenceOptions): Promise<GateResult> {
+  const cmd = testCommandForFiles(testCmd, files, worktree);
   if (!isVitestTestCommand(testCmd, worktree)) {
     const [result] = await withRuntimeCommandCleanup(() => compareToBaseline(worktree, { test: cmd }, baseline, ["test"], {
-      selected: files, authorizeRetry: () => false, evidence: runtimeCheckedEvidence(), onReceipt: checkRuntimeReceipt,
+      selected: files, authorizeRetry: () => false, evidence: runtimeCheckedEvidence(evidence), onReceipt: checkRuntimeReceipt,
     }));
     checkNodeRuntimes();
     return result!;
   }
-  const r = await runVitestManifestGate(worktree, cmd, baseline, files, artifactDir, { retryBaseCommand: REOBSERVATION_RETRY_BASE });
+  const r = await runVitestManifestGate(worktree, cmd, baseline, files, artifactDir,
+    { retryBaseCommand: REOBSERVATION_RETRY_BASE, evidence });
   // fail closed whatever a recovery did: a re-observation never reads a recovered verdict
   return r.meta?.recovery === undefined ? r
     : { ...r, pass: false, meta: { ...r.meta, classification: "infra", infra: true, retryable: false, recoveryRefused: true } };
@@ -1574,7 +1574,7 @@ export async function runGates(
         return runVitestManifestGate(ctx.worktree, commands.test, ctx.baseline, selected, ctx.artifactDir,
           { ...opts, changedPaths, onGate: ctx.onGate, compareRecordedTests: ctx.verificationScope !== "standalone", ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
       }
-      return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, onReceipt: receipt => { onReceipt(receipt); checkRuntimeReceipt(receipt); } }))[0]!;
+      return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, baseRef: ctx.baseRef, onReceipt: receipt => { onReceipt(receipt); checkRuntimeReceipt(receipt); } }))[0]!;
     }, onSample));
 
   const runBattery = async (commands: Record<string, string>, selected?: string[], gates: readonly GateName[] = toolGates): Promise<GateResult | undefined> => {
@@ -1883,6 +1883,7 @@ export async function runGates(
           judgment: record },
       });
       if (!commit || !ctx.priorJudgments?.length) return stamp();
+      const retried = fresh.meta?.judgeRetry ? { judgeRetry: fresh.meta.judgeRetry } : {}; // a park is a row of its own
       const disputed = await judgeContradictions(ctx.worktree, commit, criteria, ctx.priorJudgments);
       if (!disputed.length) return stamp();
       await ctx.onGate?.({ phase: "note", gate: "acceptance", name: "judge-disagreement", payload: { primary, commit, disputed } });
@@ -1891,7 +1892,7 @@ export async function runGates(
         details: cause === "adjudicator-not-independent" ? why
           : `judge disagreement on ${disputed.map((d) => d.id).join(", ")}: ${primary} reverses an earlier ruling over identical cited blobs (${[...new Set(disputed.flatMap((d) => d.paths))].join(", ")}) — ${why}; parked for an operator ruling, no worker charge`,
         meta: { classification: "infra", infra: true, retryable: false, cause, judge: primary, ...independence(),
-          judgeDisagreement: { primary, ...(adjudicator ? { adjudicator } : {}), disputed, outcome: why } },
+          judgeDisagreement: { primary, ...(adjudicator ? { adjudicator } : {}), disputed, outcome: why }, ...retried },
       });
       // Queue row 624(b), J2: exhaust the distinct allowed pool into the existing A1 park.
       const seat = judgeSeats({ kind: "adjudicate", avoid: primary }).pick;
@@ -1909,7 +1910,7 @@ export async function runGates(
         gate: "acceptance", pass: false,
         details: `the adjudication subject ${SUBJECT_LEG_TEXT[leg]}: sampled ${commit.slice(0, 12)}, found ${found.slice(0, 12)} (${leg}); parked for an operator ruling, no worker charge`,
         meta: { classification: "infra", infra: true, retryable: false, cause: "subject-moved", judge: primary, ...independence(),
-          adjudication: { primary, ...(ran ? { adjudicator: ran } : {}), sampled: commit, found, leg } },
+          adjudication: { primary, ...(ran ? { adjudicator: ran } : {}), sampled: commit, found, leg }, ...retried },
       });
       const s0 = await openSubjectWitness(ctx.worktree, commit);
       if ("leg" in s0) return subjectPark(s0.leg, s0.leg === "unreadable" ? "unreadable" : commit);
@@ -1920,7 +1921,7 @@ export async function runGates(
       const rulings = Array.isArray(second.meta?.judgment) ? second.meta.judgment as JudgedCriterion[] : undefined;
       // A citation-less ruling cannot be compared, so it confirms nothing (invented evidence is already unparseable,
       // and an internally inconsistent verdict carries no judgment rows at all).
-      if (second.meta?.unparseable === true || !rulings) return park("the adjudicating judge returned no readable verdict", adjudicator);
+      if (second.meta?.unparseable === true || !rulings) return park(`the adjudicating judge returned no readable verdict${second.meta?.limited ? `: ${second.meta.limited}` : ""}`, adjudicator);
       const agreed = disputed.every((d) => rulings.some((r) => r.id === d.id && r.met === d.met && r.paths.length > 0));
       if (!agreed) return park("the adjudicating judge split from the fresh ruling", adjudicator);
       return stamp({
@@ -1955,8 +1956,9 @@ export async function runGates(
         ? { driver: via.driver, keep: via.keep, onSlot: via.onSlot, name: via.nameFor("judge", retryAdapter.id) + "-r1", label: via.labelFor("judge") }
         : undefined;
       // the retry IS a second acceptanceGate call: one code path, one parser, zero new parse leniency.
+      const why = a.meta.limited; // the first row never enters the results, and this is what a person can act on
       a = await invokeJudge(retryAdapter, retry.model, retryJvia, configuredEffort(ctx.cfg, retry));
-      a = { ...a, meta: { ...a.meta, judgeRetry: { flaked: flakedKey, retried: channelKey({ adapter: retry.adapter, model: retry.model }) } } };
+      a = { ...a, meta: { ...a.meta, judgeRetry: { flaked: flakedKey, retried: channelKey({ adapter: retry.adapter, model: retry.model }), ...(why ? { why } : {}) } } };
     }
     // OBS-1168(b): the re-routed seat could not launch either — no seat produced a verdict, so this is
     // an infra park over whatever the deterministic gates proved, never a charge against the worker.
@@ -1983,7 +1985,8 @@ export async function runGates(
     // seat spends two invocations, and one blended span cannot tell a slow reviewer from two.
     // A pick that found NO eligible seat dispatched nothing, so it contributes no invocation.
     const invocations: LlmDispatchSpan[] = [];
-    const retiredNow = () => [...(ctx.reviewNoVerdicts ?? [])].filter(([, causes]) => causes.length >= 2).map(([seat]) => seat);
+    const retiredNow = () => [...(ctx.reviewNoVerdicts ?? [])].filter(([, causes]) => whyRetired(causes) !== undefined).map(([seat]) => seat);
+    const whyOut = (seat: string) => whyRetired(ctx.reviewNoVerdicts?.get(seat) ?? []) ?? "two real no-verdicts";
     // v2.6.8 T1: retirement is live through the LAUNCH, not only the pick. reviewGate awaits its diff read
     // after it picks, and a pane seat awaits its slot, so another task can retire the picked seat inside
     // either await. The seat is named when its command is built and checked against the live tally there and
@@ -2032,7 +2035,7 @@ export async function runGates(
         withdrawn.push(launching.seat!);
       }
       const rv = withdrawn.length === 0 ? picked : { ...picked, details: `${withdrawn.map((seat) =>
-        `review dispatch withdrawn: ${seat} was retired for the run (two real no-verdicts) after it was picked, before it launched; picked again`).join("\n")}\n${picked.details}` };
+        `review dispatch withdrawn: ${seat} was retired for the run (${whyOut(seat)}) after it was picked, before it launched; picked again`).join("\n")}\n${picked.details}` };
       if (cancelled) return rv; // a cancelled seat's non-answer says nothing about the seat
       if (rv.meta?.noVerdict === true || rv.meta?.unparseable === true) {
         // Row 417; D-2187 add.78: the note journals its row synchronously; the strike below joins the tally in the
@@ -2052,13 +2055,13 @@ export async function runGates(
           // fed by the note above) and never counts toward the run-wide two-strike tally.
           const strikes = cause !== "transport" && (rv.meta.noVerdict === true
             || (rv.meta.unparseable === true && cause === "malformed-verdict" && rv.meta.closureInvalid !== true));
-          const causes = strikes && ctx.reviewNoVerdicts
-            ? [...(ctx.reviewNoVerdicts.get(reviewer) ?? []), cause] : undefined;
-          if (causes) ctx.reviewNoVerdicts!.set(reviewer, causes);
+          const tally = strikes ? ctx.reviewNoVerdicts : undefined;
+          for (const { seat, cause: strike } of tally ? strikesOf(rv.meta, ctx.channels) : []) tally!.set(seat, [...(tally!.get(seat) ?? []), strike]);
+          const causes = tally?.get(reviewer);
           await noted;
           // OBS-1039: a seat below the byte floor at the beat is silent — demoted like a zero-byte seat.
           const silent = isSilentReviewFailure(cause, rv.meta.seatAuthoredBytes);
-          const twice = (causes?.length ?? 0) >= 2;
+          const twice = verdictStrikes(causes ?? []).length >= 2;
           if ((silent || twice) && !ctx.demotedReviewers?.has(reviewer)) {
             ctx.demotedReviewers?.add(reviewer);
             await ctx.onGate?.({ phase: "note", gate: "review", name: "review-pool-demotion",
@@ -2155,7 +2158,7 @@ export async function runGates(
           continue;
         }
         if (retiredNow().includes(flaked)) {
-          routes.push(`review launch retry withdrawn: ${flaked} was retired for the run (two real no-verdicts) while its relaunch was pending`);
+          routes.push(`review launch retry withdrawn: ${flaked} was retired for the run (${whyOut(flaked)}) while its relaunch was pending`);
         }
       }
       // OBS-1196: a malformed (unparseable) verdict is a delivery defect of THIS seat, not a reason to drop it. Ask the
@@ -2172,7 +2175,7 @@ export async function runGates(
           continue;
         }
         if (retiredNow().includes(flaked)) {
-          routes.push(`review re-emission withdrawn: ${flaked} was retired for the run (two real no-verdicts) while its re-emission was pending`);
+          routes.push(`review re-emission withdrawn: ${flaked} was retired for the run (${whyOut(flaked)}) while its re-emission was pending`);
         }
       }
       const emptyOutput = rv.meta.cause === "empty-output";
@@ -2196,7 +2199,7 @@ export async function runGates(
       );
       const exclusion = crossAdapter ? "adapter" : "channel";
       if (crossAdapter) excludedAdapters.add(flakedAdapter);
-      else excludedChannels.add(flaked);
+      else for (const { seat } of strikesOf(rv.meta, ctx.channels)) excludedChannels.add(seat); // a limit is every name's of that model
       const route = crossAdapter
         ? `different-adapter retry; excluded flaked adapter ${flakedAdapter}`
         : `same-adapter fallback; excluded flaked channel ${flaked}`;
@@ -2204,6 +2207,7 @@ export async function runGates(
       if (second.meta?.noEligibleReviewer !== true) {
         const retried = typeof second.meta?.reviewer === "string" ? second.meta.reviewer : "none";
         const produced = emptyOutput ? "EMPTY output" : rv.meta.cause === "closure-mismatch" ? "a verdict closing no carried fingerprint"
+          : rv.meta.cause === "usage-limit" ? `no verdict (its account is at its usage limit${rv.meta.resetsAt ? ` until ${rv.meta.resetsAt}` : ""})`
           : rv.meta.cause === "seat-launch-failed" ? "no verdict (it failed to launch)" : "no parseable verdict";
         // `details` is lifted onto the journal's gate-result row; meta.reviewRetry is not. Keep every
         // re-route visible in the result text a reader actually opens, including on a red retry.

@@ -633,7 +633,7 @@ function recoveryProcessStillRuns(blocker: RecoveryBlocker): boolean {
     if (process.platform === "linux") current = linuxProcess(pid);
     else {
       const row = execFileSync("/bin/ps", ["-p", String(pid), "-o", "stat=,lstart="], {
-        encoding: "utf8", timeout: 1_000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C" },
+        encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C" },
       }).trim();
       const [, stat, start] = /^(\S+)\s+(.+)$/.exec(row) ?? [];
       current = { stat: stat ?? "", birth: start && psBirthField.exec(start)?.[1] };
@@ -907,7 +907,7 @@ async function repositoryLease<T>(cwd: string, run: () => Promise<T>, opts: Repo
 function psBirth(pid: number): string | undefined {
   try {
     return execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
-      encoding: "utf8", timeout: 1_000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C" },
+      encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C" },
     }).trim() || undefined;
   } catch { return undefined; }
 }
@@ -934,7 +934,10 @@ const sameProcessBirth = (actual: string | undefined, expected: string | undefin
 export async function reapRepositoryChildren(holder: RepositoryLeaseHolder, pollMs: number, tokenEnv = REPOSITORY_LEASE_TOKEN_ENV): Promise<void> {
   const deadline = Date.now() + 15_000;
   const births = holder.oracleToken ? new Map<number, string>() : undefined;
-  for (const pid of await protectedProcessCensus(holder, tokenEnv, true, undefined, births)) {
+  const census = await protectedProcessCensus(holder, tokenEnv, true, undefined, births);
+  const told = Date.now() + 15_000; // each answer below can take its own while, and nothing else happens meanwhile
+  for (const pid of census) {
+    if (births && Date.now() >= told) throw new Error("verification children could not be told apart in time; reservation retained");
     if (births && !sameProcessBirth(psBirth(pid), births.get(pid))) continue;
     try { process.kill(pid, "SIGKILL"); } catch (error) { if (!isCode(error, "ESRCH")) throw error; }
   }
@@ -950,7 +953,7 @@ function isZombie(pid: number): boolean {
       return linuxProcess(pid).stat === "Z";
     }
     return execFileSync("/bin/ps", ["-p", String(pid), "-o", "stat="],
-      { encoding: "utf8", timeout: 1_000, stdio: ["ignore", "pipe", "ignore"] }).trim().startsWith("Z");
+      { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] }).trim().startsWith("Z");
   } catch { return false; }
 }
 

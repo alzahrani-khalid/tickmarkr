@@ -59,7 +59,7 @@ Task block grammar (closed; the compiler rejects every other line):
   3. a continuation line indented by two spaces that does not start with "- ", continuing the field or list item above it.
 - Never put unindented prose, a sub-heading, a table, a numbered list or a code fence inside a task block. A goal that needs several sentences or paragraphs indents every line after its first by two spaces. Text that belongs to no field goes above the first task heading.
 - shape is one of: implement, tests, docs, ui, migration, refactor, chore. deps is "none" or a comma-separated list of earlier task ids. files is a comma-separated list of the repository paths the task creates or changes (new files are allowed; never "." or a bare directory). context, when present, is a comma-separated list of existing repository paths the worker should read, never prose; omit it when unsure.
-- Each acceptance item is one of: "command: <shell command that exits 0 only when the criterion holds>", "test: <exact test title> | suite: <test file path>" (only in a repository that runs vitest; otherwise use command:), or "judge: <a criterion a reviewer checks against the diff>".
+- Each acceptance item is one of: "command: <shell command that exits 0 only when the criterion holds>", "test: <exact test title> | suite: <test file path>" (only in a repository whose test command runs Vitest, Jest, Mocha or node --test; otherwise use command:), or "judge: <a criterion a reviewer checks against the diff>".
 
 A complete draft in this format:
 <example>

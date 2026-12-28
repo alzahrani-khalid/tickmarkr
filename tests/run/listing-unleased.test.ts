@@ -40,6 +40,14 @@ function runnerFixture() {
     starts.push({ pid: child.pid, command, listing, env: options.env! });
     const finish = () => {
       if (!running.delete(child.pid)) return;
+      const reporter = / -t .*--reporter='?(\/[^' ]+)/.exec(command)?.[1];
+      if (reporter) { // a named test counts only by the report of the gate's own reporter
+        const path = JSON.parse(/this\.path = (".*?");/.exec(readFileSync(reporter, "utf8"))![1]!) as string;
+        const file = "tests/unit.test.ts", at = 1;
+        writeFileSync(path, JSON.stringify({ nonce: /test-report-([0-9a-f]+)\.json$/.exec(path)![1], requested: [file], started: { [file]: at },
+          completed: { [file]: { at, status: "passed", failures: [], tests: { passed: 1, failed: 0, skipped: 0 }, passedTitles: [["criterion guarded by oracle"]] } },
+          certificate: { at, exitCode: 0, errors: 0, diagnostics: [] } }));
+      }
       child.stdout.end(listing ? JSON.stringify([{ file: join(realpathSync(cwd), "tests/unit.test.ts") }]) : "Tests 1 passed (1)\n");
       child.stderr.end();
       child.emit("close", 0);

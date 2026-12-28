@@ -141,7 +141,7 @@ const gitConfig = [
 function gitRun(repository: string, args: readonly string[], gitdir = repository) {
   return spawnSync("git", [...gitConfig, ...args], {
     cwd: repository, env: { ...gitEnv(), GIT_DIR: gitdir, GIT_COMMON_DIR: repository },
-    encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL",
+    encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
   });
 }
 
@@ -157,7 +157,7 @@ function hostGeneration(): string {
     if (/^[0-9a-f-]{36}$/i.test(boot) && /^pid:\[\d+\]$/.test(namespace)) return `linux:${boot}:${namespace}`;
   }
   if (process.platform === "darwin") {
-    const info = spawnSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], { encoding: "utf8", timeout: 2_000 });
+    const info = spawnSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], { encoding: "utf8", timeout: 5_000 });
     const uuid = info.status === 0 && /"IOPlatformUUID" = "([0-9a-f-]{36})"/i.exec(info.stdout)?.[1];
     if (uuid) return `darwin:${uuid.toLowerCase()}`;
   }
@@ -182,7 +182,7 @@ print(f"{seconds}.{micros:06d}")
 async function probeChildStart(pid: number): Promise<string | null | undefined> {
   if (process.platform !== "darwin") return processIdentity(pid);
   return new Promise(resolve => execFile("/usr/bin/python3", ["-I", "-c", darwinStartProbe, String(pid)], {
-    encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 4_096,
+    encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 4_096,
   }, (error, stdout) => {
     const start = stdout.trim();
     resolve(!error && /^\d+\.\d{6}$/.test(start) ? `${pid}:${start}` : null);

@@ -93,6 +93,41 @@ beforeEach(() => setCalmWindowForTests({ loadProvider: () => 0 }));
 afterEach(() => resetCalmWindowForTests());
 
 describe("S22 · baseline forgiveness keeps counts and identity by closed tables", () => {
+  test("a build whose end a script passed on as 128 + n was killed, so neither reader forgives with it or forgives it (row 607)", async () => {
+    const pnpm = (code: number) => ` ELIFECYCLE  Command failed with exit code ${code}.\n`;
+    const unforgiven = "killed while it ran on the baseline";
+    const node = (code: number) => `Error: Command failed with exit code ${code}: node compile.js\n`;
+    for (const [base, candidate, says] of [[pnpm(143), pnpm(1), "ELIFECYCLE"], [node(143), node(1), "Command failed"],
+      ["Error: Command failed: node compile.js && node bundle.js\n", "Error: Command failed: node compile.js && node bundle.js\n", "Command failed"], ["", "", unforgiven],
+      ["make: *** [build] Terminated: 15\n", "", unforgiven], ["Error: build exited with code 143 (SIGTERM)\n", "", unforgiven]]) {
+      const killed = await capture(base!, "build", 143);
+      expect(killed.commands.build, base).toMatchObject({ exitCode: 143, signalExit: true });
+      const read = await bothReaders(killed, candidate!, { gate: "build" });
+      expect([read.battery.pass, read.tip.pass], base).toEqual([false, false]);
+      expect(read.battery.details, base).toContain(says);
+    }
+    // The branch's own build was killed, on a base that is red without a word.
+    const red = await capture(pnpm(1), "build");
+    await expectForgiven(red, pnpm(1), { gate: "build" });
+    for (const base of [red, await capture("", "build")]) {
+      const killed = await bothReaders(base, pnpm(143), { gate: "build", code: 143 });
+      expect([killed.battery.pass, killed.tip.pass]).toEqual([false, false]);
+      expect(killed.battery.meta).toMatchObject({ classification: "infra", kind: "signal-exit" });
+    }
+    // An earlier version recorded such a base as red, by its exit line.
+    const earlier = await capture(pnpm(143), "build", 143);
+    delete earlier.commands.build!.signalExit;
+    expect(earlier.commands.build!.fingerprints).not.toEqual([]);
+    expect((await bothReaders(earlier, pnpm(1), { gate: "build" })).battery.pass).toBe(false);
+    // Control: a linter whose exit is its number of errors was not killed.
+    for (const [row, code, recorded] of [["src/a.ts(1,1): error TS1005: ';' expected.\n", 143, false],
+      ["Error: 143 forbidden imports in src/client.ts\n", 143, false], ["Error: GET /docs returned HTTP status 404\n", 404 & 255, undefined]] as const) {
+      const counted = await capture(row, "lint", code);
+      expect(counted.commands.lint!.signalExit, row).toBe(recorded);
+      await expectForgiven(counted, row, { code });
+    }
+  });
+
   test("the battery and tip verify forgive a v2 fingerprint at most as many times as the capture recorded it so a third identical failure beside two recorded is fresh versus two identical no-console errors in one file rerun at moved lines staying forgiven (S22-F1 P2)", async () => {
     const baseline = await capture(eslint({ "src/a.js": ["1:1", "5:1"] }));
     const tuple = stylish("", "/src/a.js", NO_CONSOLE_ROW);
@@ -252,6 +287,15 @@ describe("S22 · baseline forgiveness keeps counts and identity by closed tables
     expect(baseline.commands.check).toBeUndefined();
     const prose = "something went wrong while checking\n";
     expect(freshFailures(undefined, prose)).toMatchObject({ state: "missing", failing: [], forgiven: [], baselineRed: false });
+    // A base command that a signal ended says nothing of the base: a silent red of the branch is its own.
+    const base = (over: Partial<BaselineCommand>): BaselineCommand => ({ exitCode: 1, fingerprints: [], fingerprintVersion: 2, ...over });
+    for (const killed of [base({ signalExit: true }), base({ exitCode: 143 }), base({ exitCode: 137, fingerprints: [UNRECOGNIZED_FAILURE] })]) {
+      expect(freshFailures(killed, "")).toMatchObject({ state: "no-verdict", baselineRed: false });
+    }
+    // Controls: an ordinary silent red, and one that named what failed before it ended.
+    for (const red of [base({}), base({ exitCode: 143, fingerprints: ["src/a.ts(1,1): error TS1005: ';' expected."] })]) {
+      expect(freshFailures(red, "")).toMatchObject({ state: "v2", baselineRed: true });
+    }
     const missing = await bothReaders(baseline, prose, { gate: "check" });
     expect(missing.battery.pass).toBe(false);
     expect(missing.battery.details).toContain("no baseline entry for check");

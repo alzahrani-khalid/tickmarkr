@@ -223,8 +223,8 @@ test("compile and plan run the version check and stop on its non-zero exit, comp
     expect(await prompt('/compile "my spec.md"')).toContain("compile exited 0");
     expect(existsSync(join(cwd, ".tickmarkr/graph.json"))).toBe(true);
     const plan = await prompt("/plan");
-    expect(plan).toContain("plan exited 0");
-    expect(plan).toMatch(/^plan exited 0\n(`{3,})text\n[\s\S]*\n\1\n\n$/u);
+    expect(plan).toContain("plan exited 1"); // no model here can take the task
+    expect(plan).toMatch(/^plan exited 1\n(`{3,})text\n[\s\S]*\n\1\n\n$/u);
     expect(plan).toMatch(/unroutable|no .*channel/iu);
     expect(await prompt("/compile spec.md extra")).toContain("compile exited 1");
     expect(recorder.records().map(row => row.args)).toEqual([["version", "--check"], ["compile", "my spec.md"], ["version", "--check"], ["plan"], ["version", "--check"], ["compile", "spec.md extra"]]);

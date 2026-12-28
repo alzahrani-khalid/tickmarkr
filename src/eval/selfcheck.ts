@@ -96,7 +96,7 @@ async function runDeterministicAcceptance(
           details: `oracle failed: ${renderAcceptanceItem(item)} — no test command detected (failing closed)`,
         };
       }
-      const r = await sh(testFiltered(testCmd, item.test), cwd);
+      const r = await sh(testFiltered(testCmd, item.test, cwd), cwd);
       const out = (r.stderr || "") + "\n" + (r.stdout || "");
       if (r.code !== 0) {
         return {

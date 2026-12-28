@@ -10,6 +10,7 @@ import { decisionCommands, type DecisionCommands } from "../run/decision-verbs.j
 import { newestPark } from "../run/newest-park.js";
 import { probePid } from "../run/lock.js";
 import { readJournalSnapshot, type JournalSnapshot } from "../run/journal.js";
+import { RESUMED_GRAPH } from "../graph/graph.js";
 import { TaskSchema, type RunGraph } from "../graph/schema.js";
 import { summarize, tsEpoch, type PhaseHistory, type SuiteProgress } from "./summarize.js";
 import { runTruth, type RunTruth } from "./run-truth.js";
@@ -720,8 +721,10 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
       e.ts = previous ?? "1970-01-01T00:00:00Z";
     } else if (typeof e.ts === "string") previous = e.ts;
   }
-  const graphPath = join(runDir, "graph.json");
-  const graph: unknown = mtimeNs(graphPath) !== null ? JSON.parse(read(graphPath)) : { tasks: [] };
+  const graphIn = (name: string): unknown => mtimeNs(join(runDir, name)) !== null ? JSON.parse(read(join(runDir, name))) : undefined;
+  const startGraph = graphIn("graph.json") ?? { tasks: [] };
+  const resumedGraph = (): unknown => { try { return graphIn(RESUMED_GRAPH); } catch { return undefined; } };
+  const graph = resumedGraph() ?? startGraph; // row 550: a resume can add, change and remove tasks
   const telPath = join(runDir, "telemetry.jsonl");
   const telemetry = mtimeNs(telPath) !== null ? lfLines(read(telPath)).filter(startsJson).map((l) => JSON.parse(l)) : [];
   validateGraph(graph); // R9: task ids, dependencies and the run id are checked before summarize sees them
@@ -764,7 +767,7 @@ export function readRunBoard(cwd: string, roots: readonly string[], releases: re
   const cutoff = nextBoundary(summary.ended !== null, summary.endEpoch, halt.halted?.at);
   const supersededBy = supersedingRelease(cutoff, chosen, release?.version);
   const next = cutoff !== null && supersededBy === null && repo.includes(best.root)
-    ? readNextSpec(best.root, runDir, journal, graph, cutoff) : null;
+    ? readNextSpec(best.root, runDir, journal, startGraph, cutoff) : null;
   const rootInfo = rootSource(best.root, given);
   return { version: 1, ...summary, ...halt, ...(host && { host }),
     runId, needsYou, eta, readAt, release, spec: specName(graph), supersededBy, next, ...(rootInfo && { roots: rootInfo }) };

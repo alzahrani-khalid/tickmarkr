@@ -25,6 +25,7 @@ import { RE_REVIEW_FULL, RE_REVIEW_INCREMENT, reviewPrompt } from "./review-prom
 import type { GateResult } from "./types.js";
 import { reviewCostSection } from "./test-cost.js";
 import { classifyVerdictCause, type ReviewActivityTimeout, type VerdictUnparseableCause } from "./verdict-cause.js";
+import { limitWords, readUsageLimit } from "./usage-limit.js";
 import { renderRulingsSection, type RuledTask } from "../run/rulings.js";
 import {
   captureDiffCapFor,
@@ -1229,7 +1230,10 @@ ${task.outOfScope.map((item) => `- ${item}`).join("\n")}
       : llm.silentAtBeat ? "silent"
       : llm.timedOut ? (bytes > 0 ? "timeout" : "silent")
       : classifyVerdictCause(seat, nonce, "approve", llm));
-    const failure = cause === "malformed-verdict"
+    const limit = cause === "usage-limit" ? readUsageLimit(seat, llm) : undefined;
+    const failure = limit
+      ? `review dispatch failed — ${limitWords("reviewer", limit)}`
+      : cause === "malformed-verdict"
       ? "review output unparseable"
       : cause === "closure-mismatch"
         ? "review verdict closes no carried fingerprint — closure ids match none of the carried materials"
@@ -1252,6 +1256,7 @@ ${task.outOfScope.map((item) => `- ${item}`).join("\n")}
         ...seatMeta,
         ...(cause === "malformed-verdict" ? { unparseable: true } : { noVerdict: true, classification: "infra", infra: true }),
         cause,
+        ...(limit ? { ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}), ...(reviewer.identity ? { limitedModel: reviewer.identity } : {}) } : {}),
         ...(closureMismatch ? { resolved: v?.resolved, reraised: v?.reraised, carriedFingerprints: priorIds.flatMap(observedReviewFingerprints) } : {}),
         // OBS-1196: a whole verdict that breaks the closure protocol was DELIVERED; only undelivered bytes are re-asked.
         ...(closureInvalid ? { closureInvalid: true } : {}),

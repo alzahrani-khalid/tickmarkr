@@ -5,9 +5,10 @@ import { loadGraph, stateDirName } from "../../graph/graph.js";
 import { GATE_NAMES } from "../../graph/schema.js";
 import { STALE_RUNNING_RECOVERY } from "../../run/daemon.js";
 import { decisionCommands } from "../../run/decision-verbs.js";
-import { effectiveEvents, fatalRunEndCause, Journal, type JournalEvent } from "../../run/journal.js";
+import { effectiveEvents, fatalRunEndCause, Journal, type JournalEvent, scopeDefinitionHash } from "../../run/journal.js";
 import { currentRuntimeStop } from "../../run/node-runtime.js";
 import { UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
+import { parkNow } from "../../run/newest-park.js";
 import { newestPark, parkToken } from "./approve.js";
 import { currentOwed } from "./report.js";
 import { daemonLiveness, observedSuccessor, degradedCaptureLine, DegradedCaptureSchema, newestDegradedCapture, ownerlessRunningTasks, OWNERLESS_RUNNING, livePhases, readRunRecord, recordProjection, runningGateLimits, sanitizeTaskText, statusRunInputs } from "./status.js";
@@ -61,7 +62,11 @@ export const StatusSnapshotSchema = z.strictObject({
     taskId: z.string(), kind: z.string().nullable(), reason: z.string().nullable(), token: z.string().nullable(),
     commands: z.array(z.strictObject({ verb: z.enum(["approve", "waive", "uphold", "recheck"]), command: z.string() })),
     noDecision: z.string().nullable(),
+    /** Changes when the task's definition does. A park, and its token, can outlive such a change (`resume --graph-changed`). */
+    definition: z.string().optional(),
   })),
+  /** False when the graph was compiled again since this run: `tasks` describe the new graph, and `parks` this run's tasks. */
+  comparable: z.boolean().optional(),
   // Row 581 records removal history in an optional list beside the task-state rows.
   removed: z.array(z.strictObject({ id: z.string(), cause: z.string().nullable(), prior: z.string().nullable() })).optional(),
   // Row 570: the newest degraded baseline capture the daemon journaled; absent for a clean capture.
@@ -135,11 +140,12 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
     const runningGates = runningGateLimits(phases?.get(task.id));
     const summary = projection.summaries.get(task.id)!;
     if (!supersededBy && state?.state === "human") {
-      const park = newestPark(events, task.id);
-      if (park) {
+      const newest = newestPark(events, task.id);
+      if (newest) {
+        const park = parkNow(newest, task);
         const decision = decisionCommands(record.runId, task.id, park);
         parks.push({ taskId: task.id, kind: park.kind ?? null, reason: park.reason ?? null,
-          token: parkToken(park) ?? null, commands: [...decision.commands], noDecision: decision.noDecision });
+          token: parkToken(park) ?? null, commands: [...decision.commands], noDecision: decision.noDecision, definition: scopeDefinitionHash(task) });
       }
     }
     // The version-one wire schema has a closed gate-state enum. The disposition
@@ -180,7 +186,7 @@ export function statusSnapshot(cwd: string, runId?: string): StatusSnapshot {
         : state.debt === "unknown" ? { known: false, reason: fold.unknown.map(item => item.reason).join("; ") || "current owed checks unknown" }
           : { known: true, debt: state.debt, checks: state.outstanding },
     },
-    approvalWindow: supersededBy || stop !== undefined ? null : approvalWindow(events), tasks, parks,
+    approvalWindow: supersededBy || stop !== undefined ? null : approvalWindow(events), tasks, parks, comparable: record.comparable,
     ...(removed.length ? { removed } : {}),
     ...(degraded ? { degradedCapture: { ...degraded, line: degradedCaptureLine(degraded).trim() } } : {}),
   });

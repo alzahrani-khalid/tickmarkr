@@ -479,6 +479,8 @@ export interface StreamTurn {
   raw: string;
   started: boolean;
   seatAuthoredBytes: number;
+  /** The turn ended because the account's allowance was refused: `output` is the limit's own line. */
+  limited?: boolean;
 }
 
 export interface WorkerAdapter {

@@ -32,7 +32,7 @@ test("no health, remote catalog or model calls for command-only verification; mi
   const { cwd, args } = shipping();
   const probe = vi.spyOn(registry, "probeAll").mockRejectedValue(new Error("probe sentinel"));
   const refresh = vi.spyOn(catalog, "refreshCatalogCommand").mockRejectedValue(new Error("catalog sentinel"));
-  const model = vi.spyOn(llm, "runLlm").mockRejectedValue(new Error("model sentinel"));
+  const model = vi.spyOn(llm, "runLlmDetailed").mockRejectedValue(new Error("model sentinel"));
   expect(existsSync(join(cwd, ".tickmarkr/doctor.json"))).toBe(false);
   const red = await verify(args, cwd);
   expect(red.code).toBe(2);

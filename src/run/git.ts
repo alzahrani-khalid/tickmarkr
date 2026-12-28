@@ -2,7 +2,7 @@ import { requireDiskSpace } from "./disk-space.js";
 import { HOST_DEADLINE_CHECK_MS, HostClock, pollHostDeadline, type HostInterruption, type TimeoutObservation } from "./host-interruption.js";
 import type { CommandReceiptAttribution, ShellReceipt } from "./protocol.js";
 import { observeVerificationReceipt, observeVerificationSpawn, verificationInvocationContext, verificationJobEnvironment } from "./verification-job.js";
-import { executionSignal, withoutExecutionBudget } from "./execution-budget.js";
+import { executionSignal, Stopped, withoutExecutionBudget } from "./execution-budget.js";
 import {
   commandLeaseEnvironment, describeLeaseBlockers, finishOracleLease, ORACLE_TOKEN_ENV, repositoryLeaseEnvironment,
   registerRepositoryChild, withCommandLease, type LeaseBlocker,
@@ -62,6 +62,8 @@ export async function processIdentity(pid: number): Promise<string | null | unde
 // Started receipts own these live pids; terminal receipts retire exactly that invocation. The
 // shell hot path never probes: Linux reads /proc in place, other hosts resolve on demand below.
 const activeShells = new Map<number, { identity?: string | null; startedMs: number; invocation: symbol }>();
+/** The shells that are running now, by pid. */
+export const runningShells = (): number[] => [...activeShells.keys()];
 export const activeShellIdentities = (): ReadonlyMap<number, string | undefined> =>
   new Map([...activeShells].map(([pid, live]) => [pid, live.identity ?? undefined]));
 /** A process that started after its receipt is a pid reuse, never that receipt's child. */
@@ -76,7 +78,7 @@ export async function resolveActiveShellIdentities(): Promise<void> {
 export const DEFAULT_FORK_CAP = "6";
 
 /** Worker concurrency is resolved once per run and isolated from other async runs. */
-const forkBudget = new AsyncLocalStorage<string>();
+const forkBudget = new AsyncLocalStorage<() => string>();
 const verificationBudget = new AsyncLocalStorage<RunCapacity>();
 
 /** Verification uses command leases; workers keep their concurrency budget. */
@@ -113,12 +115,29 @@ export const SPAWN_FANOUT = 3;
 export const deriveForkCap = (concurrency: number, cores: number = availableParallelism()): number =>
   Math.max(1, Math.floor(cores / (Math.max(1, concurrency) * SPAWN_FANOUT)));
 
-/** Run `fn` with the fork budget this run's resolved concurrency implies. */
-export const runWithForkBudget = <T>(concurrency: number, fn: () => Promise<T>): Promise<T> =>
-  forkBudget.run(String(deriveForkCap(concurrency)), fn);
+/**
+ * Run `fn` with the fork budget this run's concurrency implies. A function is read each time the cap is: the run's own budget
+ * follows a count changed while it runs. A task's dispatch passes the count itself, and its budget is worked out once, here.
+ */
+export const runWithForkBudget = <T>(concurrency: number | (() => number), fn: () => Promise<T>): Promise<T> => {
+  if (typeof concurrency === "function") return forkBudget.run(() => String(deriveForkCap(concurrency())), fn);
+  const cap = String(deriveForkCap(concurrency));
+  return forkBudget.run(() => cap, fn);
+};
 
 /** The cap owned by the run on this async context; the standalone default outside one. */
-export const resolvedForkCap = (): string => forkBudget.getStore() ?? DEFAULT_FORK_CAP;
+export const resolvedForkCap = (): string => forkBudget.getStore()?.() ?? DEFAULT_FORK_CAP;
+
+/**
+ * The cap a worker's shell gets. Inside a run an exported cap never raises a worker above its share of the machine: several
+ * workers may test at once, and what their own test runs say is no evidence. Gates keep the export (`resolvedCapacity`).
+ */
+export const workerForkCap = (env: NodeJS.ProcessEnv = process.env): string => {
+  const exported = env[FORK_CAP_ENV];
+  const share = forkBudget.getStore()?.();
+  if (exported === undefined) return share ?? DEFAULT_FORK_CAP;
+  return share === undefined || (/^[1-9]\d*$/.test(exported) && Number(exported) <= Number(share)) ? exported : share;
+};
 
 /**
  * T7: the CAPACITY a suite verdict was measured under — the fork cap the command's child actually
@@ -258,7 +277,7 @@ const lifecycleOf = (raw: string | undefined): Exclude<RunnerLifecycle, "unknown
 // Measured effective policy, keyed on everything npm resolves it from that this process can see:
 // the checkout, its project npmrc and the user npmrc (path + mtime), and the explicit env. A
 // rewritten npmrc changes the key, so a later battery in the same process re-measures.
-const measuredLifecycle = new Map<string, RunnerLifecycle>();
+const measuredLifecycle = new Map<string, { lifecycle: RunnerLifecycle; until: number }>();
 const mtimeOf = (p: string): string => { try { return String(statSync(p).mtimeMs); } catch { return "-"; } };
 
 /**
@@ -275,17 +294,17 @@ export function runnerLifecycle(env: NodeJS.ProcessEnv = process.env, cwd: strin
   const userconfig = env.NPM_CONFIG_USERCONFIG ?? env.npm_config_userconfig ?? join(homedir(), ".npmrc");
   const key = [cwd, mtimeOf(join(cwd, ".npmrc")), userconfig, mtimeOf(userconfig),
     env.npm_config_ignore_scripts ?? env.NPM_CONFIG_IGNORE_SCRIPTS ?? ""].join("\0");
-  let lifecycle = measuredLifecycle.get(key);
+  const measured = measuredLifecycle.get(key);
+  let lifecycle = measured && Date.now() < measured.until ? measured.lifecycle : undefined;
   if (lifecycle === undefined) {
     try {
       const out = execFileSync("npm", ["config", "get", "ignore-scripts"], {
         cwd: existsSync(cwd) ? cwd : process.cwd(), env, encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "ignore"],
       });
       lifecycle = lifecycleOf(out) ?? "unknown";
-    } catch {
-      lifecycle = "unknown";
-    }
-    measuredLifecycle.set(key, lifecycle);
+    } catch { lifecycle = "unknown"; }
+    // Nothing is reused under an unknown policy. npm is asked again, so that this does not last for a whole run.
+    measuredLifecycle.set(key, { lifecycle, until: lifecycle === "unknown" ? Date.now() + 300_000 : Infinity });
   }
   return { lifecycle, source: lifecycle === "unknown" ? "unknown" : "npm-config" };
 }
@@ -410,6 +429,9 @@ export function signalExitName(code: number): string | undefined {
   if (process.platform === "linux" && number >= 34 && number <= 64) return `signal ${number}`;
 }
 
+/** What a script passes on when its child was killed: 128 + HUP, INT, QUIT, ABRT, KILL, SEGV or TERM. */
+export const KILLED_EXITS: ReadonlySet<number> = new Set([129, 130, 131, 134, 137, 139, 143]);
+
 interface OracleProcess {
   pid: number;
   parent: number;
@@ -418,7 +440,12 @@ interface OracleProcess {
   birth: string;
 }
 
-function oracleProcesses(pid?: number): OracleProcess[] {
+/** A busy machine is slow, not unreadable: one list that does not come leaves the whole test without its proof. */
+const PROCESS_LIST_MS = 5_000;
+/** All questions of one cleanup together, after which each has a second. Nothing else happens in that time, not even a stop. */
+const CLEANUP_LISTS_MS = 15_000;
+
+function oracleProcesses(pid?: number, timeout = PROCESS_LIST_MS): OracleProcess[] {
   if (process.platform === "linux") {
     const pids = pid === undefined ? readdirSync("/proc").filter(name => /^[1-9]\d*$/.test(name)).map(Number) : [pid];
     return pids.flatMap(id => {
@@ -433,7 +460,7 @@ function oracleProcesses(pid?: number): OracleProcess[] {
     });
   }
   const args = ["-o", "pid=,ppid=,pgid=,stat=,lstart=", ...(pid === undefined ? ["-A"] : ["-p", String(pid)])];
-  const result = spawnSync("/bin/ps", args, { encoding: "utf8", timeout: 1_000, maxBuffer: 8 * 1024 * 1024,
+  const result = spawnSync("/bin/ps", args, { encoding: "utf8", timeout, maxBuffer: 8 * 1024 * 1024,
     env: { ...process.env, LC_ALL: "C" } });
   if (pid !== undefined && result.status === 1 && !result.stdout?.trim() && !result.stderr?.trim()) return [];
   if (result.status !== 0) throw result.error ?? new Error(`process census exited ${result.status}`);
@@ -456,12 +483,18 @@ class OracleTree {
   private unprovedGroupMembers: OracleProcess[] = [];
   private censusError?: string;
   private readonly signalErrors = new Map<number, string>();
+  /** A cleanup asks about each process several times, and nothing else happens meanwhile: its questions share one long wait. */
+  private patientUntil?: number;
 
   constructor(private readonly root: number) {
     try {
       const [child] = oracleProcesses(root);
       if (child?.parent === process.pid && this.record(child) && child.group === root) this.groups.set(root, child);
     } catch (error) { this.censusError = String(error); this.unreadable.add(root); }
+  }
+
+  private patience(): number {
+    return this.patientUntil === undefined ? PROCESS_LIST_MS : Math.min(PROCESS_LIST_MS, Math.max(1_000, Math.ceil(this.patientUntil - performance.now())));
   }
 
   private record(row: OracleProcess): boolean {
@@ -473,7 +506,7 @@ class OracleTree {
 
   census(ancestry = true): OracleProcess[] {
     try {
-      const rows = oracleProcesses().filter(row => !row.state.startsWith("Z"));
+      const rows = oracleProcesses(undefined, this.patience()).filter(row => !row.state.startsWith("Z"));
       const current = new Map(rows.map(row => [row.pid, row]));
       this.unreadable = new Set([...this.unreadable].filter(pid => current.has(pid)));
       for (const [pid, previous] of this.owned) {
@@ -526,7 +559,7 @@ class OracleTree {
 
   private current(row: OracleProcess): OracleProcess | undefined {
     try {
-      const [live] = oracleProcesses(row.pid);
+      const [live] = oracleProcesses(row.pid, this.patience());
       if (live && !live.birth) { this.unreadable.add(row.pid); return undefined; }
       this.unreadable.delete(row.pid);
       if (!live || live.state.startsWith("Z")) return undefined;
@@ -550,9 +583,17 @@ class OracleTree {
     }
   }
 
+  /** For a process that this cleanup stopped, when the machine no longer says whose number that is. A stopped process does not
+   * end by itself, so the number still is its own; without a signal it would stay stopped for good. */
+  private signalStopped(pid: number, signal: NodeJS.Signals): boolean {
+    if (!this.unreadable.has(pid)) return false;
+    try { process.kill(pid, signal); return true; } catch { return false; }
+  }
+
   /** Preserve the ordinary pipe grace: only members of the shell's own group are reaped here. */
   drainGroup(): boolean {
     let reaped = false;
+    this.patientUntil = performance.now() + CLEANUP_LISTS_MS;
     for (const row of this.census().filter(row => row.group === this.root)) {
       reaped = this.signal(row, "SIGKILL", this.root) || reaped;
     }
@@ -562,6 +603,7 @@ class OracleTree {
   async stop(): Promise<{ survivors: { pid: number; birth?: string }[]; error?: string }> {
     // Census while the root still lives, before the first signal. Subsequent passes may add
     // members of recorded groups, but do not use parentage to enlarge the kill set.
+    this.patientUntil = performance.now() + CLEANUP_LISTS_MS;
     const frozen = new Map<number, string>();
     const failed = new Set<number>();
     let targets = this.census();
@@ -577,9 +619,10 @@ class OracleTree {
     }
     // Include anything frozen before a failed or incomplete census.
     for (const row of this.owned.values()) {
-      const killed = this.signal(row, "SIGKILL");
+      const stopped = frozen.get(row.pid) === row.birth;
+      if (this.signal(row, "SIGKILL") || (stopped && this.signalStopped(row.pid, "SIGKILL"))) continue;
       // A denied kill can leave a stopped process. Resume it so it can finish in its own time.
-      if (!killed && frozen.get(row.pid) === row.birth) this.signal(row, "SIGCONT");
+      if (stopped && !this.signal(row, "SIGCONT")) this.signalStopped(row.pid, "SIGCONT");
     }
     let left: number[];
     for (;;) {
@@ -779,6 +822,11 @@ function shellEntry(cmd: string, cwd: string, timeoutMs: number, login: boolean,
   checkAbort();
   const run = () => executeShell(cmd, cwd, timeoutMs, login, { ...options, signal }, { begin, emit, checkAbort }, ownGit);
   return (options.unleased ? run() : withCommandLease(cmd, run))
+    .then((result) => {
+      // Row 607: the user's stop killed it, or came just after. Its exit is no answer to anybody, and least of all a red one.
+      if (inherited?.reason instanceof Stopped) throw inherited.reason;
+      return result;
+    })
     .catch((error: unknown) => {
       if (signal?.aborted && !(error instanceof GateInvocationRefusal)) emit({ outcome: "cancelled", exitCode: null, signal: null });
       throw error;
@@ -938,11 +986,21 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       throw error;
     }
     const oracle = options.oracleToken && p.pid !== undefined ? new OracleTree(p.pid) : undefined;
-    const tracker = oracle && setInterval(() => oracle.census(), ORACLE_TRACK_MS);
+    let tracker: NodeJS.Timeout | undefined;
+    const track = (after: number) => {
+      tracker = setTimeout(() => {
+        const from = performance.now();
+        oracle!.census();
+        // A list that takes long would leave tickmarkr no time for anything else.
+        const took = performance.now() - from;
+        track(took < 1_000 ? Math.max(0, ORACLE_TRACK_MS - took) : took);
+      }, after);
+    };
+    if (oracle) track(ORACLE_TRACK_MS);
     let cleanup: Promise<NonNullable<ShResult["oracleCleanup"]> | undefined> | undefined;
     const stopOracle = () => {
       if (!oracle || cleanup) return;
-      clearInterval(tracker);
+      clearTimeout(tracker);
       cleanup = (async () => {
         const { survivors, error: censusError } = await oracle.stop();
         let remaining = survivors.map(row => row.pid);
@@ -986,7 +1044,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       done = true;
       deadline.sample();
       deadline.stop();
-      clearInterval(tracker);
+      clearTimeout(tracker);
       clearTimeout(reapTimer);
       clearTimeout(drainTimer);
       options.signal?.removeEventListener("abort", abort);
@@ -1116,7 +1174,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       if (!done && !started && !outputSeen && (e.code === RETRYABLE_SPAWN_CODE || gitLookupFailed(e.code))) {
         done = true;
         deadline.stop();
-        clearInterval(tracker);
+        clearTimeout(tracker);
         options.signal?.removeEventListener("abort", abort);
         observation.emit({ outcome: "spawn-failed", exitCode: null, signal: null, error: String(e), durationMs: Date.now() - startedAt });
         resolve({ refused: e });

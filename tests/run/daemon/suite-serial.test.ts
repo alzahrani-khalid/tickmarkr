@@ -241,7 +241,7 @@ test("test: a verdict round released at the suite-wait ceiling while the census 
       const { repo, fake } = setupRepo(
         [T("T1")],
         { tasks: { T1: [{ shell: `echo suite > suite.txt && ${COMMIT} suite`, result: { ok: true, summary: "suite" } }] } },
-        `concurrency: 2\ngates: { test: '${gate}' }\n`,
+        `concurrency: 5\ngates: { test: '${gate}' }\n`, // the share is of the suites alive, whatever the slot count
       );
       const runId = `run-suite-budget-${census.join("")}`;
       const summary = await runDaemon(repo, { adapters: [fake], runId });

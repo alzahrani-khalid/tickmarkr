@@ -15,9 +15,10 @@ export const COMMAND_HELP = {
       "--run <id>": "Limit cleanup to one run. Skip shared verification and baseline checkouts.",
       "--archive-staged": "Include staged checkouts and preserve their index separately before removal.",
       "--logs-older-than <days>": "Compress unchanged, successful worker logs of ended runs older than this many days. Off by default.",
+      "--sessions-older-than <days>": "Delete the session files that Claude Code kept in your home for removed task checkouts of ended runs, when they are older than this many days. Off by default.",
       "--json": "Print the inventory and any action results as JSON.",
     },
-    examples: ["clean", "clean --run run-123 --archive-staged", "clean --logs-older-than 30 --apply"],
+    examples: ["clean", "clean --run run-123 --archive-staged", "clean --logs-older-than 30 --apply", "clean --sessions-older-than 7"],
   },
   "focused-verify": {
     usage: "focused-verify <test-path>...",
@@ -158,23 +159,25 @@ export const COMMAND_HELP = {
     }, examples: ["scope feature.intent.md --preview", "scope feature.intent.md --yes", "scope feature.intent.md --yes --force"],
   },
   plan: {
-    usage: "plan [options]", description: "Print the compiled graph's routing preview, cost estimate and floor lints without dispatching workers.",
+    usage: "plan [options]", description: "Print the compiled graph's routing preview, cost estimate and floor lints without dispatching workers. Exits 1 when a task cannot start.",
     options: {
       "--mode <risk-based|partner-led|staff-led>": "Preview routing under the selected mode.",
       "--driver <auto|herdr|subprocess|orca|herdr-app|rex>": "Preview the execution driver; auto picks herdr, then herdr-app, then orca, then rex from host markers, else subprocess.",
+      "--concurrency <N|auto>": "Preview the run at this many tasks at once.",
     }, examples: ["plan", "plan --mode risk-based --driver subprocess"],
   },
   run: {
     usage: "run [options]", description: "Execute the compiled graph with production preflight, gates and run locking.",
     options: {
-      "--concurrency <N>": "Set a positive integer worker concurrency.",
+      "--concurrency <N|auto>": "Work on this many tasks at once. auto takes as many as the graph can use and this machine carries.",
+      "--set concurrency=<N|auto>": "Change the live run's concurrency and exit. Starts no run and takes no other option. Tasks already running go on; a resume keeps the count.",
       "--driver <auto|herdr|subprocess|orca|herdr-app|rex>": "Choose the execution driver; auto picks herdr, then herdr-app, then orca, then rex from host markers, else subprocess.",
       "--route-strict": "Refuse routing conflicts and lints before dispatch.",
       "--no-explore": "Disable learned routing exploration for this run.",
       "--mode <risk-based|partner-led|staff-led>": "Override the routing mode for this run.",
       "--quality": "Compatibility alias for --mode partner-led; cannot combine with --mode.",
       "--supersedes <run-id>": "Record that this engagement supersedes the named run.",
-    }, examples: ["run --concurrency 2 --driver subprocess --route-strict"],
+    }, examples: ["run --concurrency 2 --driver subprocess --route-strict", "run --set concurrency=1"],
   },
   status: {
     usage: "status [<run-id>] [options]", description: "Show a named run or the latest run. With --watch --events, stdout is one JSON document per decision event and stderr carries keepalive lines. Do not merge stdout and stderr (2>&1 corrupts the JSON document stream).",
@@ -221,6 +224,7 @@ export const COMMAND_HELP = {
       "--retry-failed": "Retry failed tasks.",
       "--readmit <adapter:model>": "Readmit a channel this run excluded run-wide (a no-trailer demotion, a channel exclusion or a dead-channel failover): one channel-readmit journal row per channel is written before the exclusion replay, so the channel routes again and its no-trailer streak starts at zero. Every resume re-queues a task parked because those exclusions emptied its routing pool; a pool still empty parks it again. Repeatable.",
       "--driver <auto|herdr|subprocess|orca|herdr-app|rex>": "Choose the execution driver; auto picks herdr, then herdr-app, then orca, then rex from host markers, else subprocess.",
+      "--concurrency <N|auto>": "Work on this many tasks at once from here on. Without it, the count the run was last given by a flag or by run --set stays; else the configuration decides.",
     }, examples: ["resume run-example --driver subprocess", "resume run-example --retry-failed"],
   },
   report: {
@@ -260,6 +264,7 @@ export const COMMAND_HELP = {
     usage: "approve <run-id> <task-id> [options]", description: "Append a validated park decision. A running owner may enact it; a closed run requires a separate resume. Decisions cannot be undone.",
     options: {
       "--park <line>@<ts>": "Bind the decision to the park token status prints (a failed task's recheck binds its failure token); refused once a newer park opens.",
+      "--definition <id>": "Bind the decision to the task you saw, by the `definition` its park has in `status --json`; refused, also by a later resume, once the task was compiled into another one.",
       "--gate <gate>": "Bind a waive to the park's failed gate; refused when the park failed another gate.",
       "--files <glob,…>": "Widen a scope-request park with comma-separated repository-relative globs (a comma inside braces stays in one glob, so brace globs stay whole; an unbalanced brace refuses), or grant exact recorded repair hint paths on a park released with --uphold or --recheck; required for scope approval.",
       "--by <name>": "Name the actor (default: current OS user).",
@@ -311,7 +316,7 @@ export const COMMAND_HELP = {
     usage: "verify [--base <ref>] [--criteria <file> | --task <id>] [options]",
     description: "Verify the committed merge-base(base, HEAD)..HEAD diff without a daemon or retries. Start from a clean, trusted checkout: commands are not sandboxed. Review is on by default; name the real author. The verdict and JSON result are written to stdout; progress and diagnostics are written to stderr. Do not merge stdout and stderr (2>&1 corrupts the verdict stream).",
     options: {
-      "--base <ref>": "Compare against merge-base(ref, HEAD); default main.",
+      "--base <ref>": "Compare against merge-base(ref, HEAD); default main, or master, or the remote's default branch, whichever exists first.",
       "--criteria <file>": "One per line: command: <shell>, test: <name>, or judge: <text>. Plain text also requests a model. Use this or --task.",
       "--task <id>": "Read acceptance criteria and default file scope from a compiled task.",
       "--files <glob>": "Declare file scope; repeat for multiple globs (overrides task scope).",
@@ -359,10 +364,18 @@ export function hasHelpFlag(argv: readonly string[]): boolean {
   return false;
 }
 
-export function commandHelp(command: string, argv: readonly string[] = []): string {
+function helpOf(command: string, argv: readonly string[]): Help | undefined {
   const operation = argv.find((arg) => arg !== "--help" && arg !== "-h");
   const nested = command === "profile" && operation && Object.hasOwn(PROFILE_HELP, operation) ? PROFILE_HELP[operation] : undefined;
-  const help = nested ?? (Object.hasOwn(COMMAND_HELP, command) ? COMMAND_HELP[command as RegisteredCommand] : undefined);
+  return nested ?? (Object.hasOwn(COMMAND_HELP, command) ? COMMAND_HELP[command as RegisteredCommand] : undefined);
+}
+
+/** The long options that a command's help names, without their values. */
+export const commandOptions = (command: string, argv: readonly string[] = []): string[] =>
+  Object.keys(helpOf(command, argv)?.options ?? {}).flatMap((line) => line.match(/--[a-z][a-z-]*/g) ?? []);
+
+export function commandHelp(command: string, argv: readonly string[] = []): string {
+  const help = helpOf(command, argv);
   if (!help) return `usage: tickmarkr ${command}\n  --help, -h  Show help without running the command.`;
   return [
     `usage: tickmarkr ${help.usage}`, help.description, "", "Options:",

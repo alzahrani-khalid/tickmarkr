@@ -2,6 +2,8 @@ tickmarkr plan — dry run (18 channels available)
 mode: risk-based (default) · explore on
 driver: auto → subprocess (HERDR_ENV unset)
 harness: /opt/tickmarkr/lib/node_modules/tickmarkr/dist/cli/index.js (unresolved location)
+concurrency: 2 (config) · this machine carries 4 (12 cores)
+  8 to do: 4 waves at 2 slots · full test runs go one at a time
 
 alias identity unknown: claude-code:fable, opus, sonnet, haiku — doctor persisted no resolved identity (run tickmarkr doctor)
 

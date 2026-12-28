@@ -13,7 +13,7 @@ import * as snapshots from "../../src/cli/commands/status-snapshot.js";
 import { graphDefinitionHash, saveGraph, stateDirName } from "../../src/graph/graph.js";
 import { validateGraph, type RunGraph } from "../../src/graph/schema.js";
 import { decisionCommands } from "../../src/run/decision-verbs.js";
-import { Journal, readJournalSnapshot, effectiveEvents, owedCriteria, owedSubject, parseJournalText, rangePatch, rangePatches, type JournalEvent, type OwedCheck } from "../../src/run/journal.js";
+import { Journal, readJournalSnapshot, effectiveEvents, owedCriteria, owedSubject, parseJournalText, scopeDefinitionHash, rangePatch, rangePatches, type JournalEvent, type OwedCheck } from "../../src/run/journal.js";
 import { acquireRunLock, releaseRunLock } from "../../src/run/lock.js";
 import { readOperatorState } from "../../src/run/operator-state.js";
 import { createLiveStore } from "../../src/tui/cockpit/live-store.js";
@@ -207,7 +207,7 @@ test("test: a parked task's snapshot entry carries its park token and the releas
   const snapshot = await read(cwd, "run-park");
   expect(snapshot.parks).toEqual([{
     taskId: "T1", kind: "gate-fail", reason: "review needs a decision", token: parkToken(park),
-    ...decisionCommands("run-park", "T1", park),
+    ...decisionCommands("run-park", "T1", park), definition: scopeDefinitionHash(g.tasks[0]!),
   }]);
   expect(snapshot.parks[0]!.commands.map(command => command.verb)).toEqual(["waive", "uphold", "recheck"]);
   expect(snapshot.parks[0]!.token).toBe(`5@${ts(3)}`);

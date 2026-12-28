@@ -87,6 +87,8 @@ test("a cancelled repair funded or not stays cancelled after a refunded launch a
     const { repo, fake, journal } = await parkedRepo(upheld ? "run-cancelled-uphold" : "run-cancelled-repair");
     const findings = "cancelled repair must never reach the worker";
     if (upheld) {
+      journal.append("task-approved", taskId, { park: journal.newestBinding(taskId) }); // its human gate, before it worked
+      journal.append("task-dispatch", taskId, { attempt: 0 });
       journal.append("gate-result", taskId, { gate: "review", pass: false, details: "work.txt: standing review finding" });
       journal.append("task-human", taskId, { kind: "gate-fail", reason: "review round cap" });
       journal.append("task-approved", taskId, { release: REVIEW_UPHELD_RELEASE, park: journal.newestBinding(taskId) });

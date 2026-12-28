@@ -15,6 +15,7 @@ import { inspectFleet, stampDoctor } from "../../src/fleet/inventory.js";
 import { buildFleetModel } from "../../src/fleet/model.js";
 import { qualificationCommand, qualifiedKeys } from "../../src/fleet/qualification.js";
 import { digest } from "../../src/fleet/qualification-receipts.js";
+import { Stopped, withStopSignal } from "../../src/run/execution-budget.js";
 
 const now = Date.parse("2026-12-17T10:11:12Z"), day = 86_400_000;
 const old = "gpt-6.2-astra", next = "gpt-6.3-astra", key = `codex:${next}`;
@@ -164,6 +165,22 @@ test("targeted API qualification requires separate consent; a versioned Claude w
   vi.stubEnv("ANTHROPIC_BASE_URL", "https://changed.invalid");
   expect(f.view().keys.size).toBe(0);
 });
+
+test("a stopped challenge ends its CLI and is no failure of the model (row 607)", async () => {
+  const f = fixture();
+  f.observed("codex", old);
+  vi.stubEnv("QUAL_REPLY", "hang");
+  const stop = new AbortController();
+  const stopped = withStopSignal(stop.signal, () => f.run(...automatic));
+  await vi.waitFor(() => expect(f.calls()).toHaveLength(1), { timeout: 20_000 });
+  const asked = performance.now();
+  stop.abort(new Stopped("SIGINT"));
+  expect(await stopped).toMatchObject({ code: 1, out: expect.stringContaining("Stopped after 1 launch slot(s)") });
+  expect(performance.now() - asked).toBeLessThan(20_000); // not the challenge's own minute
+  const kept = readdirSync(f.receipts).map((name) => readFileSync(join(f.receipts, name), "utf8")).join("\n");
+  expect(kept).toContain('"pending"');
+  expect(kept).not.toContain('"failed"');
+}, 60_000);
 
 test.each(["claim", "replay", "extra", "shell", "bad-boundary", "bad-span", "denied", "exit", "overflow", "hang", "drift"])("%s cannot produce proof or trigger implicit retries", async mode => {
   const f = fixture(); f.list([next]);

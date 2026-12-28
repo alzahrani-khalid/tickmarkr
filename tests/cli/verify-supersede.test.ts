@@ -12,7 +12,7 @@ import { SUPERSEDE_RECOVERY, verify } from "../../src/cli/commands/verify.js";
 import { getVerdictStore } from "../../src/gates/cache.js";
 import { graphDefinitionHash, saveGraph } from "../../src/graph/graph.js";
 import { validateGraph, type RunGraph } from "../../src/graph/schema.js";
-import { foldOwedChecks, Journal, owedSubject, type OwedCheck } from "../../src/run/journal.js";
+import { foldOwedChecks, Journal, owedSubject, scopeDefinitionHash, type OwedCheck } from "../../src/run/journal.js";
 import { withRepositoryLease } from "../../src/run/lease.js";
 import { authedModels, makeRepo, makeTestTempDir, T } from "../helpers/tmprepo.js";
 
@@ -53,7 +53,7 @@ afterEach(() => {
 });
 
 /** A real-shape owed review: the waived range, its run snapshot and run-end, built through approve --waive. */
-async function owedReview(opts: { amendment?: boolean; gates?: string } = {}) {
+async function owedReview(opts: { amendment?: boolean; gates?: string; named?: boolean } = {}) {
   const repo = makeRepo({ "src/board/summarize.ts": "export const summarize = 1;\n", "src/other.ts": "other\n", "README.md": "readme\n" });
   const before = opts.amendment ? FILES.slice(0, 2) : FILES;
   const snapshot = graphOf(before);
@@ -79,7 +79,7 @@ async function owedReview(opts: { amendment?: boolean; gates?: string } = {}) {
   const journal = Journal.create(repo, RUN);
   // The daemon copies the compiled graph beside the journal at a fresh start only.
   copyFileSync(join(repo, ".tickmarkr", "graph.json"), join(journal.dir, "graph.json"));
-  journal.append("run-start", undefined, { baseRef: "main" });
+  journal.append("run-start", undefined, { baseRef: "main", ...(opts.named ? { graphDefinitionHash: graphDefinitionHash(snapshot) } : {}) });
   const dispatch = { assignment: { adapter: "fake", model: "fake-1", channel: "sub", tier: "frontier" } };
   journal.append("task-dispatch", "T1", { attempt: 0, ...dispatch });
   if (opts.amendment) {
@@ -95,7 +95,7 @@ async function owedReview(opts: { amendment?: boolean; gates?: string } = {}) {
   }
   journal.append("gate-result", "T1", { gate: "review", pass: false, details: "red", commit: owedSubject(repo, base, head) });
   journal.append("task-human", "T1", { kind: "gate-fail", reason: "operator decision" });
-  await approve([RUN, "T1", "--waive", "--by", "operator", "--reason", "D-2181"], repo);
+  await approve([RUN, "T1", "--waive", "--by", "operator", "--reason", "D-2181", ...(opts.named ? ["--definition", scopeDefinitionHash(snapshot.tasks[0]!)] : [])], repo);
   const obligation = journal.read().find((row) => row.event === "task-approved" && row.data.obligation)!.data.obligation as OwedCheck;
   expect(obligation).toMatchObject({ version: 1, known: true, gate: "review", disposition: "accepted-risk", authors: ["fake:fake-1"], files: FILES, base, head });
   journal.append("run-end", undefined, { done: ["T1"], failed: [], human: [], blocked: [], pending: [] });
@@ -682,6 +682,137 @@ test("supersede resolves criteria and scope from the owed run definition and its
   expect(graphChanged.journal.read().find((row) => row.event === "owed-check-superseded")).toMatchObject({
     data: { mergeBase: graphChanged.obligation.base, head: graphChanged.obligation.head } });
 }, 180_000);
+
+test("a waiver that named its task is superseded on that task's definition, not on another one with the same criteria and files", async () => {
+  const { repo, journal, obligation } = await owedReview({ named: true });
+  const fix = commitOn(repo, obligation.head, { "src/board/summarize.ts": "export const summarize = 3;\n" });
+  const snapshot = join(journal.dir, "graph.json");
+  const graph = graphOf(FILES);
+  const other = { ...graph, tasks: graph.tasks.map((task) => ({ ...task, goal: "Summarize live data" })) };
+  writeFileSync(snapshot, JSON.stringify(other));
+  saveGraph(repo, other);
+  const { out } = await refused(journal, supersede(obligation), repo);
+  expect(out).toContain("it is not the task the check was waived for");
+  saveGraph(repo, graph); // the recovery the refusal names
+  const closed = await verify(supersede(obligation), repo);
+  expect(closed.code, closed.out).toBe(0);
+  expect(foldOwedChecks(journal.read(), repo).superseded).toMatchObject([{ id: obligation.id, head: fix }]);
+}, 120_000);
+
+/** T1 becomes another task with the same work: a resume refuses its waiver, or had used it, and the work is waived again for the new one. */
+async function waivedAgain(repo: string, journal: Journal, { base, head }: OwedCheck, refuses = true) {
+  const line = journal.read().findIndex((row) => row.event === "task-approved") + 1;
+  const graph = graphOf(FILES);
+  const other = { ...graph, tasks: graph.tasks.map((task) => ({ ...task, goal: "Summarize live data" })) };
+  saveGraph(repo, other);
+  if (refuses) journal.append("approval-refused", "T1", { reason: "given for this task before it changed", lines: [line] });
+  journal.append("graph-rehash", undefined, { from: graphDefinitionHash(graph), to: graphDefinitionHash(other) });
+  journal.append("gate-result", "T1", { gate: "review", pass: false, details: "red", commit: owedSubject(repo, base, head) });
+  journal.append("task-human", "T1", { kind: "gate-fail", reason: "operator decision" });
+  const debt = foldOwedChecks(journal.read(), repo);
+  await approve([RUN, "T1", "--waive", "--by", "operator", "--reason", "again", "--definition", scopeDefinitionHash(other.tasks[0]!)], repo);
+  return { graph, other, debt };
+}
+
+test("a check closed for a task is owed again when the task has changed and its work is waived again, and never unknown", async () => {
+  for (const refuses of [true, false]) {
+    const { repo, journal, obligation } = await owedReview({ named: true });
+    commitOn(repo, obligation.head, { "src/board/summarize.ts": "export const summarize = 3;\n" });
+    expect((await verify(supersede(obligation), repo)).code).toBe(0);
+    const { debt } = await waivedAgain(repo, journal, obligation, refuses);
+    expect(debt, String(refuses)).toMatchObject({ known: true, debt: 0 });
+    expect(foldOwedChecks(journal.read(), repo), String(refuses)).toMatchObject({ known: true, debt: 1, outstanding: [{ id: obligation.id }] });
+    const closed = await verify(supersede(obligation), repo); // the new task is in the current graph
+    expect(closed.code, closed.out).toBe(0);
+    expect(foldOwedChecks(journal.read(), repo)).toMatchObject({ known: true, debt: 0 });
+  }
+}, 240_000);
+
+test("a supersede that began for a task does not close the check of the one that took its place meanwhile", async () => {
+  const { repo, journal, obligation } = await owedReview({ named: true, gates: "gates:\n  test: 'true'\n" });
+  commitOn(repo, obligation.head, { "src/board/summarize.ts": "export const summarize = 3;\n" });
+  let again: Promise<unknown> = Promise.resolve();
+  const result = await whileLeaseHeld(repo, supersede(obligation), () => { again = waivedAgain(repo, journal, obligation); });
+  await again;
+  expect(result.code, result.out).not.toBe(0);
+  expect(result.out).toContain("waived again since");
+  expect(foldOwedChecks(journal.read(), repo)).toMatchObject({ debt: 1, outstanding: [{ id: obligation.id }] });
+}, 180_000);
+
+test("a check is closed for the task its waiver named: not for the one before it, nor by a closure that was written just after another waiver", async () => {
+  const { repo, journal, obligation } = await owedReview({ named: true });
+  journal.append("worktree-recreation", "T1", {}); // the first waiver was used
+  const { other } = await waivedAgain(repo, journal, obligation, false);
+  commitOn(repo, obligation.head, { "src/board/summarize.ts": "export const summarize = 3;\n" });
+  const closed = await verify(supersede(obligation), repo);
+  expect(closed.code, closed.out).toBe(0);
+  const events = journal.read();
+  expect(events.find((row) => row.event === "owed-check-superseded")!.data.definitions).toEqual({ [obligation.id]: scopeDefinitionHash(other.tasks[0]!) });
+  expect(foldOwedChecks(events, repo)).toMatchObject({ known: true, debt: 0 });
+
+  // The second waiver is refused: the first one counts again, and nobody has proved its task.
+  const line = events.findLastIndex((row) => row.event === "task-approved") + 1;
+  journal.append("approval-refused", "T1", { reason: "given for this task before it changed", lines: [line] });
+  expect(foldOwedChecks(journal.read(), repo)).toMatchObject({ known: true, debt: 1, outstanding: [{ id: obligation.id }] });
+
+  // The first task's own closure, which lands after the second waiver. Its waiver can be one that named no task.
+  for (const named of [true, false]) {
+    const late = await owedReview({ named: true });
+    const path = join(late.journal.dir, "journal.jsonl");
+    if (!named) {
+      writeFileSync(path, readFileSync(path, "utf8").split("\n").map((text) => {
+        const row = text && JSON.parse(text);
+        return row?.event === "task-approved" ? JSON.stringify({ ...row, data: { ...row.data, definition: undefined } }) : text;
+      }).join("\n"));
+    }
+    commitOn(late.repo, late.obligation.head, { "src/board/summarize.ts": "export const summarize = 3;\n" });
+    expect((await verify(supersede(late.obligation), late.repo)).code).toBe(0);
+    const rows = late.journal.read(), at = rows.findIndex((row) => row.event === "owed-check-superseded"), closure = rows[at]!;
+    expect(closure.data.definitions).toEqual({ [late.obligation.id]: named ? expect.any(String) : null });
+    writeFileSync(path, `${readFileSync(path, "utf8").split("\n").slice(0, at).join("\n")}\n`);
+    expect(foldOwedChecks(late.journal.read(), late.repo)).toMatchObject({ debt: 1 });
+    await waivedAgain(late.repo, late.journal, late.obligation, false);
+    late.journal.append(closure.event, "T1", closure.data);
+    expect(foldOwedChecks(late.journal.read(), late.repo), String(named)).toMatchObject({ known: true, debt: 1, outstanding: [{ id: late.obligation.id }] });
+  }
+}, 240_000);
+
+test("an ordinary discharge pays only the check of the task it was waived for", async () => {
+  const { repo, journal, obligation } = await owedReview({ named: true });
+  const graph = graphOf(FILES);
+  saveGraph(repo, { ...graph, tasks: graph.tasks.map((task) => ({ ...task, goal: "Summarize live data" })) });
+  git(repo, "checkout", "-q", "--detach", obligation.head);
+  const args = ["--base", obligation.base, "--task", "T1", "--no-acceptance", "--record", RUN, "--json"];
+  const refusedFor = await refused(journal, args, repo);
+  expect(refusedFor.out).toContain("was waived for T1 before it changed");
+  saveGraph(repo, graph);
+  const overlay = join(makeTestTempDir("discharge-overlay-"), "overlay.yaml");
+  const pay = async (limit: number) => {
+    writeFileSync(overlay, `review: { timeoutMs: ${limit} }\n`);
+    const paid = await verify([...args, "--config-overlay", overlay], repo);
+    expect(paid.code, paid.out).toBe(0);
+    expect(foldOwedChecks(journal.read(), repo)).toMatchObject({ known: true, debt: 0, discharged: [obligation.id] });
+    return JSON.parse(paid.out).configOverlay as object;
+  };
+  const first = await pay(111_111);
+  // Closed again for the task that took its place: asked once more, the answer is that closure and not the first one.
+  await waivedAgain(repo, journal, obligation);
+  const second = await pay(222_222);
+  expect(second).not.toEqual(first);
+  expect(await pay(333_333)).toEqual(second);
+}, 120_000);
+
+test("the same check waived again after its task changed is superseded on the task of the waiver that counts", async () => {
+  const { repo, journal, obligation } = await owedReview({ named: true });
+  const { graph, other } = await waivedAgain(repo, journal, obligation);
+  expect(foldOwedChecks(journal.read(), repo).outstanding.map(({ id }) => id)).toEqual([obligation.id]);
+  commitOn(repo, obligation.head, { "src/board/summarize.ts": "export const summarize = 3;\n" });
+  saveGraph(repo, graph); // the first task, also in the run's snapshot
+  expect((await refused(journal, supersede(obligation), repo)).out).toContain("it is not the task the check was waived for");
+  saveGraph(repo, other);
+  const closed = await verify(supersede(obligation), repo);
+  expect(closed.code, closed.out).toBe(0);
+}, 120_000);
 
 test("status renders a superseded check as closed from its fixing head plus verify record after run end", async () => {
   const { repo, journal, obligation } = await owedReview();

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { z } from "zod";
 import { channelKey, shq, type WorkerAdapter } from "../adapters/types.js";
 import { compileNative } from "../compile/native.js";
@@ -11,17 +11,19 @@ import { type Effort, renderAcceptanceItem, type AcceptanceItem, type Task } fro
 import { DEFAULT_SHELL_TIMEOUT_MS, sh, signalExitName, type ShResult, shell } from "../run/git.js";
 import { formatLeaseBlockers, type LeaseBlocker } from "../run/lease.js";
 import { checkTaskDiffCaps, fetchTaskDiff, isProtectedEvidence, pinTaskDiffSubject, readReviewedDiffCommit, setAsideReceiptPath } from "./review.js";
-import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, extractVerdictJson, generateVerdictNonce, type LlmVia, runLlm, SeatLaunchError, verdictNonceLine } from "./llm.js";
+import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, extractVerdictJson, generateVerdictNonce, type LlmRunResult, type LlmVia, runLlmDetailed, SeatLaunchError, verdictNonceLine } from "./llm.js";
 import type { GateResult } from "./types.js";
 import { stampStructuredInfra } from "./cache.js";
 import { classifyVerdictCause } from "./verdict-cause.js";
+import { limitWords, readUsageLimit } from "./usage-limit.js";
 import { reviewableLogicDiff } from "./artifact-manifest.js";
 import { diffSidePath } from "./git-paths.js";
 import { classifyFailureOutput } from "./baseline.js";
 import { operationFactsAtHead, readOperationFacts } from "./operation-facts.js";
-import { isVitestTestCommand, manifestChildEnv, readTestReport, singleForkRetryCommand, toManifestPath } from "./test-manifest.js";
-import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
-import { bodiesElsewhere, escapeRegExp, npmForwarded, type OracleRunner, regularLanding, runSharedOracles } from "./oracle-batch.js";
+import { commandsOf, manifestChildEnv, npmForwarded, reachesVitest, readTestReport, type TestReport, toManifestPath, withoutCoverage } from "./test-manifest.js";
+import { testReporterSource } from "./test-reporter.js";
+import { coverageAround, namedRunner, type NamedRunner, passedUnder, runNamedTest, runnerBefore, runsOnePart } from "./named-tests.js";
+import { bodiesElsewhere, carriesTitle, escapeRegExp, type OracleRunner, regularLanding, runSharedOracles } from "./oracle-batch.js";
 
 // Fable F4: acceptance judge shares review's 900s timeout — 300s default killed frontier judges on cap-sized diffs.
 export const JUDGE_TIMEOUT_MS = 900_000;
@@ -138,14 +140,9 @@ export function testFilterPattern(name: string): string {
   return `(^| )${escapeRegExp(name)}$`;
 }
 
-// OBS-55: when the base command already contains `--`, append -t after forwarded args — a second `--`
-// makes vitest treat -t as a positional file filter and the name filter is dropped.
-export function testFiltered(testCmd: string, name: string): string {
-  const pattern = testFilterPattern(name);
-  const wrapped = /^\s*(npm|yarn|pnpm|npx)\b/.test(testCmd);
-  if (wrapped && /\s--\s/.test(testCmd)) return `${testCmd} -t ${shq(pattern)}`;
-  const fwd = wrapped ? "-- " : "";
-  return `${testCmd} ${fwd}-t ${shq(pattern)}`;
+// OBS-55: a `--` that reaches vitest makes it treat -t as a positional file filter, and the name filter is dropped.
+export function testFiltered(testCmd: string, name: string, cwd?: string): string {
+  return `${npmForwarded(testCmd, cwd)} -t ${shq(testFilterPattern(name))}`;
 }
 
 // Queue row 179: the criterion's suite file as the runner's file argument AHEAD of the title filter, appended to a
@@ -161,7 +158,9 @@ export interface VitestListedTest {
 
 export type VitestListResult =
   | { status: "listed"; tests: VitestListedTest[] }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string }
+  /** v2.50.0: a runner that names its tests only while it runs them. `problem` is why no named test can pass under this command. */
+  | { status: "unlisted"; runner?: NamedRunner; problem?: string };
 
 const VitestListedTestsSchema = z.array(z.object({
   name: z.string(),
@@ -186,28 +185,57 @@ export async function listVitestTests(cwd: string): Promise<VitestListResult> {
   }
 }
 
+/** Why no launch of this command can run one test by its name, where tickmarkr sees that beforehand. */
+function cannotAsk(testCmd: string, cwd: string): string | undefined {
+  const { runner, last } = runnerBefore(testCmd, cwd) ?? {};
+  return runner && `"${testCmd}" starts ${runner} and then "${last}", which would get the name of the test. Put ${runner} last, or set gates.test in .tickmarkr/config.yaml to a script that ends with it`;
+}
+const unknownRunner = (testCmd: string, cwd: string): string => cannotAsk(testCmd, cwd) ??
+  `tickmarkr cannot ask "${testCmd}" for one test. Named tests work with Vitest, Jest, Mocha and node --test. For another runner write a command: criterion that runs the test`;
+
+/** What can be said about a project's named tests before a run: Vitest lists them, the other runners cannot without running them. */
+export async function listNamedTests(cwd: string, testCmd: string | undefined): Promise<VitestListResult> {
+  const installed = existsSync(join(cwd, "node_modules/.bin/vitest"));
+  // npx fetches this one: `npx vitest@3 run`.
+  if (testCmd !== undefined && !installed && commandsOf(testCmd, cwd).some(({ words }) => words.some((word) => /(?:^|\/)vitest@/.test(word)))) {
+    const problem = reachesVitest(testCmd, cwd) ? undefined : cannotAsk(testCmd, cwd);
+    return { status: "unlisted", ...(problem ? { problem } : {}) };
+  }
+  if (testCmd === undefined || reachesVitest(testCmd, cwd)) return listVitestTests(cwd);
+  const runner = namedRunner(testCmd, cwd);
+  if (runner) return { status: "unlisted", runner };
+  // Another program can still start Vitest and print what it says.
+  return !cannotAsk(testCmd, cwd) && installed ? listVitestTests(cwd) : { status: "unlisted", problem: unknownRunner(testCmd, cwd) };
+}
+
 export interface NamedTestAudit {
   criterion: string;
   matches: VitestListedTest[];
+}
+
+/** carriesTitle for a listed name. Vitest puts " > " between a suite and its test, and a title can hold that too. */
+function listedUnder(name: string, title: string): boolean {
+  const parts = name.split(" > ").map(escapeRegExp);
+  return ` > ${name}`.endsWith(` > test: ${title}`) || parts.some((_, from) => new RegExp(`^${parts.slice(from).join(" (?:> )?")}$`).test(title));
+}
+
+/** The declared file decides between tests of one title, as it does for the gate. */
+function inLanding(matches: VitestListedTest[], landing: string | undefined): VitestListedTest[] {
+  const own = landing && posix.normalize(landing);
+  const there = own === undefined ? [] : matches.filter(({ file }) => file === own || file.endsWith(`/${own}`));
+  return there.length ? there : matches;
 }
 
 export function auditNamedTestOracles(
   items: readonly AcceptanceItem[],
   listedTests: readonly VitestListedTest[],
 ): NamedTestAudit[] {
-  const runnerNames = listedTests.map((listed) => ({
-    listed,
-    fullName: listed.name.split(" > ").join(" "),
-  }));
   return items.flatMap((item) => {
     if (typeof item !== "object" || item.oracle !== "test") return [];
     return [{
       criterion: item.test,
-      // OBS-511: mirror the gate's leaf-anchored suffix rule — this denominator must count
-      // exactly the tests the shipped -t filter would select.
-      matches: runnerNames
-        .filter(({ fullName }) => fullName === item.test || fullName.endsWith(` ${item.test}`))
-        .map(({ listed }) => listed),
+      // OBS-511: this denominator counts exactly the tests that satisfy the gate. v2.50.0: a title that only ends in the words is another test.
+      matches: inLanding(listedTests.filter(({ name }) => listedUnder(name, item.test)), item.landing),
     }];
   });
 }
@@ -345,11 +373,51 @@ function countedTestRun(label: string, filter: string, r: ShResult): OracleRun |
   if (r.code !== 0 || oracleInterrupted(r)) return oracleExecutionFailure(label, r);
   const out = (r.stderr || "") + "\n" + (r.stdout || "");
   const ran = testsRan(out);
-  if (ran === null || ran < 1) {
+  // No worker can mend that, so it is not counted against one.
+  if (ran === null) return { failure: "unverified", output: out, result: { gate: "acceptance", pass: false,
+    details: `oracle failed: ${label} — nothing in the output of the test command says which tests ran; unverified, failing closed. Named tests work with Vitest, Jest, Mocha and node --test. For another runner write a command: criterion that runs this test${tail(out)}`,
+    meta: { cause: "oracle-execution", classification: "infra", infra: true, retryable: false } } };
+  if (ran < 1) {
     return { failure: "untitled", output: out, result: { gate: "acceptance", pass: false,
       details: `oracle failed: ${label} — name filter matched zero tests (filter: ${filter})${tail(out)}` } };
   }
   return undefined;
+}
+
+const ONE_PART = "no test of that title ran, and the test command runs one part of the suite only (--shard)";
+
+/**
+ * v2.50.0: a named test under Jest, Mocha or node --test. It passed when the command ended well and the runner itself says that a
+ * test of this very title passed, in the declared file if there is one. No count or line of its output decides anything.
+ */
+async function runnerOwnWord(runner: NamedRunner, testCmd: string, title: string, landing: string | undefined, worktree: string, opts: AcceptanceGateOpts): Promise<OracleRun> {
+  const where = landing === undefined ? "" : ` in ${landing}`;
+  const label = `test "${title}"${where}`;
+  const work = (failure: OracleFailure["failure"], why: string, output: string): OracleRun =>
+    ({ failure, output, result: { gate: "acceptance", pass: false, details: `oracle failed: ${label} — ${why}` } });
+  const unverified = (why: string, output = ""): OracleRun => ({ failure: "unverified", output, result: { gate: "acceptance", pass: false,
+    details: `oracle failed: ${label} — ${why}; unverified, failing closed`,
+    meta: { cause: "oracle-execution", classification: "infra", infra: true, retryable: false } } });
+  const { process: r, tests, uncovered } = await runNamedTest(runner, testCmd, title, landing, worktree, (command) => oracleShell(command, worktree, opts));
+  const output = [r.stderr, r.stdout].filter(Boolean).join("\n");
+  const files = passedUnder(tests ?? [], title, worktree);
+  // Jest ends in an error when the part of the suite that it runs has none of the files asked for.
+  if (r.code !== 0 && !tests && !oracleInterrupted(r) && runsOnePart(testCmd, worktree)) return unverified(ONE_PART, output);
+  if ((r.code !== 0 && !uncovered) || oracleInterrupted(r)) {
+    const failed = tests?.find((ran) => !ran.passed && carriesTitle(ran.path, title)) ?? tests?.find((ran) => !ran.passed);
+    const red = oracleExecutionFailure(label, r, failed !== undefined);
+    if (red.failure === "red" && failed?.error) red.result.details = `oracle failed: ${label} (exit ${r.code})\nfailed: ${failed.path.join(" > ")}\n${failed.error}`;
+    if (files.length && tests!.every(({ passed }) => passed)) red.result.details += "\nthe test itself passed; something else in the test command did not";
+    return red;
+  }
+  if (!tests) return unverified(`${runner} did not say which tests it ran`, output);
+  if (landing === undefined ? files.length : files.includes(landing))
+    return { output: "", result: { gate: "acceptance", pass: true, details: `✓ test: ${title} (exit 0)${where}` } };
+  if (tests.some(({ replayed, path }) => replayed && carriesTitle(path, title)))
+    return unverified("Node repeated the pass of an earlier run (--test-rerun-failures) and did not run the test", output);
+  return files.length ? work("elsewhere", `a test of that title passed in ${files.join(", ")}; only ${landing} can satisfy this criterion`, output)
+    : runsOnePart(testCmd, worktree) ? unverified(ONE_PART, output)
+    : work("untitled", `${runner} ran no passing test of that title`, output);
 }
 
 /**
@@ -362,41 +430,61 @@ function countedTestRun(label: string, filter: string, r: ShResult): OracleRun |
  *    its run-end certificate with exit 0, shows a passed body in module L and none run in any other module.
  *    V2 L without the title (another file holding it): no passed body in L. V3 a deeper path ending with L holding
  *    it, whether or not L does: a body run in another module. V4 report missing, another nonce or no certificate,
- *    and V5 a script body the reporter cannot be forwarded to: fail closed, unverified.
- * Other runner: L as its file argument before the title filter, today's run-count rule. Declared residual: such a
- *    runner gives no per-file evidence, so a test of the title in a path containing L can still satisfy it there.
+ *    and V5 a last command that is not Vitest, so it would get the filter and the reporter: fail closed, unverified.
+ * Jest, Mocha and node --test: runnerOwnWord above. Any other program: L as its file argument before the title filter, and the
+ *    run-count rule. Declared residual: it gives no per-file evidence, so a test of the title in a path containing L can still
+ *    satisfy it there.
  */
 async function landedTestOracle(testCmd: string, title: string, landing: string, worktree: string, opts: AcceptanceGateOpts): Promise<OracleRun> {
   const label = `test "${title}" in ${landing}`;
-  const passed: OracleRun = { output: "", result: { gate: "acceptance", pass: true, details: `✓ test: ${title} (exit 0) in ${landing}` } };
+  const within = regularLanding(worktree, landing);
+  if (within === undefined) return { failure: "absent", output: "", result: { gate: "acceptance", pass: false,
+    details: `oracle failed: ${label} — suite file ${landing} is absent from the worktree or is not a regular file; the test command never started` } };
+  const asked = askRunner(testCmd, title, within, worktree, opts);
+  if (asked) return asked;
+  return countedTestRun(label, title, await oracleShell(fileFiltered(npmForwarded(testCmd, worktree), landing, title), worktree, opts))
+    ?? { output: "", result: { gate: "acceptance", pass: true, details: `✓ test: ${title} (exit 0) in ${landing}` } };
+}
+
+/** The runner's own word on the test, or undefined where only what the command prints can say something. */
+function askRunner(testCmd: string, title: string, landing: string | undefined, worktree: string, opts: AcceptanceGateOpts): Promise<OracleRun> | undefined {
+  if (reachesVitest(testCmd, worktree)) return vitestOwnWord(testCmd, title, landing, worktree, opts);
+  const runner = namedRunner(testCmd, worktree);
+  if (runner) return runnerOwnWord(runner, testCmd, title, landing, worktree, opts);
+  const why = cannotAsk(testCmd, worktree);
+  return why === undefined ? undefined : Promise.resolve({ failure: "unverified", output: "", result: { gate: "acceptance", pass: false,
+    details: `oracle failed: test "${title}"${landing === undefined ? "" : ` in ${landing}`} — ${why}; unverified, failing closed`,
+    meta: { cause: "oracle-execution", classification: "infra", infra: true, retryable: false } } });
+}
+
+/** The Vitest rows of that table. Without a declared file (v2.50.0) the title may pass anywhere, and is matched whole just the same. */
+async function vitestOwnWord(testCmd: string, title: string, landing: string | undefined, worktree: string, opts: AcceptanceGateOpts): Promise<OracleRun> {
+  const where = landing === undefined ? "" : ` in ${landing}`;
+  const label = `test "${title}"${where}`;
+  const passed: OracleRun = { output: "", result: { gate: "acceptance", pass: true, details: `✓ test: ${title} (exit 0)${where}` } };
   const work = (failure: OracleFailure["failure"], why: string, output = ""): OracleRun =>
     ({ failure, output, result: { gate: "acceptance", pass: false, details: `oracle failed: ${label} — ${why}` } });
   const unverified = (why: string, output = ""): OracleRun => ({ failure: "unverified", output, result: { gate: "acceptance", pass: false,
     details: `oracle failed: ${label} — ${why}; unverified, failing closed`,
     meta: { cause: "oracle-execution", classification: "infra", infra: true, retryable: false } } });
-  const within = regularLanding(worktree, landing);
-  if (within === undefined) return work("absent", `suite file ${landing} is absent from the worktree or is not a regular file; the test command never started`);
-  if (!isVitestTestCommand(testCmd, worktree)) {
-    return countedTestRun(label, title, await oracleShell(fileFiltered(npmForwarded(testCmd), landing, title), worktree, opts)) ?? passed;
-  }
-  // V5: the test gate's own parser, through its one pure export, throws on a compound or non-direct script body,
-  // where an appended --reporter would reach some other command. Only its refusal is read: its separator reads the
-  // raw text, so a quoted `"--"` or an assignment's ` -- ` value would misplace the file, filter and reporter.
-  try { singleForkRetryCommand(testCmd, worktree, [], []); }
-  catch (error) { return unverified(`the per-file reporter cannot be forwarded to this test command (${error instanceof Error ? error.message : String(error)})`); }
-  const cmd = fileFiltered(npmForwarded(testCmd), landing, title);
+  // A limit on coverage is one on the whole suite. One test alone never reaches it.
+  const cmd = `${landing === undefined ? testFiltered(testCmd, title, worktree) : fileFiltered(npmForwarded(testCmd, worktree), landing, title)}${withoutCoverage(testCmd, worktree)}`;
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-oracle-"));
   try {
     const nonce = randomBytes(16).toString("hex");
     const reporterPath = join(dir, `test-reporter-${nonce}.mjs`);
     const reportPath = join(dir, `test-report-${nonce}.json`);
-    writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
-    const r = await oracleShell(`${cmd} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`, worktree, opts, false,
-      { ...manifestChildEnv(worktree), TICKMARKR_TEST_REPORT: reportPath, TICKMARKR_TEST_NONCE: nonce });
+    writeFileSync(reporterPath, testReporterSource({ path: reportPath, nonce, titles: true }));
+    // The reporter knows its file: an --outputFile here would clash with one of the script's own.
+    const r = await oracleShell(`${cmd}${landing === undefined ? " --reporter=default" : ""} --reporter=${shq(reporterPath)}`, worktree, opts, false,
+      manifestChildEnv(worktree));
     const raw = readTestReport(reportPath);
     const report = raw?.nonce === nonce ? raw : undefined;
     const output = [r.stderr, r.stdout].filter(Boolean).join("\n");
-    if (r.code !== 0 || oracleInterrupted(r)) {
+    const uncovered = report?.certificate?.exitCode === 0 && coverageAround(testCmd, worktree);
+    // Vitest refuses more parts than there are files.
+    if (r.code !== 0 && !report?.certificate && !oracleInterrupted(r) && runsOnePart(testCmd, worktree)) return unverified(ONE_PART, output);
+    if ((r.code !== 0 && !uncovered) || oracleInterrupted(r)) {
       // the reporter replaces the runner's own output: its failure identities are the evidence of a red.
       const named = report ? [...Object.values(report.completed).flatMap((c) => c.failures ?? []), ...(report.certificate?.diagnostics ?? [])] : [];
       const reportedFailure = !!report && Object.values(report.completed).some(c => c.status === "failed");
@@ -405,10 +493,14 @@ async function landedTestOracle(testCmd: string, title: string, landing: string,
     if (!raw) return unverified("the runner exited 0 but wrote no per-file report", output);
     if (!report) return unverified(`the per-file report carries nonce "${raw.nonce}", not this invocation's`, output);
     if (report.certificate?.exitCode !== 0) return unverified("the per-file report never reached its run-end certificate with exit 0", output);
-    const key = toManifestPath(within, worktree);
+    const titled = (module: TestReport["completed"][string] | undefined) => (module?.passedTitles ?? []).some((path) => carriesTitle(path, title));
+    const somewhere = Object.values(report.completed).some(titled);
+    if (!somewhere && runsOnePart(testCmd, worktree)) return unverified(ONE_PART, output);
+    if (landing === undefined) return somewhere ? passed : work("untitled", "no test of that title passed", output);
+    const key = toManifestPath(landing, worktree);
     const elsewhere = bodiesElsewhere(report, key);
     if (elsewhere.length) return work("elsewhere", `the runner's per-file report shows a test body run outside ${landing}, in ${elsewhere.join(", ")} — only ${landing} can satisfy this criterion`, output);
-    if (!((report.completed[key]?.tests?.passed ?? 0) > 0)) return work("untitled", `the runner's per-file report shows no passing test of that title in ${landing}`, output);
+    if (!titled(report.completed[key])) return work("untitled", `the runner's per-file report shows no passing test of that title in ${landing}`, output);
     return passed;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -596,7 +688,12 @@ async function acceptanceGateFresh(
         continue;
       }
       // OBS-55: exit 0 alone is vacuous when the name filter matched zero tests — fail closed.
-      const red = countedTestRun(`test "${a.test}"`, a.test, await oracleShell(testFiltered(opts.testCmd, a.test), worktree, opts));
+      const asked = askRunner(opts.testCmd, a.test, undefined, worktree, opts);
+      if (asked) {
+        record(index, a, await asked);
+        continue;
+      }
+      const red = countedTestRun(`test "${a.test}"`, a.test, await oracleShell(testFiltered(opts.testCmd, a.test, worktree), worktree, opts));
       if (red) record(index, a, red);
       else passedDet.push(`✓ test: ${a.test} (exit 0)`);
     }
@@ -695,11 +792,11 @@ The top-level comments array is optional. Use it only for actionable line-anchor
   const judgeKey = channelKey({ adapter: judge.adapter.id, model: judge.model });
   const noVerdict = (cause: string) => ({ unparseable: true, cause, judge: judgeKey, classification: "infra", infra: true });
   // OBS-1182: an unset seat passes no effort argument at all — the CLI default.
-  let raw: string;
+  let seat: LlmRunResult;
   try {
-    raw = await (judge.effort
-      ? runLlm(judge.adapter, judge.model, prompt, worktree, via, JUDGE_TIMEOUT_MS, judge.effort)
-      : runLlm(judge.adapter, judge.model, prompt, worktree, via, JUDGE_TIMEOUT_MS));
+    seat = await (judge.effort
+      ? runLlmDetailed(judge.adapter, judge.model, prompt, worktree, via, JUDGE_TIMEOUT_MS, judge.effort)
+      : runLlmDetailed(judge.adapter, judge.model, prompt, worktree, via, JUDGE_TIMEOUT_MS));
   } catch (error) {
     // Row 360; D-2184 add.19: unreadable transport supplies no judge verdict and stays on judge recovery.
     if (error instanceof HcReadUnavailableError) {
@@ -711,17 +808,22 @@ The top-level comments array is optional. Use it only for actionable line-anchor
     return { gate: "acceptance", pass: false, details: `${warn}${detBlock}judge dispatch failed — ${error.message} — failing closed`,
       meta: noVerdict("seat-launch-failed") };
   }
+  const raw = seat.output;
   const extracted = extractVerdictJson<Record<string, unknown>>(raw, nonce);
   if (!extracted) {
-    const cause = classifyVerdictCause(raw, nonce, "pass");
+    const cause = classifyVerdictCause(raw, nonce, "pass", seat);
+    const limit = cause === "usage-limit" ? readUsageLimit(raw, seat) : undefined;
     // GATE-09: structured meta names the flaked judge channel (mirrors review.ts:99 meta precedent) so
     // run-gates can retry the judge on a failover channel without string-matching details (D-03).
-    const failure = cause === "malformed-verdict"
+    const limited = limit && limitWords("judge", limit);
+    const failure = limited
+      ? `judge dispatch failed — ${limited} — failing closed`
+      : cause === "malformed-verdict"
       ? "judge output unparseable — failing closed"
       : "judge dispatch failed — no structurally valid nonce-bound response; output unparseable — failing closed";
     return { gate: "acceptance", pass: false,
       details: warn + detBlock + failure,
-      meta: cause === "malformed-verdict" ? { unparseable: true, cause, judge: judgeKey } : noVerdict(cause) };
+      meta: cause === "malformed-verdict" ? { unparseable: true, cause, judge: judgeKey } : { ...noVerdict(cause), ...(limited ? { limited } : {}) } };
   }
   // S23: every protocol failure — the raw citation shape, the schema, or a citation outside `changed` (the exact
   // index embedded in the prompt above, never the worktree) — is one malformed verdict: unparseable, so GATE-09

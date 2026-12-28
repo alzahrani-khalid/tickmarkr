@@ -367,8 +367,8 @@ describe("native spec typed acceptance oracles (v1.19)", () => {
   });
 });
 
-// OBS-97: a typed test: oracle on a task whose non-empty files[] cannot host a vitest-collectable
-// tests/**/*.test.ts path makes scope-green and acceptance-green mutually exclusive — compile rejects it.
+// OBS-97: a typed test: oracle on a task whose non-empty files[] cannot host a test that a runner collects makes
+// scope-green and acceptance-green mutually exclusive — compile rejects it. v2.50.0: where the project's runner looks counts, not tickmarkr's own layout.
 describe("native spec test-oracle collectable-home lint (OBS-97)", () => {
   const homeless = "## T3: Homeless\n- files: scripts/rig.mjs, package.json\n- acceptance:\n  - test: rig proves the race\n";
 
@@ -378,7 +378,17 @@ describe("native spec test-oracle collectable-home lint (OBS-97)", () => {
   });
 
   test("the compile failure message names the missing path class", () => {
-    expect(() => compileNativeText(homeless)).toThrow(/tests\/\*\*\/\*\.test\.ts/);
+    expect(() => compileNativeText(homeless)).toThrow(/Add the test's file, such as src\/feature\.test\.ts or tests\/feature\.test\.js, to files\[\]/);
+  });
+
+  test("every place where Vitest, Jest, Mocha or node --test looks by default can hold the test, and another one when the criterion names the file", () => {
+    const compiled = (files: string, landing = "") => compileNativeText(`## T1: Housed\n- files: ${files}\n- acceptance:\n  - test: covered${landing && ` | suite: ${landing}`}\n`).tasks[0].files;
+    for (const scope of ["src/price.test.ts", "src/price.spec.tsx", "src/__tests__/price.js", "test/price.js", "test/price.mjs", "packages/web/src/**", "lib/price_test.cjs", "lib/price-test.js", "test.js", "src/spec.js", "test/test-price.js", "src/*.js", "app/(shop)/price.test.jsx", "src/price.spe?.js", "src/__tests__/price.jsx"])
+      expect(compiled(scope), scope).toEqual([scope]);
+    expect(compiled("checks/price.ts", "checks/price.ts")).toEqual(["checks/price.ts"]);
+    expect(compiled("checks/**", "checks/price.ts")).toEqual(["checks/**"]);
+    for (const scope of ["checks/price.ts", "tests/helper.ts", "src/price-spec.js", "src/price.ts", "tests/price.py", "tests/data.json", "src/testing.ts", "docs/test.md", "src/price-test.tsx", "test/helper.jsx"]) expect(() => compiled(scope), scope).toThrow(/OBS-97/);
+    expect(() => compiled("src/price.ts", "checks/price.ts")).toThrow(/OBS-97/);
   });
 
   test("a task carrying a typed test oracle and a collectable test path in its file scope compiles", () => {
@@ -390,13 +400,13 @@ describe("native spec test-oracle collectable-home lint (OBS-97)", () => {
   });
 
   test("wide globs that can host a collectable test are not falsely rejected", () => {
-    // each of these CAN match a tests/**/*.test.ts path, so the lint must accept them
-    for (const scope of ["tests/**/*.ts", "**", "tests/*/unit.test.ts"]) {
+    // each of these CAN match a test file, so the lint must accept them
+    for (const scope of ["tests/**/*.ts", "**", "tests/*/unit.test.ts", "src/**"]) {
       const g = compileNativeText(`## T1: Wide\n- files: ${scope}\n- acceptance:\n  - test: covered\n`);
       expect(g.tasks[0].files, scope).toEqual([scope]);
     }
     // while globs that genuinely cannot host one still fail
-    expect(() => compileNativeText("## T1: SrcOnly\n- files: src/**\n- acceptance:\n  - test: covered\n")).toThrow(/OBS-97/);
+    expect(() => compileNativeText("## T1: DocsOnly\n- files: docs/**/*.md\n- acceptance:\n  - test: covered\n")).toThrow(/OBS-97/);
   });
 
   // v1.62: the probe expands {a,b} alternatives and substitutes ? wildcards before probing.
@@ -432,7 +442,7 @@ describe("native spec test-oracle collectable-home lint (OBS-97)", () => {
   });
 
   test("a brace glob entry that cannot host a collectable test path still fails compilation", () => {
-    for (const scope of ["tests/{a,b}.spec.ts", "src/{gates,run}/**", "scripts/{rig,repro}.mjs"]) {
+    for (const scope of ["docs/{a,b}.spec.md", "src/{gates,run}/index.ts", "scripts/{rig,repro}.mjs"]) {
       expect(() => compileNativeText(`## T1: BracedHomeless\n- files: ${scope}\n- acceptance:\n  - test: covered\n`), scope).toThrow(/OBS-97/);
     }
   });
@@ -442,7 +452,7 @@ describe("native spec test-oracle collectable-home lint (OBS-97)", () => {
       const g = compileNativeText(`## T1: Prior\n- files: ${scope}\n- acceptance:\n  - test: covered\n`);
       expect(g.tasks[0].files, scope).toEqual([scope]);
     }
-    for (const scope of ["src/**", "scripts/rig.mjs"]) {
+    for (const scope of ["src/**/*.css", "scripts/rig.mjs"]) {
       expect(() => compileNativeText(`## T1: PriorHomeless\n- files: ${scope}\n- acceptance:\n  - test: covered\n`), scope).toThrow(/OBS-97/);
     }
   });

@@ -172,7 +172,9 @@ export function boardFrame(input: BoardInput, width: number): BoardFrame {
   const graphTasks = input.graph?.tasks && s.comparable ? input.graph.tasks : s.tasks.map((t) => ({ id: t.id, title: t.title ?? "", deps: [] as string[], files: [] as string[], gates: undefined as readonly string[] | undefined }));
   const uncomparable = !s.comparable;
   const graphStatus = s.graphAvailability?.status ?? (input.graph ? "readable" : "absent");
-  const doneIds = new Set(s.tasks.filter(isDone).map((t) => t.id));
+  const done = s.tasks.filter((t) => isDone(t) && !s.removed?.some(({ id }) => id === t.id));
+  const doneIds = new Set(done.map((t) => t.id));
+  const doneWord = done.some((t) => t.bySpec) ? "done" : "merged"; // somebody else completed one, so not all were merged
   const t0 = s.firstEventAt ? Date.parse(s.firstEventAt) : input.now;
   const t1 = s.lastEventAt ? Date.parse(s.lastEventAt) : input.now;
   const wide = W >= 118;
@@ -192,7 +194,7 @@ export function boardFrame(input: BoardInput, width: number): BoardFrame {
     const buckets = (["failed", "human", "blocked", "pending"] as const).map((k) => [k, s.buckets[k]] as const);
     const unknown = buckets.filter(([, v]) => v === undefined).map(([k]) => k);
     const parked = buckets.filter(([, v]) => v !== undefined && v.length > 0).map(([k, v]) => `${k} ${v!.join(",")}`);
-    const tally = `${doneIds.size} merged · ${(s.buckets.human ?? []).length} parked · ${(s.buckets.blocked ?? []).length} dep-blocked`;
+    const tally = `${doneIds.size} ${doneWord} · ${(s.buckets.human ?? []).length} parked · ${(s.buckets.blocked ?? []).length} dep-blocked`;
     // I2: the same CURRENT owed-check authority as the lifecycle — debt must be known and empty.
     const owed = s.debt === 0 ? undefined : s.debt === "unknown" ? "outstanding unknown" : `outstanding ${s.debt} (${s.outstanding.join(", ")})`;
     const tipOk = s.currentTip === "passed" || s.currentTip === "not required";
@@ -207,7 +209,7 @@ export function boardFrame(input: BoardInput, width: number): BoardFrame {
     top.push(`  ${accent("▌")} ${bold("NOW")}        ${now}`);
     top.push("");
   }
-  top.push(`  ${accent("▌")} ${bold("TASKS")}   ${mute(uncomparable ? `${doneIds.size} journal tasks merged · ${graphStatus === "readable" ? "graph not comparable" : `graph ${graphStatus}${s.graphAvailability?.error ? `: ${s.graphAvailability.error}` : ""}`}` : `${doneIds.size} of ${graphTasks.length} merged in this graph`)}` +
+  top.push(`  ${accent("▌")} ${bold("TASKS")}   ${mute(uncomparable ? `${doneIds.size} journal tasks ${doneWord} · ${graphStatus === "readable" ? "graph not comparable" : `graph ${graphStatus}${s.graphAvailability?.error ? `: ${s.graphAvailability.error}` : ""}`}` : `${doneIds.size} of ${graphTasks.length} ${doneWord} in this graph`)}` +
     (wide ? mute(" · rows in dispatch order · gates left→right in declaration order") : ""));
   top.push("");
 
@@ -271,6 +273,7 @@ export function boardFrame(input: BoardInput, width: number): BoardFrame {
       authorsNote(t?.authors, t?.channel) ? faint(authorsNote(t?.authors, t?.channel)!) : "",
       t?.gateActivity
         ? `${t.gateActivity.state} · ${t.gateActivity.gate ?? "gate unknown"}${t.gateActivity.reason ? ` · ${t.gateActivity.reason}` : ""}${t.gateActivity.count === undefined ? "" : ` (${t.gateActivity.count} suites)`}`
+        : t?.bySpec ? faint("done in the spec")
         : !attempts
         ? (() => {
           const blockers = depIds.filter((d) => !doneIds.has(d));

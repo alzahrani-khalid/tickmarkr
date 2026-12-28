@@ -21,7 +21,7 @@ import { formatOwnedName } from "../../src/drivers/types.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
 import { Journal } from "../../src/run/journal.js";
 import { runInitWizardApp } from "../../src/tui/ink/init-app.js";
-import { FakeRex, until } from "../helpers/fake-rex.js";
+import { FakeRex, groupLives, until } from "../helpers/fake-rex.js";
 import { authedModels, COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
 const REX_LINE = "auto → rex (TERM_PROGRAM+REX_*)";
@@ -132,14 +132,14 @@ describe("queue row 391: a Rex pane", () => {
     await left.run(slot, "sleep 600");
     const before = rex.started().length;
     await resume([id], repo);
-    expect(() => process.kill(-rex.started()[before - 1]!, 0)).toThrow(/ESRCH/);
+    expect(groupLives(rex.started()[before - 1]!)).toBe(false);
 
     // The same when the resumed run has to go on without Rex.
     await left.run(await left.slot(repo, formatOwnedName({ role: "review", taskId: "T1", attempt: 1, runId: id })), "sleep 600");
     const last = rex.started().length;
     rex.whoami({ api_revision: 5 });
     await resume([id], repo);
-    expect(() => process.kill(-rex.started()[last - 1]!, 0)).toThrow(/ESRCH/);
+    expect(groupLives(rex.started()[last - 1]!)).toBe(false);
 
     // While nobody can say whether an earlier worker still runs, the task waits. That costs it no attempt and no checkout.
     const dispatched = () => startRow(repo).rows.filter((e) => e.event === "task-dispatch").length;

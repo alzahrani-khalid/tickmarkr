@@ -340,7 +340,7 @@ describe("v1.23 session hygiene on retry (fake adapter, zero tokens)", () => {
     expect(dispatches).toHaveLength(2);
     expect(dispatches.map((d) => d.data.workerDispatchOrdinal)).toEqual([0, 1]);
     for (const d of dispatches) {
-      expect(Object.keys(d.data).sort()).toEqual(["assignment", "attempt", "base", "excludedChannels", "exclusionReasons", "provenance", "retryMode", "routingHints", "workerDispatchOrdinal"]);
+      expect(Object.keys(d.data).sort()).toEqual(["assignment", "attempt", "base", "excludedChannels", "exclusionReasons", "provenance", "retryMode", "routingHints", "slots", "workerDispatchOrdinal"]);
       expect(d.data.base).toBe(evs.find((e) => e.event === "run-start")!.data.baseRef);
       expect(d.data.excludedChannels).toEqual([]);
       expect(d.data.retryMode).toBe("fresh");

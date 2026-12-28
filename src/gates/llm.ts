@@ -18,7 +18,7 @@ import { HcReadUnavailableError } from "../drivers/hc-client.js";
 import { CHECKOUT_MARK, checkoutProofLine, type SeatLaunchCause } from "../drivers/orca.js";
 import { bannerShell, paneDispatchCommand, PLAIN_BANNER } from "../brand.js";
 import { sh, shell } from "../run/git.js";
-import { executionSignal, remainingExecutionMs } from "../run/execution-budget.js";
+import { executionSignal, remainingExecutionMs, stoppedByUser, throwIfStopped, withoutExecutionBudget } from "../run/execution-budget.js";
 import type { ReviewActivityTimeout } from "./verdict-cause.js";
 import {
   harvestCpuFlatWindowMs,
@@ -208,6 +208,8 @@ export interface LlmRunResult {
   output: string;
   /** Adapter-decoded raw evidence, from its init boundary onward; distinct from verdict text. */
   streamRaw?: string;
+  /** The stream says that the account's allowance was refused (StreamTurn). */
+  limited?: boolean;
   exitCode?: number;
   timedOut: boolean;
   timeout?: TimeoutObservation;
@@ -696,7 +698,7 @@ async function runHeadlessDetailed(
     const termination = completedLog === undefined ? { exitCode: r.code } : {};
     if (decode) {
       const turn = decode(completedLog ?? r.stdout);
-      return { output: turn.output, streamRaw: turn.raw, seatAuthoredBytes: turn.seatAuthoredBytes,
+      return { output: turn.output, streamRaw: turn.raw, ...(turn.limited ? { limited: true } : {}), seatAuthoredBytes: turn.seatAuthoredBytes,
         ...termination, timedOut, ...(timeout ? { timeout } : {}), ...transport };
     }
     const output = completedLog ?? (r.stdout + "\n" + r.stderr);
@@ -719,6 +721,18 @@ export async function runHeadless(
   return (await runHeadlessDetailed(adapter, model, prompt, cwd, timeoutMs, effort)).output;
 }
 
+/** `wait`, or the stop of the work it belongs to: a driver that asks its host without a shell has no signal of its own. */
+function untilStopped<T>(wait: Promise<T>): Promise<T> {
+  const signal = executionSignal();
+  if (!signal) return wait;
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) stop();
+    signal.addEventListener("abort", stop, { once: true });
+    wait.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
 // v1.1 default path: the same headless CLI call, but dispatched through the driver
 // as a visible named agent (herdr pane), with the quote-split completion wrapper.
 async function runViaDriverDetailed(
@@ -735,14 +749,15 @@ async function runViaDriverDetailed(
   let accountant: GateCpuAccountant | undefined;
   let forceClose = false;
   const scriptPath = join(dir, "dispatch.sh");
-  const closeSeat = async () => {
+  // Outside the budget: its commands would be refused once the time is up or the work is stopped, and the seat would live on.
+  const closeSeat = () => withoutExecutionBudget(async () => {
     if (!slot) return;
     await accountant?.stop();
     // Census before every close, including early launch/liveness failures and an exited script.
     await reapSeatTree({ marker: scriptPath, recorded: accountant?.recorded });
     await via.driver.close(slot);
     slot = undefined;
-  };
+  });
   try {
     const pf = join(dir, "prompt.md");
     writeFileSync(pf, prompt);
@@ -781,10 +796,11 @@ async function runViaDriverDetailed(
       slot = await via.driver.slot(cwd, rolePaneNameFromPrompt(prompt, via.name), via.label ? { label: via.label } : undefined);
       via.onSlot?.(slot);
       if (bufferedReview) {
-        executionSignal()?.throwIfAborted();
+        executionSignal()?.throwIfAborted(); // the budget too: a review has its own clock from here
         activity = new ReviewActivity(timeoutMs, readProgress);
         clock = new HostClock();
       }
+      throwIfStopped();
       await via.driver.run(slot, paneDispatchCommand(scriptPath));
     } catch (error) {
       forceClose = true; // a half-launched pane is closed, never kept
@@ -826,7 +842,7 @@ async function runViaDriverDetailed(
     let seatAuthoredBytes = 0;
     let transport: boolean | undefined;
     if (!gateSeat) {
-      await via.driver.waitOutput(slot, exitPattern, timeoutMs, { regex: true });
+      await untilStopped(via.driver.waitOutput(slot, exitPattern, timeoutMs, { regex: true }));
       out = await via.driver.read(slot, 400);
     } else {
       // Review and judge waits are sliced so the two-leg inactivity policy can observe the pane and
@@ -954,7 +970,7 @@ async function runViaDriverDetailed(
     const turn = readTurn();
     return {
       output: turn ? turn.output : dewrapPaneVerdict(out, nonce),
-      ...(turn ? { streamRaw: turn.raw } : {}),
+      ...(turn ? { streamRaw: turn.raw, ...(turn.limited ? { limited: true } : {}) } : {}),
       ...(Number.isFinite(exitCode) ? { exitCode } : {}),
       timedOut: timeout !== undefined,
       ...(timeout ? { timeout } : {}),
@@ -970,8 +986,8 @@ async function runViaDriverDetailed(
     throw error;
   } finally {
     try {
-      await accountant?.stop();
-      if (slot && (forceClose || !via.keep)) await closeSeat();
+      await withoutExecutionBudget(async () => accountant?.stop());
+      if (slot && (forceClose || !via.keep || stoppedByUser())) await closeSeat();
     } finally {
       // Unconditional and synchronous: a stop/close failure must not leak this call's prompt and script.
       rmSync(dir, { recursive: true, force: true });

@@ -503,6 +503,9 @@ status, the park notice and the Run confirmation print its `<line>@<ts>` token (
 physical journal line and timestamp), and `--park` names it — without `--park` the park open
 when the command starts is bound. A waive is also bound to that park's failed gate, named
 explicitly with `--gate` (`tickmarkr approve <runId> T2 --waive --park <line>@<ts> --gate review`).
+A program that decides for someone can also pass `--definition <id>`, the task's `definition` from
+`status --json`: the decision is refused if the task was compiled into another one since, also when
+that happens after the decision and before the run resumes.
 A decision queued behind another approval is revalidated under serialization, and the daemon
 revalidates it again before enactment: once a newer park opens, a stale token, an unbound row or a
 mismatched gate is refused (the daemon journals `approval-refused`) and never waives the newer gate.
@@ -621,7 +624,7 @@ every advertised model. Probes can make real model calls. Use `--probe-preflight
 the scope first, `--model adapter:model` for a specific configured model, `--adapter id` for
 one adapter, or `--all` for every configured model. `--cached` reads prior diagnostics only.
 `tickmarkr plan` explains exclusions; a task with no eligible model at its required capability
-level cannot be dispatched.
+level cannot be dispatched. The command exits 1 while such a task is left.
 
 **When to re-run doctor**:
 - After classifying new scoped models into tiers (e.g., onboarding a new vendor or aggregator CLI)
@@ -644,6 +647,32 @@ When you execute `tickmarkr run`, the daemon records every event in an append-on
 task dispatch, gate verdicts, worker status, and merges. Narration streams to stdout; you can also
 `--watch` or tail the journal directly. If interrupted, `tickmarkr resume <runId>` replays the journal
 and continues from the last stable state — deterministic, not ephemeral.
+
+### Choose how many tasks run at once
+
+tickmarkr works on 3 tasks at once, or on the number you set as `concurrency` in the config or pass as `--concurrency`.
+`tickmarkr plan` shows whether that suits the work and your machine:
+
+```text
+concurrency: 1 (config) · this machine carries 4 (12 cores)
+  8 to do: 8 waves at 1 slot, 3 waves at 3 slots · full test runs go one at a time
+  ! concurrency 1 leaves tasks waiting: 8 waves, and 3 is the fewest possible (with 3 slots). auto would pick 3
+```
+
+A wave is a set of tasks that can be worked on together. `auto` takes the fewest slots that reach the fewest waves, up to what
+your machine carries: its cores divided by 3, the processes one test fork can hold. It is decided when a run starts and again
+when it resumes, over the tasks that are left. A number you write is never changed, only warned about.
+
+Change a live run from another terminal:
+
+```bash
+tickmarkr run --set concurrency=1
+```
+
+Tasks already running go on; the run only starts no new one until the number allows it. A resume keeps the number the run was
+last given. `tickmarkr resume <run-id> --concurrency <N|auto>` replaces it. The number divides your machine between the
+workers: each may use its share of test forks. An exported `VITEST_MAX_FORKS` can lower that share and never raises it. The
+checks still use your export, because only one full test run goes at a time.
 
 ### Test the exact merged result before it lands
 
@@ -674,6 +703,10 @@ Review the decisions and sizes, then repeat with `--apply` to remove eligible ch
 keeps live, foreign and uncertain owners, branches, recovery refs, journals and reports.
 Staged work needs `--archive-staged` to save the index separately. To preview compression of eligible
 successful worker logs older than 30 days, use `tickmarkr clean --logs-older-than 30`.
+
+Claude Code keeps the session files of every folder it worked in under `~/.claude/projects`, by default for 30 days.
+`tickmarkr clean --sessions-older-than 7` lists those of this repository's ended runs whose checkouts are gone, and
+`--apply` deletes them. Your own sessions stay.
 
 The default free-space reserve is 512 MiB. Set `TICKMARKR_MIN_FREE_MIB` to change it.
 A mid-run `disk-space-pause` wakes `wait` with exit 5. Free space on the named volume, check
@@ -727,6 +760,17 @@ An already running app may reuse its original environment. Check the reported ho
 Herdr, the Herdr app, Orca and Rex retain precedence over the marker. On its own Pi Roam uses
 the subprocess driver in `auto` mode. Watch with `tickmarkr status <run-id> --watch --events`.
 The Pi coding-agent CLI is a separate worker adapter.
+
+**Watch and answer runs in a pane.** tickmarkr ships a plugin for Pi Roam 1.12 or later:
+
+```sh
+pi-roam plugin install "$(tickmarkr-pi-roam --plugin)"
+```
+
+Open a session that works in a repository with tickmarkr runs and pick **tickmarkr** among its side views. The pane shows what
+waits for you, every task with its checks, and the run's report. You can approve, waive, send back or re-check a waiting task
+there, or from a request in your Inbox once you turn on "Tell me when a task needs me". Run `pi-roam apply` after you update tickmarkr.
+[What it reads, sends and stores](hooks/pi-roam/panel/README.md).
 
 ### The Herdr app: hc terminals in task tabs
 
@@ -915,8 +959,10 @@ Compile fails loudly if it cannot recognize the format or if `acceptance[]` is m
 Every task requires explicit `acceptance[]` criteria; compile fails without them. Three oracle types:
 
 - **`command: <cmd>`** — pass if exit code 0; most reliable
-- **`test: <name>`** — run a named test from your suite (must exist). Naming its file is faster, and with Vitest
-  named tests of one file, listed together, share one launch
+- **`test: <name>`** — run one test of your suite by its full title. Works with Vitest, Jest, Mocha and `node --test`;
+  for another runner, use `command:`. A test titled `test: <name>` counts as well. The test command has to end with the runner: `tsc && vitest run` works, `vitest run && eslint .`
+  does not. In a spec, `test: <name> | suite: src/price.test.ts` also names the test's file.
+  That is faster, and with Vitest named tests of one file, listed together, share one launch
 - **`judge: <rubric>`** — LLM verdict against your rubric; fail-closed, never overrides failed command/test
 
 At runtime, the **scope gate** derives `git diff --name-only` from the task base and compares it with

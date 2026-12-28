@@ -456,7 +456,8 @@ const DEFAULT_STACK_MAX = 1;
 export const TickmarkrConfigSchema = z.object({
   // Opt-in recovery experiment. The original run snapshot owns this across resumes.
   executionPolicy: ExecutionPolicySchema.optional(),
-  concurrency: z.number().int().positive(),
+  /** Tasks worked on at once. `auto`: as many as the graph can use and the machine carries (src/run/slots.ts). */
+  concurrency: z.union([z.number().int().positive(), z.literal("auto")]),
   driver: z.enum(["auto", "herdr", "subprocess", "orca", "herdr-app", "rex"]),
   integrationBranchPrefix: z
     .string()
@@ -1193,7 +1194,7 @@ export type InitConfigOverlay = {
  */
 export function configTemplate(overlay?: InitConfigOverlay): string {
   const base = `# tickmarkr config overlay — merges over built-in defaults (repo beats global beats defaults)
-# concurrency: 3
+# concurrency: 3          # tasks worked on at once; auto: as many as the graph can use and this machine carries
 # driver: auto            # auto: herdr when HERDR_ENV=1, then herdr-app when HC_TERMINAL_ID + HC_TERMINAL_SOCKET, then orca when TERM_PROGRAM=Orca + ORCA_TERMINAL_HANDLE, then rex inside a Rex pane, else subprocess; elsewhere pass --driver herdr-app or --driver orca (a config driver that names a host is refused off it)
 # taskTimeoutMinutes: 30
 # contextWarnTokens: 170000   # v1.23: journal+notify once per attempt when live worker context crosses this (status shows the sample)

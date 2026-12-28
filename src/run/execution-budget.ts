@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { setImmediate as loopTurn } from "node:timers/promises";
 
 export class ExecutionBudgetExceeded extends Error {
   constructor(public readonly taskId: string, reason = "automated execution ceiling exhausted") {
@@ -17,6 +18,10 @@ export interface ExecutionBudgetOptions {
 interface Budget {
   taskId: string;
   limitMs: number;
+  /** The whole command's, which only the user stops. */
+  command?: true;
+  /** Runs work that a signal ends at once, as if nobody listened for it. */
+  unattended?: <T>(run: () => T) => T;
   signal: AbortSignal;
   remaining: () => number;
   check: () => void;
@@ -60,6 +65,37 @@ export const executionSignal = (): AbortSignal | undefined => {
   const budget = context.getStore();
   budget?.check();
   return budget?.signal;
+};
+/** The user stopped the command: not a time limit, and not a run that ends. */
+export class Stopped extends Error {
+  constructor(signal: NodeJS.Signals) {
+    super(`stopped by ${signal === "SIGINT" ? "Ctrl-C" : signal}`);
+    this.name = "Stopped";
+  }
+}
+export const stoppedByUser = (): boolean => context.getStore()?.signal.reason instanceof Stopped;
+/** Before something is recorded or started: what a stopped command measured is no result, whoever swallowed its error. */
+export const throwIfStopped = (): void => { if (stoppedByUser()) throw context.getStore()!.signal.reason; };
+/** Between two pieces of blocking work: hears a signal that came during the first one. */
+export async function stopPoint(): Promise<void> {
+  await loopTurn(); // the first one may be the turn that this code already runs in
+  await loopTurn();
+  throwIfStopped();
+}
+/** The command's answer is about to be recorded: from here on a stop comes too late and changes nothing. */
+export function pastStopping(): void {
+  throwIfStopped();
+  const store = context.getStore();
+  if (store?.command) store.signal = new AbortController().signal;
+}
+/** Everything `run` starts asks `executionSignal`, and so stops when `signal` aborts. It has no time limit of its own. */
+export const withStopSignal = <T>(signal: AbortSignal, run: () => T, unattended?: Budget["unattended"]): T =>
+  context.run({ taskId: "", limitMs: Infinity, command: true, signal, unattended, remaining: () => Infinity, check: () => {} }, run);
+/** For work that blocks the event loop, where a signal would wait for it, and that starts no agent and leaves nothing to clean up. */
+export const unattended = <T>(run: () => T): T => {
+  throwIfStopped();
+  const store = context.getStore();
+  return store?.unattended ? store.unattended(run) : run();
 };
 /** Cleanup only: the caller must bound cleanup and must not authorize task work here. */
 export const withoutExecutionBudget = <T>(run: () => T): T => context.exit(run);

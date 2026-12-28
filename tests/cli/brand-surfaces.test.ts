@@ -13,6 +13,7 @@ import { loadGraph, saveGraph, setStatus, tickmarkrDir } from "../../src/graph/g
 import { validateGraph } from "../../src/graph/schema.js";
 import { HARVESTED_RESULT_SUMMARY } from "../../src/run/daemon.js";
 import { formatJournalNarration, Journal, type JournalEvent } from "../../src/run/journal.js";
+import { hostSlots } from "../../src/run/slots.js";
 import { authedModels, makeRepo } from "../helpers/tmprepo.js";
 
 // T4 (v1.50): plan, run narration, and report join the doctor/status visual system through the
@@ -58,19 +59,23 @@ const goldenPlan = async (repo: string, argv: string[] = []) => {
   symlinkSync(execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim(), join(bin, "git"));
   vi.stubEnv("CODEX_HOME", bin);
   vi.stubEnv("PATH", bin);
-  try { return await plan(argv, repo, allAdapters(), PINNED_HARNESS); }
+  try { return await plan(argv, repo, allAdapters(), PINNED_HARNESS, { host: hostSlots(12, {}) }); }
   finally { vi.stubEnv("PATH", PATH); vi.stubEnv("CODEX_HOME", CODEX_HOME); }
 };
 
 // The committed fixtures pin routing and layout. Check the appended permission diagnostics separately.
-function expectPlanGolden(output: string, fixture: string, rows: number): void {
-  const [routing, permissions] = output.split("\n\nseat permissions:\n");
+function expectPlanGolden(output: string, fixture: string, rows: number, notReady?: string): void {
+  const [routing, rest] = output.split("\n\nseat permissions:\n");
+  const [permissions, last] = rest.split("\n\n");
   expect(routing).toBe(fixture);
+  expect(last).toBe(notReady);
   const permissionRows = permissions.split("\n");
   expect(permissionRows).toHaveLength(rows);
   expect(permissionRows).toContain("  claude-code worker headless permissions: confined");
   expect(permissionRows).toContain("  claude-code review headless permissions: unconfined (no probe for the streaming invocation)");
 }
+
+const LINT_REPO_NOT_READY = "not ready: 1 of 1 task cannot start (T1). The lines with !! say why.";
 
 const verifiedDefaultModels = (id: string) => authedModels(Object.keys(DEFAULT_CONFIG.tiers[id]?.models ?? {}));
 
@@ -224,6 +229,9 @@ const RAIL_SPEC: RailSpec[] = [
   // the operator's audited `--graph-changed` release (src/run/daemon.ts): the resumed run appends it
   // through the SAME journal this sink narrates, so it reaches the rail like any other lifecycle row.
   { event: "graph-rehash", label: "graph rehashed", tone: "attention", salient: "to 5f5f5f5f5f5f", run: true, data: { from: "a1a1a1a1a1a1a1a1", to: "5f5f5f5f5f5f5f5f" } },
+  // run --set: the daemon appends its answer to a person's request through the same journal
+  { event: "concurrency-changed", label: "concurrency", tone: "attention", salient: "to 3", run: true, data: { from: 1, to: 3, request: 9, inflight: 1, decision: { chosen: 3 } } },
+  { event: "concurrency-set-refused", label: "concurrency kept", tone: "attention", run: true, data: { request: 9, reason: "neither a positive integer nor auto" } },
   { event: "tier-escalated", label: "tier climbed", tone: "attention", data: { from: "fake:mid", to: "fake:frontier", cause: "gate-fingerprint-cap", gate: "test", fingerprint: "expected true", attempt: 2, poolBefore: ["fake:frontier"], costDelta: 0 } },
   { event: "restore-rerouted", label: "restore rerouted", tone: "attention", data: { from: "fake:mid", to: "fake:frontier", reason: "pin changed" } },
   { event: "resume-restore", label: "restored", tone: "neutral", data: { attempts: 2, tried: ["claude-code:sonnet"], assignment: { adapter: "codex", model: "gpt-5.6-sol" } } },
@@ -292,6 +300,7 @@ const RAIL_SPEC: RailSpec[] = [
   { event: "task-failed", label: "failed", tone: "fail", data: { error: "gate battery red after three attempts" } },
   { event: "task-human", label: "parked", tone: "attention", data: { reason: "attempt cap reached" } },
   // gate starts and verdicts
+  { event: "post-merge-failed", label: "after the merge", tone: "attention", data: { error: "Error: the app did not answer" } },
   { event: "phase-start", label: "gate start", tone: "active", data: { phase: "gate:test", gate: "test", index: 2, total: 7 } },
   { event: "gate-result", label: "gate", tone: "pass", renders: "fail", data: { gate: "test", pass: false, details: "1 failed" } },
   { event: "baseline-wait", label: "baseline wait", tone: "active", data: { baseRef: "abc123" } },
@@ -344,7 +353,7 @@ const RETAINED_EVENTS = RAIL_SPEC.map(specEvent);
 // Keep the existing golden's event corpus stable. The new row is covered by the complete rail
 // specification below and by the real journal event in gates/seat-litter.test.ts.
 // Row 372's release and kept-park rows are likewise covered by the specification, not the golden bytes.
-const GOLDEN_RETAINED_EVENTS = RETAINED_EVENTS.filter((event) => !["worktree-litter-cleared", "task-approved", "graph-change-park-kept"].includes(event.event));
+const GOLDEN_RETAINED_EVENTS = RETAINED_EVENTS.filter((event) => !["worktree-litter-cleared", "task-approved", "graph-change-park-kept", "concurrency-changed", "concurrency-set-refused", "post-merge-failed"].includes(event.event));
 
 /**
  * The ONE rejection oracle every rail row is judged by — the shipped rows and every control alike.
@@ -382,13 +391,13 @@ describe("T4 v1.50 brand pass — plan, run narration, report", () => {
     expect(fixture).toContain(expected);
     expect(output).not.toContain("auto-prefer is routing around it");
     expect(fixture).not.toContain("auto-prefer is routing around it");
-    expectPlanGolden(output, fixture, 4);
+    expectPlanGolden(output, fixture, 4, LINT_REPO_NOT_READY);
   });
 
   test("plan non-tty output is byte-identical to the golden fixture (regenerated for the v1.51 T4 mode header + derivation lines)", async () => {
     setTTY(false);
     expectPlanGolden(await goldenPlan(mkBasicRepo()), golden("plan-basic.txt"), 16);
-    expectPlanGolden(await goldenPlan(mkLintRepo()), golden("plan-lints.txt"), 4);
+    expectPlanGolden(await goldenPlan(mkLintRepo()), golden("plan-lints.txt"), 4, LINT_REPO_NOT_READY);
     // Rows 362 and 367 R5 (D-2187): the goldens carry the seat pools block, and the routed author
     // claude-code:haiku shares the configured judge's vendor, so the run's judge is the independent pick.
     expect(golden("plan-basic.txt")).toContain("\nseat pools:\n  worker: claude-code:fable, ");

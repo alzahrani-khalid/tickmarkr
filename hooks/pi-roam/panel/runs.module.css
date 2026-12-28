@@ -1,0 +1,138 @@
+/* The tickmarkr pane and its Inbox form. Elanor's tokens only. */
+
+.pane,
+.run,
+.report {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+	min-inline-size: 0;
+}
+
+.pane {
+	flex: 1 1 0;
+	min-block-size: 0;
+}
+
+.run {
+	flex: 1 1 0;
+	min-block-size: 0;
+	overflow-y: auto;
+}
+
+.report {
+	align-items: flex-start;
+}
+
+.note,
+.hint,
+.id {
+	color: var(--semantic-color-text-secondary);
+}
+
+.hint {
+	display: block;
+	font: var(--semantic-typography-ui-tertiary);
+}
+
+.id {
+	font: var(--semantic-typography-code-secondary);
+	overflow-wrap: anywhere;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.warning {
+	color: var(--semantic-color-text-warning);
+}
+
+.head {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.about,
+.head > .note {
+	flex: 1 1 0;
+	min-inline-size: 0;
+}
+
+.headline,
+.parkTitle,
+.taskTitle {
+	display: block;
+	overflow-wrap: anywhere;
+}
+
+.words {
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.park {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding: var(--semantic-dimension-space-padding-small);
+	border: 1px solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-medium);
+}
+
+.actions,
+.gates {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--semantic-dimension-space-gap-x-small);
+}
+
+.tell {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.tasks,
+.gates {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.task {
+	padding-block: var(--semantic-dimension-space-padding-small);
+	border-block-start: 1px solid var(--semantic-color-border-secondary);
+}
+
+/* A check's state is in its label and its title as words; the look only repeats it. */
+.gate {
+	font: var(--semantic-typography-ui-tertiary);
+	color: var(--semantic-color-text-secondary);
+}
+
+.gate[data-state="passed"] {
+	color: var(--semantic-color-text-positive);
+}
+
+.gate[data-state="failed"] {
+	color: var(--semantic-color-text-negative);
+}
+
+.gate[data-state="running"] {
+	color: var(--semantic-color-text-primary);
+}
+
+.gate[data-state="passed"]::before {
+	content: "✓ " / "";
+}
+
+.gate[data-state="failed"]::before {
+	content: "✗ " / "";
+}
+
+.gate[data-state="running"]::before {
+	content: "… " / "";
+}

@@ -19,6 +19,8 @@ export type TaskRow = {
   launches: number;
   gates: Record<string, "pass" | "fail">;
   testProof?: typeof UNCONFIGURED_PROOF;
+  /** its spec calls it done, and this run merged nothing for it */
+  bySpec?: true;
   note: string;
   deps: string[];
   blocks: string[];
@@ -329,6 +331,7 @@ class Track {
   open = new Map<Py, Map<string, Span>>();
   marks = new Map<Py, Py[]>();
   att = new Map<Py, number>();
+  approvedAt = new Map<Py, Py>();
   window: { closesAt: number; parked: Py[] } | null = null;
   start: number | null = null;
   end: number | null = null;
@@ -354,6 +357,8 @@ class Track {
       }
       this.start = this.start || t;
       this.conc = get(or(get(d, "effectivePolicy"), {}), "concurrency", this.conc);
+    } else if (ev === "concurrency-changed") {
+      this.conc = get(d, "to", this.conc); // a rider beside the reference: a run whose slot count was changed while it was on
     } else if (ev === "approval-window-start") {
       this.window = { closesAt: plus(t, num(or(get(d, "windowMs"), 0)) / 1000), parked: list(or(get(d, "parked"), [])) };
     } else if (ev === "approval-window-expired") {
@@ -420,8 +425,21 @@ class Track {
     } else if (ev === "task-approved") {
       this.release(tid, t, { note: `${str(or(get(d, "by"), "operator"))}: ${str(or(get(d, "release"), "release"))}` });
       this.start_(tid, "queue", t);
+      this.approvedAt.set(tid, line);
+    } else if (ev === "resume-released") {
+      this.release(tid, t); // the resume ended it, for example a gate that its new graph does not have
+    } else if (ev === "graph-change-park-kept" || ev === "approval-refused" && list(or(get(d, "lines"), [])).includes(this.approvedAt.get(tid))) {
+      const park = must(this.spans, tid).filter((sp) => sp.kind === "park").at(-1);
+      const queue = open.get("queue");
+      if (park && park.outcome === "released" && (queue || ev === "graph-change-park-kept")) {
+        open.delete("queue");
+        this.spans.set(tid, must(this.spans, tid).filter((sp) => sp !== queue));
+        Object.assign(park, { t1: null, outcome: "open", note: undefined });
+        open.set("park", park);
+      }
     } else if (ev === "task-done") {
-      must(this.marks, tid).push({ kind: "merge", t });
+      if (get(d, "source") !== "spec") must(this.marks, tid).push({ kind: "merge", t });
+      else this.release(tid, t, { note: "done in the spec" });
       for (const kind of Array.from(open.keys())) this.stop(tid, kind, t);
     }
   }
@@ -469,6 +487,7 @@ function nowSentence(r: Py, spans: Span[], rows: Map<Py, Py>, openByTask: Map<Py
   const op = openKinds(spans);
   const typ = (k: string): string => (truthy(get(hist, k)) ? ` (typ ${dur(item(hist, k))})` : "");
   // ponytail: the reference's private _merged is always endEpoch (task-done sets both), so endEpoch stands in for it
+  if (r.bySpec) return ["done in the spec", null];
   if (r.state === "done") return ["merged" + (r.endEpoch ? ` ${hm(r.endEpoch)}` : "") + ` · ${safe(r.attempt + 1)} attempt(s)`, null];
   if (r.state === "failed") return [`failed — ${r.note}`, null];
   let park: Span | undefined;
@@ -672,14 +691,19 @@ export function summarize(events: readonly unknown[], graph: unknown, lockPid: n
   const tasks = iter(get(graph, "tasks", []));
   const titles = new Map<Py, Py>(tasks.map((t) => [key(item(t, "id")), get(t, "title", "")]));
   const deps = new Map<Py, Py[]>(tasks.map((t) => [key(item(t, "id")), list(get(t, "deps", []))]));
+  const compiledDone = new Map<Py, boolean>(tasks.filter((t) => get(t, "status") === "done")
+    .map((t) => [key(item(t, "id")), len(list(or(get(or(get(t, "evidence"), {}), "commits"), []))) === 0])); // with commits another run did it
   const rows = new Map<Py, Py>();
   for (const tid of titles.keys()) {
-    rows.set(tid, { id: tid, title: titles.get(tid), state: "pending", attempt: 0, dispatched: false, budget: 3, gates: {}, note: "",
+    // A task can come done from its spec: the run never starts it, and no row of the journal says so.
+    rows.set(tid, { id: tid, title: titles.get(tid), state: compiledDone.has(tid) ? "done" : "pending", ...(compiledDone.get(tid) ? { bySpec: true } : {}), attempt: 0, dispatched: false, budget: 3, gates: {}, note: "",
       deps: must(deps, tid), blocks: [...titles.keys()].filter((k) => closure(k, deps).has(tid)).sort(cmp), worker: "", judge: "",
       reviewer: "", suiteWaiting: false, startEpoch: null, endEpoch: null, launches: 0 });
   }
   const tr = new Track([...rows.keys()]);
   const lastFail = new Map<Py, string>();
+  const approved = new Map<Py, { line: Py; state: Py; note: Py }>();
+  const parkNote = new Map<Py, Py>();
   let runId: Py = "";
   let ended: Py = null;
   events.forEach((e: Py, i) => {
@@ -747,10 +771,20 @@ export function summarize(events: readonly unknown[], graph: unknown, lockPid: n
     } else if (ev === "task-human") {
       const why = mapGet(lastFail, tid, "");
       Object.assign(row, { state: "parked", suiteWaiting: false, note: cut(cut(str(get(d, "reason", "")), 60) + (why ? ` · ${why}` : ""), 110) });
+      parkNote.set(tid, row.note);
+    } else if (ev === "graph-change-park-kept") {
+      Object.assign(row, { state: "parked", note: mapGet(parkNote, tid, "") }); // an earlier resume had released it, and the task is again what it was
+    } else if (ev === "resume-released") {
+      Object.assign(row, { state: "pending", note: "" });
     } else if (ev === "task-approved") {
+      approved.set(tid, { line: get(e, "_line", i + 1), state: row.state, note: row.note });
       Object.assign(row, { state: "pending", note: "approved: " + str(get(d, "release", "")) });
+    } else if (ev === "approval-refused" && list(or(get(d, "lines"), [])).includes(approved.get(tid)?.line)) {
+      const { state, note } = approved.get(tid)!; // a resume did not accept it, for example because the task has changed: it stands as before
+      Object.assign(row, { state, note });
     } else if (ev === "task-done") {
-      Object.assign(row, { state: "done", note: "", endEpoch: tsEpoch(item(e, "ts")) });
+      delete row.bySpec;
+      Object.assign(row, { state: "done", note: "", ...(get(d, "source") === "spec" ? { bySpec: true, gates: {}, judge: "", reviewer: "" } : { endEpoch: tsEpoch(item(e, "ts")) }) });
     } else if (ev === "task-failed") {
       Object.assign(row, { state: "failed", note: cut(str(get(d, "error", get(d, "reason", ""))), 90) });
     }
@@ -766,7 +800,13 @@ export function summarize(events: readonly unknown[], graph: unknown, lockPid: n
       r.tokens = Object.fromEntries(Object.keys(tok).map((k) => [k, safe(tok[k] + int(or(get(used, k), 0)))]));
     }
   }
+  // Somebody can complete a task before the ones it waits for. It holds nothing up then, and nothing holds it up.
+  if ([...rows].some(([k, r]) => r.state === "done" && (r.bySpec || iter(must(deps, k)).some((dep) => mapGet(rows, dep, undefined)?.state !== "done")))) {
+    const left = new Map([...deps].map(([k, ids]) => [k, rows.get(k).state === "done" ? [] : ids]));
+    for (const r of rows.values()) r.blocks = [...titles.keys()].filter((k) => rows.get(k).state !== "done" && closure(k, left).has(r.id)).sort(cmp);
+  }
   for (const [k, r] of rows) {
+    if (r.state !== "done") delete r.bySpec;
     [r.now, r.nowSince] = nowSentence(r, must(tr.spans, k), rows, openByTask, at, h, tr.conc, busy, get(or(suites, {}), k));
     if (r.testProof) r.now = [r.now, `test ${UNCONFIGURED_PROOF_TEXT}`].filter(Boolean).join(" · ");
     r.history = attemptLines(must(tr.spans, k), at);

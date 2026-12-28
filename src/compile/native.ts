@@ -161,8 +161,18 @@ function symlinkScopeWarnings(file: string, tasks: readonly Task[], base: string
   return warnings;
 }
 
-// OBS-97: mirror of the vitest.config.ts suite include — the only path class vitest collects.
-export const COLLECTABLE_TESTS = "tests/**/*.test.ts";
+// OBS-97, v2.50.0: where Vitest, Jest, Mocha and node --test look for tests unless a project says otherwise, each line what one of
+// them does. A helper in tests/ is no test for any. A project that keeps its tests elsewhere names the file with "| suite:".
+// Until 2.50.0 this was tickmarkr's own layout, so other projects could not compile.
+const SOURCE_FILE = "{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
+const NODE_FILE = "{ts,mts,cts,js,mjs,cjs}";
+export const TEST_FILES = [
+  `**/{*.,}{test,spec}.${SOURCE_FILE}`,
+  `**/{*-test,*_test,test-*}.${NODE_FILE}`,
+  `**/__tests__/**/*.${SOURCE_FILE}`,
+  `**/test/**/*.${NODE_FILE}`,
+];
+const isSourceFile = picomatch(`**/*.${SOURCE_FILE}`, { dot: true });
 
 export const LEGACY_PREFIX = ["dro", "vr"].join("");
 export const TICKMARKR_NATIVE_MARKER = /^<!--\s*tickmarkr:spec(?:\s+v1)?\s*-->\s*$/m;
@@ -254,7 +264,8 @@ function parseTestOracle(task: string, body: string, index: number): AcceptanceI
   const bad = (detail: string): never => invalid(task, "acceptance", `item ${index + 1} (${JSON.stringify(body)}) ${detail}`);
   if (!test) bad("is a test oracle missing its title before the landing");
   if (!landing) bad(`is a test oracle missing its landing path — write "test: <title> ${LANDING_SEP} <path>"`);
-  if (!picomatch(COLLECTABLE_TESTS, { dot: true })(landing)) bad(`declares landing ${JSON.stringify(landing)} which no runner collects (${COLLECTABLE_TESTS})`);
+  if (/[*?]/.test(landing)) bad(`declares landing ${JSON.stringify(landing)}, which is a pattern — name the one file that holds the test`);
+  if (!isSourceFile(landing)) bad(`declares landing ${JSON.stringify(landing)}, which is no JavaScript or TypeScript file, so no runner that tickmarkr can ask for one test finds a test there`);
   return { oracle: "test", test, landing };
 }
 
@@ -273,6 +284,7 @@ export const AUTHORING_LINT_CODES = [
   "concern-bundle",
   "seam-exists",
   "fence-symbol-absent",
+  "unseen-section",
 ] as const;
 
 export type AuthoringLintCode = (typeof AUTHORING_LINT_CODES)[number];
@@ -573,6 +585,74 @@ export function authoringLintFindings(tasks: readonly Task[], file: string): Aut
   return findings;
 }
 
+/**
+ * Row 619: the sections before the first task, which compile leaves out of every task. A section is a Markdown
+ * heading below the title, or a line that opens with a label in capitals (`NOTES: …`).
+ */
+function sectionsBeforeTasks(content: string): string[] {
+  const lines = content.replace(/<!--[\s\S]*?-->/g, "").split("\n");
+  const first = lines.findIndex((line) => HEAD_RE.test(line));
+  const names = new Set<string>();
+  let fenced = false;
+  for (const line of lines.slice(0, Math.max(first, 0))) {
+    if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; continue; }
+    if (fenced) continue;
+    const name = line.match(/^ {0,3}#{2,6}\s+(.+?)\s*#*\s*$/)?.[1] ?? line.match(/^\**([A-Z][A-Z0-9_ -]*[A-Z0-9])\**\s*[,:(—]/)?.[1];
+    if (name) names.add(plainText(name).replace(/`/g, "").replace(/:$/, "").trim());
+  }
+  return [...names].filter(Boolean);
+}
+
+/** Markdown without emphasis and with only the words of a link. */
+const plainText = (text: string): string =>
+  text.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*+|(?<!\w)_+|_+(?!\w)/g, "");
+
+/**
+ * The sections, by name, that a text refers to. Only a clear reference counts, because headings are ordinary words: a link to it, "section X", "X section", "X above",
+ * a name of several words in quotes, or NOTES in capitals (and not the file NOTES.md, nor a name in code). After one
+ * word, "above" counts only at the end of a clause: "put Status above Summary" speaks of an order.
+ */
+function citedSections(source: string, names: readonly string[]): string[] {
+  const cited = new Set<string>();
+  // Code speaks of the section only when it is just the name, and never of NOTES, which many programs have too.
+  let text = source.replace(/(?<!`)(`+)(?!`)([^]*?)(?<!`)\1(?!`)/g, (code, _ticks, inner: string) =>
+    names.some((name) => !/^notes$/i.test(name) && name.toLowerCase() === inner.trim().toLowerCase()) ? `\`${inner.trim()}\`` : "·");
+  // What has been read as a reference is taken out, so "the API Limits section" does not also cite the sections API and Limits.
+  const take = (name: string, form: RegExp) => { text = text.replace(form, () => { cited.add(name); return "·"; }); };
+  for (const name of names) {
+    const anchor = name.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
+    if (anchor) take(name, new RegExp(`(?:\\[[^\\]]*)?\\]\\(\\s*<?#${anchor}(?=[>\\s)])[^)]*\\)`, "gi"));
+  }
+  text = plainText(text);
+  for (const name of [...names].sort((a, b) => b.length - a.length)) {
+    if (/^notes$/i.test(name)) take(name, /(?<![\w./-])NOTES(?![\w/-]|\.\w)/g);
+    const words = name.split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, (char) => `\\${char}`)).join("\\s+");
+    const quoted = `["'\`”“‘]${words}["'\`”’]`;
+    const named = `(?:${quoted}|(?<!\\w)${words}(?!\\w))`;
+    const above = /\s/.test(name) ? "above\\b" : "above(?=\\s*(?:$|[.,;:!?)]))";
+    const forms = [`\\bsection\\s+${named}`, `${named}\\s+(?:section\\b|${above})`, ...(/\s/.test(name) ? [quoted] : [])];
+    take(name, new RegExp(forms.join("|"), "gi"));
+  }
+  return names.filter((name) => cited.has(name));
+}
+
+function unseenSectionFindings(content: string, tasks: readonly Task[], file: string): AuthoringLintFinding[] {
+  const sections = sectionsBeforeTasks(content);
+  if (sections.length === 0) return [];
+  return tasks.flatMap((task) => {
+    // A command and a test title are run as they stand, and a comment or code refers to nothing in the spec.
+    const criteria = task.acceptance.map((item) => typeof item === "string" ? item : item.text ?? "");
+    // A list item's lines have been joined, so its code block can start and end within a line.
+    const texts = [task.goal, ...criteria, ...task.outOfScope ?? []].map((text) =>
+      text.replace(/<!--[\s\S]*?-->/g, "").replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, ""));
+    const cited = new Set(texts.flatMap((text) => citedSections(text, sections)));
+    return sections.filter((name) => cited.has(name)).map((name): AuthoringLintFinding => ({
+      code: "unseen-section", fixtureId: fixtureId(file), taskId: task.id,
+      detail: `refers to ${JSON.stringify(name)}, which stands before the first task. A task carries only its own block, so its worker, judge and reviewer are not shown that text. Move what they need into this task's goal or acceptance`,
+    }));
+  });
+}
+
 function renderAuthoringFinding(finding: AuthoringLintFinding): string {
   const criterion = finding.criterion === undefined ? "" : ` criterion ${finding.criterion}`;
   return `tickmarkr: authoring-lint[${finding.code}] fixture ${finding.fixtureId} task ${finding.taskId}${criterion}: ${finding.detail}`;
@@ -798,18 +878,18 @@ export function compileNative(file: string, options: { strict?: boolean } = {}):
     }
   }
 
-  // OBS-97: a typed test: oracle needs a collectable home. vitest only collects COLLECTABLE_TESTS
-  // paths, so a task whose non-empty files[] cannot host one makes scope-green and acceptance-green
+  // OBS-97: a typed test: oracle needs a home that a runner collects (TEST_FILES, or the file that the criterion names),
+  // so a task whose non-empty files[] cannot host one makes scope-green and acceptance-green
   // mutually exclusive by construction — run-20260719-210434 burned two dispatch attempts before a
   // consult diagnosed exactly this. Empty files[] stays exempt: no file scope means unrestricted
   // (src/gates/scope.ts). An entry hosts a collectable path iff its glob can produce one — probed by
   // substituting each wildcard run with a test-shaped segment (also covers literal test-file paths);
   // v1.62 extends the probe to {a,b} brace alternatives and ? single-character wildcards.
-  const collectable = picomatch(COLLECTABLE_TESTS, { dot: true });
-  // Single-token substitution is not a true glob-overlap test (tests/**/*.ts needs "probe.test",
-  // a bare ** needs the whole collectable path) — probe with several test-shaped tokens and accept
+  const collectable = picomatch(TEST_FILES, { dot: true });
+  // Single-token substitution is not a true glob-overlap test (src/**/*.ts needs "probe.test",
+  // a bare ** needs the whole file name) — probe with several test-shaped tokens and accept
   // if ANY candidate satisfies both globs. Scopes that truly cannot host one still fail every probe.
-  const PROBE_TOKENS = ["probe.test.ts", "probe.test", "tests/probe.test.ts"];
+  const PROBE_TOKENS = ["probe.test.ts", "probe.test", "tests/probe.test.ts", "probe.test.js"];
   // v1.62: {a,b} alternatives expand to concrete branches before probing (innermost group first, so
   // nesting resolves); an unbalanced brace is literal to picomatch and stays unexpanded. Expansion is
   // BOUNDED: past BRANCH_CAP branches, further alternatives are dropped — dropping candidates can only
@@ -839,8 +919,8 @@ export function compileNative(file: string, options: { strict?: boolean } = {}):
   // scope like test?/unit.tes?.ts needs different chars at each ?). Every accepted probe is a concrete
   // path satisfying BOTH globs (a witness), so expansion and substitution can only lift false
   // rejections — a scope with no witness still fails every probe. Bounded: entries with more than
-  // QMARK_CAP ?s stay fail-closed (4^4 = 256 candidates is the ceiling per probe).
-  const QMARK_CHARS = ["t", "e", "s", "."];
+  // QMARK_CAP ?s stay fail-closed (6^4 = 1296 candidates is the ceiling per probe).
+  const QMARK_CHARS = ["t", "e", "s", ".", "p", "c"];
   const QMARK_CAP = 4;
   const qmarkVariants = (probe: string): string[] => {
     const qCount = (probe.match(/\?/g) ?? []).length;
@@ -862,13 +942,15 @@ export function compileNative(file: string, options: { strict?: boolean } = {}):
     .filter((draft) => {
       const files = csv(draft.fields.files);
       return files.length > 0 && !files.some(canHostTest)
-        && draft.acceptance.some((item) => typeof item !== "string" && item.oracle === "test");
+        && draft.acceptance.some((item) => typeof item !== "string" && item.oracle === "test"
+          && !(item.landing !== undefined && files.some((entry) => filesGlob(entry)(item.landing!))));
     })
     .map((draft) => draft.id);
   if (homeless.length) {
     throw new CompileError(
-      `OBS-97: task${homeless.length === 1 ? "" : "s"} ${homeless.join(", ")} carr${homeless.length === 1 ? "ies" : "y"} a test: acceptance oracle but files[] cannot host a vitest-collectable test path (${COLLECTABLE_TESTS}).\n` +
-        `Add a ${COLLECTABLE_TESTS} entry to files[] in ${file}, or replace the test: oracle with command:/judge:.`,
+      `OBS-97: task${homeless.length === 1 ? "" : "s"} ${homeless.join(", ")} carr${homeless.length === 1 ? "ies" : "y"} a test: acceptance oracle but files[] cannot hold a test.\n` +
+        `Add the test's file, such as src/feature.test.ts or tests/feature.test.js, to files[] in ${file}, or replace the test: oracle with command:/judge:. `
+        + `If your tests have other names, name the file in the criterion too: test: <name> | suite: <path>.`,
     );
   }
 
@@ -936,7 +1018,7 @@ export function compileNative(file: string, options: { strict?: boolean } = {}):
     tasks,
   });
   for (const warning of symlinkScopeWarnings(file, result.tasks, specBase)) console.warn(warning);
-  const authoringFindings = authoringLintFindings(result.tasks, file);
+  const authoringFindings = [...authoringLintFindings(result.tasks, file), ...unseenSectionFindings(content, result.tasks, file)];
   const blockingCodes = new Set<AuthoringLintCode>(["criterion-scope", "fence-symbol-absent"]);
   const blockingFindings = authoringFindings.filter((finding) => options.strict || blockingCodes.has(finding.code));
   for (const finding of authoringFindings.filter((finding) => !blockingFindings.includes(finding))) {
@@ -1043,7 +1125,7 @@ acceptance is required on every task (a nested list of observable outcomes).
     acceptance:  nested list (REQUIRED, non-empty). Each item is either a typed oracle or plain text:
                  - command: <shell>   (oracle: command — exit code)
                  - test: <name>       (oracle: test — named test)
-                 - test: <name> | suite: <path>   (same, plus the tests/**/*.test.ts file it lands in;
+                 - test: <name> | suite: <path>   (same, plus the test file it lands in;
                                        the path lives in the item's landing field, never in the title)
                  - judge: <rubric>    (oracle: judge — LLM-judged, free text)
                  A judge criterion carries ONE claim; a semicolon-joined criterion warns — split its clauses.
@@ -1089,9 +1171,9 @@ acceptance is required on every task (a nested list of observable outcomes).
       describe() is allowed (OBS-511: the gate matches the criterion as the trailing segment of the
       runner-visible full name), but the leaf title itself must equal the criterion: a shortened,
       decorated, or paraphrased leaf selects ZERO tests and the gate parks even though the suite is green.
-      To say WHICH suite the test lands in, append " | suite: <tests/**/*.test.ts path>" — the path is
-      parsed off into the item's landing field and the title stays the bare leaf; a landing outside the
-      collectable glob refuses the compile.
+      To say WHICH suite the test lands in, append " | suite: <path of the test file>" — the path is
+      parsed off into the item's landing field and the title stays the bare leaf; a landing that is no
+      JavaScript or TypeScript file refuses the compile.
       Measured before the widening: two parks across two runs, one full attempt lost in each.
     - NO criterion may be satisfiable by an absence, a rename, a source-text grep, or an empty collection.
       "no file references X" is not a criterion — it passes in a repo where the feature was never built.

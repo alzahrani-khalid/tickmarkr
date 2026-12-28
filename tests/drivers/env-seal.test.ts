@@ -18,11 +18,11 @@ import {
 // v1.22 T3 / OBS-843: workers/judges/reviews/consults must not inherit an addressable operator
 // host session. Regression for the herdr watch-tab leak and Orca terminal-identity leak classes.
 
-test("test: an Orca worker terminal's launch command exports the run's fork cap exactly as the herdr pane seal does while an operator exported cap still wins, so an Orca worker suite that falls back to the default six forks fails", async () => {
+test("test: an Orca worker terminal's launch command exports the run's fork cap exactly as the herdr pane seal does while an operator exported cap lowers it and never raises it, so an Orca worker suite that falls back to the default six forks fails", async () => {
   const previous = process.env[FORK_CAP_ENV];
   const cwd = makeTestTempDir("orca-fork-cap-");
   try {
-    for (const operatorCap of [undefined, "3"]) {
+    for (const operatorCap of [undefined, "3", "1"]) {
       if (operatorCap === undefined) delete process.env[FORK_CAP_ENV];
       else process.env[FORK_CAP_ENV] = operatorCap;
       await runWithForkBudget(100_000, async () => {
@@ -33,12 +33,12 @@ test("test: an Orca worker terminal's launch command exports the run's fork cap 
         const create = fake.calls.find((args) => args[1] === "create")!;
         const command = create[create.indexOf("--command") + 1]!;
         const herdrExport = herdrSealShellPrefix().split(";")[0]!;
-        expect(herdrExport).toContain(`'${operatorCap ?? "1"}'`);
+        expect(herdrExport).toContain("'1'");
         // Compare the executed shell export too: quoting through sh -c must preserve the value.
         const output = execFileSync("sh", ["-c", command], { cwd, encoding: "utf8", env: { PATH: process.env.PATH } });
         const herdrOutput = execFileSync("sh", ["-c", `${herdrExport}; printf 'CAP=%s\\n' "$${FORK_CAP_ENV}"`], { encoding: "utf8" });
         expect(output).toContain(herdrOutput);
-        expect(output).toContain(`CAP=${operatorCap ?? "1"}\n`);
+        expect(output).toContain("CAP=1\n");
         await driver.close(slot);
       });
     }

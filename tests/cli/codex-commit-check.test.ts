@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { renderCodexGitGrant } from "../../src/adapters/codex.js";
 import { type CodexCommitProbe, type CodexSandbox, codexSandboxArgs, probeCodexCommit } from "../../src/adapters/codex-commit-check.js";
+import { Stopped, withStopSignal } from "../../src/run/execution-budget.js";
 import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 // The probe's own commit, made the way its sandbox script makes it (v2.6.6 T9 K receipts).
@@ -21,6 +22,13 @@ const lockingGit = (fail: boolean): string => {
   const dir = makeTestTempDir("lock-git-");
   writeFileSync(join(dir, "git"), `#!/bin/sh\n'${realGit}' "$@"; s=$?\n`
     + `if [ "$1" = worktree ] && [ "$2" = add ]; then printf foreign > "$('${realGit}' rev-parse --path-format=absolute --git-common-dir)/worktrees/$(basename "$5")/index.lock"; ${fail ? "exit 1" : "exit $s"}; fi\nexit $s\n`, { mode: 0o755 });
+  return dir;
+};
+/** git that is still filling the checkout, with its lock held, when `marker` appears. */
+const slowAdd = (marker: string): string => {
+  const dir = makeTestTempDir("slow-git-");
+  writeFileSync(join(dir, "git"), `#!/bin/sh\n'${realGit}' "$@"; s=$?\n`
+    + `if [ "$1" = worktree ] && [ "$2" = add ]; then printf DIRC > "$('${realGit}' rev-parse --path-format=absolute --git-common-dir)/worktrees/$(basename "$5")/index.lock"; : > '${marker}'; sleep 60; fi\nexit $s\n`, { mode: 0o755 });
   return dir;
 };
 const plantHook = (repo: string): string => {
@@ -40,8 +48,8 @@ test("doctor's codex probe with its fixture git protected still reports allowed,
   const cases: Array<{ want: string; sandbox: CodexSandbox; signal?: AbortSignal }> = [
     { want: "allowed", sandbox: async (p) => { commitAsProbe(p); writeFileSync(p.lock, p.token); return "control=ok\ncommit=ok\nhook=denied\nroot=denied\n"; } },
     { want: "protected", sandbox: async (p) => { writeFileSync(p.control, p.token); return "control=ok\ncommit=fail\nhook=denied\nroot=denied\n"; } },
-    // cancelled mid-probe, after the lock landed: the verdict is unknown and the lock still goes
-    { want: "unknown", signal: cancel.signal, sandbox: async (p) => { writeFileSync(p.control, p.token); writeFileSync(p.lock, p.token); cancel.abort(); throw new Error("aborted"); } },
+    // cancelled mid-probe, by the user's stop, after the lock landed: the verdict is unknown, and the lock and the branch still go
+    { want: "unknown", signal: cancel.signal, sandbox: async (p) => { writeFileSync(p.control, p.token); writeFileSync(p.lock, p.token); cancel.abort(new Stopped("SIGTERM")); throw new Error("aborted"); } },
   ];
   for (const { want, sandbox, signal } of cases) {
     const repo = makeRepo({ "keep.txt": "x" });
@@ -50,7 +58,8 @@ test("doctor's codex probe with its fixture git protected still reports allowed,
     const foreign = join(repo, ".git", "index.lock");
     writeFileSync(foreign, "foreign");
     let seen: CodexCommitProbe | undefined;
-    const result = await probeCodexCommit(repo, async (p) => { seen = p; return sandbox(p); }, signal);
+    const probe = () => probeCodexCommit(repo, async (p) => { seen = p; return sandbox(p); }, signal);
+    const result = await (signal ? withStopSignal(signal, probe) : probe());
 
     expect(result.status, want).toBe(want);
     expect(existsSync(marker), want).toBe(false);
@@ -104,4 +113,18 @@ test("doctor's codex probe with its fixture git protected still reports allowed,
   expect(existsSync(failingMarker)).toBe(false);
   execFileSync("git", ["checkout", "-q", "-b", "raw-control"], { cwd: failing });
   expect(readFileSync(failingMarker, "utf8")).toBe("fired");
+});
+
+test("a doctor that is stopped while git fills the probe's checkout leaves no branch and no worktree of it", async () => {
+  const repo = makeRepo({ "keep.txt": "x" });
+  const marker = join(makeTestTempDir("slow-git-marker-"), "filling");
+  const stop = new AbortController();
+  const waiting = setInterval(() => { if (existsSync(marker)) { clearInterval(waiting); stop.abort(new Stopped("SIGINT")); } }, 20);
+  try {
+    const result = await withPath(slowAdd(marker), () => withStopSignal(stop.signal, () => probeCodexCommit(repo, async () => { throw new Error("never asked"); })));
+    expect(result.status).toBe("unknown");
+  } finally { clearInterval(waiting); }
+  expect(stop.signal.aborted).toBe(true);
+  expect(probeBranches(repo)).toBe("");
+  expect(readdirSync(join(repo, ".git"))).not.toContain("worktrees");
 });

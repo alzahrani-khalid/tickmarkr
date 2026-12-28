@@ -11,6 +11,7 @@ import { SubprocessDriver } from "../../../src/drivers/subprocess.js";
 import { getVerdictStore, resolveStateDir } from "../../../src/gates/cache.js";
 import { resetSuiteWaitCeilingForTests, runDaemon, setSuiteWaitCeilingForTests, type RunOptions } from "../../../src/run/daemon.js";
 import { shGitOk } from "../../../src/run/git.js";
+import { setNodeProbeLimitsForTests } from "../../../src/run/node-runtime.js";
 import { resetHostLatencySampleForTests, resetHostProbeSpawnForTests, setHostProbeSpawnForTests } from "../../../src/run/host-health.js";
 import { Journal, runHasEnded } from "../../../src/run/journal.js";
 import { COMMIT, makeTestTempDir, setupRepo, T } from "../../helpers/tmprepo.js";
@@ -24,11 +25,15 @@ function runtime() {
   const dir = makeTestTempDir("runtime-");
   const node = join(dir, "node");
   const probes = join(dir, "probes");
+  // This many of the next questions get no answer.
+  const silent = join(dir, "silent");
   const replace = (next = version) => {
     const fresh = join(dir, "new-node");
     writeFileSync(fresh, `#!/bin/sh
 if [ "$1" = --version ]; then
   echo probe >> ${shq(probes)}
+  left=$(cat ${shq(silent)} 2>/dev/null || echo 0)
+  if [ "$left" -gt 0 ]; then echo $((left - 1)) > ${shq(silent)}; exec sleep 60; fi
   echo ${shq(next)}
 else
   exec ${shq(realNode)} "$@"
@@ -39,7 +44,7 @@ fi
   replace();
   vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH}`);
   vi.stubEnv("npm_config_ignore_scripts", "false");
-  return { node, replace, probes: () => existsSync(probes) ? readFileSync(probes, "utf8").trim().split("\n").length : 0 };
+  return { node, replace, silence: (questions: number) => writeFileSync(silent, String(questions)), probes: () => existsSync(probes) ? readFileSync(probes, "utf8").trim().split("\n").length : 0 };
 }
 
 function fixture(lint?: string, steps: Record<string, string> = { T1: "" }, parallel = false) {
@@ -74,6 +79,7 @@ async function stopped(f: ReturnType<typeof fixture>, opts: RunOptions = {}) {
 afterEach(() => {
   resetHostProbeSpawnForTests();
   resetSuiteWaitCeilingForTests();
+  setNodeProbeLimitsForTests();
   process.execPath = realNode;
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -180,6 +186,43 @@ test("an unrelated command that is not found is charged as before when both runt
   }));
   expect(f.journal().readTelemetry().some(row => row.taskId === "T1" && (row.gateFails ?? 0) > 0)).toBe(true);
   expect(probes()).toBeGreaterThan(1);
+}, 120_000);
+
+test("a command that is not found is charged as before when the machine gives no answer about an unchanged runtime", async () => {
+  const { probes, silence } = runtime();
+  setNodeProbeLimitsForTests([500, 500, 500]);
+  const f = fixture("if [ -f T1.txt ]; then tickmarkr-no-such-command-runtime-test; fi");
+  let atStart = 0;
+  const summary = await f.run({ exit: vi.fn(), narrate(row) {
+    if (row.event === "run-start") { atStart = probes(); silence(1_000); }
+  } });
+  expect(summary.human).toEqual(["T1"]);
+  expect(f.rows().some(row => row.event === "runtime-changed-midrun")).toBe(false);
+  expect(probes()).toBeGreaterThan(atStart);
+}, 120_000);
+
+test.each([["the same version at last", 2, true], ["no answer", 1_000, false]])("a new runtime file that gives %s decides whether the run goes on", async (_says, questions, goesOn) => {
+  const { replace, silence } = runtime();
+  const f = fixture("true", { T1: "", T2: "" });
+  const narrate: RunOptions["narrate"] = (row) => {
+    if (row.event !== "merge" || row.taskId !== "T1") return;
+    setNodeProbeLimitsForTests([500, 500, goesOn ? 30_000 : 500]);
+    silence(questions);
+    replace();
+  };
+  if (goesOn) {
+    expect((await f.run({ narrate })).done).toEqual(["T1", "T2"]);
+    expect(f.rows().some(row => row.event === "runtime-changed-midrun")).toBe(false);
+  } else expect((await stopped(f, { narrate })).data).toMatchObject({ current: { gate: { version: "unknown" } } });
+}, 120_000);
+
+test("a Node that never said its version is not taken for another one that says none either", async () => {
+  const { replace, silence } = runtime();
+  setNodeProbeLimitsForTests([300, 300, 300]);
+  silence(1_000);
+  const f = fixture("true", { T1: "", T2: "" });
+  const narrate: RunOptions["narrate"] = (row) => { if (row.event === "merge" && row.taskId === "T1") replace(); };
+  expect((await stopped(f, { narrate })).data).toMatchObject({ recorded: { gate: { version: "unknown" } }, current: { gate: { version: "unknown" } } });
 }, 120_000);
 
 test("after run start an unchanged runtime costs no probe and a new file with the same version costs one", async () => {

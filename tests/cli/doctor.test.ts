@@ -1,5 +1,5 @@
 import * as childProcess from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
@@ -22,6 +22,7 @@ import * as orcaDriver from "../../src/drivers/orca.js";
 import { graphDefinitionHash, loadGraph } from "../../src/graph/graph.js";
 import { route } from "../../src/route/router.js";
 import * as diskSpace from "../../src/run/disk-space.js";
+import { Stopped, withStopSignal } from "../../src/run/execution-budget.js";
 import { gitHead } from "../../src/run/git.js";
 import { Journal } from "../../src/run/journal.js";
 import { authedModels, makeRepo, setupRepo, T } from "../helpers/tmprepo.js";
@@ -268,6 +269,25 @@ describe("model status table (T4)", () => {
     expect(saved.fake.modelAuth["fake-1"].authed).toBe(true);
     expect(saved.fake.modelAuth["fake-denied"]).toMatchObject({ authed: false, reason: "credit exhausted" });
   });
+
+  test("a stopped doctor keeps the last report: a probe it cut short says nothing of its model (row 607)", async () => {
+    const repo = makeRepo({ "keep.txt": "x" });
+    const script = join(repo, "fake.json");
+    writeFileSync(script, JSON.stringify({ tasks: {} }));
+    withOverlay(repo, fakeTiers);
+    const fake = mkFake(script);
+    await doctor(["--"], repo, [fake]);
+    const saved = () => readFileSync(join(repo, ".tickmarkr", "doctor.json"), "utf8");
+    const before = saved();
+    const started = join(repo, "started"), stop = new AbortController();
+    vi.spyOn(fake, "headlessCommand").mockReturnValue(`touch '${started}'; sleep 60`);
+    const stopped = withStopSignal(stop.signal, () => doctor(["--"], repo, [fake]));
+    const refused = expect(stopped).rejects.toThrow("stopped by Ctrl-C");
+    await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 20_000 });
+    stop.abort(new Stopped("SIGINT"));
+    await refused;
+    expect(saved()).toBe(before);
+  }, 60_000);
 
   test("test: a channel whose doctor record carries the probe-error errno EMFILE renders probe error (EMFILE) on its doctor row and never the unauthed wording while a channel recording authed false without an errno still renders unauthed whereas a renderer that folds both into one wording fails", async () => {
     const repo = makeRepo({ "keep.txt": "x" });

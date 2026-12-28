@@ -2,6 +2,87 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.50.0 — your tests by name, in the runner you use
+
+This release also brings everything listed below under v2.42.0 to v2.49.0. Those versions were not published on their own.
+
+- `test: <name>` in a criterion now works with Jest, Mocha and `node --test`, not only with Vitest. Before, a test that passed counted as "matched zero tests", and the task could not go on.
+- **Fixed:** `tickmarkr compile` refused a task with a named test unless its files had a place under `tests/**/*.test.ts`. Tests beside the code, such as `src/price.test.ts`, or in `__tests__` or `test` work now.
+- **Fixed:** `tickmarkr plan` refused every task with a named test in a project without Vitest, and `doctor` showed a failure.
+- **Fixed:** the test check refused every change when the script was more than `vitest run`, such as `cross-env TZ=UTC vitest run`, `tsc && vitest run`, or one with `--outputFile`. These work now, and so does a script that starts another npm script, or a shell script of the project that ends with the runner and `"$@"`.
+- **Fixed:** in projects of pnpm and Bun, tickmarkr did not see which runner the script starts. Vitest projects now get the same check per file as with npm, and named tests work.
+- **Fixed:** with Vitest, `test: delete files` was satisfied by a passing test named "does not delete files". Only a test of that very name counts now, or one titled `test: delete files`. If a criterion of yours relied on the end of a title, write the whole title.
+- **Fixed:** in a project where a test already failed, a newly broken one could pass as the old failure. With Jest this happened within one test file, with Mocha, Bun, Deno and Playwright in the whole project. New failures are now told apart by the name of the test. The first `tickmarkr verify` of such a project measures the base again; a run that began with an earlier version keeps its old comparison.
+- **Fixed:** with Mocha, a test file that no longer loads could pass in the same way. So could a command that failed without running any test.
+- **Fixed:** an old failure whose message had changed counted as a new one with these runners.
+- **Fixed:** with Jest, an old failure counted as a new one when its file took more than five seconds.
+- **Fixed:** where the packages of a workspace are tested through Turbo, a newly broken test could pass as an old failure too. The packages are now told apart.
+- **Fixed:** a limit on test coverage no longer fails a check of one named test, also with nyc, c8 or Node's own limit.
+- With Vitest, a named test now runs in the same environment as the test check. That one does not read the start files of your login shell, such as `~/.zprofile`. If a test needs a variable from there, export it before you start tickmarkr.
+- The worker is told to write its tests for the runner that your test command uses. Before, it was always told Vitest.
+- **Fixed:** `plan` refused the title of one test when the title of another one ended in the same words.
+- A mistyped command or option is named, with the one you most likely meant.
+- `tickmarkr verify` prints the number of open system ports on a Mac only when it is high enough to matter.
+- `tickmarkr verify` says when a folder is not in a Git repository or has no commit yet, and compares with `master` where there is no `main`. `init` names the missing repository as the next step.
+
+## v2.49.0 — a busy machine does not end or repeat work
+
+- **Fixed:** a run stopped and said that Node had changed when a busy machine did not name its Node version within one second. It now asks up to three times and stops only when Node did change.
+- **Fixed:** acceptance tests that had passed counted as unverified when a busy machine took more than a second to list its processes. The task could not go on.
+- **Fixed:** when npm did not name its settings in time, the run repeated every check until it ended. It now asks again after 5 minutes.
+- **Fixed:** a merged task was recorded as failed when the app that shows it did not answer, or its terminal could not be closed. It stays done now, and the tasks that need it go on.
+- A run goes on with its other tasks while npm lists its settings, and the list of test files has five minutes instead of one.
+
+## v2.48.0 — less repeated, less left behind
+
+- When a full test run is interrupted, for example because the Mac went to sleep, and tests fail in it, the run first repeats only the files that failed. A test that fails again by itself goes to the repair at once. Before, the whole suite ran a second time first. Files that pass by themselves still get that second full run.
+- `tickmarkr clean --sessions-older-than <days>` lists the session files that Claude Code kept in your home for task checkouts that are gone, and deletes them with `--apply`. It is off by default. Your own sessions stay.
+- Judges, reviewers and `doctor`'s model checks that use Claude Code no longer leave session files.
+- **Fixed:** with `npx vitest run`, `pnpm test` or `yarn test` as the test command, every short test run took as long as the whole suite. The list of files, or the name of the test, was passed in a way that vitest ignores.
+
+## v2.47.0 — what you see is what runs
+
+- **Behavior change:** `tickmarkr plan` exits 1 when a task cannot start, and its last lines name the tasks. It used to exit 0 even when no task could be routed. Without doctor results it tells you to run `tickmarkr doctor`.
+- `tickmarkr compile` warns when a task refers to a section that stands before the first task, for example "the table in NOTES". A task carries only its own block, so its worker, judge and reviewer are not shown that text. `--strict` refuses such a spec.
+- **Fixed:** after `tickmarkr resume --graph-changed`, the board shows the tasks the run now works on. It used to show the ones the run had started with, so an added task was missing. A task that its spec marks as done is no longer shown as queued, and an approval gate that the new graph took away is no longer asked for.
+- **Fixed:** a run that was resumed after another run of the same tasks had finished took over that run's finished tasks as its own, although its branch did not have the work. It now does them itself.
+- **Fixed:** a task that you finish yourself and mark as done in the spec stays done when the run resumes. The run used to work on it again if it had begun it, had failed at it or had waited for its approval.
+
+## v2.46.0 — stopping a command stops its work
+
+- Ctrl-C, a `kill` or a closed terminal now ends the agents, tests and shells that `tickmarkr verify`, `do`, `scope`, `start`, `doctor`, `init` and `fleet qualify` started. They used to go on working, and spending, after the command was gone. The command waits until they have ended and removes the checkouts it had made. Press Ctrl-C again to leave at once; it then names the processes that may still run.
+- A stopped command records nothing it did not learn. `verify` stores all of its verdicts or none, a stopped `doctor` leaves the last report in place, and a stopped `fleet qualify` counts no failure against a model.
+- **Fixed:** `tickmarkr verify` could pass a broken build after an earlier `verify` of the same base was killed in the middle of its base check. That half-finished check was kept and read as a base that was already broken. It is now measured again. A build of your branch that was killed is no longer forgiven either because the base was broken. This also covers results that earlier versions saved.
+- **Fixed:** on macOS, a large red `verify --json` report was cut off after 64 KB when it was piped into another program.
+- **Behavior change:** Ctrl-C at the hidden question for the Artificial Analysis key stops `doctor` or `init`. It used to count as "skip", and `doctor` went on to ask the models. Enter still skips it.
+- **Behavior change:** a command that a signal stopped exits as the shell expects: 130 for Ctrl-C, 143 for SIGTERM, 129 for a closed terminal.
+
+## v2.45.0 — say what stopped a seat
+
+- A reviewer or judge whose account is at its usage limit is now named so, with the time the limit ends when its CLI said it. It used to be recorded as an empty answer. A reviewer at its limit is left out after one such answer instead of two, under every name of its model, and is asked again once the limit has ended.
+- A worker is no longer ended in the middle of its work because the result line of its own instructions was on its screen. A result line that cannot be read ends an interactive worker only when its screen has stopped.
+- When a judge is replaced because its account is at its usage limit, the journal says so.
+- When a run resumes, it stops the processes a worker left behind only if they are that worker's. A program of yours that was given the same process group number is left alone. This holds for workers started by 2.45.0 or later.
+
+## v2.44.0 — choose how many tasks run at once
+
+- `tickmarkr plan` compares the number of tasks worked on at once with the graph and with your machine. It says how many waves the graph takes at that number, the fewest it can take, and what the machine carries, and it warns when tasks are left waiting or the machine is asked for too much. A starting run prints the same warnings, and `tickmarkr doctor` has a row for the machine. Look at another number with `tickmarkr plan --concurrency <N>`.
+- Set `concurrency: auto`, or pass `--concurrency auto`, to work on as many tasks as the graph can use and your machine carries. It is decided when a run starts and again when it resumes, over what is left. The default stays 3, and a number you write is never changed. See [the README](README.md#choose-how-many-tasks-run-at-once).
+- `tickmarkr run --set concurrency=<N|auto>` changes the number of a live run. Tasks that are already running go on. `tickmarkr status` shows the number once it was changed, or was given by hand or by `auto`.
+- **Behavior change:** a resume keeps the number the run was last given, by `--concurrency` or by `run --set`. It used to go back to the configuration. `tickmarkr resume <run-id> --concurrency <N|auto>` replaces it.
+- **Behavior change:** an exported `VITEST_MAX_FORKS` can lower the test forks a worker may use, and no longer raises them above the worker's share of the machine. It used to reach every worker whole, however many ran at once. The checks still use your export.
+
+## v2.43.0 — watch and answer runs in Pi Roam
+
+- tickmarkr now ships a Pi Roam plugin. It adds a side pane to a session that shows the newest run of the folder the conversation works in: the tasks that wait for you, every task with its seven checks, and the run's report. Install it with `pi-roam plugin install "$(tickmarkr-pi-roam --plugin)"`. It needs Pi Roam 1.12 or later. See [the README](README.md#pi-roam).
+- You can approve, waive, send back or re-check a waiting task from the pane. It offers only the decisions tickmarkr itself offers for that task, asks you to confirm, and records your name and reason. If the task moved on meanwhile, nothing is sent.
+- Turn on "Tell me when a task needs me" to get one request in your Pi Roam Inbox for each waiting task, also with no page open. It opens the task as it is now, with the same decisions.
+- When the machine goes away, the last look stays on screen with its time, and the pane goes on by itself once the machine is back.
+- Only people who may use the machine see its runs. The plugin starts, resumes and stops no run, and gives agents no tools.
+- The machine needs tickmarkr 2.43.0 or later. `tickmarkr status --json` and `tickmarkr wait --json` now say in `comparable` whether the project's tasks are still the ones the run worked on. After another `tickmarkr compile` they are not, and the pane then offers no decision. Each entry of `parks` has a `definition` that changes when its task does. `tickmarkr approve --definition <id>` refuses the decision when it has changed, and a later `resume --graph-changed` refuses it when the task changed after it, so a decision never lands on a task other than the one you saw.
+- Inside Rex, a task whose earlier worker was killed a moment ago no longer stops with "could not be proven ended".
+- **Behavior change:** `tickmarkr approve` refuses an option it does not know, and a second task. Before, a mistyped `--waive` was ignored and recorded as a plain approval.
+
 ## v2.42.0 — runs inside Rex are visible
 
 - Start `tickmarkr run` in a Rex pane and every worker gets its own Rex tab, titled with its task and opened without taking your focus. Set `visibility.llm: pane` and judges, reviews and consults get one too. The run board opens beside the pane that started the run. Until now a run inside Rex was headless. See [the README](README.md#rex-a-tab-for-each-seat).

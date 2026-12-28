@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn, spawnSync, type SpawnSyncOptions, type SpawnSyncReturns } from "node:child_process";
 import { shq } from "../adapters/types.js";
-import { createWorktree, FORK_CAP_ENV, resolvedForkCap } from "../run/git.js";
+import { createWorktree, FORK_CAP_ENV, workerForkCap } from "../run/git.js";
 import { HERDR_CONTROL_VARS, HOST_SESSION_VARS, SEAT_MARKER_ENV, withoutHostSession } from "./host-env.js";
 import { agentEnv, agentEnvShellPrefix, agentShellCommand } from "./agent-env.js";
 import { workerReapHost } from "../run/stall.js";
@@ -22,30 +22,35 @@ export { HERDR_CONTROL_VARS };
 
 /**
  * Copy of worker env with the fork cap applied and host control-plane and host-session vars stripped.
- * Workers retain the run's concurrency-derived cap (resolvedForkCap), independently of
- * verification's suite-window budget. The operator's own export still wins. An inherited seat marker is stripped
+ * Workers retain the run's concurrency-derived cap (workerForkCap), independently of
+ * verification's suite-window budget. The operator's own export can lower it, never raise it. An inherited seat marker is stripped
  * (D-2174): a pane seat's own script exports its role after this seal.
  */
 export function sealHerdrEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const out = agentEnv(withoutHostSession(env)); // queue row 193; queue row 367 (D-2187 add.21 (2))
-  if (!(FORK_CAP_ENV in out)) out[FORK_CAP_ENV] = resolvedForkCap();
+  out[FORK_CAP_ENV] = workerForkCap(out);
   for (const k of HERDR_CONTROL_VARS) delete out[k];
   delete out[SEAT_MARKER_ENV];
   return out;
 }
 
+/** The sealed fork cap, said again in the agent's own shell: a login profile that exports another has run by then. */
+export const forkCapShellPrefix = (env: NodeJS.ProcessEnv): string => `export ${FORK_CAP_ENV}=${shq(env[FORK_CAP_ENV] ?? "")}; `;
+
 /** Pane/login-shell form of the same host-neutral worker env seal (herdr seed + daemon setup). A pane shell takes its
  * environment from its host, not the daemon's seal, so the inherited seat marker is unset here too (D-2174). */
 export function herdrSealShellPrefix(env: NodeJS.ProcessEnv = process.env): string {
-  const forkCap = sealHerdrEnv(env)[FORK_CAP_ENV] ?? resolvedForkCap();
   // Queue row 367 (D-2187 add.21 (2)): no agent this pane starts receives the Artificial Analysis key.
-  return `export ${FORK_CAP_ENV}=${shq(forkCap)}; ${agentEnvShellPrefix()}` +
+  return forkCapShellPrefix({ [FORK_CAP_ENV]: workerForkCap(env) }) + agentEnvShellPrefix() +
     HERDR_CONTROL_VARS.map((k) => `unset ${k}`).join("; ") + `; unset ${HOST_SESSION_VARS.join(" ")}; unset ${SEAT_MARKER_ENV}; `;
 }
 
 /** Queue row 108 (D-1622): ONE invocation's own stream state, written only by that invocation's process listeners. */
 interface Invocation { closed: boolean; exitCode: number | null; signal: string | null }
 interface SlotState { buf: string; receivedBytes: number; proc?: ChildProcess; identity?: Promise<string | null | undefined>; exited: boolean; invocation?: Invocation }
+
+/** The process groups of its seats that have not ended, for a command that leaves without waiting for them. */
+export const runningSeats = new Set<number>();
 
 export class SubprocessDriver implements ExecutorDriver {
   id = "subprocess";
@@ -103,13 +108,15 @@ export class SubprocessDriver implements ExecutorDriver {
     // read that never EOFs. One spawn site covers every adapter (D-06).
     // v1.22 T3 / OBS-843: seal host control vars so worker/judge/review/consult children cannot
     // address the operator's herdr or Orca UI. process.env of the daemon is untouched.
-    const p = spawn("bash", ["-lc", agentShellCommand(cmd)], { // queue row 367: after the login profile, too
+    const env = sealHerdrEnv(process.env);
+    const p = spawn("bash", ["-lc", agentShellCommand(forkCapShellPrefix(env) + cmd)], { // queue row 367: after the login profile, too
       cwd: slot.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: sealHerdrEnv(process.env),
+      env,
       detached: true,
     });
     s.proc = p;
+    if (p.pid !== undefined) runningSeats.add(p.pid);
     s.identity = p.pid === undefined ? Promise.resolve(undefined) : workerReapHost.identity(p.pid);
     // Queue row 233 (D-2130): count both received streams before retention truncates the tail.
     const receive = (d: Buffer) => {
@@ -118,7 +125,7 @@ export class SubprocessDriver implements ExecutorDriver {
     };
     p.stdout.on("data", receive);
     p.stderr.on("data", receive);
-    p.on("close", () => (s.exited = true));
+    p.on("close", () => { s.exited = true; runningSeats.delete(p.pid!); });
     p.on("error", (e) => { s.buf = (s.buf + `\n[tickmarkr subprocess error] ${e}\n`).slice(-MAX_BUF); s.exited = true; });
     // Queue row 108 (D-1622): THIS run's transport state. The slot's `exited` outlives an invocation (a reused slot) and
     // an 'error' sets it before stdio closes, so it is not the fact. This object is fresh per run and written only by

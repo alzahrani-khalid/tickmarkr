@@ -22,6 +22,9 @@ if (command === "--launch") {
       else process.exitCode = code === 0 ? 0 : (code && code > 0 ? code : 1);
     });
   }
+} else if (command === "--plugin") {
+  // The folder of the plugin that ships with this version, for `pi-roam plugin install`.
+  console.log(fileURLToPath(new URL("./panel", import.meta.url)));
 } else {
   // Mark this invocation even when connecting to an already running server.
   process.env.TICKMARKR_PI_ROAM = "1";

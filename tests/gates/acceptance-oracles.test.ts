@@ -113,7 +113,7 @@ test("test: a red holding an oracle whose per-file report could not be forwarded
     const red = await gate(repo, [...acceptance, "judge this"], seat);
     expect(red.meta).toMatchObject({ infra: true, classification: "infra", retryable: false });
     expect(records(red).map((o) => o.failure)).toEqual(infraFirst ? ["unverified", "absent"] : ["absent", "unverified"]);
-    expect(red.details).toContain("per-file reporter cannot be forwarded");
+    expect(red.details).toContain('starts vitest and then "echo done", which would get the name of the test');
     expect(red.details).toContain("tests/absent.test.ts is absent");
     expect(existsSync(join(repo, "started.receipt"))).toBe(false);
     expect(seat.dispatched).not.toHaveBeenCalled();

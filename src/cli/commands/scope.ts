@@ -6,6 +6,7 @@ import type { WorkerAdapter } from "../../adapters/types.js";
 import { loadConfig } from "../../config/config.js";
 import type { ExecutorDriver } from "../../drivers/types.js";
 import { formatScopePreview, previewScope, scopeIntent } from "../../plan/scope.js";
+import { confirmed } from "../confirm.js";
 
 // R11/R16/R45 (C10): --preview is a read-only disclosure (cached candidate, destination, call
 // budget) — it never probes, never calls a model, and never writes. Active scope reuses that same
@@ -36,7 +37,7 @@ export async function scope(
     if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) return false;
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     try {
-      return /^(?:y|yes)$/i.test((await rl.question(`${question} [y/N] `)).trim());
+      return await confirmed(rl, question);
     } finally {
       rl.close();
     }

@@ -505,9 +505,10 @@ test("test: through the production daemon no checkout of the integration branch 
 }, 300_000);
 
 /**
- * P-P10's state, every row written by the production daemon: T1 publishes M1 (second parent its gated commit G) and then
- * fails — its done-telemetry write throws, so the daemon's own catch journals task-failed AFTER T1's task-done and merge
- * rows — and the independent T2 publishes M2 from M1. The daemon is killed right after T2's merge row (the journal keeps
+ * P-P10's state. T1 publishes M1 (second parent its gated commit G) and then its done-telemetry write throws. Before
+ * v2.49.0 the daemon journaled task-failed for that, AFTER T1's task-done and merge rows; it now journals
+ * post-merge-failed and T1 stays done, so that one row is put back as an earlier version wrote it. Every other row is the
+ * production daemon's own. The independent T2 publishes M2 from M1. The daemon is killed right after T2's merge row (the journal keeps
  * that prefix: an open lifecycle). The operator then resets T1 to pending in graph.json, the release that beats a replayed
  * failed park (locked decision 12): the resume replays T1's recorded gates to the merge, its completion evidence intact.
  */
@@ -526,8 +527,9 @@ async function mergedThenReset(runId: string): Promise<{ fx: Fixture; m1: string
   const completed = await run(fx);
   vi.restoreAllMocks();
   expect(thrown).toBe(true);
-  expect(completed.summary).toMatchObject({ done: ["T2"], failed: ["T1"] });
-  const at = (event: string, id: string) => completed.events.findIndex((e) => e.event === event && e.taskId === id);
+  expect(completed.summary).toMatchObject({ done: ["T1", "T2"], failed: [] });
+  const events = completed.events.map((e) => e.event === "post-merge-failed" ? { ...e, event: "task-failed", data: { error: e.data.error } } : e);
+  const at = (event: string, id: string) => events.findIndex((e) => e.event === event && e.taskId === id);
   expect(at("task-done", "T1")).toBeLessThan(at("merge", "T1"));
   expect(at("merge", "T1")).toBeLessThan(at("task-failed", "T1"));
   expect(at("task-failed", "T1")).toBeLessThan(at("merge", "T2"));
@@ -535,9 +537,8 @@ async function mergedThenReset(runId: string): Promise<{ fx: Fixture; m1: string
   expect(merges(completed.events).map((e) => e.taskId)).toEqual(["T1", "T2"]);
   expect(sh(`git rev-parse ${m2}^1`, fx.repo)).toBe(m1); // the sibling published after T1's recorded merge
   const file = join(Journal.open(fx.repo, runId).dir, "journal.jsonl");
-  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
-  writeFileSync(file, `${lines.slice(0, at("merge", "T2") + 1).join("\n")}\n`);
-  expect(Journal.open(fx.repo, runId).read()).toEqual(completed.events.slice(0, at("merge", "T2") + 1));
+  writeFileSync(file, `${events.slice(0, at("merge", "T2") + 1).map((e) => JSON.stringify(e)).join("\n")}\n`);
+  expect(Journal.open(fx.repo, runId).read()).toEqual(events.slice(0, at("merge", "T2") + 1));
   saveGraph(fx.repo, setStatus(loadGraph(fx.repo), "T1", "pending"));
   return { fx, m1: m1!, m2: m2!, gated: sh(`git rev-parse ${m1}^2`, fx.repo) };
 }

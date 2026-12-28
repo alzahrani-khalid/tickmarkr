@@ -6,7 +6,7 @@ const ROOT = resolve(import.meta.dirname, "../..");
 const source = (path: string): string => readFileSync(resolve(ROOT, path), "utf8");
 
 // B1: construct the only allowed port and contract S differences, then compare every shipped byte.
-test("the shipped board.tsx equals the reference board.tsx line for line except the state types import the tickmarkr-board reopen footer the spec-naming head the contract S stale additions and the row 393 ended-run lines", () => {
+test("the shipped board.tsx equals the reference board.tsx line for line except the state types import the tickmarkr-board reopen footer the spec-naming head the contract S stale additions the row 393 ended-run lines and the row 598 tasks done in the spec", () => {
   const reference = source("tests/fixtures/board/reference/board.tsx");
   let expected = reference;
   const replaceOne = (from: string, to: string) => {
@@ -265,5 +265,21 @@ const fill = (text:`);
     "you — ${hint} in ${s.needsYou.length");
   replaceOne("${!remote && s.needsYou.length ? ' · c copy the approve command' : ''}",
     "${approveKey ? ' · c copy the approve command' : ''}${decisions && hasCommands ? ' · commands in cards' : ''}");
+
+  // Queue row 598: a task that its spec calls done was not merged by tickmarkr, and no gate of it passed.
+  replaceOne("  if (t.state === 'done') return marks.map(",
+    "  if (t.bySpec) return marks\n  if (t.state === 'done') return marks.map(");
+  replaceOne("so a done task reads MERGED; QUEUED",
+    "so a done task reads MERGED, unless its spec calls it done; QUEUED");
+  replaceOne("? { word: 'MERGED', color",
+    "? { word: t.bySpec ? 'DONE' : 'MERGED', color");
+  replaceOne("  const timeOf = (t: TaskRow): string[] =>\n    t.startEpoch == null ? ['not started']",
+    "  const bySpec = s.tasks.filter(t => t.bySpec).map(t => t.id)\n  const doneWord = bySpec.length ? 'done' : 'merged'\n  const timeOf = (t: TaskRow): string[] =>\n    t.bySpec ? [nowOf(t)]\n    : t.startEpoch == null ? ['not started']");
+  replaceOne("{done} of {s.tasks.length} merged</Text>",
+    "{done} of {s.tasks.length} {doneWord}</Text>");
+  replaceOne(": 0}% merged`}",
+    ": 0}% ${doneWord}`}");
+  replaceOne("${s.ended.done.join(', ') || '—'}",
+    "${s.ended.done.filter(id => !bySpec.includes(id)).join(', ') || '—'}${bySpec.length ? ` · done in the spec ${bySpec.join(', ')}` : ''}");
   expect(source("hooks/board/board.tsx")).toBe(expected);
 });

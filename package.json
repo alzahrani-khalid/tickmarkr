@@ -1,6 +1,6 @@
 {
   "name": "tickmarkr",
-  "version": "2.42.0",
+  "version": "2.50.0",
   "description": "Spec in, verified work out.",
   "type": "module",
   "license": "MIT",
@@ -83,6 +83,7 @@
         "tsconfig.json",
         "vitest.config.ts",
         ".github/pull_request_template.md",
+        "scripts/check-pi-roam-plugin.sh",
         "scripts/emit-schema.ts",
         "scripts/gate-prompt-eval.mjs",
         "scripts/probe-rig.mjs",

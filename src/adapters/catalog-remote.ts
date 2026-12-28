@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
+import { executionSignal, throwIfStopped } from "../run/execution-budget.js";
 
 export const MODELS_DEV_CATALOG_URL = "https://models.dev/api.json";
 // Queue row 368, D-2185 add.8: the free V2 route is available to every API key.
@@ -621,7 +622,9 @@ async function fetchCatalog<T>(
   timeoutMs: number,
   read: (response: CatalogResponse) => Promise<T>,
 ): Promise<T> {
+  throwIfStopped();
   const controller = new AbortController();
+  const stop = executionSignal();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<T>((_resolve, reject) => {
     timer = setTimeout(() => {
@@ -632,7 +635,7 @@ async function fetchCatalog<T>(
   });
   try {
     const request = (async () => {
-      const response = await fetcher(url, { ...init, signal: controller.signal });
+      const response = await fetcher(url, { ...init, signal: stop ? AbortSignal.any([controller.signal, stop]) : controller.signal });
       if (!response.ok) {
         const source = catalogSourceLabel(url);
         let detail = "";
@@ -782,6 +785,7 @@ export async function refreshCatalogCommand(opts: RefreshCatalogOptions): Promis
     legs.push({ leg: "LiveBench", status: "failed", detail, retry: "retry next refresh because this leg kept its prior age" });
   }
 
+  throwIfStopped(); // each source above failed on its own
   const updated = modelsDevUpdated || artificialAnalysisUpdated || liveBenchUpdated;
   // models.dev is the cache spine: do not write a cache that would make the vendored fallback look
   // fetched. Independent legs may only merge onto models.dev fetched now or already held in cache.

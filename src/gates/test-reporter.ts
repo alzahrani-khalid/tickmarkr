@@ -69,7 +69,36 @@ ${capture?.only === undefined ? "" : String.raw`  // This launch may run one fil
       .map(s => [this.file(s), { pool: s.pool, singleFork: s.project.config.poolOptions?.forks?.singleFork === true }]));
     this.save();
   }
-  onTestModuleStart(module) {
+${capture?.titles ? String.raw`  // Vitest before 3 calls this one and none of the others: every file with its tests, when the run is over.
+  onFinished(files = [], errors = []) {
+    if (this.report.scheduling) return;
+    for (const module of files) {
+      const file = relative(this.cwd, realpathSync(module.filepath)).split(sep).join('/');
+      const tests = { passed: 0, failed: 0, skipped: 0 };
+      const passedTitles = [];
+      const failures = (module.result?.errors ?? []).map(e => 'FAIL ' + file + ': ' + e?.message);
+      const walk = (tasks, path) => {
+        for (const task of tasks) {
+          const title = [...path, task.name];
+          if (task.tasks) { walk(task.tasks, title); continue; }
+          const state = task.result?.state;
+          if (state === 'pass') { tests.passed++; passedTitles.push(title); }
+          else if (state === 'fail') { tests.failed++; failures.push(...(task.result.errors ?? [{}]).map(e => 'FAIL ' + file + ' > ' + title.join(' ') + ': ' + e?.message)); }
+          else tests.skipped++;
+        }
+      };
+      walk(module.tasks ?? [], []);
+      const status = module.result?.state === 'fail' || failures.length ? 'failed' : tests.passed ? 'passed' : 'skipped';
+      const before = this.report.completed[file];
+      if (before) this.report.duplicateCompletions.push(file);
+      this.report.started[file] = Date.now();
+      this.report.completed[file] = { at: Date.now(), status, failures, tests, passedTitles: [...(before?.passedTitles ?? []), ...passedTitles] };
+    }
+    const failed = errors.length > 0 || Object.values(this.report.completed).some(c => c.status === 'failed');
+    this.report.certificate = { at: Date.now(), exitCode: failed ? 1 : 0, errors: errors.length, diagnostics: errors.map(e => [e?.name, e?.message].filter(Boolean).join(': ')) };
+    this.save();
+  }
+` : ""}  onTestModuleStart(module) {
     this.report.started[this.file(module)] = Date.now();
     this.save();
   }
@@ -108,7 +137,10 @@ ${capture?.only === undefined ? "" : String.raw`  // This launch may run one fil
     if (Number.isFinite(durationMs) && durationMs >= 0) {
       this.report.fileDurations[JSON.stringify([file, project])] = { file, project, durationMs, status, ...(failed ? { failed: true } : {}) };
     }
-    if (file in this.report.completed) this.report.duplicateCompletions.push(file);
+    const before = this.report.completed[file];
+    if (before) this.report.duplicateCompletions.push(file);
+    // A file that several projects run completes once for each. A title that passed in one of them stays.
+    passedTitles?.unshift(...(before?.passedTitles ?? []));
     this.report.completed[file] = { at: Date.now(), status, failures, tests, recordedTests, ...(passedTitles ? { passedTitles } : {}), ...(evidence.length ? { evidence, failureHeads } : {}) };
     this.save();
   }
@@ -124,7 +156,7 @@ ${capture?.only === undefined ? "" : String.raw`  // This launch may run one fil
     }, 0);
     this.report.certificate = { at: Date.now(), exitCode: failed ? 1 : 0,
       errors: errors.length + loadErrors.length,
-      suiteErrors,
+      suiteErrors, ...(reason === 'interrupted' ? { interrupted: true } : {}),
       diagnostics: [...loadErrors, ...errors.map(e => [e.testPath, e.name, e.message].filter(Boolean).join(': '))] };
     this.save();
   }

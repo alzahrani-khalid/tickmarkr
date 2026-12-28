@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { stateDirName } from "../graph/graph.js";
+import { claudeSessions, sessionsOf } from "./agent-sessions.js";
 import { availableMiB, diskReserveMiB } from "./disk-space.js";
 import { checkoutIncarnation, cleanupRunWorktrees, removeWorktree, sanitizeBranch, WORKTREES_DIR } from "./git.js";
 import { ensureHostIdentity } from "./host-identity.js";
@@ -18,11 +19,12 @@ export interface CleanOptions {
   archiveStaged?: boolean;
   run?: string;
   logDays?: number;
+  sessionDays?: number;
 }
 
 interface Item {
   path: string;
-  kind: "task" | "worker-log" | ScratchKind;
+  kind: "task" | "worker-log" | "agent-sessions" | ScratchKind;
   task?: string;
   run?: string;
   bytes: number;
@@ -103,7 +105,7 @@ export function deadTaskGuard(repo: string, runDir: string, branch: string) {
     if (!branch.endsWith(basename(runDir)) || !lstatSync(state).isDirectory()
       || !lstatSync(dirname(path)).isDirectory() || !lstatSync(dirname(runDir)).isDirectory()
       || !events.some(e => e.event === "task-dispatch" && e.taskId === task)
-      || removedTasks(events).has(task) || events.find(e => e.event === "run-start")?.data.branch !== branch) fail("ownership changed");
+      || removedTasks(events).has(task) || events.find(e => e.event === "run-start")?.data?.branch !== branch) fail("ownership changed");
     const identity = taskIdentity(repo, path, branch + "--" + task);
     const rows = checkoutChanges(repo, path);
     if (rows.some(row => row.startsWith("!!"))) fail("ignored files need manual preservation");
@@ -143,7 +145,7 @@ function taskPlan(repo: string, runDir: string, path: string, events: JournalEve
         const current = taskIdentity(repo, path, full);
         if (current.admin !== before.admin || current.identity !== before.identity || current.head !== before.head
           || !rows.some(e => e.taskId === task && e.event === "task-dispatch") || removedTasks(rows).has(task)
-          || rows.find(e => e.event === "run-start")?.data.branch !== branch) fail("ownership changed");
+          || rows.find(e => e.event === "run-start")?.data?.branch !== branch) fail("ownership changed");
       };
       check();
       const journal = Journal.open(repo, run);
@@ -194,8 +196,8 @@ function logPlans(repo: string, dir: string, events: JournalEvent[], days: numbe
   const cutoff = Date.now() - days * 86_400_000;
   const done = new Set(events.filter(e => e.event === "task-done").map(e => e.taskId));
   for (const { event, taskId: task, data } of events) {
-    const { stream, streamSha256 } = data;
-    if (event !== "worker-result" || !task || !done.has(task) || data.ok !== true || data.finished !== true
+    const { stream, streamSha256 } = data ?? {};
+    if (event !== "worker-result" || !task || !done.has(task) || data?.ok !== true || data.finished !== true
       || typeof stream !== "string" || !/^prompts\/[a-zA-Z0-9_.-]+-a\d+\.out$/.test(stream)
       || !stream.startsWith("prompts/" + task + "-a") || typeof streamSha256 !== "string") continue;
     const path = join(dir, stream);
@@ -239,6 +241,34 @@ function logPlans(repo: string, dir: string, events: JournalEvent[], days: numbe
   return plans;
 }
 
+/** Row 609: what Claude Code kept in the user's home of its sessions in a checkout that is gone. */
+function sessionPlans(repo: string, dir: string, events: JournalEvent[], days: number): Plan[] {
+  const branch = events.find(e => e.event === "run-start")?.data?.branch;
+  if (!runHasEnded(events) || typeof branch !== "string" || !branch.endsWith(basename(dir))) return [];
+  const parent = join(realpathSync(join(repo, stateDirName(repo))), WORKTREES_DIR);
+  const run = basename(dir);
+  return [...new Set(events.filter(e => e.event === "task-dispatch").map(e => e.taskId))].flatMap((task): Plan[] => {
+    if (!task || !/^[A-Za-z0-9_.-]+$/.test(task)) return [];
+    const checkout = join(parent, sanitizeBranch(branch + "--" + task));
+    const item: Item = { kind: "agent-sessions", run, task, path: claudeSessions(checkout), action: "keep", bytes: 0 };
+    const expired = () => {
+      if (stat(checkout)) return undefined;
+      const held = sessionsOf(checkout);
+      return held && held.changedMs < Date.now() - days * 86_400_000 ? held : undefined;
+    };
+    try {
+      const held = expired();
+      if (!held) return [];
+      item.bytes = held.bytes;
+      item.action = "remove";
+      return [{ item, execute: async () => {
+        if (!runHasEnded(localHistory(dir)) || !expired()) fail("sessions changed");
+        rmSync(item.path, { recursive: true });
+      } }];
+    } catch (error) { item.reason = message(error); return [{ item }]; }
+  });
+}
+
 /** Read-only inventory. Do not use tickmarkrDir/worktreePath here — both
  * initialize repository state, even when invoked by a reader. */
 function inventory(repo: string, opts: CleanOptions): Plan[] {
@@ -269,7 +299,7 @@ function inventory(repo: string, opts: CleanOptions): Plan[] {
       const path = join(dir, child, "checkout");
       if (stat(dirname(path))?.isDirectory() && stat(path)) plans.push(scratchPlan(repo, path, "focused-checkout", undefined, dir));
     }
-    if (!opts.logDays && ![...entries].some(name => name.includes(run + "--"))) continue;
+    if (!opts.logDays && !opts.sessionDays && ![...entries].some(name => name.includes(run + "--"))) continue;
     let events: JournalEvent[];
     try { events = localHistory(dir); }
     catch (error) {
@@ -279,7 +309,8 @@ function inventory(repo: string, opts: CleanOptions): Plan[] {
       continue;
     }
     if (opts.logDays) plans.push(...logPlans(repo, dir, events, opts.logDays));
-    const branch = events.find(e => e.event === "run-start")?.data.branch;
+    if (opts.sessionDays) plans.push(...sessionPlans(repo, dir, events, opts.sessionDays));
+    const branch = events.find(e => e.event === "run-start")?.data?.branch;
     if (typeof branch !== "string" || !branch.endsWith(run)) continue;
     const removed = removedTasks(events);
     const tasks = new Set(events.filter(e => e.event === "task-dispatch").map(e => e.taskId));
@@ -342,7 +373,7 @@ export async function cleanRepository(repo: string, opts: CleanOptions) {
       if (!execute) continue;
       try {
         if (realpathSync(dirname(item.path)) !== join(realpathSync(repo), dirname(item.path).slice(repo.length))
-          && item.kind !== "verify-base") fail("checkout parent changed");
+          && item.kind !== "verify-base" && item.kind !== "agent-sessions") fail("checkout parent changed");
         await execute();
         item.removed = true;
       } catch (error) { item.error = message(error); item.removed = false; }

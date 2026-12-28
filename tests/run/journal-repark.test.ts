@@ -97,10 +97,11 @@ describe("the daemon-written re-park at the review round cap (queue row 225)", (
     const { events, lines } = Journal.open(s.repo, s.runId).readSourced();
     const [older, newer, ...more] = parkIndexes(events);
     expect(more).toEqual([]);
-    // the older park's own approval window closes it out; past that, only the run's end, resume and restore
+    // the older park's own approval window closes it out; past that, only the run's end, resume and restore. The resume says too
+    // that the edited status ended that park without a decision (2.47.0, rule 8).
     const between = events.slice(older! + 1, newer).map((e) => e.event);
     expect(between.slice(0, 2)).toEqual(["approval-window-start", "approval-window-expired"]);
-    expect(between.slice(2)).toEqual(["run-end", "run-resume", "resume-restore"]);
+    expect(between.slice(2)).toEqual(["run-end", "run-resume", "resume-released", "resume-restore"]);
     expect(events[newer!]!.data.kind).toBe("gate-fail");
     const park = newestPark(events, "T1")!;
     expect(park.index).toBe(newer);

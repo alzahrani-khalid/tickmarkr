@@ -1,4 +1,4 @@
-import { formatJournalNarration, type JournalEvent } from "./journal.js";
+import { formatJournalNarration, RESUME_RELEASED_EVENT, type JournalEvent } from "./journal.js";
 import { readCommandReceipt, type CommandReceipt, type TrackedJournalRow } from "./protocol.js";
 
 // OBS-104: pure journal→activity fold — names what every task is doing RIGHT NOW. No filesystem,
@@ -97,6 +97,7 @@ export function foldActivity(events: JournalEvent[], tasks: readonly ActivityTas
       case "task-done":
       case "task-failed":
       case "task-approved":
+      case RESUME_RELEASED_EVENT:
         live.delete(id);
         break;
     }
@@ -219,9 +220,10 @@ export function projectActivity(
       st.adoptRoundAttempt = false;
     }
     if (p.attempt === undefined && attempt !== undefined) p.attempt = attempt;
-    if (["task-done", "task-failed", "task-human", "task-approved", "merge"].includes(raw.event)) {
+    if (["task-done", "task-failed", "task-human", "task-approved", RESUME_RELEASED_EVENT, "merge"].includes(raw.event)) {
       p.state = "terminal";
       p.phases = [];
+      if (raw.event === "task-done" && data.source === "spec") p.build = { state: "start-unrecorded" }; // done by other means than this build saw
       st.suspended = true;
       continue;
     }

@@ -145,6 +145,29 @@ test("a table of rendered task, history part and reason, release and command str
   }
 });
 
+test("a task that its spec calls done is not drawn as merged, nor its gates as passed", () => {
+  const surface = {
+    elements, state: undefined as unknown, columns: 400, rows: 80,
+    setState(next: unknown) { surface.state = next; }, every: () => () => {}, onPointer: () => () => {}, onKey: () => () => {}, post: () => {},
+  };
+  const draw = (patch: Partial<TaskRow>): string => {
+    const done = { state: "done", ...patch } as const;
+    const ended = { done: ["T1", "T2"], failed: [], human: [], blocked: [], pending: [], tipVerify: "passed", owed: 0 };
+    const snapshot = { ...SNAPSHOT, needsYou: [], ended, tasks: [row("T1", { state: "done", now: "merged 10:05 · 1 attempt(s)", endEpoch: AT, startEpoch: AT - 60 }), row("T2", { now: "merged 10:06 · 1 attempt(s)", ...done })] };
+    const shown = view(parseBoard({ exitCode: 0, stdout: JSON.stringify(snapshot), stderr: "" }));
+    if (!("props" in shown)) throw new Error("expected the board view");
+    return render(shown.props, surface).texts.join("\n");
+  };
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  const merged = draw({}), bySpec = draw({ bySpec: true, now: "done in the spec" });
+  expect([count(merged, "MERGED"), count(bySpec, "MERGED"), count(bySpec, "DONE")]).toEqual([2, 1, 1]);
+  expect(merged).toContain("2 of 2 merged");
+  expect(bySpec).toContain("2 of 2 done");
+  expect(bySpec).toContain("run-end · merged T1 · done in the spec T2 · parked");
+  expect(bySpec).toContain("done in the spec\n");
+  expect(count(merged, "✔") - count(bySpec, "✔")).toBe(4);
+});
+
 test("the head names the spec being built and the run number, and falls back to the run id when no spec is recorded (queue row 335)", () => {
   const surface = {
     elements, state: undefined as unknown, columns: 400, rows: 80,

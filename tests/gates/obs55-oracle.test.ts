@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { shq } from "../../src/adapters/types.js";
 import { acceptanceGate, auditAcceptanceCorpus, testFiltered } from "../../src/gates/acceptance.js";
+import { testCommandForFiles } from "../../src/gates/run-gates.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { SYNC_HEAVY_TESTS } from "../../vitest.config.js";
 import { ownedFailures, runOwned } from "../helpers/owned-process.js";
@@ -70,7 +71,7 @@ describe("OBS-55 — test oracle match verification", () => {
       repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(false);
-    expect(r.details).toMatch(/matched zero tests/i);
+    expect(r.details).toMatch(/no test of that title passed/);
   }, 60_000);
 
   test("the zero-match failure message names the test filter that matched nothing", async () => {
@@ -107,7 +108,7 @@ describe("OBS-55 — test oracle match verification", () => {
       repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(false);
-    expect(r.details).toMatch(/matched zero tests/i);
+    expect(r.details).toMatch(/no test of that title passed/);
   }, 60_000);
 
   test("a test oracle with a matching failing test still fails", async () => {
@@ -133,6 +134,64 @@ describe("OBS-55 — test oracle match verification", () => {
       .toBe("vitest run -t '(^| )OBS55_MATCH_PASS$'");
     expect(testFiltered("npm test", "OBS55_MATCH_PASS"))
       .toBe("npm test -- -t '(^| )OBS55_MATCH_PASS$'");
+  });
+
+  // npx, pnpm and yarn hand a `--` on to vitest, which reads neither a file nor an option after it: the whole suite ran.
+  test.each(["npx vitest run", "pnpm test", "yarn test"])("a filter for `%s` is not put behind a separator", (cmd) => {
+    expect(testFiltered(cmd, "OBS55_MATCH_PASS")).toBe(`${cmd} -t '(^| )OBS55_MATCH_PASS$'`);
+    expect(testCommandForFiles(cmd, ["tests/a.test.ts"])).toBe(`${cmd} 'tests/a.test.ts'`);
+    expect(testCommandForFiles("npm test", ["tests/a.test.ts"])).toBe("npm test -- 'tests/a.test.ts'");
+  });
+
+  // npm takes one `--` for itself in every script it starts, so a filter needs as many as there are npm scripts on its way.
+  test.each([
+    ["npm test --", undefined, "npm test --"],
+    ['CI=1 npm test "--"', "vitest run", 'CI=1 npm test "--"'],
+    ['"npm" test', "vitest run", '"npm" test --'],
+    ["npm test", "vitest run", "npm test --"],
+    ["CI=1 npm test 2>&1", "vitest run", "CI=1 npm test 2>&1 --"],
+    ["npm run lint && npx vitest run", "vitest run", "npm run lint && npx vitest run"],
+    ["pnpm run test", "npm run unit", "pnpm run test --"],
+    ["yarn test", "npm run build && npm run unit", "yarn test --"],
+    ["pnpm test -- --maxWorkers=2", "npm run unit", "pnpm test -- --maxWorkers=2"],
+    ["npm test", "npm run unit", "npm test -- --"], // each of the two takes one
+    ["npm test", "npm run unit --", "npm test --"],
+    ["pnpm test", "npm test", "pnpm test --"],
+    ["pnpm test", "pnpm run test", "pnpm test"], // it starts itself, so there is no way to follow
+    ["npm run test --workspace=web", "npm run test --workspaces", "npm run test --workspace=web --"],
+    ["cd web && pnpm test", "npm run unit", "cd web && pnpm test"], // the script is another package's
+    ["pnpm --filter web test", "npm run unit", "pnpm --filter web test"],
+    ["env CI=1 npm --prefix web test", undefined, "env CI=1 npm --prefix web test --"],
+    ["dotenv -- npm test", undefined, "dotenv -- npm test --"],
+    ["pnpm run test", "env NODE_ENV=test npm run unit", "pnpm run test --"],
+    ["npm test", "npx cross-env A=1 npm run unit", "npm test -- --"],
+    ["npm test", "vitest run --project npm", "npm test --"],
+  ])("a filter for `%s` whose script is `%s` is put behind its separators", (cmd, script, forwarded) => {
+    const dir = makeTestTempDir("tickmarkr-separators-");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: script, unit: "vitest run" } }));
+    expect(testFiltered(cmd, "x", dir)).toBe(`${forwarded} -t '(^| )x$'`);
+    expect(testCommandForFiles(cmd, ["tests/a.test.ts"], dir)).toBe(`${forwarded} 'tests/a.test.ts'`);
+  });
+
+  test.each([
+    ["npm test $TEST_ARGS", "-- --reporter=default", ""],
+    ["env CI=1 npm test ${TEST_ARGS}", "--silent -- --reporter=default", ""],
+    ['npm test "$TEST_ARGS"', "--", ""],
+    ['npm test "$TEST_ARGS"', "-- --reporter=default", " --"], // one word, and no separator
+    ["npm test $TEST_ARGS", "--silent", " --"],
+    ["npm test $TEST_ARGS", undefined, " --"],
+    ["CI=1 npm test ${TEST_ARGS:-}", "-- --reporter=default", ""],
+    ["CI=1 npm test ${TEST_ARGS:-}", undefined, " --"],
+    ["npm test ${TEST_ARGS:---}", undefined, ""],
+    ['npm test ${TEST_ARGS:-"--"}', undefined, " --"], // a default with a quote is not read, so as before
+    ['CI=1 npm test ${TEST_ARGS:-"--"} --reporter=default', undefined, ""],
+    ["npm test $(cat args)", undefined, " --"], // not known, so as before: for a command that starts with npm only
+    ["CI=1 npm test $(cat args)", undefined, ""],
+    ["npm run lint && npx vitest run ${TEST_ARGS:+--silent}", undefined, ""],
+  ])("a filter for `%s` with TEST_ARGS=`%s` is put behind one separator", (cmd, value, separator) => {
+    vi.stubEnv("TEST_ARGS", value);
+    try { expect(testFiltered(cmd, "x")).toBe(`${cmd}${separator} -t '(^| )x$'`); }
+    finally { vi.unstubAllEnvs(); }
   });
 
   test("no code path lets a zero-matched test run count as an oracle pass", async () => {
@@ -282,7 +341,7 @@ t6AcceptanceTest(
       const gates = [];
       for (const { root, file } of fixtures) gates.push(await runAcceptanceGate(root, file, criterion));
       expect(gates.map((result) => result.pass)).toEqual([false, true]);
-      expect(gates[0]!.details).toMatch(/matched zero tests/i);
+      expect(gates[0]!.details).toMatch(/no test of that title passed/);
     } finally {
       for (const { root } of fixtures) rmSync(root, { recursive: true, force: true });
     }
@@ -635,7 +694,7 @@ t6AcceptanceTest(
         after.set(title, await runAcceptanceGateWithCommand(fixture.root, title, command));
       }
       expect([...after].filter(([, result]) => !result.pass).map(([title]) => title)).toEqual([mutated]);
-      expect(after.get(mutated)?.details).toMatch(/matched zero tests/i);
+      expect(after.get(mutated)?.details).toMatch(/no test of that title passed/);
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
@@ -685,7 +744,7 @@ t6AcceptanceTest(
         expect(exact.pass).toBe(true);
         expect(leafOnly.pass).toBe(true);
         expect(describeOnly.pass).toBe(false);
-        expect(describeOnly.details).toMatch(/matched zero tests/i);
+        expect(describeOnly.details).toMatch(/no test of that title passed/);
       }
     } finally {
       for (const { root } of fixtures) rmSync(root, { recursive: true, force: true });
@@ -714,7 +773,7 @@ describe("OBS-62 — test oracle regex escaping", () => {
       repoRoot, base, { adapter: noCall(), model: "fake-1" }, undefined, { testCmd: withPrivateRunReport(oneFileCmd) },
     );
     expect(r.pass).toBe(false);
-    expect(r.details).toMatch(/matched zero tests/i);
+    expect(r.details).toMatch(/no test of that title passed/);
     expect(r.details).toContain(metacharZeroMatch);
   }, 60_000);
 

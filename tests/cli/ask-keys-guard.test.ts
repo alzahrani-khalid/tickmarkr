@@ -25,6 +25,7 @@ import { init } from "../../src/cli/commands/init.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
 import { WORKTREES_DIR } from "../../src/run/git.js";
 import { makeRepo, makeTestTempDir, quietGitInit } from "../helpers/tmprepo.js";
+import { Stopped, withStopSignal } from "../../src/run/execution-budget.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -408,6 +409,16 @@ describe("row 367 Phase 2: the ask-once key prompt guard", () => {
     expect(ended.input.setRawMode.mock.calls).toEqual([[true], [false]]);
   });
 
+  test("a stop that comes as a signal closes the hidden question and gives the terminal back (row 607)", async () => {
+    const t = terminal(), stop = new AbortController();
+    const reading = withStopSignal(stop.signal, () => readHiddenLine(t.askKey.input, t.askKey.output, ARTIFICIAL_ANALYSIS_KEY_PROMPT));
+    t.input.write("sk-part");
+    stop.abort(new Stopped("SIGTERM"));
+    await expect(reading).resolves.toBe("");
+    expect(t.input.setRawMode.mock.calls).toEqual([[true], [false]]);
+    expect(t.input.listenerCount("data")).toBe(0);
+  });
+
   // Operator ruling on the review finding (row 367 Phase 2): echo is off before the first prompt byte and the prior mode
   // is restored on every way the read ends. One closed table of endings, each from both prior modes.
   test("every ending of the hidden read turns echo off before the first prompt byte and restores the prior terminal mode", async () => {
@@ -415,7 +426,7 @@ describe("row 367 Phase 2: the ask-once key prompt guard", () => {
     const endings: { name: string; answer: string; output?: () => NodeJS.WriteStream; act: (t: Term) => void }[] = [
       { name: "Enter", answer: "sk-enter", act: (t) => t.input.write("sk-enter\r") },
       { name: "a newline", answer: "sk-newline", act: (t) => t.input.write("sk-newline\n") },
-      { name: "Ctrl-C (the SIGINT key, swallowed by raw mode)", answer: "", act: (t) => t.input.write("sk-part\u0003") },
+      { name: "Ctrl-C (which raw mode hands over as a key)", answer: "", act: (t) => { t.input.write("sk-part\u0003"); setImmediate(() => sigint()); } },
       { name: "Ctrl-D", answer: "", act: (t) => t.input.write("sk-part\u0004") },
       { name: "end of input", answer: "", act: (t) => t.input.end("sk-part") },
       { name: "a stream error", answer: "", act: (t) => { t.input.write("sk-part"); setImmediate(() => t.input.emit("error", new Error("EIO"))); } },
@@ -450,8 +461,10 @@ describe("row 367 Phase 2: the ask-once key prompt guard", () => {
         // Nothing outlives the read: no data, end, error or SIGINT listener stays behind.
         expect(t.input.listenerCount("data") + t.input.listenerCount("end") + t.input.listenerCount("error"), cell).toBe(0);
         expect(process.listeners("SIGINT").some((l) => once.mock.calls.some(([, h]) => h === l)), cell).toBe(false);
-        // A delivered SIGINT keeps its default (exit) once the terminal is restored, unless something else handles it.
-        expect(kill.mock.calls, cell).toEqual(ending.name === "a delivered SIGINT" && process.listenerCount("SIGINT") === 0 ? [[process.pid, "SIGINT"]] : []);
+        // Ctrl-C sends the signal that raw mode kept back. A delivered SIGINT keeps its default (exit) once the terminal
+        // is restored, unless something else handles it.
+        const sent = Number(ending.name.startsWith("Ctrl-C")) + Number(/^Ctrl-C|SIGINT/.test(ending.name) && process.listenerCount("SIGINT") === 0);
+        expect(kill.mock.calls, cell).toEqual(Array(sent).fill([process.pid, "SIGINT"]));
         vi.restoreAllMocks();
       }
     }

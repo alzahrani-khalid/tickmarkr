@@ -91,7 +91,7 @@ describe("scope drafting", () => {
       expect(prompt).toContain("Task block grammar (closed; the compiler rejects every other line):");
       expect(prompt).toContain("indents every line after its first by two spaces");
       expect(prompt).toContain('never "." or a bare directory');
-      expect(prompt).toContain("(only in a repository that runs vitest; otherwise use command:)");
+      expect(prompt).toContain("(only in a repository whose test command runs Vitest, Jest, Mocha or node --test; otherwise use command:)");
       expect(prompt).toContain("context, when present, is a comma-separated list of existing repository paths the worker should read, never prose");
       expect(prompt).toContain(`<example>\n${SCOPE_EXAMPLE}</example>`);
     }

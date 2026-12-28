@@ -12,7 +12,8 @@ import { canonicalWorktreePath } from "./orca.js";
 import { admitRex, rexBinary, RexClient, RexError, rexRefusal, seatGone, type RexAdmission, type RexReceipt } from "./rex-client.js";
 import { boardPayload, createSeatFiles, forbidStart, forgetSeat, readExitCode, readLeader, readSeatLog, readSeats, recordSeat,
   removeSeatFiles, runDirOf, runRootOf, seatArgv, seatEnded, seatPayload, seatProcesses, starterOf, type SeatEntry, type SeatFiles, type SeatLeader } from "./rex-seat.js";
-import { sealHerdrEnv, SubprocessDriver } from "./subprocess.js";
+import { forkCapShellPrefix, sealHerdrEnv, SubprocessDriver } from "./subprocess.js";
+import { throwIfStopped } from "../run/execution-budget.js";
 import { canonicalizeLegacyName, formatOwnedName, panesToClose, parseOwnedName, type ExecutorDriver, type FocusResult, type FocusTarget,
   type NotificationPost, type NotifyOpts, type PanesToCloseOpts, type Slot, type SlotOpts, type TransportState } from "./types.js";
 
@@ -28,6 +29,7 @@ import { canonicalizeLegacyName, formatOwnedName, panesToClose, parseOwnedName, 
 
 const POLL_MS = 200;
 const GONE_MS = 5_000;
+const ENDING_MS = 2_000;
 const START_MS = 10_000;
 /** How often a wait asks whether the seat is still there at all. */
 const LOOK_MS = 2_000;
@@ -58,7 +60,8 @@ export async function endLeftSeats(repoRoot: string, desired: Set<string>, runId
   driver.journalWith(append);
   await driver.reconcile(desired, runId, { ...opts, repoRoot });
 }
-/** Throws while an earlier worker of the task may still run: a second one would write to the same checkout. */
+/** Throws while an earlier worker of the task may still run: a second one would write to the same checkout. One that was just
+ * killed gets a moment, because a process is listed until it is quite gone. */
 export async function requireWorkersEnded(runDir: string, taskId: string): Promise<void> {
   let seats: SeatEntry[];
   try { seats = readSeats(runDir); } catch (e) {
@@ -68,9 +71,15 @@ export async function requireWorkersEnded(runDir: string, taskId: string): Promi
     const owner = parseOwnedName(seat.owner);
     if (owner?.role !== "worker" || owner.taskId !== taskId) continue;
     if (!seat.leader && forbidStart(seat.files)) continue; // a tab Rex still opens for it does nothing from here on
-    const by = await starterOf(seat);
-    if (by === undefined || (by && (await seatProcesses(seat.files, by))?.length === 0)) continue;
-    throw rexRefusal("block-close", `an earlier worker of ${taskId} (process group ${by?.pid ?? "unknown"}) could not be proven ended, so no second one was started beside it. End what runs in that group, then retry`);
+    let by = await starterOf(seat);
+    const ended = async (): Promise<boolean> => by === undefined || (by !== null && (await seatProcesses(seat.files, by))?.length === 0);
+    let gone = await ended();
+    for (const patience = Date.now() + ENDING_MS; !gone && Date.now() < patience;) {
+      await new Promise((go) => setTimeout(go, POLL_MS));
+      by = await starterOf(seat);
+      gone = await ended();
+    }
+    if (!gone) throw rexRefusal("block-close", `an earlier worker of ${taskId} (process group ${by?.pid ?? "unknown"}) could not be proven ended, so no second one was started beside it. End what runs in that group, then retry`);
   }
 }
 
@@ -152,8 +161,12 @@ export class RexDriver implements ExecutorDriver {
     if (st.seat) throw new Error(`rex seat ${st.owner} already launched: a print-mode seat launches once`);
     const { sessionId } = await this.admitted();
     const client = await this.client();
-    const seat = await this.launch(st, sealHerdrEnv(this.env),
-      (files) => client.windowNew({ session: sessionId, label: tabLabelFor(st.owner), cwd: st.cwd, argv: seatArgv(seatPayload(files, cmd)) }), slot.id);
+    const env = sealHerdrEnv(this.env);
+    const seat = await this.launch(st, env,
+      (files) => {
+        throwIfStopped();
+        return client.windowNew({ session: sessionId, label: tabLabelFor(st.owner), cwd: st.cwd, argv: seatArgv(seatPayload(files, forkCapShellPrefix(env) + cmd)) });
+      }, slot.id);
     if (!this.slots.has(slot.id)) {
       await this.end(st.runDir, seat);
       throw rexRefusal("window-new", `${st.owner} was closed while its tab was opening`);

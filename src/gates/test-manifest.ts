@@ -7,6 +7,7 @@ import { type FailureWindow, interruptedReason, LISTING_INVOCATION_SUFFIX } from
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
 import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { shq } from "../adapters/types.js";
+import { throwIfStopped } from "../run/execution-budget.js";
 import {
   beginGateEvidence, captureCanRecordTests, classifyRunnerOutput, commandIdentity, normalizeRecordedTests, redactGateOutput,
   type BaselineCommand, type BaselineProvenance, type GateEvidenceOptions, type BaselineFileDuration,
@@ -50,27 +51,205 @@ function words(command: string): string[] {
   return tokens.map((token) => token.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
     (_all, single, double, escaped) => single ?? (double !== undefined ? double.replace(/\\(["\\$`])/g, "$1") : escaped)));
 }
-const namesRunner = (body: string) => /(?:^|[\s/\\'";&|])vitest(?:\.mjs)?(?=$|[\s'";&|])/.test(body);
-function scriptInvocation(cmd: string, cwd: string): { body: string; trailing: string[]; environment: string[]; npm: boolean } | undefined {
+const namesRunner = (body: string) => /(?:^|[\s/\\'";&|])vitest(?:\.mjs|@[\w.^~-]+)?(?=$|[\s'";&|])/.test(body);
+const managers = ["npm", "pnpm", "yarn", "bun"];
+/** Whether a package manager's command has options of the manager's own, such as `--workspace` or `--prefix`, besides `--silent`.
+ * npm takes them from anywhere before `--`, the others only from before the script's name. */
+function takesOptions([manager = "", ...rest]: string[]): boolean {
+  const end = manager === "npm" ? rest.indexOf("--") : rest.findIndex((word) => !word.startsWith("-") && !["run", "run-script"].includes(word));
+  return managers.includes(manager) && rest.slice(0, end < 0 ? undefined : end).some((word) => word.startsWith("-") && !["-s", "--silent", "-y", "--yes", "--no", "--no-install"].includes(word));
+}
+/** `rest` as the script gets it, and `post`: the manager runs another script when this one is done. */
+function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean } | undefined {
   const argv = words(cmd);
   const raw = shellTokens(cmd);
   let manager = 0;
   while (/^[A-Za-z_][A-Za-z_0-9]*=/.test(argv[manager] ?? "")) manager++;
-  if (!["npm", "pnpm", "yarn"].includes(argv[manager])) return undefined;
-  let offset = manager + (["run", "run-script"].includes(argv[manager + 1]) ? 2 : 1);
+  if (!managers.includes(argv[manager] ?? "")) return undefined;
+  // `pnpm -s run test` is what detectGateCommands writes for pnpm. Any other option may mean another package.
+  let start = manager + 1;
+  while (["-s", "--silent"].includes(argv[start] ?? "")) start++;
+  const run = ["run", "run-script"].includes(argv[start] ?? "");
+  let offset = start + (run ? 1 : 0);
   // OBS-1044: `npm run -s test` — the very spelling detectGateCommands synthesizes — carries the
   // manager's own flags before the script name; a seam blind to them routed every default-configured
   // npm repository past the manifest. Skip flags, never a `--` (which ends the manager's arguments).
-  while (offset > manager + 1 && /^-(?!-$)/.test(argv[offset] ?? "")) offset++;
-  const name = ["t", "tst"].includes(argv[offset]) ? "test" : argv[offset];
+  while (run && /^-(?!-$)/.test(argv[offset] ?? "")) offset++;
+  if (argv[manager] === "bun" && !run && argv[offset] === "test") return undefined; // Bun's own runner
+  const name = !run && ["t", "tst"].includes(argv[offset]!) ? "test" : argv[offset]!;
   try {
-    const body = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts?.[name];
-    return typeof body === "string" ? { body, trailing: raw.slice(offset + 1).filter((a) => a !== "--"), environment: raw.slice(0, manager), npm: argv[manager] === "npm" } : undefined;
+    const scripts = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts;
+    const body = scripts?.[name];
+    const own = argv[manager] === "npm" ? argv.indexOf("--", offset + 1) : -1; // npm keeps the first one for itself
+    const rest = raw.filter((_word, i) => i > offset && i !== own);
+    return typeof body === "string" ? { body, rest, environment: raw.slice(0, manager), post: typeof scripts[`post${name}`] === "string" } : undefined;
   } catch { return undefined; }
 }
-export function isVitestTestCommand(cmd: string, cwd: string): boolean {
-  return namesRunner(scriptInvocation(cmd, cwd)?.body ?? cmd);
+const OPERATOR = /^[&|;<>]+$/;
+/** It only sends the errors to where the output goes. */
+const JOINED = /\s+2>&1(?=\s|$)/g;
+/** What a shell script of the project runs last, when that gets the script's own words: `exec npx vitest run "$@"`. */
+function handedOn(argv: string[], cwd: string): { body: string; from: number } | undefined {
+  const from = /^(?:.*\/)?(?:ba|z)?sh$/.test(argv[0] ?? "") ? 1 : 0;
+  if (!argv[from] || argv[from].startsWith("-") || (from === 0 && !argv[0]!.endsWith(".sh"))) return undefined;
+  try {
+    const lines = readFileSync(join(cwd, argv[from]), "utf8").split("\n").filter((line) => line.trim() && !/^\s*#/.test(line));
+    const body = /^\s*(?:exec\s+)?(\S.*?)\s+"?\$[@*]"?\s*$/.exec((lines.at(-1) ?? "").replace(JOINED, ""))?.[1];
+    return body === undefined || lines.some((line) => /^\s*cd\s/.test(line)) ? undefined : { body, from: from + 1 };
+  } catch { return undefined; }
 }
+/** Scripts that start each other further down than this start themselves. */
+const DEEP = 20;
+/** `cd` as a command, and not as the name of a project or of a folder. */
+const changesFolder = (tokens: string[]): boolean => tokens.some((token, i) => token === "cd" && (i === 0 || OPERATOR.test(tokens[i - 1]!)));
+/** Where a package manager starts in the words of a command: at first, or behind another program such as `dotenv --`. */
+const managerIn = (argv: string[]): number => {
+  const at = argv.findIndex((word, i) => managers.includes(word)
+    && (argv[i - 1] === "--" || !argv[i - 1]?.startsWith("-") || ["run", "run-script", "test", "exec"].includes(argv[i + 1]!)));
+  return argv.slice(0, Math.max(0, at)).some((word) => /(?:^|[/\\])(?:vitest|jest|_?mocha|ts-mocha)(?:\.m?js)?$/.test(word)) ? -1 : at;
+};
+/**
+ * Whether a `--` has to stand between `cmd` and a file or an option appended to it. npm takes one for itself. npx, pnpm and
+ * yarn hand it on, and vitest takes no file or option after it. pnpm and yarn can start npm: with `cwd` their script is read.
+ * One at most, also for an npm script that starts another one: a `--` that nobody takes hides a test's name from vitest, and
+ * the test would then pass on the word of others. Read from shell words, behind any `NAME=value` and any earlier command.
+ */
+function npmTakesOne(cmd: string, cwd: string | undefined, depth = 0): boolean {
+  const tokens = shellTokens(cmd);
+  const raw = tokens.slice(tokens.map((token) => /^[&|;]+$/.test(token)).lastIndexOf(true) + 1);
+  while (/^[A-Za-z_]\w*=/.test(raw[0] ?? "")) raw.shift();
+  // `"npm"` is npm, and `"--"` is a `--`. So is one that a variable holds: `npm test $TEST_ARGS`, `npm test ${TEST_ARGS:-}`.
+  let unread = false;
+  const read = raw.flatMap((token) => {
+    const [, quote, name, braced, otherwise] = /^("?)\$(?:(\w+)|\{(\w+)(?::?-([^}$`"'\\]*))?\})\1$/.exec(token) ?? [];
+    if (quote === undefined) { unread ||= /[$`]/.test(token.replace(/'[^']*'|\\./g, "")); return words(token); }
+    const value = process.env[(name ?? braced)!] || (otherwise ?? "");
+    return quote ? [value] : value.split(/\s+/).filter(Boolean);
+  });
+  // What the shell makes of any other expansion is not known here. Only a command that starts with npm then gets one, as ever.
+  if (unread) return depth === 0 && raw[0] === "npm" && /^\s*npm\b/.test(cmd) && !/\s--(?:\s|$)/.test(cmd);
+  // Another program can start the manager: `env A=1 npm run unit`.
+  const manager = managerIn(read);
+  if (manager < 0) return false;
+  const argv = read.slice(manager);
+  if (argv[0] === "npm") return !argv.includes("--");
+  // With an option, or in another directory, the script is one of another package.
+  if (cwd === undefined || depth > DEEP || takesOptions(argv) || changesFolder(tokens)) return false;
+  const script = scriptInvocation(raw.slice(manager).join(" "), cwd);
+  return script !== undefined && npmTakesOne([script.body, ...script.rest].join(" "), cwd, depth + 1);
+}
+/** What a command starts in the end, read through the scripts of its package managers. */
+export interface TestProgram {
+  /** The last command, to which an appended option goes: as words, and as the shell reads them. */
+  words: string[];
+  raw: string[];
+  /** What the shell sets for it on the way, such as `TZ=UTC`. */
+  environment: string[];
+  /** The programs around it that start a package manager in their turn, such as `dotenv -- npm run unit`. */
+  around: string[];
+  /** Another script runs behind it, such as npm's `posttest`. */
+  post: boolean;
+  /** How many npms stand before it that take a `--` each. */
+  npms: number;
+  /** `alone`: nothing else runs, and nothing is redirected or computed. `chained`: only by `&&`, so each failure ends the command in one. */
+  shape: "alone" | "chained" | "other";
+}
+const SHAPES = ["alone", "chained", "other"] as const;
+/** Undefined where a manager's option can mean a script of another package, unless `here` says that it is one of this one. */
+export function testProgram(command: string, cwd: string, here = false, depth = 0): TestProgram | undefined {
+  const cmd = command.replace(JOINED, "");
+  const tokens = shellTokens(cmd);
+  const operators = tokens.map((token) => OPERATOR.test(token));
+  const last = operators.lastIndexOf(true) + 1;
+  const all = tokens.slice(last);
+  const set = all.findIndex((token) => !/^[A-Za-z_]\w*=/.test(token));
+  let [environment, raw] = [all.slice(0, set < 0 ? undefined : set), set < 0 ? [] : all.slice(set)];
+  let argv = words(raw.join(" "));
+  // These two set variables, and a shell does it as well.
+  const sets = ["cross-env", "env"].includes(argv[0] ?? "") ? argv.findIndex((word, i) => i > 0 && !/^[A-Za-z_]\w*=/.test(word)) : 0;
+  if (sets > 0 && !argv[sets]!.startsWith("-") && !argv.slice(1, sets).some((word) => word.includes("$"))) {
+    environment = [...environment, ...argv.slice(1, sets).map((word) => word.replace(/=([\s\S]*)$/, (_all, value: string) => `=${shq(value)}`))];
+    [raw, argv] = [raw.slice(sets), argv.slice(sets)];
+  }
+  const manager = Math.max(0, managerIn(argv));
+  const shape = /[`\n]|\$\(/.test(cmd) || tokens.some((token, i) => operators[i] && token !== "&&") ? "other" : last ? "chained" : "alone";
+  const managed = argv.slice(manager);
+  if (depth > DEEP || (!here && takesOptions(managed)) || (managers.includes(managed[0] ?? "") && changesFolder(tokens))) return undefined;
+  const script = scriptInvocation(raw.slice(manager).join(" "), cwd);
+  const shell = script ? undefined : handedOn(argv, cwd);
+  if (shell) { // more than the runner can stand in it
+    const inner = testProgram([shell.body, ...raw.slice(shell.from)].join(" "), cwd, here, depth + 1);
+    return inner && { ...inner, environment: [...environment, ...inner.environment], shape: shape === "other" ? shape : inner.shape === "other" ? "other" : "chained" };
+  }
+  if (!script) return { words: argv, raw, environment, around: [], post: false, shape,
+    npms: managed[0] === "npm" && ["exec", "x"].includes(managed[1]!) && !managed.includes("--") ? 1 : 0 };
+  const inner = testProgram([script.body, ...script.rest].join(" "), cwd, here, depth + 1);
+  return inner && { ...inner, environment: [...environment, ...inner.environment],
+    around: [...argv.slice(0, manager), ...inner.around], post: script.post || inner.post,
+    shape: SHAPES[Math.max(SHAPES.indexOf(shape), SHAPES.indexOf(inner.shape))]!,
+    npms: inner.npms + (managed[0] === "npm" && !managed.includes("--") ? 1 : 0) };
+}
+/** Every command that `cmd` runs in the end, read through the scripts too. `lost`: its exit does not decide the exit of `cmd`, as in
+ * `a | b`, `a; b` and `a || b`, or the shell computes something in it. */
+export function commandsOf(command: string, cwd: string, lost = false, scripts: readonly string[] = []): Array<{ words: string[]; lost: boolean }> {
+  const cmd = command.replace(JOINED, "");
+  const tokens = shellTokens(cmd);
+  const computed = lost || /[`\n]|\$\(/.test(cmd);
+  const ends = [...tokens.flatMap((token, i) => OPERATOR.test(token) ? [i] : []), tokens.length];
+  return ends.flatMap((end, n) => {
+    const raw = tokens.slice(n ? ends[n - 1]! + 1 : 0, end);
+    if (!raw.length) return [];
+    const own = computed || ends.slice(n, -1).some((i) => tokens[i] !== "&&");
+    const argv = words(raw.join(" "));
+    const script = scriptInvocation(raw.slice(Math.max(0, managerIn(argv))).join(" "), cwd);
+    const shell = script ? undefined : handedOn(argv, cwd);
+    const { body, rest } = script ?? { body: shell?.body, rest: raw.slice(shell?.from) };
+    return body !== undefined && !scripts.includes(body) ? commandsOf([body, ...rest].join(" "), cwd, own, [...scripts, body]) : [{ words: argv, lost: own }];
+  });
+}
+/** `cmd` as a file or an option can be appended to it. Each npm on the way takes a `--` of its own. */
+export function npmForwarded(cmd: string, cwd?: string): string {
+  const npms = cwd === undefined ? 0 : testProgram(cmd, cwd)?.npms ?? 0;
+  // A variable can hold a `--` already, so there the other reading decides.
+  return npms > 1 || (npms === 1 && !/[$`]/.test(cmd)) ? cmd + " --".repeat(npms) : npmTakesOne(cmd, cwd) ? `${cmd} --` : cmd;
+}
+
+const VITEST = /(?:^|[/\\])vitest(?:\.mjs)?$/;
+/** Also one that npx fetches: `npx vitest@3 run`. The gate asks only the installed one for its files. */
+const ANY_VITEST = /(?:^|[/\\])vitest(?:\.mjs|@[^/\\\s]+)?$/;
+/** An option appended to `cmd` reaches Vitest. In another package's script, its name decides. */
+export function reachesVitest(cmd: string, cwd: string): boolean {
+  const program = testProgram(cmd, cwd);
+  return program ? program.words.some((word) => ANY_VITEST.test(word)) : namesRunner(scriptInvocation(cmd, cwd)?.body ?? cmd);
+}
+
+const COMPOUND = "vitest command is compound or contains unsupported shell syntax";
+/** The Vitest that `cmd` starts and nothing else, or why the gate cannot ask it for its files and its own report. */
+function vitestInvocation(cmd: string, cwd: string): { runner: string; node: boolean; environment: string[]; args: string[]; npms: number } | string {
+  const program = testProgram(cmd, cwd, true);
+  if (program?.shape !== "alone") return COMPOUND;
+  const { words: argv, raw, npms, environment, around } = program;
+  const at = argv.findIndex((word) => VITEST.test(word));
+  const starter = argv.slice(0, Math.max(0, at)).join(" ");
+  if (at < 0 || around.length || !/^(?:node|(?:npx|bunx)(?: (?:--no-install|--no|--yes|-y|--bun|--))*|npm (?:exec|x)(?: (?:--yes|-y|--no|--no-install|--))*|(?:pnpm|yarn|bun)(?: (?:exec|x|run))?)?$/.test(starter)) return "vitest script body is not a supported direct runner invocation";
+  return { runner: argv[at]!, node: starter === "node", environment, args: raw.slice(at + 1), npms };
+}
+
+/** The test gate takes such a command's word per file (see above). v2.50.0: `tsc && vitest run`, or Vitest under a program that
+ * tickmarkr does not know, is judged as every other runner is, by its exit and by the failures it prints. Where the exit of Vitest
+ * can get lost (`vitest run; echo done`), the gate still refuses the command and says so. */
+export function isVitestTestCommand(cmd: string, cwd: string): boolean {
+  if (typeof vitestInvocation(cmd, cwd) !== "string") return true;
+  return commandsOf(cmd, cwd).some(({ words: argv, lost }) => lost && argv.some((word) => ANY_VITEST.test(word)));
+}
+
+/** A project's script can have an `--outputFile` of its own, and Vitest refuses a second one. The reporter knows its file without it. */
+export const outputFileOption = (cmd: string, cwd: string, path: string): string =>
+  testProgram(cmd, cwd)?.words.some((word) => /^--outputFile\b/.test(word)) ? "" : ` --outputFile=${shq(path)}`;
+
+/** A limit on coverage is one on the whole suite, and one test alone never reaches it. Vitest refuses the option twice. */
+export const withoutCoverage = (cmd: string, cwd: string): string =>
+  testProgram(cmd, cwd)?.words.some((word) => /^--coverage\.enabled\b/.test(word)) ? "" : " --coverage.enabled=false";
 
 /** Whether a package manager may start this command in more than one package. npm and npx can wherever package.json has
  * workspaces: an option, a variable or any of several settings files turns it on, and nothing says so reliably. pnpm and
@@ -78,44 +257,27 @@ export function isVitestTestCommand(cmd: string, cwd: string): boolean {
 export function mayStartSeveral(cmd: string, cwd: string): boolean {
   const argv = words(cmd);
   while (/^[A-Za-z_][A-Za-z_0-9]*=/.test(argv[0] ?? "")) argv.shift();
-  const [manager, ...rest] = argv;
-  // npm takes its options from anywhere before `--`, the others only from before the script's name.
-  const end = manager === "npm" ? rest.indexOf("--") : rest.findIndex((word) => !word.startsWith("-") && !["run", "run-script"].includes(word));
-  if (["npm", "pnpm", "yarn"].includes(manager ?? "")
-    && rest.slice(0, end < 0 ? undefined : end).some((word) => word.startsWith("-") && !["-s", "--silent"].includes(word))) return true;
+  if (takesOptions(argv)) return true;
   if (![...argv, ...words(scriptInvocation(cmd, cwd)?.body ?? "")].some((word) => ["npm", "npx"].includes(word))) return false;
   try { return JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).workspaces !== undefined; } catch { return true; }
 }
 
 function runnerInvocation(cmd: string, cwd: string): { listing: string; separator: string } {
-  const script = scriptInvocation(cmd, cwd);
-  const body = script?.body ?? cmd;
-  if ([body, cmd].some((text) => shellTokens(text).some((token) => /^[&|;<>]+$/.test(token)) || /[`\n]|\$\(/.test(text)))
-    throw new Error("vitest command is compound or contains unsupported shell syntax");
-  const args = words(body);
-  const raw = shellTokens(body);
-  let i = 0;
-  while (/^[A-Za-z_][A-Za-z_0-9]*=/.test(args[i] ?? "")) i++;
-  const env = [...(script?.environment ?? []), ...raw.slice(0, i)];
-  let runner = args[i];
-  const prefix: string[] = [];
-  if (runner === "node") { prefix.push(runner); runner = args[++i]; }
-  else if (runner === "npx") { runner = args[++i]; }
-  if (!runner || !/(?:^|[/\\])vitest(?:\.mjs)?$/.test(runner))
-    throw new Error("vitest script body is not a supported direct runner invocation");
+  const invocation = vitestInvocation(cmd, cwd);
+  if (typeof invocation === "string") throw new Error(invocation);
+  const { runner, node, environment, args, npms } = invocation;
   const binary = runner === "vitest" ? join(cwd, "node_modules/.bin/vitest") : isAbsolute(runner) ? runner : join(cwd, runner);
   if (!existsSync(binary)) throw new Error(`vitest binary does not exist: ${binary}`);
-  const forwarded = [...raw.slice(i + 1), ...(script?.trailing ?? [])];
-  if (forwarded[0] === "run") forwarded.shift();
-  const collection = forwarded.filter((a) => a !== "--run" && a !== "--watch" && a !== "--");
+  if (args[0] === "run") args.shift();
+  const collection = args.filter((a) => a !== "--run" && a !== "--watch" && a !== "--");
   // R41: `--filesOnly` lists FILE SPECIFICATIONS — the unit the reporter certifies (module start/end) —
   // instead of collected test cases, from which the ordinary listing omits every skipped test and so
   // drops a module whose whole body is skipped (describe.skipIf): the runner then reported two files
   // the manifest never expected (T4 236 vs 238, T8 288 vs 290 on run 91). Filters and the environment
   // are forwarded exactly as before; only the unit enumerated changes.
   return {
-    listing: [...env, ...prefix.map(shq), shq(binary), "list", ...collection, "--filesOnly", "--json"].join(" "),
-    separator: script?.npm && !/(?:^|\s)--(?:\s|$)/.test(cmd) ? " --" : "",
+    listing: [...environment, ...(node ? ["node"] : []), shq(binary), "list", ...collection, "--filesOnly", "--json"].join(" "),
+    separator: " --".repeat(npms),
   };
 }
 
@@ -210,6 +372,8 @@ export interface TestReport {
     diagnostics?: string[];
     /** Errors attached to nested suites, outside their test bodies. */
     suiteErrors?: number;
+    /** The runner stopped before it was through, as `--bail` asks: tests of a completed file may not have run. */
+    interrupted?: boolean;
   };
 }
 
@@ -653,6 +817,8 @@ export function verifyContinuedManifestReport(
 /** How much longer than its baseline measurement one file may legitimately run before it is a hang. */
 export const FILE_HANG_SLACK = 3;
 export const DEFAULT_FILE_HANG_BUDGET_MS = 60_000;
+/** Naming the test files loads the runner and its configuration, which takes a busy machine more than a minute. */
+const LISTING_LIMIT_MS = 300_000;
 /**
  * No measured-green file is a hang before this much active time, whatever its baseline says (the battery ceiling still wins
  * below it). A fast suite's per-file timings are a few ms, so 3 × its own killed a slower file that would have passed.
@@ -840,7 +1006,7 @@ export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir
   const listed = await runManifestedTest(invocation.listing, cwd, {
     listing: true, continuationListing: opts.continuation, configuredCommand: opts.configuredCommand ?? cmd, gate: opts.gate,
     evidence: opts.evidence, manifest: [], nonce: `${opts.nonce}${LISTING_INVOCATION_SUFFIX}`, reportPath: join(opts.dir, `listing-${opts.nonce}.json`), env: opts.env,
-    overallCeilingMs: opts.overallCeilingMs ?? DEFAULT_FILE_HANG_BUDGET_MS,
+    overallCeilingMs: opts.overallCeilingMs ?? LISTING_LIMIT_MS,
   });
   const discoveryError = (message: string) => Object.assign(
     new Error(message + (listed.timeout ? `\ntimeout: ${describeTimeout(listed.timeout)}` : "")),
@@ -875,11 +1041,12 @@ export async function captureTestManifest(cmd: string, cwd: string, opts?: { env
     const { files } = await discoverTestManifest(cmd, cwd, {
       dir, nonce: randomBytes(16).toString("hex"), env: opts?.env ?? manifestEnvironment(cwd).env,
       evidence: opts?.evidence?.invocationHook ? opts.evidence : undefined, gate: opts?.evidence?.invocationHook ? opts.gate : undefined,
-      ...(opts?.remainingMs !== undefined ? { overallCeilingMs: Math.min(opts.remainingMs, DEFAULT_FILE_HANG_BUDGET_MS) } : {}),
+      ...(opts?.remainingMs !== undefined ? { overallCeilingMs: Math.min(opts.remainingMs, LISTING_LIMIT_MS) } : {}),
     });
     return files;
   } catch (error) {
     if (error instanceof GateInvocationRefusal) throw error;
+    throwIfStopped(); // a listing that was stopped is not a runner that cannot list
     return null;
   } finally { rmSync(dir, { recursive: true, force: true }); } // OBS-1155: the listing directory is the capture's alone, listed or not
 }
@@ -1004,7 +1171,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           discoveredAt: Date.now(), files,
         }, null, 2) + "\n");
         writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
-        spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
+        spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)}${outputFileOption(configuredCommand, cwd, reportPath)}`;
         const hangBudget = {
           changedPaths: opts.changedPaths,
           baselineDurations: opts.baselineDurations?.map(d => ({ ...d, file: toManifestPath(d.file, cwd) })),
@@ -1047,7 +1214,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
             throw new Error("single fork retry discovery does not match the stranded set");
           writeFileSync(join(dir, `test-manifest-expected-${nonce}.json`), JSON.stringify({ nonce, files: stranded,
             firstNonce: recovery.firstNonce, listingCommand: listed.listing, verification }, null, 2) + "\n");
-          spawnedCommand = `${retryCommand}${listed.separator} --reporter=${shq(reporterPath)} --outputFile=${shq(reportPath)}`;
+          spawnedCommand = `${retryCommand}${listed.separator} --reporter=${shq(reporterPath)}${outputFileOption(configuredCommand, cwd, reportPath)}`;
           invoked = await verificationPhase("continuation", nonce, reportPath, () => runManifestedTest(spawnedCommand, cwd, {
             phase: "continuation", configuredCommand,
             evidence, manifest: stranded, nonce, reportPath, env,
@@ -1072,6 +1239,10 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         // A matched report already names the fresh failures and their evidence. Raw output carries
         // both halves and belongs in the invocation artifacts.
         const compared = verdict.meta.killTextRead === true;
+        const ended = invoked.report?.certificate;
+        // Row 620: every file ran to its end, and the failures it names are all there were. With `--bail` vitest stops in a file.
+        const completeReport = !recovery && invoked.report?.nonce === nonce && files.every((file) => file in invoked.report!.completed)
+          && ended?.errors === 0 && ended.interrupted !== true && ended.suiteErrors === 0 && !ended.diagnostics?.length;
         if (compared && recovery) verdict.details = `single fork retry ${nonce} after ${recovery.firstNonce}: ${verdict.details}`;
         // Preserve the validator's verdict and classification when the report could not be compared.
         const evidenceReceipt = invoked.evidenceReceipt;
@@ -1098,7 +1269,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts, pass: verdict.pass, kind: verdict.kind,
           details: verdict.details + (invoked.timeout ? `\ntimeout: ${describeTimeout(invoked.timeout)}` : "") + interrupted + diagnostics,
           classification: verdict.meta.classification as "infra" | "regression" | undefined,
-          meta: { ...verdict.meta, nonce, manifest: files, manifestPath, listingCommand: invocation.listing, verification,
+          meta: { ...verdict.meta, ...(completeReport && !verdict.pass ? { completeReport } : {}), nonce, manifest: files, manifestPath, listingCommand: invocation.listing, verification,
             ...(recovery ? { recovery, retryable: false } : {}), ...(interruptions.length ? { interruptions } : {}),
             ...(!verdict.pass && failureWindows.length ? { failureWindows: compared
               ? failureWindows.filter(window => (verdict.meta.failingFiles as string[]).includes(window.file)) : failureWindows } : {}),

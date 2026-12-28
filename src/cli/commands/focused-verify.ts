@@ -10,7 +10,7 @@ import {
 import { isPidLive } from "../../run/lock.js";
 
 const workerHead = async (cwd: string): Promise<string> => {
-  const { stdout } = await promisify(execFile)("git", ["--no-replace-objects", "rev-parse", "--verify", "HEAD"], { cwd, timeout: 5_000 });
+  const { stdout } = await promisify(execFile)("git", ["--no-replace-objects", "rev-parse", "--verify", "HEAD"], { cwd, timeout: 30_000 });
   return stdout.trim();
 };
 

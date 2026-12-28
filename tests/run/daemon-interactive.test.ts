@@ -539,10 +539,8 @@ describe("daemon v1.2 interactive workers (fake adapter, zero tokens)", () => {
     );
     const driver = stagedInteractiveDriver(repo, "run-bound", "T1", [
       "",
-      `TICKMARKR_RESULT_<NONCE> {"ok":true, "summary": "x`,
-      `TICKMARKR_RESULT_<NONCE> {"ok":true, "summary": "x`,
-      `TICKMARKR_RESULT_<NONCE> {"ok":true, "summary": "x`,
-      `TICKMARKR_RESULT_<NONCE> {"ok":true, "summary": "x`,
+      // The looks that find the pane still (row 618), the two re-reads, and some to spare.
+      ...Array.from({ length: 12 }, () => `TICKMARKR_RESULT_<NONCE> {"ok":true, "summary": "x`),
       `TICKMARKR_RESULT_<NONCE> {"ok":true,"summary":"would need three retries","deviations":[]}`,
     ]);
     await runDaemon(repo, { adapters: [fake], runId: "run-bound", driver });
@@ -550,9 +548,8 @@ describe("daemon v1.2 interactive workers (fake adapter, zero tokens)", () => {
     // 3s version flaked the v1.68.0 release and its 10s replacement stayed in the same
     // uncontrolled class (CI runners measured 3166ms for overhead + two 1s settles at calm load).
     // The real fences need no stopwatch: cause is malformed-trailer, NOT stall-timeout (settle
-    // retries never ate the 0.05m stall window), and the staged good trailer at read 6 was never
-    // reached (re-reads bounded at two) — a third re-read would consume it and flip this outcome
-    // to done. Runaway is bounded by the test's own budget.
+    // retries never ate the 0.05m stall window), and the staged good trailer behind them was never
+    // reached: re-reads without a bound would consume it and flip this outcome to done. Runaway is bounded by the test's own budget.
     const wr = Journal.open(repo, "run-bound").read().find((e) => e.event === "worker-result");
     expect(wr?.data.ok).toBe(false);
     expect(wr?.data.summary).toBe(UNPARSEABLE_TRAILER_SUMMARY);

@@ -7,8 +7,10 @@
 // unreadable probe leaves the seat retired. A plain resume or a recheck without review probes nothing (the caller).
 import { configuredEndpoints, probeEndpoint } from "../adapters/provider-endpoint.js";
 import { probeModels, readDoctor, writeDoctor } from "../adapters/registry.js";
-import { INVENTORY_BLOCKS, type AuthHealth, type ModelAuth, type WorkerAdapter } from "../adapters/types.js";
+import { INVENTORY_BLOCKS, type AuthHealth, type BillingChannel, channelKey, type ModelAuth, type WorkerAdapter } from "../adapters/types.js";
 import type { TickmarkrConfig } from "../config/config.js";
+import { usageLimitStrike, whyRetired } from "../gates/usage-limit.js";
+import { sameModel } from "../route/complexity.js";
 import type { JournalEvent } from "./journal.js";
 
 export const SEAT_READMIT_EVENT = "review-seat-readmit";
@@ -46,9 +48,25 @@ export function productionSeatProbes(cfg: TickmarkrConfig, repoRoot: string, ada
   };
 }
 
-/** The retired seats of a run tally (two or more strikes), in tally order. */
+/** The retired seats of a run tally (two missing verdicts, or a usage limit that has not ended), in tally order. */
 export const retiredSeats = (tally: ReadonlyMap<string, readonly string[]>): string[] =>
-  [...tally].filter(([, causes]) => causes.length >= 2).map(([seat]) => seat);
+  [...tally].filter(([, causes]) => whyRetired(causes) !== undefined).map(([seat]) => seat);
+
+/**
+ * The strikes one `review-no-verdict` row records: the seat's own, and for a usage limit one for each seat of `pool` that runs the
+ * same model there. The limit is the model's on that account, and a name for it can have come with a later doctor or configuration.
+ */
+export function strikesOf(row: Readonly<Record<string, unknown>>, pool: readonly BillingChannel[] = []): { seat: string; cause: string }[] {
+  const seat = String(row.reviewer);
+  if (row.cause !== "usage-limit") return [{ seat, cause: String(row.cause) }];
+  const cause = usageLimitStrike(typeof row.resetsAt === "string" ? row.resetsAt : undefined);
+  const at = seat.indexOf(":"), adapter = seat.slice(0, at);
+  // A name whose model nobody knew then can be known by now.
+  const identity = typeof row.limitedModel === "string" ? row.limitedModel : pool.find((channel) => channelKey(channel) === seat)?.identity;
+  const limited = { adapter, model: seat.slice(at + 1), ...(identity === undefined ? {} : { identity }) } as BillingChannel;
+  const alike = pool.filter((channel) => channel.adapter === adapter && sameModel(channel, limited)).map(channelKey);
+  return [...new Set([seat, ...alike])].map((name) => ({ seat: name, cause }));
+}
 
 /**
  * Records a readmitted seat's fresh verdict where probe verdicts live (D-2187 add.132): merged into doctor.json for

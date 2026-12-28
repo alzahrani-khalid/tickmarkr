@@ -10,7 +10,7 @@ import { gitSync } from "../../run/git.js";
 import { integrationAnchor } from "../../run/daemon.js";
 import { grantableRepairPath } from "../../run/repair-disposition.js";
 import { separabilityConflicts, surfaceErrors, taskBudgetErrors } from "../../compile/collateral.js";
-import { GATE_NAMES, type GateName, type Task } from "../../graph/schema.js";
+import { GATE_NAMES, type GateName, type RunGraph, type Task } from "../../graph/schema.js";
 import { applyScopeAmendments, bindingToken, captureOwedCheck, engagementComparable, engagementReleased, parseBindingToken, pendingScopeGrants, projectScopeGrant, recordedReviewLimit, physicalLine, removedTasks, replayScopeAmendments, scopeDefinitionHash, snapshotDefinitions, ATTEMPT_CAP_RELEASE, GATE_SATISFIED_RELEASE, Journal, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, type DecisionBinding, type JournalEvent } from "../../run/journal.js";
 
 export const APPROVAL_DISPOSITIONS = ["dispatch", "waive-gate", "re-dispatch", "fund-fixed-attempt", "fresh-budget"] as const;
@@ -41,7 +41,7 @@ export function approvalDispositionForRelease(release: unknown): ApprovalDisposi
 import { acquireApprovalSerialization, runLockOwner, tryAcquireGraphProjection } from "../../run/lock.js";
 
 import { permittedDecisionVerbs, type DecisionVerb } from "../../run/decision-verbs.js";
-import { newestPark, type NewestPark } from "../../run/newest-park.js";
+import { isTombstoneTask, newestPark, type NewestPark } from "../../run/newest-park.js";
 export { isTombstonePark, newestPark, type NewestPark } from "../../run/newest-park.js";
 import { grantSlotFiles, readFilesValue, scopeFoldAdvice } from "../files-flag.js";
 import { DEFAULT_ON_RED, parseOnRed, RECHECK_ENACTS, type OnRed } from "../../run/recheck-disposition.js";
@@ -163,7 +163,7 @@ export function approvalEnactment(token: ApprovalDisposition, run: ApprovalRunOw
 
 /** The production command registered in COMMANDS; its returned bytes are what the CLI prints. */
 export async function approve(argv: string[], cwd = process.cwd()): Promise<string> {
-  const { runId, taskId, by, reason, ruling, waive, uphold, recheck, onRed, reviewRoundCeiling, files, park: namedPark, gate: namedGate } = parseArgs(argv);
+  const { runId, taskId, by, reason, ruling, waive, uphold, recheck, onRed, reviewRoundCeiling, files, park: namedPark, gate: namedGate, definition } = parseArgs(argv);
   const decisions = [waive, uphold, recheck].filter(Boolean).length;
   if (decisions > 1) throw new Error("--waive, --uphold and --recheck are different decisions — pass one");
   // OBS-1178: the decision binds at COMMAND time — to the named --park, else to the park (or, for a
@@ -190,6 +190,16 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
   if (status === undefined) {
     throw new Error(`task ${taskId} has no events in run ${runId} — unknown task or never dispatched`);
   }
+  // A park and its token can outlive a change of the task itself (resume --graph-changed), so a decision may also name the task.
+  const decided = taskOnRun(cwd, history, taskId, definition === undefined);
+  if (definition !== undefined && (decided === undefined || scopeDefinitionHash(decided) !== definition)) {
+    throw new Error(`refusing ${taskId} in ${runId}: its task is not the one --definition names any more — nothing appended; look at it again`);
+  }
+  // Recorded too: the task can also be compiled into another one after this row, before a resume enacts it (decisionsForAnotherTask).
+  const forTask = definition === undefined ? {} : { definition };
+  const refuseRetired = (): void => { // it can have become one since it parked or failed, whatever on
+    if (decided && isTombstoneTask(decided)) throw new Error(`task ${taskId} is a tombstone now (${decided.title}) — permanent by design; no verb releases it`);
+  };
   const refuseFiles = (why: string): never => {
     throw new Error(`refusing --files for ${taskId}: ${files?.join(",")} — ${why}`);
   };
@@ -198,6 +208,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
   // integration base owns verified-able work; --recheck re-gates that tree with no worker. Any other
   // verb on a failed task, or a recheck over nothing landed, is refused naming why.
   if (status === "failed" && recheck) {
+    refuseRetired();
     if (namedGate !== undefined) throw new Error(`--gate names a parked failed gate; task ${taskId} is failed — bind its recheck with --park <failure token>`);
     const { events: failedEvents, sourceIndexes: failedIndexes } = readJournalEvents(journal);
     const failure = requireBound(runId, taskId, bound, newestFailure(failedEvents, taskId, failedIndexes), "failure");
@@ -207,7 +218,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     }
     journal.appendApproval(taskId, {
       by, ...(reason ? { reason } : {}), ...rulingField(ruling), via: "cli", release: RECHECK_RELEASE,
-      recheckedRef: ahead.ref, commitsAhead: ahead.count, failure, onRed,
+      recheckedRef: ahead.ref, commitsAhead: ahead.count, failure, onRed, ...forTask,
       ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
     });
     return disposition(cwd, journal, "re-dispatch", `re-checking failed ${taskId} in ${runId} — by ${by}; ${ahead.count} commit(s) on ${ahead.ref} ahead of ${ahead.base}; no worker funded`, serialization.contended, RECHECK_ENACTS[onRed]);
@@ -221,6 +232,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
   // fresh attempt budget. The closed daemon-issued kind, never a human prose string, controls release.
   const { events, sourceIndexes } = readJournalEvents(journal);
   const park = newestPark(events, taskId, sourceIndexes);
+  if (!park?.tombstone) refuseRetired();
   const lastHuman = park === undefined ? undefined : events[park.index];
   const capPark = park?.kind === ATTEMPT_CAP_RELEASE;
   const gateFailPark = park?.kind === "gate-fail";
@@ -328,7 +340,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     };
     if (scopeRequest) {
       journal.appendApproval(taskId, {
-        by, ...(reason ? { reason } : {}), ...rulingField(ruling), via: "cli", release: "scope-request", park: parkBinding,
+        by, ...(reason ? { reason } : {}), ...rulingField(ruling), via: "cli", release: "scope-request", park: parkBinding, ...forTask,
         ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }), // OBS-1083
         amendment,
       });
@@ -352,6 +364,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       release: REVIEW_UPHELD_RELEASE,
       gate: "review",
       park: parkBinding,
+      ...forTask,
       ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
       ...(amendment === undefined ? {} : { amendment, deferred: true }),
     });
@@ -371,6 +384,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       release: RECHECK_RELEASE,
       onRed, // row 413 (D-2187 add.69): the red battery's disposition, recorded where the daemon reads it
       park: parkBinding,
+      ...forTask,
       // OBS-1084: failedGate names the runner report for every recheck. Authoring rechecks additionally
       // carry gate so their durable release row identifies the red tool gate that made recheck admissible.
       ...(failedGate ? { failedGate } : {}),
@@ -394,13 +408,14 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     // the row so every later fold reads the same table whatever process or checkout it runs in.
     let byName = "unknown";
     let declared: Array<{ key: string; vendor: string }> | undefined;
-    let owedTask: { acceptance?: unknown; files?: unknown } | undefined;
+    // The task --definition was checked against: a compile since then must not put another one's criteria on this waiver.
+    let owedTask: { acceptance?: unknown; files?: unknown } | undefined = definition === undefined ? undefined : decided;
     try {
       const cfg = loadConfig(cwd);
       byName = integrationBranch(cfg, runId);
       declared = allAdapters().flatMap((a) => a.channels(cfg)).map((c) => ({ key: channelKey(c), vendor: c.vendor }));
     } catch { /* an unreadable config binds no range and declares no seat: unknown */ }
-    try { owedTask = loadGraph(cwd).tasks.find((t) => t.id === taskId); } catch { /* recorded as unknown criteria and scope */ }
+    try { owedTask ??= loadGraph(cwd).tasks.find((t) => t.id === taskId); } catch { /* recorded as unknown criteria and scope */ }
     const integration = integrationBase(journal.read(), () => byName);
     const owed = captureOwedCheck({
       cwd, runId, taskId, gate: failedGate as GateName, events, acceptance: owedTask?.acceptance, files: owedTask?.files, declared,
@@ -417,6 +432,7 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
       release: GATE_SATISFIED_RELEASE,
       gate: failedGate,
       park: parkBinding,
+      ...forTask,
       ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
       obligation,
     });
@@ -447,12 +463,27 @@ export async function approve(argv: string[], cwd = process.cwd()): Promise<stri
     ...(reviewRoundCeiling === undefined ? {} : { reviewRoundCeiling }),
     ...(capPark ? { release: ATTEMPT_CAP_RELEASE } : {}),
     park: parkBinding,
+    ...forTask,
   });
   const token = capPark ? "fresh-budget" : "dispatch";
   return disposition(cwd, journal, token, `approved ${taskId} in ${runId} — by ${by}${scopeRefusal ? "; scope expansion refused, files[] unchanged" : ""}`, serialization.contended);
   } finally {
     serialization.release();
   }
+}
+
+/** The task as the run has it now; undefined when the project's graph is not the one the run is on, or `optional` and unreadable. */
+function taskOnRun(cwd: string, events: JournalEvent[], taskId: string, optional = false): Task | undefined {
+  const onRun = (graph: RunGraph): boolean => engagementComparable(events, graphDefinitionHash(graph)).comparable;
+  const read = (): RunGraph | undefined => {
+    try { return loadGraph(cwd); } catch (error) { if (optional) return undefined; throw error; }
+  };
+  const loaded = read();
+  if (loaded === undefined) return undefined;
+  const granted = (): RunGraph | undefined => {
+    try { return [replayScopeAmendments(loaded, events)].find(onRun); } catch { return undefined; }
+  };
+  return (onRun(loaded) ? loaded : granted())?.tasks.find(({ id }) => id === taskId);
 }
 
 /**
@@ -638,6 +669,8 @@ interface ParsedArgs {
   park?: DecisionBinding | "malformed";
   /** OBS-1178: `--gate <gate>` — the failed gate the bound park must carry. */
   gate?: string;
+  /** `--definition <id>` — the task the person decided on, as the park's entry in `status --json` names it. */
+  definition?: string;
   runId: string;
   taskId: string;
   by: string;
@@ -655,7 +688,7 @@ interface ParsedArgs {
 /** Row 419: the decision row's `ruling` field — absent when none was passed. */
 const rulingField = (ruling: readonly string[]): { ruling?: string[] } => ruling.length ? { ruling: [...ruling] } : {};
 
-const USAGE = "usage: tickmarkr approve <run-id> <task-id> [--park <line>@<ts>] [--gate <gate>] [--files <glob,…>] [--waive|--uphold|--recheck [--on-red <park|repair>]] [--review-rounds <positive-integer>] [--by <name>] [--reason <text>] [--ruling <text>]…";
+const USAGE = "usage: tickmarkr approve <run-id> <task-id> [--park <line>@<ts>] [--gate <gate>] [--definition <id>] [--files <glob,…>] [--waive|--uphold|--recheck [--on-red <park|repair>]] [--review-rounds <positive-integer>] [--by <name>] [--reason <text>] [--ruling <text>]…";
 
 // hand-parsed argv — no CLI framework (house style). Positionals are runId then taskId; decision,
 // ceiling, actor and reason are flags. Throws usage on missing positionals (mirrors resume.ts/unlock.ts).
@@ -664,6 +697,7 @@ function parseArgs(argv: string[]): ParsedArgs {
   let files: string[] | undefined;
   let park: ParsedArgs["park"];
   let gate: string | undefined;
+  let definition: string | undefined;
   let by: string | undefined;
   let reason: string | undefined;
   const ruling: string[] = [];
@@ -684,6 +718,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     } else if (a === "--gate") {
       gate = argv[++i];
       if (!gate || !(GATE_NAMES as readonly string[]).includes(gate)) throw new Error(`--gate requires one of ${GATE_NAMES.join(", ")}`);
+    } else if (a === "--definition") {
+      definition = argv[++i];
+      if (!definition) throw new Error("--definition requires the id `tickmarkr status --json` gives the park");
     } else if (a === "--by") {
       by = argv[++i];
       if (!by) throw new Error(USAGE);
@@ -709,14 +746,18 @@ function parseArgs(argv: string[]): ParsedArgs {
         throw new Error("--review-rounds must be a positive integer");
       }
       reviewRoundCeiling = Number(value);
+    } else if (a.startsWith("-")) {
+      // Ignored, a mistyped --waive would be recorded as a plain approval, and --by=Ann under another name.
+      throw new Error(`approve does not know ${a} — nothing appended; ${USAGE}`);
     } else {
       positionals.push(a);
     }
   }
-  const [runId, taskId] = positionals;
+  const [runId, taskId, ...more] = positionals;
   if (!runId || !taskId) {
     throw new Error(USAGE);
   }
+  if (more.length > 0) throw new Error(`approve takes one task, and was also given ${more.join(" ")} — nothing appended; ${USAGE}`);
   if (onRed !== undefined && !recheck) throw new Error(`--on-red applies only to --recheck; ${USAGE}`);
-  return { runId, taskId, by: by ?? currentActor(), reason, ruling, waive, uphold, recheck, onRed: onRed ?? DEFAULT_ON_RED, reviewRoundCeiling, files, park, gate };
+  return { runId, taskId, by: by ?? currentActor(), reason, ruling, waive, uphold, recheck, onRed: onRed ?? DEFAULT_ON_RED, reviewRoundCeiling, files, park, gate, definition };
 }
