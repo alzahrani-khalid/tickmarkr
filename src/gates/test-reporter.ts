@@ -3,7 +3,7 @@ import { FAILURE_HEAD_BYTES } from "./host-fault.js";
 /** Loaded by the configured Vitest process. Atomic snapshots expose live lifecycle records to
  * the supervisor; only onTestRunEnd emits the terminal record. This is a completeness protocol,
  * not authentication against the installed runner (which the gate already trusts). */
-export function testReporterSource(capture?: { path: string; nonce: string }): string {
+export function testReporterSource(capture?: { path: string; nonce: string; titles?: true; only?: string }): string {
   // A capture binds its destination in the reporter passed to the parent CLI. No timing sink
   // is exported to the tests or to a nested runner they launch.
   return String.raw`
@@ -14,6 +14,12 @@ export default class TickmarkrReporter {
     this.report = { nonce: ${capture ? JSON.stringify(capture.nonce) : "process.env.TICKMARKR_TEST_NONCE"}, requested: [], started: {}, completed: {}, duplicateCompletions: [], fileDurations: {} };
     this.path = ${capture ? JSON.stringify(capture.path) : "process.env.TICKMARKR_TEST_REPORT"};
     this.cwd = realpathSync(process.cwd());
+  }
+  // Every enclosing suite and the test, kept apart: joined, a title that merely ends in another one looks like it.
+  titlePath(test) {
+    const names = [];
+    for (let task = test; task && task.type !== 'module'; task = task.parent) names.unshift(task.name);
+    return names;
   }
   file(module) { return relative(this.cwd, module.moduleId).split(sep).join('/'); }
   failureHead(error) {
@@ -48,8 +54,15 @@ export default class TickmarkrReporter {
     writeFileSync(this.path + '.tmp', JSON.stringify(this.report));
     renameSync(this.path + '.tmp', this.path);
   }
-  onTestRunStart(specifications) {
+${capture?.only === undefined ? "" : String.raw`  // This launch may run one file, once, in this checkout. The runner says what it selected before it starts any of it,
+  // whatever filter, configuration, project or package chose it, and names each file again before loading it. One too
+  // old to say so is stopped as well.
+  onInit(vitest) { if (!(Number.parseInt(vitest?.version, 10) >= 3)) process.exit(1); }
+  bound(modules) { if (modules.length !== 1 || modules[0].moduleId !== ${JSON.stringify(capture.only)}) process.exit(1); }
+  onTestModuleQueued(module) { this.bound([module]); }
+`}  onTestRunStart(specifications) {
     this.report.requested = specifications.map(s => this.file(s));
+    ${capture?.only === undefined ? "" : "this.bound(specifications);"}
     // The files-only CLI listing has no scheduling information. These are the resolved
     // specifications the pool will consume, including per-file pool overrides.
     this.report.scheduling = Object.fromEntries(specifications.filter(s => s.project?.config && typeof s.pool === 'string')
@@ -72,6 +85,8 @@ export default class TickmarkrReporter {
     // describe.skipIf gate) is recorded as SKIPPED — present in the lifecycle, but never as
     // executed test-body success. 'passed'/'failed' executed; anything else did not run.
     const tests = { passed: 0, failed: 0, skipped: 0 };
+    // Only a launch that names its tests asks for their titles; a full run would repeat thousands on every save.
+    const passedTitles = ${capture?.titles ? "[]" : "undefined"};
     for (const test of module.children.allTests()) {
       const state = test.result().state;
       if (state === 'failed') {
@@ -84,7 +99,7 @@ export default class TickmarkrReporter {
           evidence.push(this.evidence(name, errors));
           failures.push(...(errors.length ? errors.map(e => 'FAIL ' + file + ' > ' + test.fullName + ': ' + e?.message) : ['FAIL ' + file + ' > ' + test.fullName]));
         }
-      } else if (state === 'passed') tests.passed++;
+      } else if (state === 'passed') { tests.passed++; passedTitles?.push(this.titlePath(test)); }
       else tests.skipped++;
     }
     if (failed && !failures.length) failures.push('FAIL ' + file);
@@ -94,11 +109,12 @@ export default class TickmarkrReporter {
       this.report.fileDurations[JSON.stringify([file, project])] = { file, project, durationMs, status, ...(failed ? { failed: true } : {}) };
     }
     if (file in this.report.completed) this.report.duplicateCompletions.push(file);
-    this.report.completed[file] = { at: Date.now(), status, failures, tests, recordedTests, ...(evidence.length ? { evidence, failureHeads } : {}) };
+    this.report.completed[file] = { at: Date.now(), status, failures, tests, recordedTests, ...(passedTitles ? { passedTitles } : {}), ...(evidence.length ? { evidence, failureHeads } : {}) };
     this.save();
   }
   onTestRunEnd(modules, errors, reason) {
-    const failed = reason === 'failed' || errors.length > 0 || Object.values(this.report.completed).some(c => c.status === 'failed');
+    // A run somebody stopped ends with its own reason, and the files it never reached are missing, not failed.
+    const failed = (reason !== undefined && reason !== 'passed') || errors.length > 0 || Object.values(this.report.completed).some(c => c.status === 'failed');
     // Collection failures can reach run end without a module start/end event. Keep their
     // identity as diagnostics, without inventing lifecycle records or changing the verdict.
     const loadErrors = modules.flatMap(module => module.errors().map(e => this.file(module) + ': ' + e.message));

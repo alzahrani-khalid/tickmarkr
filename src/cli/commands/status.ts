@@ -58,7 +58,7 @@ import {
 import { ADJUDICATOR_INDEPENDENCE_CAUSE } from "../../run/recheck-disposition.js";
 import { poolExcludedPark } from "../../run/pool-exclusion.js";
 import { isPidLive, runLockRunId, runStatusLine } from "../../run/lock.js";
-import { hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF_TEXT, type GateOutcomeKind } from "../../run/outcome.js";
+import { answeredByCandidate, hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF_TEXT, type GateOutcomeKind } from "../../run/outcome.js";
 import { desiredPanes } from "../../run/reconcile.js";
 import { normalizeStallSnapshot } from "../../run/stall.js";
 import { formatSpan, wallBudget, wallBudgetFacts } from "../../run/wall-budget.js";
@@ -1051,7 +1051,7 @@ const verifyClaim = (
   const tip = tipPhase ? tipVerifyText(tipPhase) : verdict === "passed" && Array.isArray(proof?.gates)
     && proof.gates.some(g => g?.tipOnly === true) ? "tip-only test passed"
     : verdict === "failed" && proof?.tipOnlyTestFailed === true ? "tip-only test failed"
-    : verdict ? `verify ${verdict}` : undefined;
+    : verdict ? `verify ${verdict}${verdict === "passed" ? answeredByCandidate(proof) : ""}` : undefined;
   if (!isUnconfiguredProof(end?.data.testProof)) return tip;
   if (verdict === "unrecorded" && !tipPhase) return `test ${UNCONFIGURED_PROOF_TEXT}`;
   return `test ${UNCONFIGURED_PROOF_TEXT}${tip ? ` · ${tip}` : ""}`;

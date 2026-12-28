@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import { channelKey, shq, type WorkerAdapter } from "../adapters/types.js";
 import { compileNative } from "../compile/native.js";
@@ -21,6 +21,7 @@ import { classifyFailureOutput } from "./baseline.js";
 import { operationFactsAtHead, readOperationFacts } from "./operation-facts.js";
 import { isVitestTestCommand, manifestChildEnv, readTestReport, singleForkRetryCommand, toManifestPath } from "./test-manifest.js";
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
+import { bodiesElsewhere, escapeRegExp, npmForwarded, type OracleRunner, regularLanding, runSharedOracles } from "./oracle-batch.js";
 
 // Fable F4: acceptance judge shares review's 900s timeout — 300s default killed frontier judges on cap-sized diffs.
 export const JUDGE_TIMEOUT_MS = 900_000;
@@ -123,13 +124,6 @@ const isCommand = (a: AcceptanceItem): a is CommandOracle => typeof a === "objec
 const isTest = (a: AcceptanceItem): a is TestOracle => typeof a === "object" && a.oracle === "test";
 const isJudge = (a: AcceptanceItem) => typeof a === "string" || (typeof a === "object" && a.oracle === "judge");
 
-// npm/yarn/pnpm/npx script wrappers need `--` to forward -t to the underlying vitest/jest runner; a bare
-// runner (vitest/jest) takes -t directly. -t is the shared testNamePattern shorthand both honor.
-// OBS-62: vitest -t treats the name as a regex — escape metachars so a verbatim-titled test matches.
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 // v1.89 T6: Vitest applies -t to the runner-visible full name (enclosing describe titles and the test
 // title, space-joined). Escaping preserves literal criteria; the leaf anchor makes trailing-title
 // equality, rather than substring containment, the named-test contract.
@@ -159,23 +153,6 @@ export function testFiltered(testCmd: string, name: string): string {
 // two-argument form: a criterion with no suite file, and the eval harness.
 const fileFiltered = (base: string, file: string, name: string): string =>
   `${base} ${shq(file)} -t ${shq(testFilterPattern(name))}`;
-// The forwarding separator, decided on shell WORDS — the test gate's tokenizer (test-manifest.ts shellTokens/words,
-// unexported) beside its unquoting — never on the raw text: behind any `NAME=value` assignments (whose value, even
-// ` -- `, is not a word of the command), an npm manager word, bare, quoted or escaped, gets ONE `--` unless a later
-// word already is `--` (bare, quoted or escaped). npx, pnpm, yarn and a direct runner forward their arguments as they
-// are. Both runners' branches append through it; the Vitest branch asks the gate's parser only whether the reporter
-// can be forwarded at all (V5), since that parser's own separator reads the raw text.
-const SHELL_TOKEN = /(?:[^\s'"\\&|;<>]+|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+|[&|;<>]+/g;
-const unquoted = (token: string): string => token.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
-  (_all, single, double, escaped) => single ?? (double !== undefined ? double.replace(/\\(["\\$`])/g, "$1") : escaped));
-function npmForwarded(testCmd: string): string {
-  const raw = testCmd.match(SHELL_TOKEN) ?? [];
-  let manager = 0;
-  while (/^[A-Za-z_]\w*=/.test(raw[manager] ?? "")) manager++;
-  const argv = raw.slice(manager).map(unquoted);
-  return argv[0] === "npm" && !argv.includes("--") ? `${testCmd} --` : testCmd;
-}
-
 export interface VitestListedTest {
   name: string;
   file: string;
@@ -397,12 +374,8 @@ async function landedTestOracle(testCmd: string, title: string, landing: string,
   const unverified = (why: string, output = ""): OracleRun => ({ failure: "unverified", output, result: { gate: "acceptance", pass: false,
     details: `oracle failed: ${label} — ${why}; unverified, failing closed`,
     meta: { cause: "oracle-execution", classification: "infra", infra: true, retryable: false } } });
-  const path = resolve(worktree, landing);
-  const within = relative(worktree, path);
-  let regular = false;
-  try { regular = !within.startsWith("..") && !isAbsolute(within) && lstatSync(path).isFile(); }
-  catch { /* absent */ }
-  if (!regular) return work("absent", `suite file ${landing} is absent from the worktree or is not a regular file; the test command never started`);
+  const within = regularLanding(worktree, landing);
+  if (within === undefined) return work("absent", `suite file ${landing} is absent from the worktree or is not a regular file; the test command never started`);
   if (!isVitestTestCommand(testCmd, worktree)) {
     return countedTestRun(label, title, await oracleShell(fileFiltered(npmForwarded(testCmd), landing, title), worktree, opts)) ?? passed;
   }
@@ -433,13 +406,7 @@ async function landedTestOracle(testCmd: string, title: string, landing: string,
     if (!report) return unverified(`the per-file report carries nonce "${raw.nonce}", not this invocation's`, output);
     if (report.certificate?.exitCode !== 0) return unverified("the per-file report never reached its run-end certificate with exit 0", output);
     const key = toManifestPath(within, worktree);
-    // a module completed more than once (one path in several projects) keeps only its LAST counters, so its record
-    // cannot show that no earlier completion ran a body: it counts as run.
-    const repeated = new Set(report.duplicateCompletions ?? []);
-    const elsewhere = [...new Set([...Object.keys(report.started), ...Object.keys(report.completed)])].filter((file) => {
-      const t = report.completed[file]?.tests;
-      return file !== key && (repeated.has(file) || !t || t.passed + t.failed > 0);
-    }).sort();
+    const elsewhere = bodiesElsewhere(report, key);
     if (elsewhere.length) return work("elsewhere", `the runner's per-file report shows a test body run outside ${landing}, in ${elsewhere.join(", ")} — only ${landing} can satisfy this criterion`, output);
     if (!((report.completed[key]?.tests?.passed ?? 0) > 0)) return work("untitled", `the runner's per-file report shows no passing test of that title in ${landing}`, output);
     return passed;
@@ -585,6 +552,20 @@ async function acceptanceGateFresh(
       failure: run.failure!, output: run.output,
     } });
   };
+  // ORACLE-BATCH: named tests that share a suite file share one launch. What runs between two tests can change what the
+  // second one sees, so a launch never reaches past a command or a test of another file. Each group is tried once.
+  const shared = new Map<number, { passed: boolean } | { blocked: ShResult }>();
+  const share = async (from: number, landing: string, testCmd: string) => {
+    const group: Array<[number, TestOracle]> = [];
+    for (let i = from; i < task.acceptance.length; i++) {
+      const item = task.acceptance[i]!;
+      if (isCommand(item) || (isTest(item) && item.landing !== landing)) break;
+      if (isTest(item)) group.push([i, item]);
+    }
+    const run: OracleRunner = (command, env) => oracleShell(command, worktree, opts, false, env);
+    const result = await runSharedOracles(testCmd, group.map(([, item]) => item.test), landing, worktree, run);
+    for (const [i, item] of group) shared.set(i, "blocked" in result ? result : { passed: result.passed.has(item.test) });
+  };
   for (const [index, a] of task.acceptance.entries()) {
     if (cancelled) break;
     if (isCommand(a)) {
@@ -596,6 +577,17 @@ async function acceptanceGateFresh(
       if (!opts.testCmd) {
         record(index, a, { failure: "no-runner", output: "", result: { gate: "acceptance", pass: false,
           details: `oracle failed: test "${a.test}" — no test command configured to run it (failing closed)` } });
+        continue;
+      }
+      if (a.landing !== undefined && !shared.has(index)) await share(index, a.landing, opts.testCmd);
+      const proof = shared.get(index) ?? { passed: false };
+      const where = a.landing === undefined ? "" : ` in ${a.landing}`;
+      if ("blocked" in proof) {
+        record(index, a, oracleExecutionFailure(`test "${a.test}"${where}`, proof.blocked));
+        continue;
+      }
+      if (proof.passed) {
+        passedDet.push(`✓ test: ${a.test} (exit 0)${where}`);
         continue;
       }
       // queue row 179: a declared suite file is the only file that can satisfy its criterion.

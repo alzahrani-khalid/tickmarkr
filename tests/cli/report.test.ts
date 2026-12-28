@@ -9,7 +9,7 @@ import { validateGraph } from "../../src/graph/schema.js";
 import { cellWidth } from "../../src/tui/cockpit/width.js";
 import { recordFatalRunEnd } from "../../src/run/daemon.js";
 import { Journal, type JournalEvent } from "../../src/run/journal.js";
-import { wallBudget, WALL_PRIORITY } from "../../src/run/wall-budget.js";
+import { wallBudget, wallBudgetFacts, WALL_PRIORITY, type WallBucket } from "../../src/run/wall-budget.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
 // v1.53 T5: supersession renders in the report header on BOTH runs — `superseded by` from the prior
@@ -155,9 +155,11 @@ describe("OBS-1201 disjoint wall budget", () => {
   // The same parse for every surface: "<bucket>[:**] <span> (<pct>%) · task-time <span>".
   const bucketsOf = (out: string) => Object.fromEntries(WALL_PRIORITY.map((bucket) => {
     const match = new RegExp(`(?:^|[\\s*])${bucket}(?::\\*\\*)?\\s+(\\d[\\dhms ]*?) \\(\\d+%\\) · task-time (\\d[\\dhms ]*?)(?: ·|$)`, "mu").exec(out);
-    expect(match, `${bucket} in\n${out}`).not.toBeNull();
-    return [bucket, { exposed: seconds(match![1]!), task: seconds(match![2]!) }];
-  }));
+    // A bucket that is named only when it holds something is absent here, never a zero this test would miss.
+    if (!match) return [bucket, undefined];
+    return [bucket, { exposed: seconds(match[1]!), task: seconds(match[2]!) }];
+  }).filter((entry): entry is [WallBucket, { exposed: number; task: number }] => entry[1] !== undefined));
+  const zero = Object.fromEntries(WALL_PRIORITY.map((bucket) => [bucket, 0])) as Record<WallBucket, number>;
   const residualOf = (out: string) => seconds(/residual(?::\*\*)?\s+(\d[\dhms ]*?) \(\d+%\)/mu.exec(out)![1]!);
 
   test("production report/status partitions a hundred-second journal as interruption10 test40 semantics10 worker20 queue5 other-gate5 residual10 versus concurrent task-hours, so copied evidence adding service or wall buckets exceeding one hundred fails", async () => {
@@ -174,19 +176,19 @@ describe("OBS-1201 disjoint wall budget", () => {
     for (const [surface, out] of Object.entries(surfaces)) {
       const buckets = bucketsOf(out);
       expect(Object.fromEntries(Object.entries(buckets).map(([b, v]) => [b, v.exposed])), surface).toEqual({
-        interruption: 10, test: 40, semantics: 10, worker: 20, queue: 5, "other-gate": 5,
+        interruption: 10, test: 40, acceptance: 10, review: 0, worker: 20, queue: 5, "other-gate": 5,
       });
       expect(residualOf(out), surface).toBe(10);
       // Exposed wall is disjoint: it sums to the hundred-second window, never more.
       expect(Object.values(buckets).reduce((sum, v) => sum + v.exposed, 0) + residualOf(out), surface).toBe(100);
       // Task-time keeps concurrent service apart: two workers, two waits, acceptance beside review.
       expect(Object.fromEntries(Object.entries(buckets).map(([b, v]) => [b, v.task])), surface).toEqual({
-        interruption: 10, test: 40, semantics: 18, worker: 32, queue: 28, "other-gate": 5,
+        interruption: 10, test: 40, acceptance: 10, review: 8, worker: 32, queue: 28, "other-gate": 5,
       });
       expect(Object.values(buckets).reduce((sum, v) => sum + v.task, 0), surface).toBeGreaterThan(100);
       expect(out, surface).toContain("fresh 4 · replay 2 · reuse 1 · unknown 0");
     }
-    expect(surfaces.md).toMatch(/\*\*window:\*\* 1m 40s — each instant counted once, by priority interruption › test › semantics › worker › queue › other-gate › residual/u);
+    expect(surfaces.md).toMatch(/\*\*window:\*\* 1m 40s — each instant counted once, by priority interruption › host-sleep › test › acceptance › judge › review › worker › queue › no-verdict › other-gate › baseline-wait › operator-wait › residual/u);
     expect(surfaces.status).toContain("wall budget 1m 40s");
 
     // The copies are inert: removing them changes no span, only the evidence tally.
@@ -194,7 +196,7 @@ describe("OBS-1201 disjoint wall budget", () => {
     const withCopies = wallBudget(journal)!;
     expect(withCopies.exposedMs).toEqual(without.exposedMs);
     expect(withCopies.taskMs).toEqual(without.taskMs);
-    expect(without.evidence).toEqual({ fresh: 4, replay: 0, reuse: 0, unknown: 0 });
+    expect(without.evidence).toEqual({ fresh: 4, replay: 0, reuse: 0, unknown: 0, noVerdict: 0 });
     expect(withCopies.wallMs).toBe(100_000);
   });
 
@@ -325,9 +327,177 @@ describe("OBS-1201 disjoint wall budget", () => {
       { ts: t(30), event: "gate-result", taskId: "T1", data: { gate: "test", pass: true, fullSuite: true, durationMs: 25_000, selectedDurationMs: 5_000, fullDurationMs: 20_000, nonce: "n-full" } },
       { ts: t(30), event: "run-end", data: {} },
     ])!;
-    expect(b.exposedMs).toEqual({ interruption: 0, test: 25_000, semantics: 3_000, worker: 0, queue: 0, "other-gate": 2_000 });
+    expect(b.exposedMs).toEqual({ ...zero, test: 25_000, acceptance: 3_000, "other-gate": 2_000 });
     expect(b.residualMs).toBe(0);
-    expect(b.evidence).toEqual({ fresh: 2, replay: 0, reuse: 0, unknown: 0 });
+    expect(b.evidence).toEqual({ fresh: 2, replay: 0, reuse: 0, unknown: 0, noVerdict: 0 });
+  });
+
+  test("time spent on a seat that gave no verdict, a host sleep, a wait for the starting test run, a wait for the operator and the final check each land in their own bucket, and nothing is left over (TIMING-REPORT-ATTRIBUTION-2360)", () => {
+    const at = (s: number) => Date.parse(t(s));
+    const rows: JournalEvent[] = [
+      { ts: t(0), event: "run-start", data: {} },
+      { ts: t(0), event: "worker-launch", taskId: "T1", data: { attempt: 0 } },
+      { ts: t(10), event: "worker-result", taskId: "T1", data: { ok: true } },
+      { ts: t(10), event: "baseline-wait", taskId: "T1", data: { baseRef: "base" } },
+      { ts: t(15), event: "phase-start", taskId: "T1", data: { phase: "gates" } },
+      // Acceptance runs its named tests for 6 s, loses a judge for 4 s, then a second judge decides in 5 s.
+      { ts: t(15), event: "phase-start", taskId: "T1", data: { phase: "judge", gate: "acceptance" } },
+      { ts: t(30), event: "gate-result", taskId: "T1", data: { gate: "acceptance", pass: true, durationMs: 15_000, invocations: [{ channel: "a", durationMs: 4_000 }, { channel: "b", durationMs: 5_000 }] } },
+      // A review that timed out is journaled as skipped, with the time it spent. The host slept for 7 s of it,
+      // and two clocks recorded that one sleep.
+      { ts: t(30), event: "phase-start", taskId: "T1", data: { phase: "review", gate: "review" } },
+      { ts: t(45), event: "host-suspend", taskId: "T1", data: { kind: "host-suspend", from: at(37), to: at(45), wallMs: 8_000, monoMs: 1_000, subtractedMs: 7_000 } },
+      { ts: t(45), event: "host-suspend", taskId: "T1", data: { kind: "host-suspend", from: at(38), to: at(45), wallMs: 7_000, monoMs: 0, subtractedMs: 7_000 } },
+      { ts: t(45), event: "host-poll-overdue", taskId: "T1", data: { kind: "unknown", from: at(44), to: at(45), subtractedMs: 0 } },
+      { ts: t(50), event: "gate-result", taskId: "T1", data: { gate: "review", skipped: true, noVerdict: true, infra: true, cause: "timeout", durationMs: 20_000, invocations: [{ channel: "a", durationMs: 20_000 }] } },
+      { ts: t(50), event: "approval-window-start", data: { parked: ["T1"] } },
+      { ts: t(56), event: "task-approved", taskId: "T1", data: {} },
+      { ts: t(56), event: "phase-start", taskId: "T1", data: { phase: "review", gate: "review" } },
+      { ts: t(64), event: "gate-result", taskId: "T1", data: { gate: "review", pass: true, durationMs: 8_000, invocations: [{ channel: "a", durationMs: 8_000 }] } },
+      // The merged candidate's job: 3 s of checkout and build, then its tests. Its first try decided nothing.
+      { ts: t(64), event: "phase-start", taskId: "T1", data: { phase: "gate:test", gate: "test", candidate: true } },
+      { ts: t(70), event: "candidate-job-observed", taskId: "T1", data: { gates: [{ gate: "build" }, { gate: "test", pass: false, meta: { durationMs: 3_000 } }] } },
+      { ts: t(80), event: "gate-result", taskId: "T1", data: { gate: "test", pass: true, fullSuite: true, testExecution: "executed", executionKey: "x", nonce: "n", durationMs: 7_000 } },
+      { ts: t(80), event: "merge", taskId: "T1", data: { commit: "c" } },
+      { ts: t(80), event: "tip-verify-start", data: { gates: ["build", "test"] } },
+      { ts: t(90), event: "tip-verify", data: { gate: "build", pass: true } },
+      { ts: t(90), event: "tip-verify", data: { gate: "test", pass: true } },
+      { ts: t(90), event: "run-end", data: { done: ["T1"] } },
+    ];
+    const b = wallBudget(rows)!;
+    expect(b.exposedMs).toEqual({ ...zero, worker: 10_000, "baseline-wait": 5_000, acceptance: 6_000, judge: 5_000,
+      "no-verdict": 4_000 + 13_000, "host-sleep": 7_000, "operator-wait": 6_000, review: 8_000, test: 3_000 + 7_000 + 10_000, "other-gate": 6_000 });
+    expect(b.residualMs).toBe(0);
+    expect(b.taskMs["host-sleep"]).toBe(7_000);
+    // The candidate's second job starts where the first ended, so no second is counted for both.
+    expect(b.taskMs["other-gate"]).toBe(6_000);
+    expect(b.evidence).toEqual({ fresh: 3, replay: 0, reuse: 0, unknown: 0, noVerdict: 1 });
+    expect(b.fullTests).toEqual({ runs: 3, final: 1, merged: 1 });
+    const facts = Object.fromEntries(wallBudgetFacts(b));
+    expect(facts["no-verdict"]).toBe("17s (19%) · task-time 24s");
+    expect(facts["gate evidence"]).toBe("fresh 3 · replay 0 · reuse 0 · unknown 0 · no verdict 1");
+    expect(facts["full test runs"]).toBe("3 (1 for the final check) for 1 merged task · 3.00 per task");
+
+    // Acceptance waiting for the test slot, beside a review, is a queue: its wait names no gate because two are open.
+    const queued = wallBudget([
+      { ts: t(0), event: "run-start", data: {} },
+      { ts: t(0), event: "phase-start", taskId: "T1", data: { phase: "judge", gate: "acceptance", parallel: true } },
+      { ts: t(0), event: "phase-start", taskId: "T1", data: { phase: "review", gate: "review", parallel: true } },
+      { ts: t(0), event: "suite-wait", taskId: "T1", data: { count: 1 } },
+      { ts: t(30), event: "suite-admitted", taskId: "T1", data: {} },
+      { ts: t(40), event: "gate-result", taskId: "T1", data: { gate: "acceptance", pass: true, durationMs: 40_000, invocations: [{ channel: "a", durationMs: 4_000 }] } },
+      { ts: t(40), event: "gate-result", taskId: "T1", data: { gate: "review", pass: true, durationMs: 5_000 } },
+      { ts: t(40), event: "run-end", data: {} },
+    ])!;
+    expect(queued.taskMs).toEqual({ ...zero, queue: 30_000, acceptance: 6_000, judge: 4_000, review: 5_000 });
+
+    // A gate that never ran, a carried final check and a reused test run still add nothing.
+    const idle = wallBudget([
+      { ts: t(0), event: "run-start", data: {} },
+      { ts: t(1), event: "phase-start", taskId: "T1", data: { phase: "review", gate: "review" } },
+      { ts: t(2), event: "gate-result", taskId: "T1", data: { gate: "review", skipped: true, durationMs: 1_000, details: "skipped: below the threshold" } },
+      { ts: t(3), event: "gate-result", taskId: "T1", data: { gate: "test", pass: true, reused: true, testExecution: "reused" } },
+      { ts: t(4), event: "tip-verify-start", data: { cached: true } },
+      { ts: t(4), event: "tip-verify-cached", data: {} },
+      { ts: t(4), event: "tip-verify", data: { gate: "test", pass: true, cached: true } },
+      { ts: t(5), event: "run-end", data: {} },
+    ])!;
+    expect(idle.exposedMs).toEqual(zero);
+    expect(idle.fullTests).toEqual({ runs: 0, final: 0, merged: 0 });
+    expect(wallBudgetFacts(idle).map(([label]) => label)).not.toContain("no-verdict");
+  });
+
+  test("every execution of the full tests is counted once and a judge call is thrown away only when nobody used its answer", () => {
+    const run = (...rows: Array<[number, string, JournalEvent["data"], string?]>) => wallBudget([
+      { ts: t(0), event: "run-start", data: {} },
+      ...rows.map(([s, event, data, taskId]) => ({ ts: t(s), event, data, ...(taskId ? { taskId } : {}) })),
+      { ts: t(40), event: "run-end", data: {} },
+    ])!;
+    // A dirty checkout refuses the test before it starts.
+    expect(run([5, "gate-result", { gate: "test", pass: false, testExecution: "unexecuted", durationMs: 1_000 }, "T1"]).fullTests.runs).toBe(0);
+    // A rerun inside one gate, or inside the final check, settles into one row.
+    const full = { gate: "test", pass: true, fullSuite: true, durationMs: 1_000 };
+    expect(run([5, "gate-result", { ...full, runnerInfraRerun: { count: 1 } }, "T1"]).fullTests.runs).toBe(2);
+    expect(run([3, "test-rerun-admitted", { gate: "test" }, "T1"], [5, "gate-result", full, "T1"], [9, "gate-result", full, "T1"]).fullTests.runs).toBe(3);
+    const final = run([5, "tip-verify-start", {}], [20, "tip-verify", { gate: "test", pass: true, details: "runner-infra rerun after waiting 5ms for a calm load window: exit 0" }]);
+    expect(final.fullTests).toEqual({ runs: 2, final: 2, merged: 0 });
+    // A scripted test names each start by its receipt, whatever its row says; one that was refused never started.
+    const started = (...kinds: string[]) => ({ gate: "test", exitCode: 1, evidenceReceipts: kinds.map((kind, i) => ({ nonce: `n${i}`, termination: { kind } })) });
+    const tipOf = (data: JournalEvent["data"]) => run([5, "tip-verify-start", {}], [20, "tip-verify-failed", data]);
+    expect(tipOf(started("exit", "signal")).fullTests).toEqual({ runs: 2, final: 2, merged: 0 });
+    expect(tipOf(started("not-started", "exit")).fullTests.runs).toBe(1);
+    expect(tipOf({ ...started("exit", "not-started"), evidenceAbsence: "not-started" }).fullTests.runs).toBe(1);
+    // A manifested run whose first try never got past its listing ran the tests once; one that did ran them twice.
+    const listed = (...nonces: string[]) => ({ ...full, runnerInfraRerun: { count: 1 }, evidenceReceipts: nonces.map((nonce) => ({ nonce, termination: { kind: "exit" } })) });
+    const reruns = (data: JournalEvent["data"]) => run([3, "test-rerun-admitted", { gate: "test" }, "T1"], [5, "gate-result", data, "T1"]).fullTests.runs;
+    expect(reruns(listed("a-listing", "b-listing", "b"))).toBe(1);
+    expect(reruns(listed("a-listing", "a", "b-listing", "b"))).toBe(2);
+    expect(reruns({ ...listed("a-listing", "a", "b-listing"), testExecution: "unexecuted" })).toBe(1);
+    // A green that no longer describes the checkout is set aside, but the run behind it took its time.
+    const stale = run([0, "phase-start", { gate: "test" }, "T1"], [10, "gate-result", { ...full, pass: false, skipped: true, staleProof: true, infra: true, durationMs: 10_000 }, "T1"],
+      [10, "phase-start", { gate: "test" }, "T1"], [20, "gate-result", { ...full, durationMs: 10_000 }, "T1"]);
+    expect([stale.fullTests.runs, stale.taskMs]).toEqual([2, { ...zero, test: 20_000 }]);
+    // So did a rerun of the known failing file that broke off and left the verdict to the full run.
+    const broke = run([0, "phase-start", { gate: "test" }, "T1"], [12, "gate-result", { gate: "test", skipped: true, infra: true, selectedTests: ["a.test.ts"], durationMs: 12_000,
+      evidenceReceipts: [{ nonce: "a-listing", termination: { kind: "exit" } }, { nonce: "a", termination: { kind: "signal" } }] }, "T1"],
+      [12, "phase-start", { gate: "test" }, "T1"], [22, "gate-result", { ...full, durationMs: 10_000 }, "T1"]);
+    expect([broke.fullTests.runs, broke.taskMs]).toEqual([1, { ...zero, test: 22_000 }]);
+    // A candidate that stopped at its build ran no tests, and the build took its time.
+    const unbuilt = run([15, "candidate-job-observed", { gates: [{ gate: "build", pass: false, meta: { durationMs: 12_000 } }] }, "T1"]);
+    expect([unbuilt.fullTests.runs, unbuilt.taskMs]).toEqual([0, { ...zero, "other-gate": 12_000 }]);
+    // A judge whose ruling must wait for an independent one was still asked.
+    const parked = run([0, "phase-start", { phase: "judge" }, "T1"], [20, "gate-result", { gate: "acceptance", pass: false, skipped: true, gateOwed: "acceptance", durationMs: 20_000,
+      invocations: [{ role: "judge", channel: "codex:x", durationMs: 20_000 }], judgeDisagreement: { primary: "codex:x", outcome: "no adjudicator is available" } }, "T1"]);
+    expect(parked.taskMs).toEqual({ ...zero, judge: 20_000 });
+    // A runner that could not even list its files ran none of them.
+    expect(tipOf({ gate: "test", exitCode: 1, evidenceReceipts: [{ nonce: "n-listing", termination: { kind: "exit" } }] }).fullTests.runs).toBe(0);
+    const refused = tipOf({ gate: "test", exitCode: -1, evidenceAbsence: "provenance-refused" });
+    expect(refused.fullTests.runs).toBe(0);
+    expect(refused.exposedMs).toEqual({ ...zero, "other-gate": 15_000 });
+    expect(run([5, "candidate-job-observed", { gates: [{ gate: "test", pass: false, meta: { testExecution: "unexecuted", durationMs: 9 } }] }, "T1"]).fullTests.runs).toBe(0);
+    // A wait for the test slot inside a merged candidate's job is queue, and only queue.
+    expect(run([0, "phase-start", { gate: "test", candidate: true }, "T1"], [1, "suite-wait", {}, "T1"], [10, "suite-admitted", {}, "T1"],
+      [20, "gate-result", { ...full, executionKey: "x", durationMs: 10_000 }, "T1"]).taskMs).toEqual({ ...zero, queue: 9_000, "other-gate": 1_000, test: 10_000 });
+    // A final check that ran only lint, or carried its test verdict, spent no test time.
+    const lint = run([5, "tip-verify-start", {}], [25, "tip-verify", { gate: "test", pass: true, cached: true }], [25, "tip-verify", { gate: "lint", pass: true }]);
+    expect(lint.exposedMs).toEqual({ ...zero, "other-gate": 20_000 });
+    expect(lint.fullTests.runs).toBe(0);
+    const judged = (data: JournalEvent["data"]) => run([10, "phase-start", { gate: "acceptance" }, "T1"],
+      [30, "gate-result", { gate: "acceptance", durationMs: 20_000, invocations: [{ durationMs: 8_000 }, { durationMs: 12_000 }], ...data }, "T1"]).exposedMs;
+    expect(judged({ pass: true, judgment: {} })).toEqual({ ...zero, "no-verdict": 8_000, judge: 12_000 });
+    expect(judged({ pass: false, infra: true, unparseable: true })).toEqual({ ...zero, "no-verdict": 20_000 });
+    expect(judged({ pass: true, judgment: {}, adjudication: { primary: "a", adjudicator: "b", agreed: true } })).toEqual({ ...zero, judge: 20_000 });
+    // Two readable rulings that disagree wait for a person; both seats still did their work. An unreadable second one did not.
+    const dispute = (outcome: string, adjudicator?: string) => judged({ pass: false, infra: true, judgeDisagreement: { primary: "a", adjudicator, outcome } });
+    expect(dispute("the adjudicating judge split from the fresh ruling", "b")).toEqual({ ...zero, judge: 20_000 });
+    expect(dispute("the adjudicating judge returned no readable verdict", "b")).toEqual({ ...zero, judge: 8_000, "no-verdict": 12_000 });
+    expect(dispute("no distinct eligible judge is available")).toEqual({ ...zero, "no-verdict": 8_000, judge: 12_000 });
+    // A command check that fails on the way to the next judge settles the row: the judge before it is used only if it could be read.
+    const seats = (data: JournalEvent["data"]) => run([10, "gate-result", { gate: "acceptance", pass: false, durationMs: 10_000, invocations: [{ channel: "a", durationMs: 8_000 }], ...data }, "T1"]).taskMs;
+    expect(seats({ oracles: [{ criterion: "c" }] })).toEqual({ ...zero, "no-verdict": 8_000, acceptance: 2_000 });
+    expect(seats({ infra: true, judgeDisagreement: { primary: "a", adjudicator: "b", outcome: "the adjudicating judge returned no readable verdict" } })).toEqual({ ...zero, judge: 8_000, acceptance: 2_000 });
+    // A merged candidate's tests ended before its next command began, so they hide nothing that ran beside that one.
+    const command = (gate: string) => ({ opening: { gate } });
+    expect(run([0, "phase-start", { gate: "test", candidate: true }, "T1"], [0, "stack-job-start", {}, "T1"], [0, "stack-invocation", command("build"), "T1"],
+      [1, "stack-invocation", command("test"), "T1"], [11, "stack-invocation", command("lint"), "T1"], [11, "phase-start", { gate: "review" }, "T2"],
+      [31, "gate-result", { ...full, executionKey: "x", durationMs: 10_000 }, "T1"], [31, "gate-result", { gate: "review", pass: true, durationMs: 20_000 }, "T2"]).exposedMs)
+      .toEqual({ ...zero, test: 10_000, review: 20_000, "other-gate": 1_000 });
+    // The commands of one final check are journaled together, and each says how long it took.
+    expect(run([0, "tip-verify-start", {}], [30, "tip-verify", { gate: "build", pass: true, durationMs: 12_000 }], [30, "tip-verify", { gate: "test", pass: true, durationMs: 5_000 }],
+      [30, "tip-verify", { gate: "lint", pass: true, durationMs: 11_000 }], [30, "tip-verify-failed", { gate: "integration", cmd: "", exitCode: 1 }]).exposedMs).toEqual({ ...zero, test: 5_000, "other-gate": 25_000 });
+    // A command noticed late that the host had slept; the kernel knows when it did.
+    expect(run([0, "phase-start", { gate: "review" }, "T1"], [33, "host-slept", { start: Date.parse(t(0)), wake: Date.parse(t(30)), durationMs: 30_000 }],
+      [33, "host-suspend", { from: Date.parse(t(0)), to: Date.parse(t(33)), subtractedMs: 30_000 }, "T1"], [40, "gate-result", { gate: "review", pass: true, durationMs: 40_000 }, "T1"]).exposedMs)
+      .toEqual({ ...zero, "host-sleep": 30_000, review: 10_000 });
+    // The host slept while everyone waited for the operator, and only the kernel's record shows it.
+    expect(run([0, "approval-window-start", {}, "T1"], [30, "host-slept", { start: Date.parse(t(10)), wake: Date.parse(t(30)), durationMs: 20_000 }], [40, "approval-window-expired", {}, "T1"]).exposedMs)
+      .toEqual({ ...zero, "host-sleep": 20_000, "operator-wait": 20_000 });
+    // Waits after the tests, or between two judges, never eat into what was measured.
+    expect(run([0, "phase-start", { gate: "test", candidate: true }, "T1"], [10, "suite-wait", {}, "T1"], [30, "suite-admitted", {}, "T1"],
+      [31, "gate-result", { ...full, executionKey: "x", durationMs: 10_000 }, "T1"]).taskMs).toEqual({ ...zero, queue: 20_000, "other-gate": 1_000, test: 10_000 });
+    expect(run([0, "phase-start", { gate: "acceptance" }, "T1"], [9, "suite-wait", { gate: "acceptance" }, "T1"], [17, "phase-start", { gate: "acceptance", admitted: true }, "T1"],
+      [30, "gate-result", { gate: "acceptance", pass: true, judgment: {}, durationMs: 30_000, invocations: [{ durationMs: 8_000 }, { durationMs: 12_000 }] }, "T1"]).taskMs)
+      .toEqual({ ...zero, queue: 8_000, "no-verdict": 8_000, judge: 12_000, acceptance: 2_000 });
   });
 });
 
@@ -346,12 +516,12 @@ describe("OBS-1201 queue subtraction (D-639)", () => {
       { ts: t(10), event: "gate-result", taskId: "T1", data: { gate: "test", pass: true, durationMs: 10_000 } },
       { ts: t(10), event: "run-end", data: {} },
     ])!;
-    expect(b.taskMs.semantics).toBe(10_000); // the judge kept running through the sibling's wait
+    expect(b.taskMs.acceptance).toBe(10_000); // the judge kept running through the sibling's wait
     expect(b.taskMs.test).toBe(6_000);
     expect(b.taskMs.queue).toBe(4_000);
 
     // A wait the daemon attributes to another gate is cut from THAT gate: acceptance owning a wait
-    // reads semantics 6s and queue 4s, and the sibling test span keeps its full ten.
+    // reads acceptance 6s and queue 4s, and the sibling test span keeps its full ten.
     const owned = wallBudget([
       { ts: t(0), event: "run-start", data: {} },
       { ts: t(0), event: "phase-start", taskId: "T1", data: { phase: "judge", gate: "acceptance" } },
@@ -362,7 +532,7 @@ describe("OBS-1201 queue subtraction (D-639)", () => {
       { ts: t(10), event: "gate-result", taskId: "T1", data: { gate: "test", pass: true, durationMs: 10_000 } },
       { ts: t(10), event: "run-end", data: {} },
     ])!;
-    expect(owned.taskMs.semantics).toBe(6_000);
+    expect(owned.taskMs.acceptance).toBe(6_000);
     expect(owned.taskMs.queue).toBe(4_000);
     expect(owned.taskMs.test).toBe(10_000);
 

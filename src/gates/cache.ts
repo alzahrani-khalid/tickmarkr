@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Baseline } from "./baseline.js";
 import type { GateResult } from "./types.js";
-import { checkoutIncarnation, describeCapacity, inventoryDependencyLinks, type RunCapacity, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
+import { checkoutIncarnation, describeCapacity, inPlainShell, inventoryDependencyLinks, type RunCapacity, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
 import { shq } from "../adapters/types.js";
 import { trustedCommonDir } from "../run/git-trust.js";
 import { titleEnvironment } from "../run/title-environment.js";
@@ -180,6 +180,8 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
     selectedSet: selectedSet ?? null,
     scope: env.scope ?? "battery",
     verification: { protocol: verification.protocol, lifecycle: verification.lifecycle },
+    // A login shell and a plain one can hand a command different tools, so neither answers for the other.
+    ...(inPlainShell() ? { shell: "plain" } : {}),
   });
   const fingerprint = createHash("sha256").update(payload).digest("hex").slice(0, 16);
   return {
@@ -198,6 +200,8 @@ export interface VerificationIdentity {
   /** Checkout location is diagnostic metadata; build outputs additionally require an incarnation. */
   worktree?: string;
   tree: string;
+  /** The final check of a run that publishes tested commits answers for a commit, not for every commit with its files. */
+  commit?: string;
   /** Build success also promises local outputs, which die with the checkout. */
   checkoutIncarnation?: string;
   command: string;
@@ -224,6 +228,8 @@ export async function computeVerificationIdentity(params: {
   if (!tree) return undefined;
   const incarnation = params.gate === "build" ? checkoutIncarnation(params.worktree) : undefined;
   if (params.gate === "build" && !incarnation) return undefined;
+  const head = inPlainShell() ? await shGit("git rev-parse HEAD", params.worktree) : undefined;
+  if (head && head.code !== 0) return undefined;
   const baseline = baselineIdentity(params.baseline);
   const env = environmentFingerprint({
     worktree: params.worktree,
@@ -241,6 +247,7 @@ export async function computeVerificationIdentity(params: {
     scope: params.scope ?? "battery",
     worktree: realpathSync(params.worktree),
     tree,
+    ...(head ? { commit: head.stdout.trim() } : {}),
     ...(incarnation ? { checkoutIncarnation: incarnation } : {}),
     command: params.command,
     baseline,
@@ -255,7 +262,8 @@ export function verificationIdentityKey(id: VerificationIdentity): string {
   // Lint/test remain content-addressed. Builds also promise outputs in this physical checkout.
   // Scope continues to separate each verifier's evidence policy.
   const workingTree = createHash("sha256").update(id.tree)
-    .update(id.gate === "build" ? `\0checkout:${id.checkoutIncarnation ?? "unbound"}` : "").digest("hex");
+    .update(id.gate === "build" ? `\0checkout:${id.checkoutIncarnation ?? "unbound"}` : "")
+    .update(id.commit ? `\0commit:${id.commit}` : "").digest("hex");
   return `${id.scope ?? "battery"}-${gate}-${workingTree}-${cmdHash}-${id.baseline}-${id.environment}`;
 }
 

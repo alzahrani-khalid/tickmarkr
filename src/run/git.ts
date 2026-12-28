@@ -636,6 +636,11 @@ export interface GateInvocationClose {
 const rawGit = new AsyncLocalStorage<boolean>();
 export const withoutGitReplacements = <T>(run: () => T): T => rawGit.run(true, run);
 
+/** The shell a candidate's commands get: `bash -c` with no startup file, whatever the operator's profile would add. */
+const plainShell = new AsyncLocalStorage<boolean>();
+export const withPlainShell = <T>(run: () => T): T => plainShell.run(true, run);
+export const inPlainShell = (): boolean => plainShell.getStore() === true;
+
 /** A detached group remains ours after the leader exits while the group still exists. */
 async function awaitShellGroup(pid: number, release: () => void): Promise<void> {
   // The child has been waitpid-reaped. A new leader at that PID is a different group.
@@ -827,7 +832,8 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
   const env = agentChild ? agentEnv(sealed) : sealed;
   if (options.oracleToken) env[ORACLE_TOKEN_ENV] = options.oracleToken;
   const requireQuiescence = options.gateInvocation?.hook.requireQuiescence === true;
-  if (rawGit.getStore() || requireQuiescence) {
+  const plain = requireQuiescence || inPlainShell();
+  if (rawGit.getStore() || plain) {
     env.GIT_NO_REPLACE_OBJECTS = "1";
     // Startup files can override the sealed environment before the configured command begins.
     delete env.BASH_ENV;
@@ -923,7 +929,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     const gitLookupFailed = (code: string | undefined) => gitArgv !== undefined && (code === "ENOENT" || code === "EACCES");
     // The detached group lets a timeout reap descendants that still hold the output pipes.
     try {
-      p = (spawnChild ?? spawn)(gitArgv ? "git" : "bash", gitArgv ?? [login && !requireQuiescence ? "-lc" : "-c", actualCommand],
+      p = (spawnChild ?? spawn)(gitArgv ? "git" : "bash", gitArgv ?? [login && !plain ? "-lc" : "-c", actualCommand],
         { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     } catch (error) {
       observation.emit({ outcome: "spawn-failed", exitCode: null, signal: null, error: String(error) });

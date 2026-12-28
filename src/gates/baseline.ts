@@ -17,7 +17,7 @@ import type { GateResult } from "./types.js";
 import { stampStructuredInfra } from "./cache.js";
 import { shq } from "../adapters/types.js";
 import { testReporterSource } from "./test-reporter.js";
-import { captureTestManifest, isVitestTestCommand, manifestChildEnv, manifestFileCount, provesBaselineRerun, readTestReport, reportedTestFailures, singleForkRetryCommand, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
+import { captureTestManifest, isVitestTestCommand, manifestChildEnv, manifestFileCount, ownFileCount, provesBaselineRerun, readTestReport, reportedTestFailures, singleForkRetryCommand, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
 
 /**
  * T7: the capacity a gate's own command ran under rides the RESULT, beside the verdict it explains,
@@ -1241,7 +1241,7 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
   const manifest = listingBudget > 0 ? await captureTestManifest(cmd, cwd, { env, remainingMs: listingBudget, evidence: opts.evidence, gate: name }) : null;
   const stranded = manifest?.filter(file => !Object.hasOwn(first.completed, file));
   const recovery = { rerunFiles: 0, droppedFiles: failed.size, firstPassStrandedFiles: stranded?.length ?? null };
-  const count = manifest ? { fileCount: manifest.length, fileCountSource: "manifest" as const } : { fileCount: null };
+  const count = manifest ? { fileCount: ownFileCount(manifest), fileCountSource: "manifest" as const } : { fileCount: null };
   const invalid = (cause: BaselineCommand["invalidCause"] = "infra", lines?: string[]) =>
     ({ ...invalidCaptureEntry(durationMs, cause, lines), ...count, recovery });
   if (!manifest || !stranded || [...failed].some(file => !manifest.includes(file))) return { entry: invalid() };

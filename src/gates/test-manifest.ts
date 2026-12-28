@@ -72,6 +72,21 @@ export function isVitestTestCommand(cmd: string, cwd: string): boolean {
   return namesRunner(scriptInvocation(cmd, cwd)?.body ?? cmd);
 }
 
+/** Whether a package manager may start this command in more than one package. npm and npx can wherever package.json has
+ * workspaces: an option, a variable or any of several settings files turns it on, and nothing says so reliably. pnpm and
+ * yarn need an option, and any manager's option may also send the command to another directory. */
+export function mayStartSeveral(cmd: string, cwd: string): boolean {
+  const argv = words(cmd);
+  while (/^[A-Za-z_][A-Za-z_0-9]*=/.test(argv[0] ?? "")) argv.shift();
+  const [manager, ...rest] = argv;
+  // npm takes its options from anywhere before `--`, the others only from before the script's name.
+  const end = manager === "npm" ? rest.indexOf("--") : rest.findIndex((word) => !word.startsWith("-") && !["run", "run-script"].includes(word));
+  if (["npm", "pnpm", "yarn"].includes(manager ?? "")
+    && rest.slice(0, end < 0 ? undefined : end).some((word) => word.startsWith("-") && !["-s", "--silent"].includes(word))) return true;
+  if (![...argv, ...words(scriptInvocation(cmd, cwd)?.body ?? "")].some((word) => ["npm", "npx"].includes(word))) return false;
+  try { return JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).workspaces !== undefined; } catch { return true; }
+}
+
 function runnerInvocation(cmd: string, cwd: string): { listing: string; separator: string } {
   const script = scriptInvocation(cmd, cwd);
   const body = script?.body ?? cmd;
@@ -161,6 +176,8 @@ export interface TestReportCompletion {
   failureHeads?: Array<FailureHead | null>;
   /** One occurrence per failed body with all of its runner messages. */
   recordedTests?: RecordedTestFailure[];
+  /** Each passing body's enclosing suites and own name, only where a launch of named tests asked for them. */
+  passedTitles?: string[][];
 }
 
 export interface FailureEvidence { test: string; text: string; truncated?: true; unavailable?: true }
@@ -844,8 +861,13 @@ export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir
  * runner cannot list (a null compares nothing — it never manufactures a deficit). The suite is not
  * run here; the capture already ran it once. */
 export async function manifestFileCount(cmd: string, cwd: string, evidence?: GateEvidenceOptions, gate?: string): Promise<number | null> {
-  return (await captureTestManifest(cmd, cwd, { evidence, gate }))?.length ?? null;
+  const files = await captureTestManifest(cmd, cwd, { evidence, gate });
+  return files && ownFileCount(files);
 }
+
+/** BASELINE-COUNTS-WORKTREES-2390: the baseline lists the main checkout while workers fill theirs below .tickmarkr/.
+ * A runner that does not exclude that folder lists those copies too, and no single checkout can ever reach the sum. */
+export const ownFileCount = (files: readonly string[]): number => files.filter((file) => !file.startsWith(".tickmarkr/")).length;
 
 export async function captureTestManifest(cmd: string, cwd: string, opts?: { env?: NodeJS.ProcessEnv; remainingMs?: number; evidence?: GateEvidenceOptions; gate?: string }): Promise<string[] | null> {
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-test-manifest-"));

@@ -416,13 +416,13 @@ describe("OBS-1201 evidence lineage and OBS-634 suite telemetry", () => {
     const legacy = await report(["run-legacy", "--md"], repo);
     expect(legacy).toContain("- **interruption:** 2s (20%) · task-time 2s");
     expect(legacy).toContain("- **test:** unknown — 1 row without a duration · 1 cut by a restart\n");
-    expect(legacy).toContain("- **semantics:** unknown — 1 unmatched\n");
+    expect(legacy).toContain("- **acceptance:** unknown — 1 unmatched\n");
     expect(legacy).toContain("- **other-gate:** unknown — 1 row without a duration");
     expect(legacy).toContain("- **worker:** unknown — 1 dispatch without a launch row · 1 unmatched · 1 cut by a restart");
     expect(legacy).toContain("- **queue:** unknown — 1 unmatched · 1 cut by a restart");
     expect(legacy).toContain("- **gate evidence:** fresh 0 · replay 0 · reuse 0 · unknown 2");
     expect(legacy).toContain("- **suite telemetry (baseline test capture):** not recorded — this run's baseline holds no test capture");
-    expect(legacy).not.toMatch(/\*\*(?:test|semantics|worker|queue|other-gate):\*\* 0s/u);
+    expect(legacy).not.toMatch(/\*\*(?:test|acceptance|worker|queue|other-gate):\*\* 0s/u);
 
     // A capture that returned no verdict, and one whose runner named no per-file timing.
     seed(repo, "run-infra", [{ ts: t(0), event: "run-start", data: {} }, { ts: t(1), event: "run-end", data: {} }],

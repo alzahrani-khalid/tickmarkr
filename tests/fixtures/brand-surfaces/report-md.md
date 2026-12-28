@@ -1,5 +1,5 @@
 - finished 1/1 done · tip verify mixed · end-to-end first pass 1/1
-- time 1m 30s wall, each instant once: residual 1m 30s
+- time 1m 30s wall, each instant once: residual 1m 28s · test 2s
 - needs you: outstanding 0 · 0 parked · 0 failed
 
 # tickmarkr engagement
@@ -24,15 +24,17 @@
 
 ## Wall budget
 
-- **window:** 1m 30s — each instant counted once, by priority interruption › test › semantics › worker › queue › other-gate › residual; task-time sums concurrent spans
+- **window:** 1m 30s — each instant counted once, by priority interruption › host-sleep › test › acceptance › judge › review › worker › queue › no-verdict › other-gate › baseline-wait › operator-wait › residual; task-time sums concurrent spans
 - **interruption:** 0s (0%) · task-time 0s
-- **test:** unknown — 1 row without a duration
-- **semantics:** 0s (0%) · task-time 0s
+- **test:** 2s (2%) · task-time 2s · 1 row without a duration, untimed
+- **acceptance:** 0s (0%) · task-time 0s
+- **review:** 0s (0%) · task-time 0s
 - **worker:** unknown — 1 dispatch without a launch row
 - **queue:** 0s (0%) · task-time 0s
 - **other-gate:** unknown — 1 row without a duration
-- **residual:** 1m 30s (100%) — unattributed, not proven idle
+- **residual:** 1m 28s (98%) — unattributed, not proven idle
 - **gate evidence:** fresh 0 · replay 0 · reuse 0 · unknown 2
+- **full test runs:** 2 (1 for the final check) for 1 merged task · 2.00 per task
 - **suite telemetry (baseline test capture):** not recorded — this run's baseline holds no test capture
 
 ## Channels

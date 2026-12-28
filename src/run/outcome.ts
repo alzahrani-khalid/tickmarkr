@@ -215,3 +215,9 @@ export function normalizeGateOutcome(source: unknown): GateOutcome {
     reason: reasonOf(row, "gate result states no pass, skip, decline or infra verdict"),
   };
 }
+
+/** CANDIDATE-FINAL-REUSE: names the task whose merged-commit run answered the final check; empty when the check ran itself. */
+export function answeredByCandidate(proof: unknown): string {
+  const task = proof && typeof proof === "object" ? (proof as { candidateTask?: unknown }).candidateTask : undefined;
+  return typeof task === "string" && /^[\w.-]{1,64}$/.test(task) ? ` by task ${task}'s merged-commit run` : "";
+}

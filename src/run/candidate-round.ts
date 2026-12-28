@@ -5,12 +5,12 @@ import type { GateCandidateControl } from "../gates/run-gates.js";
 import { calmWindowReady, waitForCalmWindow } from "../gates/baseline.js";
 import { persistTestCost, type TestCostRow } from "../gates/test-cost.js";
 import { executionSignal } from "./execution-budget.js";
-import { effectiveEvents, physicalLine, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, TASK_REMOVED_EVENT, type Journal } from "./journal.js";
+import { effectiveEvents, physicalLine, RECHECK_RELEASE, REVIEW_UPHELD_RELEASE, TASK_REMOVED_EVENT, type Journal, type JournalEvent } from "./journal.js";
 import { sameNodeVersions, type NodeVersions } from "./node-runtime.js";
 import { candidateReservations, readAccountingJournal, refusedLedger } from "./recovery.js";
 import { candidateTimeoutShaped, verifyCandidate, type CandidateVerification, type VerifyCandidateOptions } from "./stack-verify.js";
 import { createStackProofReader, type StackProofJob } from "./stack-proof.js";
-import type { StackExecution } from "./stack.js";
+import type { StackExecution, StackFold } from "./stack.js";
 
 export interface CandidateRoundOptions extends Pick<VerifyCandidateOptions, "repo" | "signal" | "baseline" | "evidence" | "afterAuthorize"> {
   journal: Journal;
@@ -43,6 +43,20 @@ export function candidateRetryDisposition(result: CandidateVerification): "runne
   if (candidateTimeoutShaped(test)
     && (result.kind === "failed" || "timeoutRecovery" in result && result.timeoutRecovery === true)) return "timeout-shaped";
   if ("retryable" in result && result.retryable) return "runner-infra";
+}
+
+/** CANDIDATE-RED-STALE-AFTER-SIBLING: a red says what this work did on the parent it was merged onto. Once a sibling has
+ * published, the merged result is another one, so a settled red under an earlier parent answers and spends nothing on this
+ * one. Only a red its own round closed, and that the records still establish, counts as settled: a full run that was
+ * interrupted, stayed unproved or lost its proof stays spent. */
+export function supersededJoins(own: readonly JournalEvent[], E: unknown, proved: Pick<StackFold, "executions" | "commandReds"> | undefined): Set<unknown> {
+  const closed = new Set(own.filter(row => row.event === "stack-leave" && row.data.disposition === "retry").map(row => row.data.joinKey));
+  const spent = new Set(own.filter(row => row.event === "stack-reservation").map(row => row.data.joinKey));
+  // A failed build or lint on the merged commit is the red itself, whatever the full tests beside it said.
+  const established = new Set<unknown>([...proved?.commandReds ?? [],
+    ...[...proved?.executions.values() ?? []].filter(entry => entry.outcome === "failed").map(entry => entry.job.joinKey)]);
+  return new Set(own.filter(row => row.event === "stack-join" && row.data.E !== E && closed.has(row.data.joinKey)
+    && (!spent.has(row.data.joinKey) || established.has(row.data.joinKey))).map(row => row.data.joinKey));
 }
 
 /** Settle a deferred test control against one retained candidate, before its caller can settle gates. */
@@ -87,9 +101,10 @@ export async function settleCandidateRound(options: CandidateRoundOptions): Prom
       }
     }
     const subjectSpend = new Set(candidateReservations(read.events, taskId, subject));
-    // One execution per subject and operator decision: a later approval of this task funds one more, a restart does not.
+    const superseded = supersededJoins(own, joinRow.data.E, read.candidate);
+    // One execution per subject, parent and operator decision: a later approval of this task funds one more, a restart does not.
     const spend = own.filter(row => row.event === "stack-reservation" && (row.data.closeKey === binding.closeKey
-      || (read.events.indexOf(row) > releaseAt && subjectSpend.has(row))));
+      || (read.events.indexOf(row) > releaseAt && subjectSpend.has(row) && !superseded.has(row.data.joinKey))));
     return { read, joinRow, closeRow, spend };
   };
 

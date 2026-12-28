@@ -2,6 +2,16 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.40.0 — spend less time repeating checks
+
+- `tickmarkr report` accounts for a run's whole time. Reviews and judge attempts that gave no verdict, waits for the test slot, host sleep and time waiting for your decision each have their own line. A review that timed out no longer shows as unattributed time. The report also counts full test runs beside the tasks merged.
+- With `gates.stack.candidateProof: true`, the final check reuses the last merged task's full run when the commit, commands and environment are the same, and names that task. A one-task run tests its final commit once instead of twice. If the run was restarted in between, the final check runs.
+- **Behavior change:** with `gates.stack.candidateProof: true`, the final check now runs its commands with `bash -c` and no shell startup files, like the merged-commit runs already did. Tools must be on `PATH`. With the setting off, nothing changes.
+- With it on, work that failed on the merged result is tested again after another task lands, instead of repeating a failure that task may have fixed.
+- With it on, a Vitest project that does not exclude `.tickmarkr/` could stop at every merge with "candidate test is below the recorded file count". The starting count included the workers' copies of the tests. It no longer does.
+- With Vitest, acceptance runs neighbouring named tests of one file in one launch. A test passes from a shared launch only on evidence for its exact name. Anything else runs alone, as before. Tests that name no file, command checks, other test runners, and `npm` or `npx` commands in a repository with `workspaces` are unchanged. There, a test command that starts Vitest directly, such as `node_modules/.bin/vitest run`, can share.
+- **Behavior change:** a named test that needs an earlier named test of the same file used to fail acceptance, because it ran alone. It now passes, as it does in your full test run. npm hooks such as `posttest` run once per shared launch, not after every named test.
+
 ## v2.39.0 — test the exact merged result
 
 - Set `gates.stack.candidateProof: true` to run the full tests, plus your configured build and lint, on each task's exact merged commit before the integration branch moves. Two tasks that pass alone but break each other no longer both land. The second goes back for repair, or waits for your decision when the failure is outside its files. It is off by default, and then runs behave as in 2.38.0. See [the README](README.md#test-the-exact-merged-result-before-it-lands).

@@ -68,6 +68,8 @@ export interface TipVerifyResult extends StructuredInfraStamp {
   forgiven?: boolean;
   /** OBS-1123: the capture that recorded the forgiven fingerprints; absent for a legacy baseline that never said. */
   baselineProvenance?: BaselineProvenance;
+  /** How long this gate took in this final check; absent for a carried or candidate row. */
+  durationMs?: number;
   /** D-131: carried from a persisted per-gate verdict — this cycle did NOT execute the command. */
   reused?: true;
   /**
@@ -353,9 +355,12 @@ export async function verifyIntegrationTip(
   const checkRuntime = requestRuntimeCheck ?? checkNodeRuntimes;
   if (candidate && !evidenceOptions.invocationHook?.requireQuiescence) throw new Error("candidate invocation witness required");
   const results: TipVerifyResult[] = [];
+  // The rows of one final check are journaled together, so each has to say how long its own command took.
+  let began = Date.now();
   const record = async (row: TipVerifyResult) => {
+    const durationMs = Date.now() - began;
     await checkRuntime();
-    results.push(stampStructuredInfra(row));
+    results.push(stampStructuredInfra(candidate || row.reused ? row : { ...row, durationMs }));
   };
   const logPrefix = candidate ? `candidate-verify-${randomUUID()}` : "tip-verify";
   const logPath = (gate: string) => join(runDir, `${logPrefix}-${gate}.log`);
@@ -412,6 +417,7 @@ export async function verifyIntegrationTip(
   const evidenceRoots = new Map<string, string>();
 
   for (const [gate, cmd] of gatesToRun) {
+    began = Date.now();
     const previous = results.at(-1);
     if (candidate && previous && !(await proceed?.(previous))) break;
     if (runStartCommands !== undefined) {

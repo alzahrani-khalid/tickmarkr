@@ -71,7 +71,7 @@ import { repairSelectionDecision, repairSelectionEnabled } from "./repair-select
 import { candidateReservations, executedFullTest, keyedTest, readCandidateHistory, witnessedCandidateTest, type CandidateTestEvidence, failureDisposition, INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT, interruptedLedger, isInterruptedResult, LISTING_INVOCATION_SUFFIX, readAccountingJournal, refusedLedger, reserveInfrastructureRetry, type InterruptedLedger } from "./recovery.js";
 import { runEnvironment } from "./environment.js";
 import { isRegisteredWorktree, ownSafetyRefs, withKeptSafetyRefs, quarantineAndRetry, WorktreeInfraError, WorktreePathExistsError } from "./worktree-quarantine.js";
-import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, verificationProtocol, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
+import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, verificationProtocol, withPlainShell, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
 import { MASK } from "./redact.js";
 import { shGitOk } from "./git.js";
 import { recordedTestIntent, resolveTestIntent, TEST_INTENT_REMEDY } from "./test-intent.js";
@@ -85,7 +85,7 @@ import { waiveProof } from "./waive-proof.js";
 import { decisionCommands, type DecisionPark } from "./decision-verbs.js";
 import { decisionEvents, DispatchAssignmentSchema, heldSplitParks, lastRoutedDispatch, pendingConsultReroute, pendingRemovalTransition, planResumeGraph, REMOVAL_SPLIT_COMPLETE, removedTasks, foldOwedChecks, readJournalSnapshot, readReviewDurationHistory, REVIEW_DURATION_SAMPLES, routedAssignment, workerLaunchSpent, workerRoutingEvents, workerRetryDispositions } from "./journal.js";
 import { withRulings, type RuledTask } from "./rulings.js";
-import { isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "./outcome.js";
+import { answeredByCandidate, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "./outcome.js";
 import { productionSeatProbes, readmitRetiredSeats, readmittedSeat, recordReadmitVerdict, retiredSeats as retiredReviewSeats, type SeatProbes } from "./seat-readmit.js";
 import { decideSplitRelease, parkDefinition, splitReleaseReads, type TaskWorkRead } from "./split-release.js";
 import { readOperatorState } from "./operator-state.js";
@@ -96,7 +96,8 @@ import { ensureHostIdentity } from "./host-identity.js";
 import { startQuietBeat, type QuietBeatClock } from "./quiet-beat.js";
 import { acquireApprovalSerialization, acquireRunLock, isPidLive, recordedDaemonDead, releaseRunLock } from "./lock.js";
 import { publishStack, StackPublicationError, reconcileStackPublications, unresolvedStackPublication, type StackReconcileOutcome } from "./stack-publish.js";
-import { settleCandidateRound } from "./candidate-round.js";
+import { settleCandidateRound, supersededJoins } from "./candidate-round.js";
+import { CANDIDATE_TIP_PROOF_EVENT, commandWorld, publishedCandidateProof, sameNpmConfig } from "./candidate-tip.js";
 import { prepareStackScratch } from "./stack-scratch.js";
 import { buildChain, readRawStackCommit, readStackRef } from "./stack-verify.js";
 import { leaveCandidate, reconcileCandidateResume } from "./stack-resume.js";
@@ -464,7 +465,8 @@ export function formatSummary(s: RunSummary): string {
   const tipOnly = s.tipProof?.gates?.some(gate => gate.tipOnly === true);
   const tip = s.tipVerify === "failed"
     ? `\n${s.tipProof?.tipOnlyTestFailed ? "tip-only test" : "tip verify"}: FAILED${s.lastMergedTask ? ` (last merged: ${s.lastMergedTask})` : ""}`
-    : s.tipVerify === "passed" ? (tipOnly ? "\ntip-only test: passed" : "\ntip verify: passed") : "";
+    : s.tipVerify === "passed" ? (tipOnly ? "\ntip-only test: passed"
+      : `\ntip verify: passed${answeredByCandidate(s.tipProof)}`) : "";
   // T14: an accepted decision this run never enacted is part of the outcome, not a footnote the
   // operator has to reconstruct from the journal — every reader of the record gets it.
   //
@@ -2034,6 +2036,8 @@ export interface TipProof {
   tipOnlyTestFailed?: true;
   /** the commit the cycle's start row spoke for */
   tip?: string;
+  /** the task whose published candidate already passed every command on that commit */
+  candidateTask?: string;
 }
 
 /**
@@ -2064,8 +2068,10 @@ export function runEndTipProof(events: readonly JournalEvent[]): TipProof {
   // A whole-cycle carry must be declared by the start row, stated by the cache row and borne by every verdict row.
   if ((events[start]!.data.cached === true) !== cachedRow || (cachedRow && carried !== rows.length)) return proof("incomplete");
   // D-131: fresh only when EVERY command executed; one per-gate persisted verdict makes the cycle reused.
+  const { candidateTask } = events[start]!.data;
   return {
     ...proof(carried > 0 ? "reused" : "fresh"),
+    ...(cachedRow && typeof candidateTask === "string" ? { candidateTask } : {}),
     gates: gates.map((gate) => ({
       gate: String(gate),
       ...(rows.some(r => r.data.gate === gate && r.data.tipOnly === true) ? { tipOnly: true as const } : {}),
@@ -2085,7 +2091,9 @@ export function formatTipProof(p: TipProof): string {
   }
   switch (p.kind) {
     case "fresh": return `tip proof: fresh — every tip command ran and passed on${at || " the integration tip"}${suffix}`;
-    case "reused": return `tip proof: reused — carried from verified commit${at}, commands not re-run${suffix}`;
+    case "reused": return answeredByCandidate(p)
+      ? `tip proof: reused — every command passed on commit${at}${answeredByCandidate(p)}, not run again${suffix}`
+      : `tip proof: reused — carried from verified commit${at}, commands not re-run${suffix}`;
     case "failed": return `tip proof: failed —${at ? ` commit${at}` : ""} ${p.tipOnlyTestFailed ? "tip-only test failed" : "latest verification cycle is red"}`;
     case "incomplete": return `tip proof: incomplete —${at ? ` commit${at}` : ""} latest verification cycle did not finish`;
   }
@@ -2097,7 +2105,7 @@ export type IdentityLeg = IntegrationLeg | "setup" | "witness" | "checkout";
 type DeferredVerdict = NonNullable<TipVerifyResult["deferredVerdict"]>;
 /** One close under an identity: `expected` is what the closing check must find; `identityFailed` skips it. */
 export interface TipClose { failed: boolean; expected?: string; identityFailed: boolean; deferred: DeferredVerdict[]; tipEnvironment?: TipEnvironment; cancelled?: "cleanup-permission" }
-interface TipVerifyOptions { lastMergedTask?: string; baseline?: Baseline; signal?: AbortSignal; evidence?: GateEvidenceOptions }
+interface TipVerifyOptions { /** may this execution answer the check: only its own process knows what its commands were handed */ reuseCandidate?: (executionKey: string) => boolean; lastMergedTask?: string; baseline?: Baseline; signal?: AbortSignal; evidence?: GateEvidenceOptions }
 
 const short = (commit: string | undefined) => commit ? commit.slice(0, 12) : "none";
 
@@ -2314,7 +2322,9 @@ async function measureOrReuseTip(
   // Queue row 24 (D-2134 R2/Q6/Q7): carry requires tip, commands, every gate and capacity AND the stamped runner
   // and environment identity with a measured lifecycle on every row. An unstamped cycle re-verifies once.
   // Package content drift under equal lockfile and links is the declared residual, as in per-gate reuse.
-  const cached = last !== undefined && !last.failed && !last.forgiven && last.tip === tip && last.cmdHash === cmdHash
+  // A cycle a candidate answered never carries itself: that candidate's proof is read again below.
+  const byCandidate = [...last?.evidenceByGate.values() ?? []].some((row) => row.candidateExecution !== undefined);
+  const cached = last !== undefined && !byCandidate && !last.failed && !last.forgiven && last.tip === tip && last.cmdHash === cmdHash
     && gates.every((g) => last.gates.has(g))
     && last.capacities.every((recorded) => sameCapacity(recorded, capacity))
     && last.tipEnvironments.every((recorded) => sameTipEnvironment(recorded, tipEnvironment))
@@ -2323,8 +2333,22 @@ async function measureOrReuseTip(
   // A pair can be verified red and then green without either SHA or command hash changing (for
   // example, an external service or ignored fixture recovers). Delimit attempts explicitly so that
   // the earlier red cannot remain latched into the later complete green cycle.
-  journal.append("tip-verify-start", undefined, { tip, cmdHash, capacity, tipEnvironment, gates, cached: clean && cached });
+  const { reuseCandidate } = opts;
+  const candidate = reuseCandidate && identity && !cached && !dependencyLinkRefusal(identity.repo) && await sameNpmConfig(identity.repo, tip)
+    ? publishedCandidateProof(journal.dir, history, commands, tip, capacity, verificationProtocol(process.env, identity.repo), commandsHash,
+      (stamp) => sameTipEnvironment(stamp.tipEnvironment, tipEnvironment) && reuseCandidate(String(stamp.executionKey))) : undefined;
+  const origin = candidate ? { candidateExecution: candidate.executionKey, candidateTask: candidate.taskId } : {};
+  journal.append("tip-verify-start", undefined, { tip, cmdHash, capacity, tipEnvironment, gates, cached: clean && (cached || candidate !== undefined), ...origin });
   opts.signal?.throwIfAborted();
+  if (candidate) {
+    checkNodeRuntimes();
+    journal.append("tip-verify-cached", undefined, { tip, cmdHash, capacity, tipEnvironment, gates, ...origin });
+    for (const gate of gates) {
+      journal.append("tip-verify", undefined, { ...reusedTipEvidence(gate === "test" ? candidate.test : {}), ...origin, gate, cmd: commands[gate]!,
+        pass: true, exitCode: 0, cached: true, tip, cmdHash, capacity, tipEnvironment });
+    }
+    return { failed: false, expected: tip, identityFailed: false, deferred: [], tipEnvironment };
+  }
   if (clean && cached) {
     checkNodeRuntimes();
     journal.append("tip-verify-cached", undefined, { tip, cmdHash, capacity, tipEnvironment, gates });
@@ -2354,6 +2378,7 @@ async function measureOrReuseTip(
         ...(r.evidenceReceipt ? { evidenceReceipt: r.evidenceReceipt } : {}),
         ...(r.evidenceReceipts ? { evidenceReceipts: r.evidenceReceipts } : {}),
         ...(r.evidenceAbsence ? { evidenceAbsence: r.evidenceAbsence } : {}),
+        ...(r.durationMs !== undefined ? { durationMs: r.durationMs } : {}),
         ...Object.fromEntries(["nonce", "stdoutPath", "stderrPath"]
           .filter(key => r[key as keyof typeof r] !== undefined).map(key => [key, r[key as keyof typeof r]])),
       };
@@ -3482,6 +3507,11 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   const candidateProof = cfg.gates?.stack?.candidateProof === true || (opts.resume === true && journal.read().some((row) =>
     (row.event === "run-start" || row.event === "run-resume") && typeof row.data.engagementKey === "string"));
   const engagementKey = candidateProof ? { engagementKey: engagement.engagementId } : {};
+  // CANDIDATE-FINAL-REUSE: candidates and the final check run their commands in one shell environment, so one can answer the other.
+  // Only while the setting is on now: a run that once had it still publishes tested commits, and checks its end as 2.39 did.
+  const candidateFinal = cfg.gates?.stack?.candidateProof === true;
+  const candidateWorlds = new Map<string, string>();
+  const inTipShell = <T>(run: () => T): T => candidateFinal ? withPlainShell(run) : run();
   const { health, inventory } = await routingEvidence(repoRoot, cfg, adapters);
   const freshTestIntent = opts.resume ? undefined : resolveTestIntent(repoRoot, cfg);
   if (freshTestIntent && freshTestIntent.intent === undefined) {
@@ -4943,6 +4973,10 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // T10 has its own journal-bound admission. Let unrelated approvals proceed while the shell runs.
       serialization.release();
       serialization = undefined;
+      // What the final check would measure, before and after this run: only an unchanged world lets it answer that check.
+      const environment = () => !candidateFinal || nodePathDependsOnCheckout() ? undefined : inTipShell(() => measureTipEnvironment(repoRoot, resolvedCapacity()));
+      const opening = environment();
+      const world = candidateFinal ? commandWorld(repoRoot) : undefined;
       const result = await withCommandContext(t.id, () => settleCandidateRound({
         repo: repoRoot, journal, control, subject: request.subject, baseline, signal, approvalLine,
         singleExecution: request.singleExecution ? true : undefined,
@@ -4953,6 +4987,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         job: { ...joined, closeKey, taskId: t.id, rawS: S, engineVersion: "tickmarkr-candidate/v1" },
       }), signal);
       checkNodeRuntimes(); // a changed Node runtime cannot answer for this run's candidate
+      const closing = environment();
       serialization = await acquireApprovalSerialization(repoRoot, runId);
       if (journal.hasPendingPublication()) throw new Error("candidate result handoff is pending journal recovery");
       const refreshed = journal.read();
@@ -4992,6 +5027,11 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         return infra(message, leave.disposition === "park" ? leave : undefined);
       }
 
+      if (result.kind === "green" && sameTipEnvironment(opening, closing) && world !== undefined && world === commandWorld(repoRoot)) {
+        candidateWorlds.set(result.execution.executionKey, world);
+        journal.append(CANDIDATE_TIP_PROOF_EVENT, t.id, { ...joined, executionKey: result.execution.executionKey, S,
+          cmdHash: commandsHash(commands), capacity: resolvedCapacity(), tipEnvironment: closing });
+      }
       journal.phaseStart(t.id, "merge");
       const transactionKey = randomUUID();
       const outcome = await publishStack({ repo: repoRoot, qualification, journal, taskId: t.id, taskBranch, H: gated,
@@ -5987,6 +6027,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           const inputs = subject.gates.some(isSemanticGate) ? semanticInputs(reviewSubject, roundCtx, events) : undefined;
           const reusedSemantics = inputs && gateSubject?.reuseSemantics
             ? reusableSemanticGreens(events, task.id, { commit: gateSubject.commit, base: roundCtx.baseRef }, inputs) : undefined;
+          // A command or named test may read the integration branch, so its answer is not carried over a sibling's publication.
+          if (gateSubject?.integrationMoved && subject.acceptance.some((item) => typeof item === "object" && item.oracle !== "judge")) delete reusedSemantics?.acceptance;
           const rerunReason = gateSubject && (ctx.explainRerun || reviewFallbackReason)
             ? gateRerunExplanation(events, task.id, { commit: gateSubject.commit, base: roundCtx.baseRef }, roundCtx, inputs)
             : undefined;
@@ -6094,7 +6136,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     // One helper, both onGate sites (satisfied-gate resume + main attempt loop).
     // `journaledGates` narrows replayMeasurement to the gates an interrupted round already journaled (C).
     let gateWorktree: string | undefined;
-    let gateSubject: { commit: string; head?: string; attempt: number; reuseSemantics?: boolean; replayMeasurement?: true; journaledGates?: readonly string[]; replayedFromAttempt?: number } | undefined;
+    let gateSubject: { commit: string; head?: string; attempt: number; reuseSemantics?: boolean; integrationMoved?: boolean; replayMeasurement?: true; journaledGates?: readonly string[]; replayedFromAttempt?: number } | undefined;
     // Row 337 (D-2181 D2): the reserved retry is ONE fresh, complete, test-only job on the same subject
     // through the ordinary gate round (suite admission, lease, cleanup). Its row is journaled on its own
     // as an executed measurement — never a replay of the round that reserved it — and selects nothing.
@@ -6183,7 +6225,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         ...(!unconfigured && (cfg.executionPolicy || repairSelection || isInterruptedResult(g)) && !g.pass ? { disposition: failureDisposition(g) } : {}),
         ...Object.fromEntries(["runnerInfraRerun", "judgeIndependent", "hostStarvedRerun", "recoveryBlocked", "failingFiles", "failingTests", "selectionDecision", "failureEvidence",
           "forgivenFingerprints", "freshFingerprints", "baselineProvenance", "oracles", "judgment", "adjudication", "judgeDisagreement", "interruptions",
-          "failureWindows", "interruptedReason", "notReusable"]
+          "failureWindows", "interruptedReason", "notReusable", "staleProof"]
           .filter((key) => g.meta?.[key] !== undefined).map((key) => [key, g.meta![key]])),
         // OBS-540: preserve terminal-vs-retryable infra exactly. normalizeGateOutcome deliberately
         // defaults a legacy infra row to retryable, so dropping an explicit false here reverses the
@@ -10262,7 +10304,12 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           return;
         }
         const currentNodeVersions = nodeVersions(readNodeRuntimes(wt));
-        const replay = !explicitlyFundedAttempt && !freshTimeout && !outsideScopeForced && force.kind === "none" && previousRows.length > 0
+        // The same work's failure on its merged commit was measured before a sibling published: test the new result instead.
+        const lastJoin = taskEvents.filter((e) => e.event === "stack-join" && e.data.subject === gateSubject!.commit).at(-1);
+        const integrationMoved = lastJoin !== undefined && lastJoin.data.E !== published
+          && supersededJoins(taskEvents, published, readCandidateHistory(join(journal.dir, "journal.jsonl"), allEvents)).has(lastJoin.data.joinKey)
+          && previousRows.every((e) => e.data.pass !== false || ["build", "test", "lint"].includes(String(e.data.gate)));
+        const replay = !explicitlyFundedAttempt && !freshTimeout && !outsideScopeForced && !integrationMoved && force.kind === "none" && previousRows.length > 0
           && previousRows.every((e) => e.data.commit === gateSubject!.commit
             && !isUnconfiguredProof(e.data.testProof) && sameNodeVersions(e.data.nodeVersions, currentNodeVersions))
           // The no-commit repair shortcut also borrows stamped verdicts from the earlier measurement.
@@ -10298,7 +10345,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           const operatorRerun = explicitlyFundedAttempt && (approvalAction?.release !== REVIEW_UPHELD_RELEASE
             || taskEvents.slice(previousRound + 1).some((e) => e.event === "worker-launch"));
           gateSubject.reuseSemantics = t.gates.includes("test") && !explicitlyFundedAttempt && force.kind !== "unprovable"
-            && (freshTimeout || outsideScopeForced || force.kind === "pending");
+            && (freshTimeout || outsideScopeForced || integrationMoved || force.kind === "pending");
+          gateSubject.integrationMoved = integrationMoved;
           roundCtx = {
             carriedAuthors: await subjectAuthors(journal.read(), t.id, wt, taskBase, gated),
             producer: producerNow(),
@@ -10910,7 +10958,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       poll = setTimeout(pollApprovals, APPROVAL_POLL_MS);
       try {
         const verification = withCommandContext(undefined,
-          () => verifyIntegrationTipCached(repoRoot, commands, journal, { lastMergedTask, baseline, signal: controller.signal, evidence: { quotaBytes: cfg.gates?.evidenceQuotaBytes }, identity }), controller.signal);
+          () => inTipShell(() => verifyIntegrationTipCached(repoRoot, commands, journal, { ...(candidateFinal ? { reuseCandidate: (key: string) => candidateWorlds.has(key) && candidateWorlds.get(key) === commandWorld(repoRoot) } : {}), lastMergedTask, baseline, signal: controller.signal, evidence: { quotaBytes: cfg.gates?.evidenceQuotaBytes }, identity })), controller.signal);
         activeTipVerify = { controller, settled: verification.then(() => {}, () => {}) };
         tipClose = await verification;
       } catch (error) {
@@ -10933,7 +10981,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         summary.tipProof = { kind: "incomplete" };
       } else {
         const capacity = resolvedCapacity();
-        const tipEnvironment = measureTipEnvironment(repoRoot, capacity);
+        const tipEnvironment = inTipShell(() => measureTipEnvironment(repoRoot, capacity));
         appendIdentityFailure(journal, { started: false, branch, ...opened, cmdHash: commandsHash(commands), capacity, tipEnvironment });
         tipClose = { failed: true, identityFailed: true, deferred: [], tipEnvironment };
         summary.tipVerify = "failed";
@@ -10977,7 +11025,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       checkNodeRuntimes();
       if (!closing.ok) {
         const capacity = resolvedCapacity();
-        const tipEnvironment = tipStarted ? tipClose.tipEnvironment : measureTipEnvironment(repoRoot, capacity);
+        const tipEnvironment = tipStarted ? tipClose.tipEnvironment : inTipShell(() => measureTipEnvironment(repoRoot, capacity));
         appendIdentityFailure(journal, { started: tipStarted, branch, expected: tipClose.expected, leg: closing.leg, state: closing.state,
           details: identityDetails(closing.leg, closing.state, branch, runId, tipClose.expected, repoRoot), cmdHash: commandsHash(commands), capacity, tipEnvironment });
         summary.tipVerify = "failed";

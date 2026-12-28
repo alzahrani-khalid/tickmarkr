@@ -658,10 +658,14 @@ gates:
 ```
 
 When a merged result fails, the branch stays as it was. The task goes back for repair, or waits for your
-decision when the failure is outside its files. The final check still runs at the end. Full tests run one
+decision when the failure is outside its files. If another task lands meanwhile, the same work gets one new
+run on the new result. The final check reuses the last merged task's run when nothing changed in between, and
+says which task supplied it. Otherwise, or when the run was restarted in between, it runs again. A separate
+`gates.tipTest` suite is never answered this way. With this on, the merged-commit runs and the final check
+use `bash -c` without your shell startup files, so put the tools they need on `PATH`. Full tests run one
 task at a time, so a project with a very short suite and several parallel tasks can finish later. It needs a
-test command, configured or detected: without one, no task can merge. Approving a task, including `--waive`,
-never skips this test.
+test command, configured or detected: without one, no task can merge. Approving a task, including
+`--waive`, never skips this test.
 
 ### Recover space safely
 
@@ -899,7 +903,8 @@ Compile fails loudly if it cannot recognize the format or if `acceptance[]` is m
 Every task requires explicit `acceptance[]` criteria; compile fails without them. Three oracle types:
 
 - **`command: <cmd>`** — pass if exit code 0; most reliable
-- **`test: <name>`** — run a named test from your suite (must exist)
+- **`test: <name>`** — run a named test from your suite (must exist). Naming its file is faster, and with Vitest
+  named tests of one file, listed together, share one launch
 - **`judge: <rubric>`** — LLM verdict against your rubric; fail-closed, never overrides failed command/test
 
 At runtime, the **scope gate** derives `git diff --name-only` from the task base and compares it with

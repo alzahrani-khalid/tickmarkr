@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { shq } from "../adapters/types.js";
 import type { Baseline, GateEvidenceOptions } from "../gates/baseline.js";
 import { tickmarkrDir } from "../graph/graph.js";
-import { addDetachedWorktree, type AdmittedGateInvocation, dependencyLinkRefusal, type GateInvocationClose, linkNodeModules, rawGitBytes, reflogWitness, removeWorktree, resolvedCapacity, shGit, SUITE_PARENT_ENV, withoutGitReplacements, WORKTREES_DIR } from "./git.js";
+import { addDetachedWorktree, type AdmittedGateInvocation, dependencyLinkRefusal, type GateInvocationClose, inPlainShell, linkNodeModules, rawGitBytes, reflogWitness, removeWorktree, resolvedCapacity, shGit, SUITE_PARENT_ENV, withoutGitReplacements, WORKTREES_DIR } from "./git.js";
 import { checkedAuthority } from "./git-trust.js";
 import type { Journal } from "./journal.js";
 import { COMMAND_LEASE_TOKEN_ENV, commandLeaseEnvironment, currentCommandLeaseToken, withCommandLease, withFreshCommandLease } from "./lease.js";
@@ -91,7 +91,7 @@ export async function cancellableTipBattery(
     process.on('SIGTERM', stop);
     if (candidateMode) process.once('disconnect', stop);
     const { verifyIntegrationTip } = await import(${JSON.stringify(new URL(`./merge.${extension}`, import.meta.url).href)});
-    const { runWithVerificationBudget } = await import(${JSON.stringify(new URL(`./git.${extension}`, import.meta.url).href)});
+    const { runWithVerificationBudget, withPlainShell } = await import(${JSON.stringify(new URL(`./git.${extension}`, import.meta.url).href)});
     const { runWithCommandLease } = await import(${JSON.stringify(new URL(`./lease.${extension}`, import.meta.url).href)});
     let sequence = 0;
     const grants = new Map();
@@ -112,7 +112,7 @@ export async function cancellableTipBattery(
       finally { process.send({ type: 'lease-release', id }); }
     };
     let input = ''; for await (const chunk of process.stdin) input += chunk;
-    const { intWt, commands, runDir, baseline, capacity, evidence, deferVerdicts, candidate, runtimes } = JSON.parse(input);
+    const { intWt, commands, runDir, baseline, capacity, evidence, deferVerdicts, candidate, runtimes, plainShell } = JSON.parse(input);
     const request = async (type, fields) => {
       const id = ++sequence;
       const grant = new Promise(resolve => grants.set(id, resolve));
@@ -146,8 +146,9 @@ export async function cancellableTipBattery(
       }
       const proceed = candidate ? async row => (await request('witness-proceed', { row })).proceed : undefined;
       const { withNodeRuntimeObservations } = await import(${JSON.stringify(new URL(`./node-runtime.${extension}`, import.meta.url).href)});
-      const verify = () => runWithVerificationBudget(capacity, () => runWithCommandLease(lease, () =>
+      const battery = () => runWithVerificationBudget(capacity, () => runWithCommandLease(lease, () =>
         verifyIntegrationTip(intWt, commands, runDir, baseline, evidence, { deferVerdicts, candidate: Boolean(candidate), proceed, checkRuntime })));
+      const verify = () => plainShell ? withPlainShell(battery) : battery();
       const result = await (runtimes ? withNodeRuntimeObservations(verify, { seed: { cwd: intWt, runtimes } }) : verify());
       if (!cancelled) process.stdout.write(JSON.stringify(candidate ? result : result.map(row => ({ ...row, capacity: [...commandCapacities].reverse().find(([command]) => command === row.cmd || command.startsWith(row.cmd + " "))?.[1] ?? capacity }))));
     } catch (error) { if (!cancelled) throw error; }
@@ -237,7 +238,7 @@ export async function cancellableTipBattery(
   });
   signal.addEventListener("abort", cancel, { once: true });
   child.stdin!.on("error", () => { /* exit/abort is reported by finished */ });
-  child.stdin!.end(JSON.stringify({ intWt, commands, runDir, baseline, capacity: resolvedCapacity(), evidence, deferVerdicts, candidate: candidate?.input, runtimes }));
+  child.stdin!.end(JSON.stringify({ intWt, commands, runDir, baseline, capacity: resolvedCapacity(), evidence, deferVerdicts, candidate: candidate?.input, runtimes, plainShell: inPlainShell() }));
   try {
     if (signal.aborted) cancel();
     await finished;

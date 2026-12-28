@@ -30,7 +30,7 @@ import {
   baselineProvenanceOf, fingerprintsOf, forgivenFingerprints, forgivenGateRow, formatBaselineProvenance, formatFingerprints,
   formatForgiven, formatTipProof, runEndTipProof, type TipProof,
 } from "../../run/daemon.js";
-import { hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
+import { answeredByCandidate, hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF, UNCONFIGURED_PROOF_TEXT } from "../../run/outcome.js";
 import { formatSpan, WALL_PRIORITY, WALL_PRIORITY_TEXT, wallBudget, wallBudgetFacts } from "../../run/wall-budget.js";
 import { deriveRunCockpitData } from "../../tui/cockpit/derive.js";
 import { cellWidth, wrapCells } from "../../tui/cockpit/width.js";
@@ -454,6 +454,7 @@ function completedProof(rows: JournalEvent[], close: JournalEvent): TipProof | u
     if (gates !== undefined && !(Array.isArray(gates) && gates.every(g => typeof g?.gate === "string"
       && (g.kind === "fresh" || g.kind === "reused")))) return;
     return { kind, tip: typeof recorded?.tip === "string" ? recorded.tip : tip, gates,
+      ...(kind === "reused" && typeof recorded?.candidateTask === "string" ? { candidateTask: recorded.candidateTask } : {}),
       ...(kind === "failed" && recorded?.tipOnlyTestFailed === true ? { tipOnlyTestFailed: true } : {}) };
   }
 
@@ -563,7 +564,7 @@ function verificationReading(cycle: CompletedCycle | undefined, integration: str
   const state = proof.kind === "failed" ? "failed" : passingVerification(proof);
   const gateDetails = proof.tipOnlyTestFailed || state !== "failed" && proof.gates?.length;
   let detail = gateDetails ? `${state === "mixed" ? "passed" : state} — ${formatTipProof(proof)}` : VERIFICATION_READING[state];
-  let lead = `tip verify ${state}${(proof.tipOnlyTestFailed || proof.gates?.some(g => g.tipOnly === true)) ? " (tip-only test)" : ""}`;
+  let lead = `tip verify ${state}${answeredByCandidate(proof)}${(proof.tipOnlyTestFailed || proof.gates?.some(g => g.tipOnly === true)) ? " (tip-only test)" : ""}`;
   // Keep the compact current reading for legacy run-start rows. A stale proof always names its close.
   if (integration || cycle.resumed) {
     const tip = proof.tip ? `tip ${proof.tip.slice(0, 12)}` : "tip unrecorded";
@@ -815,7 +816,7 @@ function textReport(runId: string, events: JournalEvent[], rows: TelemetryRow[],
   const test = runEnd?.event === "run-end" && runEnd === currentRunEnd(events) && isUnconfiguredProof(runEnd.data.testProof);
   const tip = test
     ? `test ${UNCONFIGURED_PROOF_TEXT} · ${verificationReading(lastCompletedCycle(events), undefined).lead}`
-    : `tip verify ${verificationOf(runId, events)}`;
+    : `tip verify ${verificationOf(runId, events)}${answeredByCandidate(runEndTipProof(closedCycle(events)))}`;
   const lead = leadLines(events, currentOwed(events, cwd), { tally: recordTally(events), tip });
   const columns = process.stdout.columns;
   return [
@@ -910,7 +911,7 @@ export async function report(argv: string[], cwd = process.cwd()): Promise<strin
     writeFileSync(values.bundle, JSON.stringify({
       ...packet, tasks,
       ...(isUnconfiguredProof(testProof) ? { testProof: UNCONFIGURED_PROOF } : {}),
-      ...(tipProof?.tipOnlyTestFailed || tipProof?.gates?.some(gate => gate.tipOnly === true) ? { tipProof } : {}),
+      ...(tipProof?.candidateTask || tipProof?.tipOnlyTestFailed || tipProof?.gates?.some(gate => gate.tipOnly === true) ? { tipProof } : {}),
     }, null, 2) + "\n");
     bundleNote = `wrote proof bundle → ${values.bundle}\n`;
   }

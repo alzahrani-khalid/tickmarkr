@@ -20,7 +20,7 @@ import { DEFAULT_CONFIG } from "../../src/config/config.js";
 import { FakeAdapter } from "../../src/adapters/fake.js";
 import { validateGraph } from "../../src/graph/schema.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
-import { gitHead, resolvedCapacity, runWithVerificationBudget, sameVerification, VERIFICATION_PROTOCOL, verificationProtocol } from "../../src/run/git.js";
+import { gitHead, resolvedCapacity, runWithVerificationBudget, sameVerification, VERIFICATION_PROTOCOL, verificationProtocol, withPlainShell } from "../../src/run/git.js";
 import { verify } from "../../src/cli/commands/verify.js";
 import { commandsHash, resetApprovalWindowForTests, runDaemon, setApprovalWindowForTests, verifyIntegrationTipCached } from "../../src/run/daemon.js";
 import { type TipVerifyResult, verifyIntegrationTip } from "../../src/run/merge.js";
@@ -73,6 +73,13 @@ test("test: two worktrees with identical trees whose admitted links target diffe
   rmSync(installed);
   symlinkSync(join(realpathSync(join(repos[2]!, "node_modules")), ".store/b"), installed, "dir");
   expect(verificationIdentityKey((await identify(repos[2]!))!)).not.toBe(verificationIdentityKey(first!));
+  // Another commit with the same files shares a verdict, except in the final check of a run that publishes tested commits.
+  const keys = async () => [await identify(repos[0]!), await withPlainShell(() => identify(repos[0]!))].map((id) => verificationIdentityKey(id!));
+  const before = await keys();
+  execSync('git commit --no-gpg-sign --allow-empty -m "same files"', { cwd: repos[0]! });
+  const after = await keys();
+  expect(after[0]).toBe(before[0]);
+  expect(after[1]).not.toBe(before[1]);
 });
 
 test("test: a verdict write whose final replacement fails after its temp file was written leaves the previous record readable at the final path, so a store that unlinks the final file before copying fails", () => {

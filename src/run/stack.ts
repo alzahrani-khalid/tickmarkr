@@ -99,6 +99,8 @@ export interface StackFold {
   reservations: Map<string, EventOf<"stack-reservation">>;
   discoveries: Map<string, StackCompletion>;
   executions: Map<string, StackExecution>;
+  /** Joins whose build or lint failed on the merged commit, by a completion that still verifies. */
+  commandReds: Set<string>;
   intents: Map<string, EventOf<"stack-intent">>;
   publications: Map<string, EventOf<"stack-publish">>;
   merges: Map<string, EventOf<"merge">>;
@@ -309,7 +311,7 @@ function samePublication(left: z.infer<typeof publication>, right: z.infer<typeo
 // at the position where their prerequisites were active. Durable evidence survives later retirement.
 export function foldStack(rows: readonly unknown[], inputs: StackFoldInputs): StackFold {
   const fold: StackFold = {
-    active: new Map(), reservations: new Map(), discoveries: new Map(), executions: new Map(),
+    active: new Map(), reservations: new Map(), discoveries: new Map(), executions: new Map(), commandReds: new Set(),
     intents: new Map(), publications: new Map(), merges: new Map(), leaves: new Map(), abandoned: new Map(),
   };
   const members = new Map<string, Member>();
@@ -465,6 +467,9 @@ export function foldStack(rows: readonly unknown[], inputs: StackFoldInputs): St
         job.completed = true;
         const execution = recoverExecution(inputs, member, job, row);
         if (execution) fold.executions.set(execution.executionKey, execution);
+        else if (job.openings.some(entry => entry.gate !== "test" && readProof(inputs, job, entry)?.decision.verdict.kind === "failed")) {
+          fold.commandReds.add(data.joinKey);
+        }
         break;
       }
       case "stack-intent": {

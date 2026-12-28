@@ -13,7 +13,7 @@ import { type RunSummary, assertFreshGraphHasNoRunningTasks, formatSummary, reso
 import { isRunLockLive } from "../../run/lock.js";
 import { route, type ExploreContext, NO_EXPLORE_ENV } from "../../route/router.js";
 import { formatJournalNarration, Journal, loadRoutingProfile, newRunId, type JournalEvent, type OwedFold } from "../../run/journal.js";
-import { hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF_TEXT, type GateOutcomeKind } from "../../run/outcome.js";
+import { answeredByCandidate, hasUnconfiguredTestProof, isUnconfiguredProof, normalizeGateOutcome, UNCONFIGURED_PROOF_TEXT, type GateOutcomeKind } from "../../run/outcome.js";
 import { GLYPHS, LIVE } from "../../brand.js";
 import { cellWidth, fitCells } from "../../tui/cockpit/width.js";
 import { currentOwed, outstandingText } from "./report.js";
@@ -317,7 +317,7 @@ const formatterDetail = ({ event, data }: JournalEvent): string | undefined => {
     if (event === "tip-verify-failed") {
       return `${gate} failed${typeof data.lastMergedTask === "string" ? ` after ${data.lastMergedTask}` : ""}`;
     }
-    if (event === "tip-verify") return `${gate} passed`;
+    if (event === "tip-verify") return `${gate} passed${answeredByCandidate(data)}`;
     if (event === "gate-result") return gateResultDetail(data);
     return `${data.gate}`;
   }

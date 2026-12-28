@@ -9,7 +9,7 @@ import { projectActivity, type TaskActivityProjection } from "../../run/activity
 import { effectiveDecisions, withPhysicalLine } from "../../run/journal.js";
 import { bindHost } from "../../board/host.js";
 import { isPidLive, localReader } from "../../run/lock.js";
-import { normalizeGateOutcome } from "../../run/outcome.js";
+import { answeredByCandidate, normalizeGateOutcome } from "../../run/outcome.js";
 import { projectOperatorSummary, type OperatorTaskSummary } from "../../run/operator-summary.js";
 import { trackJournalRows } from "../../run/protocol.js";
 import type {
@@ -1250,7 +1250,7 @@ export function deriveRunCockpitData(
     statusItems: [
       {
         state: tipPassed === undefined ? "neutral" : tipPassed ? "pass" : "fail",
-        text: `tip-verify ${tipPassed === undefined ? ABSENT_FIELD : tipPassed ? "passed" : "FAILED"}`,
+        text: `tip-verify ${tipPassed === undefined ? ABSENT_FIELD : tipPassed ? `passed${answeredByCandidate([...events].reverse().find((row) => row.event === "run-end")?.data.tipProof)}` : "FAILED"}`,
       },
       { state: "pass", text: `done ${done}` },
       { state: failed > 0 ? "fail" : "neutral", text: `failed ${failed}` },

@@ -25,7 +25,7 @@ import { engagementFields, foldEngagementSpec, graphSpecIdentity } from "./engag
 import { isPidLive, ownsApprovalSerialization, withApprovalRecoveryLock } from "./lock.js";
 import { createStackProofReader } from "./stack-proof.js";
 import { StackEventSchema, foldStack } from "./stack.js";
-import { normalizeGateOutcome } from "./outcome.js";
+import { answeredByCandidate, normalizeGateOutcome } from "./outcome.js";
 import { redactSecrets } from "./redact.js";
 
 export interface JournalEvent {
@@ -161,7 +161,7 @@ export function formatJournalNarration({ event, taskId, data }: JournalEvent): s
       ? event === "tip-verify-failed"
         ? `${data.gate} failed${typeof data.lastMergedTask === "string" ? ` after ${data.lastMergedTask}` : ""}`
         : event === "tip-verify"
-          ? `${data.gate} passed`
+          ? `${data.gate} passed${answeredByCandidate(data)}`
           : event === "gate-result"
             ? journalGateDetail(data)
             : `${data.gate}`
