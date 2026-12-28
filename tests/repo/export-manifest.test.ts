@@ -300,6 +300,7 @@ describe("export boundary — fail-closed dual-context allowlist manifest", () =
       "schema/rungraph.schema.json",
       "assets/mark.svg",
       "scripts/emit-schema.ts",
+      "scripts/gate-prompt-eval.mjs", // tests/repo/gate-prompt-eval.test.ts imports it
       "scripts/probe-rig.mjs",
       "scripts/run-ci-vitest.sh",
       "scripts/vitest-lease.ts", // vitest.config.ts globalSetup (OBS-880 suite lease)

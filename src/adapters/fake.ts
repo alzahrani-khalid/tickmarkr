@@ -10,7 +10,7 @@ export interface FakeScript {
   // `usage` (v1.7 SPEND-01): scripted synthetic token counts the step writes as a timestamped disk
   // record; collectUsage reads it POST-HOC, cursor-sliced. The whole suite trusts the fake, so it must
   // honor sinceMs exactly like a real adapter — ignoring the cursor is the bug this milestone fixes.
-  tasks?: Record<string, Array<{ shell: string; result?: { ok: boolean; summary: string; deviations?: string[] }; usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; reasoning?: number } }>>;
+  tasks?: Record<string, Array<{ shell: string; result?: { ok: boolean; summary: string; deviations?: string[]; problem?: unknown }; usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; reasoning?: number } }>>;
   // Phase 47 (GATE-09): `judge` accepts a single value OR an array served sequentially per JUDGE
   // prompt (garbage-then-good / double-garbage fixtures). Scope drafting shares this fixture cursor;
   // a review/consult prompt between two judge calls never bumps it.
@@ -180,9 +180,11 @@ export class FakeAdapter implements WorkerAdapter {
     const usageWrite = step.usage
       ? `; node -e ${shq(`require("fs").writeFileSync(".tickmarkr-usage.json", JSON.stringify({timestamp:new Date().toISOString(), usage:${JSON.stringify(step.usage)}}))`)}`
       : "";
+    const { problem, ...result } = step.result ?? {};
+    const report = problem === undefined ? "" : `TICKMARKR_PROBLEM_${nonce} ${JSON.stringify(problem)}\n`;
     const base = !step.result
       ? `bash -c ${shq(step.shell)}` // no trailer: scripted stall/quota
-      : `bash -c ${shq(step.shell)}${usageWrite}; echo ${shq(`TICKMARKR_RESULT_${nonce} ` + JSON.stringify({ deviations: [], ...step.result }))}`;
+      : `bash -c ${shq(step.shell)}${usageWrite}; echo ${shq(`${report}TICKMARKR_RESULT_${nonce} ` + JSON.stringify({ deviations: [], ...result }))}`;
     return base;
   }
 

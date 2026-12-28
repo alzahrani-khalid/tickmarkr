@@ -1543,10 +1543,12 @@ const resetsRepair = (e: JournalEvent) => e.event === "task-approved"
  * The operator's stated reasons ride after those rows
  * as `standingRulings` (OBS-1150): no launch and no waive resets them.
  */
-export function journaledFailureBrief(events: JournalEvent[], taskId: string): string[] {
-  let rows: string[] = [];
+export function journaledFailureBrief(events: JournalEvent[], taskId: string,
+  shorten?: (gate: string, details: string, evidence: unknown, oracles: unknown) => string | undefined): string[] {
+  // Only the rows that survive the loop are written out: an earlier attempt's output is not worth shortening.
+  let rows: (() => string)[] = [];
   let funded = false;
-  let diagnostic: string[] = [];
+  let diagnostic: (() => string)[] = [];
   for (const e of workerRoutingEvents(effectiveEvents(events), taskId)) {
     if (e.event === "worker-launch" || resetsRepair(e)) {
       // OBS-1074: an unmeasured legacy recheck can still explain an ordinary
@@ -1558,15 +1560,23 @@ export function journaledFailureBrief(events: JournalEvent[], taskId: string): s
     } else if (e.event === "repair-attempt") funded = true;
     if (funded || e.event === "gate-result" || e.event === "recheck-battery" || e.event === "task-dispatch") diagnostic = [];
     if (e.event === "gate-result" && e.data.pass === false && e.data.skipped !== true
-             && typeof e.data.details === "string") rows.push(`${e.data.gate}: ${readableExcerpt(e.data.details)}`);
+             && typeof e.data.details === "string") {
+      const { gate, details, failureEvidence, oracles } = e.data;
+      rows.push(() => {
+        const excerpt = readableExcerpt(details);
+        return `${gate}: ${shorten?.(String(gate), excerpt, failureEvidence, oracles) ?? excerpt}`;
+      });
+    }
     else if (e.event === "delivery-readiness-failed" && typeof e.data.transcript === "string") {
-      rows.push(`dispatch: delivery readiness failed after ${e.data.waitedMs}ms; pane transcript:\n${e.data.transcript}`);
+      const row = `dispatch: delivery readiness failed after ${e.data.waitedMs}ms; pane transcript:\n${e.data.transcript}`;
+      rows.push(() => row);
     } else if (e.event === "task-failed" && e.data.kind === "dispatch" && typeof e.data.error === "string"
         && !stoppedBeforeDispatch(events, e, events.indexOf(e))) {
-      rows.push(`dispatch: ${e.data.error}`);
+      const row = `dispatch: ${e.data.error}`;
+      rows.push(() => row);
     }
   }
-  return [...diagnostic, ...rows, ...standingRulings(events, taskId).map((ruling) => `approval: ${ruling}`)];
+  return [...[...diagnostic, ...rows].map((row) => row()), ...standingRulings(events, taskId).map((ruling) => `approval: ${ruling}`)];
 }
 
 /**

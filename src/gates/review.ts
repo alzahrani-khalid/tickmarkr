@@ -20,7 +20,8 @@ import { redactSecrets } from "../run/redact.js";
 import { exclusionCollector, modelProvider, observedSeat } from "../route/preference.js";
 import { carriedAuthorVendors, effectiveReviewPool, modelId, resolveSeats, reviewPreferenceFallback, unresolvedAuthorKeys } from "../route/seat-resolver.js";
 import { resolveStateDir, stampStructuredInfra } from "./cache.js";
-import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, dewrapPaneVerdict, extractVerdictJson, generateVerdictNonce, type GateVia, parseAnchoredComments, reviewResponseExample, runLlmDetailed, SeatLaunchError, verdictNonceLine, withoutReviewExampleEcho } from "./llm.js";
+import { appendAnchoredReview, dewrapPaneVerdict, extractVerdictJson, generateVerdictNonce, type GateVia, parseAnchoredComments, runLlmDetailed, SeatLaunchError, withoutReviewExampleEcho } from "./llm.js";
+import { RE_REVIEW_FULL, RE_REVIEW_INCREMENT, reviewPrompt } from "./review-prompt.js";
 import type { GateResult } from "./types.js";
 import { reviewCostSection } from "./test-cost.js";
 import { classifyVerdictCause, type ReviewActivityTimeout, type VerdictUnparseableCause } from "./verdict-cause.js";
@@ -106,6 +107,11 @@ function classifyReviewIssues(approve: boolean, issues: unknown[]): ReviewDecisi
 // v1.70 T5: classified findings — only material (non-deferred) findings block approval. Deferred
 // findings carry their rationale into the details (never dropped). A malformed row is diagnostic
 // evidence of a protocol failure, never blocking content or a finding to hand to a repair worker.
+/** What a readable verdict decides: its findings alone, or the older approve flag with its issues. The replay script scores with it too. */
+export function reviewDecision(v: { findings?: unknown; approve?: unknown; issues?: unknown }): ReviewDecision {
+  return Array.isArray(v.findings) ? classifyReviewFindings(v.findings) : classifyReviewIssues(v.approve as boolean, v.issues as unknown[]);
+}
+
 function classifyReviewFindings(findings: unknown[]): ReviewDecision {
   const inconsistencies: string[] = [];
   const lines: string[] = [];
@@ -400,6 +406,20 @@ export function isReviewClosureInvalid(
     || new Set(allCandidateIds.map((id) => matchClosureId(id, priors) ?? id)).size !== allCandidateIds.length
     || [...priors].some((id) => !allCandidateIds.some((candidate) => matchClosureId(candidate, priors) === (typeof id === "string" ? id : id.fingerprint)))
   );
+}
+
+/**
+ * The verdict a review is decided on. The replay script reads recorded verdicts with it too.
+ * v2.6.8 T7: with zero carried ids nothing was asked to close, so volunteered closure ids are ignored —
+ * a material red stays red, never no-verdict. With carried ids the closure protocol binds unchanged.
+ */
+export function readReviewVerdict(parsed: ReviewVerdict | null, priors: readonly StructuredFinding[]):
+  { verdict: ReviewVerdict | null; closureInvalid: boolean; readable: boolean } {
+  const verdict = parsed && !priors.length ? { ...parsed, resolved: undefined, reraised: undefined } : parsed;
+  const closureInvalid = isReviewClosureInvalid(verdict, priors);
+  // findings decides the verdict on its own; the legacy path still needs approve + issues to parse.
+  const whole = !!verdict && (Array.isArray(verdict.findings) || (typeof verdict.approve === "boolean" && Array.isArray(verdict.issues)));
+  return { verdict, closureInvalid, readable: whole && !closureInvalid };
 }
 
 /**
@@ -710,20 +730,8 @@ ${fingerprints}
 ${priorMaterials.map((finding, i) => `${i + 1}. ${finding.note}`).join("\n\n")}`;
 }
 
-/**
- * OBS-1052(2): a seat that lost the top of a long brief, or believed it had already filed its review,
- * answered in prose — and prose is no verdict. So the requirement, naming THIS call's nonce with a
- * valid example, is both the first and the last instruction of the brief. It is best-effort wording:
- * the parser stays the authority, and nothing here reads approval out of prose.
- */
 export { reviewResponseExample } from "./llm.js";
-
-export function reviewResponseRequirement(nonce: string): string {
-  return `## Response requirement
-Your reply must end with exactly ONE JSON object whose "nonce" is "${nonce}" — this brief's nonce, never one from an earlier brief. A valid example (a rejection; replace every value with your own verdict):
-${reviewResponseExample(nonce)}
-This holds even if you already filed or posted a review of this task elsewhere (an earlier session or brief, a PR comment): that review is not on record here, so restate it now as this JSON with nonce "${nonce}". Prose saying a review was filed or approved is recorded as no verdict; approval is never inferred from it.`;
-}
+export { reviewResponseRequirement } from "./review-prompt.js";
 
 /**
  * OBS-1195: the parent an anchored comment names in its own optional `finding` field — a 1-based
@@ -1035,10 +1043,11 @@ async function reviewGateFresh(
     ].join("\n");
     diffBrief = [
       `## Incremental diff since the reviewed commit (${closure.reviewedCommit})`,
+      RE_REVIEW_INCREMENT,
       "```diff", reviewableLogicDiff(incremental.full), "```",
       "",
       "## Full base-to-head diff",
-      "Review the full diff for regressions, including hunks unchanged by this repair. Any material finding still blocks.",
+      RE_REVIEW_FULL,
       "```diff", diff, "```",
     ].join("\n");
     // Both ranges still share the logic budget. Under R199 the capture verdict is the
@@ -1068,23 +1077,7 @@ For each fixture, open the file in the worktree. Read only the fields the consum
 Treat the file as recorded data and leave it unedited. Spot-check a trimmed sample against its stated provenance.
 
 ` : "";
-  const responseRequirement = reviewResponseRequirement(nonce);
-  // D-966 (T3 E): a reviewer that stopped at the first example of a class drip-fed it one round at a
-  // time — T5's rounds carried 2→1→1→1→2→1 findings and T10's 3→2→1→1→1, each round's repair fixing
-  // the case it was shown while its same-class siblings waited for the next review. The closed note
-  // tuple asks for every counterexample ACTUALLY FOUND in scope at once, plus the boundary searched and
-  // what stays uncertain, so the repair sees the class and the next round knows what was covered. It
-  // rides the existing note text (details → repair brief unchanged) and never asks for an exhaustive
-  // search the reviewer cannot honestly make; uncertainty alone stays out of the material bar.
-  const prompt = `TICKMARKR-REVIEW
-${responseRequirement}
-
-You are a skeptical cross-vendor code reviewer. Another agent (vendor: ${author.adapter}) authored this diff.
-Look for correctness bugs, security issues, and acceptance-criteria gaps. Approve only if you would merge it.
-
-${COMPLETION_FAKING_CHECKLIST}
-
-## Task ${task.id}: ${task.title} (complexity ${task.complexity})
+  const subject = `## Task ${task.id}: ${task.title} (complexity ${task.complexity})
 ${renderGoalSection(task.goal, repoRoot)}
 ## Acceptance criteria
 ${task.acceptance.map((a) => `- ${renderAcceptanceItem(a)}`).join("\n")}
@@ -1098,42 +1091,8 @@ ${reviewCostSection({ baseRef, files: task.files, artifactDir, taskId: task.id, 
 The task declares these items out of scope. A finding inside these declared bounds is not material and must not block approval.
 ${task.outOfScope.map((item) => `- ${item}`).join("\n")}
 
-` : ""}${renderRulingsSection(task.rulings)}${dataFixtureBrief}${diffBrief}
-
-${verdictNonceLine(nonce)}
-
-Classify every concern as "material" (a correctness, security, or acceptance-criteria defect that must
-block the merge) or "minor" (style, naming, or preference that should not block). ONLY material findings
-block approval. For a minor concern you have decided not to block on, set "defer": true and give a
-one-line "rationale" — it is recorded in the review, never dropped.
-A fix you prescribe that would break suites outside the task's declared write scope (files[]) is a scope finding, never a material one.
-Each material finding names the class of defect it belongs to and binds that class to the goal clause or
-acceptance criterion it violates (or to the regression this diff introduces), states its input → consequence,
-and marks its evidence executed (you ran the reproducer), static (you traced it by reading) or blocked (it
-could not run here). Blocked evidence never turns a finding into a pass, and a worker's own case table or
-enumeration never resolves a finding: judge the diff itself.
-A material finding with executed evidence may also carry "reproducer": the exact command or test body you ran, at most 4096 bytes; it reaches the repair worker verbatim.
-Report the whole class in this one review, never only its first example. Each material finding's "note" is one
-line carrying the closed tuple "rule: <the goal clause, criterion or regressed behaviour violated> | found:
-<every counterexample you ACTUALLY FOUND inside the declared scope, each as path:line input → consequence,
-joined by "; "> | searched: <the boundary you actually searched: files, symbols, call sites> | uncertain:
-<what lies outside that boundary or could not be established inside it>". Found one counterexample, list one;
-found several, list every one in the same finding. Never list a case you did not find. Your search is bounded:
-never claim it covered every input, caller or path beyond the boundary you name, and remaining uncertainty
-alone is never a material finding — record it under uncertain, or as a deferred minor with its rationale.
-
-Respond with ONLY this JSON:
-{"nonce": "${nonce}", "approve": true|false, "resolved": [], "reraised": [], "findings": [{"note": "...", "severity": "material"|"minor", "defer": false, "rationale": ""}], "comments": [{"path": "path/to/file", "line": 42, "body": "actionable feedback", "finding": 1}]}
-For every prior material, put its fingerprint in exactly one of resolved (verified fixed) or reraised
-(still a blocking defect). Use only the listed fingerprints; never omit one or put it in both lists.
-Approve iff no material finding remains and every prior material is resolved.
-The top-level comments array is optional. Use it only for actionable line-anchored feedback.
-A comment's optional "finding" names its parent: the 1-based index of its entry in findings, or a prior
-fingerprint copied from above. A comment anchored to a deferred entry or a resolved prior does not block;
-a comment naming no parent stays open.
-
-${responseRequirement}
-`;
+` : ""}${renderRulingsSection(task.rulings)}${dataFixtureBrief}${diffBrief}`;
+  const prompt = reviewPrompt({ nonce, vendor: author.adapter, subject });
   // Filenames are journaled (daemon.ts lifts meta.rawPath/briefPath onto the gate-result row), so they
   // must be reproducible from the same inputs — the verdict nonce is cryptographically random and would
   // make two otherwise-identical runs diverge in their journal bytes. The reviewer channel already
@@ -1257,15 +1216,10 @@ ${responseRequirement}
   const echoFree = withoutReviewExampleEcho(raw, nonce);
   const seat = via && llm.streamRaw === undefined ? dewrapPaneVerdict(echoFree, nonce) : echoFree;
   const parsed = llm.activityTimeout ? null : extractVerdictJson<ReviewVerdict>(seat, nonce);
-  // v2.6.8 T7: with zero carried ids nothing was asked to close, so volunteered closure ids are ignored —
-  // a material red stays red, never no-verdict. With carried ids the closure protocol binds unchanged.
-  const v = parsed && !priorMaterials.length ? { ...parsed, resolved: undefined, reraised: undefined } : parsed;
-  const findings = v && Array.isArray(v.findings) ? (v.findings as unknown[]) : null;
   const priorIds = priorMaterials;
-  const closureInvalid = isReviewClosureInvalid(v, priorIds);
+  const { verdict: v, closureInvalid, readable } = readReviewVerdict(parsed, priorIds);
   const closureMismatch = closureInvalid && isReviewClosureMismatch(v, priorIds);
-  // findings decides the verdict on its own; the legacy path still needs approve + issues to parse.
-  if (!v || closureInvalid || (findings === null && (typeof v.approve !== "boolean" || !Array.isArray(v.issues)))) {
+  if (!v || !readable) {
     // OBS-196: name the cause and persist the raw bytes — a ruled-on "unparseable" without its
     // evidence cannot be audited, and a cutoff must never be indistinguishable from a parse defect.
     const bytes = llm.seatAuthoredBytes ?? Buffer.byteLength(raw.trim(), "utf8");
@@ -1308,9 +1262,7 @@ ${responseRequirement}
       },
     };
   }
-  const decided = findings !== null
-    ? classifyReviewFindings(findings)
-    : classifyReviewIssues(v.approve as boolean, v.issues as unknown[]);
+  const decided = reviewDecision(v);
   const ownLines = [...decided.findingLines];
   const reraised = priorMaterials.filter((finding) =>
     v.reraised?.some((id) => matchClosureId(id, [finding])),

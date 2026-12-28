@@ -1459,8 +1459,7 @@ describe("T3 retry economics (fake adapter, zero tokens)", () => {
     expect(dispatches[1]!.data.retryMode).toBe("repair");
     const prompt = promptOf(repo, "run-repair-test-gate", 1);
     expect(prompt).toContain("## Repair attempt — fix ONLY what these findings name");
-    expect(prompt).toContain("diff --git");
-    expect(prompt).toContain("+boom");
+    expect(prompt).toContain("- broken.txt +1 -0");
   }, 180_000);
 
   test("a funded repair and a retry ban are read back from the journal, so the next dispatch keeps them across a stop", () => {
@@ -2975,7 +2974,7 @@ describe("unowned test detection site repair wiring", () => {
     expect(events.find((e) => e.event === "repair-attempt")!.data.findings).toContain(encoded);
     expect(prompt).toContain(encoded);
     expect(prompt).toContain("## Repair attempt");
-    expect(prompt).toContain("+boom");
+    expect(prompt).toContain("- broken.txt +1 -0");
     expect(red.data.details).not.toContain("Received");
   });
 

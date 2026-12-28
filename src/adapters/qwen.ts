@@ -3,7 +3,7 @@ import type { TickmarkrConfig } from "../config/config.js";
 import type { Task } from "../graph/schema.js";
 import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
-import { parseWorkerResult, type ClassifiedWorkerResult } from "./prompt.js";
+import { parseWorkerResult, withoutProblemReport, type ClassifiedWorkerResult } from "./prompt.js";
 import {
   applySeatPermission,
   type Assignment,
@@ -33,7 +33,7 @@ interface DecodedQwenEvents {
   failure?: string;
 }
 
-function decodeQwenEvents(events: readonly unknown[]): DecodedQwenEvents {
+function decodeQwenEvents(events: readonly unknown[], nonce: string): DecodedQwenEvents {
   const text: string[] = [];
   let failed = false;
   let resultText: string | undefined;
@@ -83,7 +83,7 @@ function decodeQwenEvents(events: readonly unknown[]): DecodedQwenEvents {
   }
 
   const assistantText = text.join("");
-  const apiError = assistantText.match(/\[API Error:[^\n]*/)?.[0];
+  const apiError = withoutProblemReport(assistantText, nonce).match(/\[API Error:[^\n]*/)?.[0];
   if (apiError) failed = true;
   if (!failed) return { assistantText };
   return {
@@ -147,7 +147,7 @@ export function parseQwenResult(raw: string, nonce: string): ClassifiedWorkerRes
   const parsed = eventArray(raw) ?? eventSuffix(raw);
   if (!parsed) return malformed;
 
-  const decoded = decodeQwenEvents(parsed);
+  const decoded = decodeQwenEvents(parsed, nonce);
   if (decoded.failure !== undefined) {
     return {
       ok: false,

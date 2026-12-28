@@ -71,19 +71,20 @@ const upheldRun = async (runId: string, pin: boolean) => {
 const of = (evs: JournalEvent[], event: string) => evs.filter((e) => e.event === event && e.taskId === "T1");
 
 describe("v2.5.6 T5 — the pin hosts its own repair", () => {
-  test("test: a pinned task upheld after its own attempt re-dispatches the review-fix repair on the pinned seat, a capped repair brief journals the dropped files on the repair-dispatch row and the worker prompt states that the diff is partial naming the cut, and an unpinned uphold stays on its current author, so a pin excluded from its own repair or a capped brief that hides its cut from the row or the worker fails", async () => {
+  test("test: a pinned task upheld after its own attempt re-dispatches the review-fix repair on the pinned seat, the worker prompt lists the committed work by file instead of quoting it, and an unpinned uphold stays on its current author, so a pin excluded from its own repair or a brief that quotes a large diff fails", async () => {
     // ---- pinned: every prior attempt sat on the pin, and the funded fix lands on it too ------------
     const pinned = await upheldRun("run-pin-repair", true);
     for (const d of of(pinned.parked, "task-dispatch")) expect(channelKey(d.data.assignment as { adapter: string; model: string })).toBe("fake:fake-1");
     expect(channelKey(pinned.dispatch.data.assignment as { adapter: string; model: string })).toBe("fake:fake-1");
     expect(pinned.dispatch.data.retryMode).toBe("repair");
     expect(pinned.prompt).toMatch(/UPHELD/);
-    // the brief was capped: the row names the files the cap dropped, and the worker is told the diff is partial
+    // the work is named by file and command, never quoted
     const repair = of(pinned.post, "repair-dispatch")[0]!;
     expect(repair).toBeDefined();
-    expect(repair.data.capped).toBe(true);
-    expect(repair.data.droppedFiles).toEqual(expect.arrayContaining(["big.txt"]));
-    expect(pinned.prompt).toMatch(/PARTIAL DIFF: the diff above is incomplete; files cut by the cap: .*big\.txt/);
+    expect(repair.data.diffBytes).toBeGreaterThan(0);
+    expect(pinned.prompt).toMatch(/- big\.txt \+0 -40\n- t1\.txt \+1 -0/);
+    expect(pinned.prompt).not.toContain("x".repeat(60));
+    expect(pinned.prompt).toMatch(/- Limits: this is attempt \d+ of 10, with \d+ review rounds? left\. A task whose diff is over 1200 bytes, context lines not counted, is refused; yours is \d+ bytes now\./);
     expect(pinned.resumed.done).toEqual(["T1"]);
     // An unpinned uphold also belongs on the seat whose work the reviewer rejected.
     const free = await upheldRun("run-free-repair", false);

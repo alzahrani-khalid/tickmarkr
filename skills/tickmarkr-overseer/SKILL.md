@@ -1,6 +1,6 @@
 ---
 name: tickmarkr-overseer
-description: "Use when the user asks to oversee/supervise/babysit an autonomous tickmarkr run in a Herdr workspace, an Orca session or a plain agent session (e.g. '/tickmarkr-overseer run the milestone', 'supervise this tickmarkr run', 'babysit this pipeline'). Two-tier on herdr (HERDR_ENV=1) or Orca (TERM_PROGRAM=Orca and non-empty ORCA_TERMINAL_HANDLE); single-tier as the orchestrator on a plain host with neither. The skill argument is the mission (what to run end-to-end)."
+description: "Use when the user asks to oversee, supervise or babysit an autonomous tickmarkr run ('/tickmarkr-overseer run the milestone', 'supervise this tickmarkr run'). The skill argument is the mission: what to run end-to-end."
 argument-hint: "[--bypass-permissions=<seat>] <mission>"
 metadata:
   installed-by: tickmarkr
@@ -88,12 +88,7 @@ GSD phase plans (`src/compile/gsd.ts`), so *"this repo uses GSD"* is not a reaso
 engine may be bypassed only on an explicit operator order, recorded in
 the brief WITH its costs named — no journal (so no per-task adapter/model record), no routing, no
 enforced gate battery, no enforced cross-vendor review; each is re-implemented by hand or silently lost.
-**Measured 2026-08-18 (P98):** the operator triggered this skill expecting the engine; the mission ran
-as GSD legs instead — 12 seats, 11 of them one model checking that same model's work, and *"which model
-ran each task"* was unanswerable from every mission artifact (no ruling, log, or brief named a model;
-the answer took session-file archaeology). The flip from the engine (P89, journaled runs on disk) to
-GSD legs (P92) had been RULED NOWHERE — no ledger entry decides it — and then propagated for six phases
-through brief lineage. **An executor choice nobody made is still an executor choice, and it compounds.**
+**An executor choice nobody made is still an executor choice, and it compounds.**
 
 ## Direct agent permissions
 
@@ -835,13 +830,9 @@ and the first thing to get right is that **almost none of it is yours**.
 | executing `tickmarkr approve` after a ruling | **owns** | never |
 | git writes, the ledger, records, the operator | never | **owns** |
 
-**Why this is a rule and not a preference — it has a measured cost.** On 2026-08-04 an OVERSEER ran the
-loop itself: compile, plan, run, resume, approve, sweeps, even source fixes. The operator caught it —
-*"you are doing the job of the orchestrator, the orchestrator is the one should be taking care of the
-gates"* — and the receipt was a pair of numbers: **the ORCHESTRATOR sat at 369K tokens while the OVERSEER
-burned 747K.** Collapsing two tiers into one does not just waste a seat; it **burns the context of the
-seat that cannot be replaced cheaply**, because the orchestrator can `/clear` against a brief while the
-overseer holds the mission's judgment. A tier collapse is therefore a context leak with a delay fuse.
+**Why this is a rule and not a preference:** the orchestrator can `/clear` against a brief while the overseer
+holds the mission's judgment, so an overseer that drives the loop burns the context of the seat that cannot be
+replaced cheaply.
 
 **The tell, and you will not notice it from inside:** if you are typing `tickmarkr resume`, or reading a
 journal tail to decide what happens next, or sweeping orphans — you have taken the loop. Hand it back.
@@ -966,35 +957,19 @@ journal tail to decide what happens next, or sweeping orphans — you have taken
   its death. Liveness comes from the lock's OWN pid (`kill -0`), never a command-name grep. Recovery is
   `tickmarkr resume <runId>` — **the orchestrator's command, not yours** — and note that resume REPLAYS the
   journal's `baseRef`, so a fix landed on the base branch is unreachable by the running run.
-- **macOS host: a launchservicesd restart is a host failure, not a kill spree (D-787/D-789).** Measured
-  2026-09-30: during a local full suite launchservicesd crashed at 17:15:00Z (Mach IPC name space
-  exhausted, `0x1000600b`, under node `process.title` check-ins) and launchd respawned it at 17:15:09Z
-  with an empty app registry. Every GUI app launched before then read "The application … is not open
-  anymore", though none had been killed. Replay it from evidence, in this order:
-  1. **Daemon identity.** `/bin/ps -o pid=,lstart= -p "$(pgrep -x launchservicesd)"` beside Dock and
-     Finder: a lone young launchservicesd is the tell. Record its pid/lstart before a run and at every lap.
-  2. **Recorded log.** `/usr/bin/log show --start '<that lstart minus two minutes>' --predicate 'process ==
-     "launchservicesd" OR process == "launchd"'`, looking for `0x1000600b`, then `service inactive` and
-     `Successfully spawned launchservicesd`. Always type the full `/usr/bin/log`: in zsh a bare `log` is a
-     builtin that prints nothing, and that silence was once misread as a rotated log (D-787 add.1).
-  3. **Crash report.** `~/Library/Logs/DiagnosticReports/ExcUserFault_node-*.ips` at the same second
-     (`uv_set_process_title → _LSApplicationCheckIn`).
-  `tickmarkr doctor` and standalone `tickmarkr verify` read step 1 themselves. The check lives in its own
-  module, `src/run/launchservices-check.ts`: one bounded `/bin/ps` read with a 5000 ms kill ceiling.
-  doctor's wiring is five lines in `src/cli/commands/doctor.ts` around `writeDoctor`. A changed pid or
-  start persists one advisory in the `launchServices` object on the FIRST `doctor.json` record. An
-  unreadable read is unknown and keeps the prior identity. The advisory never changes a verdict or a
-  retry, and the check never reads `/usr/bin/log`, so steps 2–3 stay yours. **The remedy is the
-  operator's call, made actionable by that evidence:** quit and relaunch each affected app, or log out /
-  restart the Mac. A restart ends every agent session and wipes `/private/tmp`, so stand the run down at
-  a clean boundary first and write the handoff; after the reboot, re-resolve seat handles and re-arm
-  watchers. Never kill or restart launchservicesd yourself.
-- **SWEEPING A WORKER ORPHANS ITS CLEANUP, NOT JUST ITS WORK — kill the process GROUP.** Measured
-  2026-08-06: a worker running a legitimate load experiment had spawned CPU burners and held a trailing
-  `kill` line. It was SIGTERM'd as an orphan; **the cleanup never ran**, and **59 surviving burner shells
-  drove load to 243** — which then timed out a 2.4-second test at 20 seconds, failed the run's tip-verify,
-  and was initially blamed on an unrelated known defect. Seven workers were swept that day under a rule
-  that treats sweeping as pure hygiene, and nothing in it looks for pending cleanup.
+- **macOS host: a launchservicesd restart is a host failure, not a kill spree (D-787/D-789).** When GUI apps all
+  read "is not open anymore" at once, prove it in this order:
+  1. **Daemon identity.** `/bin/ps -o pid=,lstart= -p "$(pgrep -x launchservicesd)"`: record it before a run and at
+     every lap; a new pid or start time is the tell. `tickmarkr doctor` and standalone `tickmarkr verify` read it too
+     and name a change, without changing a verdict.
+  2. **Recorded log.** `/usr/bin/log show --start '<that start minus two minutes>' --predicate 'process ==
+     "launchservicesd" OR process == "launchd"'`: `0x1000600b`, then `Successfully spawned launchservicesd`. Type the
+     full path: in zsh a bare `log` is a builtin that prints nothing.
+  3. **Crash report.** `~/Library/Logs/DiagnosticReports/ExcUserFault_node-*.ips` at the same second.
+  Relaunching the apps or restarting the Mac is the operator's call. A restart ends every agent session and wipes
+  `/private/tmp`: stand the run down at a clean boundary and write the handoff first; afterwards re-resolve seat
+  handles and re-arm watchers. Never kill or restart launchservicesd yourself.
+- **SWEEPING A WORKER ORPHANS ITS CLEANUP, NOT JUST ITS WORK — kill the process GROUP.**
   **The fix is mechanical, not vigilance:** kill the process GROUP so forked children die with the parent,
   and identify the target **by PID from a parse — never by name pattern.** A pattern matching a script path
   also matches any supervisor carrying that path in its own argv, so `pgrep -f <script>` kills the watchdog
@@ -1087,12 +1062,6 @@ seat; never close the replacement by title, never rewrite ownership from a title
    under the operator's name and account, and *"in charge" is not an npm token*. **Everything upstream is
    yours**: whether a fix warrants a patch release, what rides which milestone, what to spend, what order
    to ship in. Announce it with its cost basis and ACT.
-   **Earned 2026-08-06, at a measured price.** An OVERSEER holding a written delegation asked the operator
-   *"patch release ahead of the milestone, or fold it in?"* — a SCHEDULING question, no credential
-   anywhere near it, about a fix that did not yet exist. The operator was away **8.5 hours**. The run
-   ended, parked seven tasks and went unwatched; the context watcher fired and exited unread. Operator,
-   verbatim: *"why did you wait for me to decide earlier? you should have taken the decision your self ..
-   I delegated this to you, remember?"*
    **The tell: if no credential, tag or public remote is touched by the ACTION you are about to take, it
    is not the carve-out — decide it.** And a blocking ask is never the only option: route it through a
    cross-vendor consult and rule, which is what a pre-committed release criterion already prescribes.
@@ -1107,22 +1076,11 @@ seat; never close the replacement by title, never rewrite ownership from a title
    never received is this rule's own defect class running in the opposite direction.
 6. **Log every abnormality** to `.planning/OBSERVATIONS.md` (or the project's ledger), even mid-run.
    **The ledger is THIS seat's column (see the table above), and when both tiers append to it, ids
-   collide.** Measured 2026-08-07: two collisions in one afternoon — an overseer and an orchestrator each
-   filed a *different* finding as OBS-437, then repeated it as OBS-438 and OBS-439 — and a sweep of the
-   ledger's history found **twelve** more. A duplicated id makes every citation ambiguous, and this project
-   cites them in rulings, handoffs, memory entries and shipped source comments. **Allocate from the current
-   maximum and then run the duplicate-id check against the committed historical baseline below; it must
-   print nothing NEW** — the raw `uniq -d` list is intentionally non-empty history and cannot be used as a
-   zero-output gate:
-
-   ```bash
-   comm -13 \
-     <(printf '%s\n' OBS-106 OBS-12 OBS-129 OBS-148 OBS-24 OBS-26 OBS-29 OBS-35 OBS-36 OBS-40 OBS-41 OBS-415 OBS-459 OBS-463 OBS-466 OBS-470 OBS-472 OBS-542 OBS-548 OBS-552 OBS-562 OBS-563 OBS-564 OBS-592 OBS-785 OBS-791 | sort -u) \
-     <(grep -o '^## OBS-[0-9]*' <ledger> | sed 's/^## //' | sort | uniq -d)
-   ```
-
-   Allocation alone is a guess about what the other tier is doing, and only this baseline-relative check
-   catches you both guessing the same. Renumber the LATER entry and say so in its heading. **Never renumber a
+   collide.** A duplicated
+   id makes every citation ambiguous. **Allocate from the current maximum, then list the duplicated ids
+   (`grep -o '^## OBS-[0-9]*' <ledger> | sort | uniq -d`) and compare them with the project's own recorded
+   baseline of old duplicates; that comparison must print nothing NEW.** Allocation alone is a guess about what the other tier is
+   doing. Renumber the LATER entry and say so in its heading. **Never renumber a
    historical id**: every record already citing it would then point at the wrong finding.
 7. **Every fix is evaluated for shipping.** The tarball carries `files: [dist, schema, skills, fixtures, .claude-plugin, hooks]`,
    with the runtime in `src/**` compiled into `dist` and `schema` generated from source types, while
@@ -1137,50 +1095,8 @@ seat; never close the replacement by title, never rewrite ownership from a title
    leave clean state after a version is shipped"***. Every line below is a defect that actually happened
    on the release that produced this rule.
 
-   - **RUN BOTH RELEASE PROOFS BEFORE STANDING DOWN.** The first is the exported-tree suite, which
-     maintainers run from the private repo with its `verify:export` script — that tooling is deliberately
-     not part of this package, so the command does not exist in a public checkout; it must install,
-     build, lint, and only then run the suite in the exported tree, and only its zero exit writes the export
-     proof that `export-public.sh --onto` reads before it writes the mirror commit. Then the installed-Orca
-     smoke must exercise its live leg, decided from its own record and never from Vitest's exit status:
-     `TICKMARKR_CI_RECORD=/tmp/tickmarkr-orca-smoke.record.json TICKMARKR_E2E=1 npx --no-install vitest run tests/e2e/orca-smoke.e2e.test.ts`,
-     then
-     `npx --no-install tsx scripts/ci/cli.ts verdict --require-test 'tests/e2e/orca-smoke.e2e.test.ts::e2e: orca driver smoke > live: the real-orca terminal leg — vitest-skipped without the gate or a reachable runtime' /tmp/tickmarkr-orca-smoke.record.json`
-     must exit 0. The forced-stall proof (RELEASING.md step 6) is decided the same way: its record from
-     `TICKMARKR_CI_RECORD=/tmp/tickmarkr-forced-stall.record.json TICKMARKR_TEST_FORCE_STALL=1 npx --no-install vitest run tests/e2e/forced-stall.e2e.test.ts -t 'the enabled forced-stall release proof makes the integration tip verifier recover a real RPC-stranded serial file as parallel exit1 then serial-only exit0 under distinct nonces, so a helper-only green or a full-suite retry fails'`,
-     then
-     `npx --no-install tsx scripts/ci/cli.ts verdict --require-test 'tests/e2e/forced-stall.e2e.test.ts::the enabled forced-stall release proof makes the integration tip verifier recover a real RPC-stranded serial file as parallel exit1 then serial-only exit0 under distinct nonces, so a helper-only green or a full-suite retry fails' /tmp/tickmarkr-forced-stall.record.json`
-     must exit 0. A skipped smoke or stall leaf is not proof: Vitest exits 0 when the named leaf skips (the gate
-     unset, Orca unreachable, a drifted `-t` title), and the verdict reads it RED. Record both results before
-     declaring the release complete.
-
-   - **GRADE PUBLIC CI FROM ITS RUN RECORD AND PROOF GROUPS AT RUN-END ONLY (law 48).** A badge is not
-     the grade, and an in-progress run is never graded. At run-end execute
-     `scripts/grade-ci.sh <run-id> <mirror HEAD sha> <mirror clone> <tag>` and require GREEN from every job
-     of the declared inventory it prints first — the sharded twelve, or serial `test` and `test-macos`; a missing, duplicated or
-     unknown job reads UNREADABLE, never a skip, and the sharded twelve grade job by job from each OS's six
-     proof groups (ANL-022 §7.4). The grader is bound to the head: a run of any other commit reads
-     UNREADABLE before anything is downloaded. It reads GitHub's structured step outcomes and conclusions and
-     recomputes each job's uploaded proof group (`proof-<job>`: the Vitest records and the floors sidecar)
-     against the test files that commit tracks in the mirror clone — there is no count to derive, and no job
-     log text is read, so a log gh labels `UNKNOWN STEP` or a test that prints timeout text cannot move the
-     grade. Its UNREADABLE state is a hard stop, not a green default.
-
-   - **RE-READ THE REGISTRY BEFORE RULING (law 51).** A successful Release run and the first
-     `npm view` are separate observations: registry propagation can briefly return the prior version.
-     Read `npm view tickmarkr version` again and verify provenance before recording the publish verdict.
-
-   - **REWRITE THE MEMORY INDEX FIRST, and read it back.** Minutes after `2.1.1` hit npm, the index line
-     a fresh session loads still read *"⛔ 2.1.1 CANNOT ship from run …2011"* — true when written, and by
-     then the exact opposite of the truth. **The index is what everyone loads and the body is what nobody
-     opens** (Evidence rule 25), so a stale index is not a cosmetic lag; it is the most-read wrong
-     sentence in the project. State what shipped, what did NOT, and the first three things the next seat
-     should do.
-   - **VERIFY EVERY ID THE CODE NOW CITES ACTUALLY EXISTS.** A release lands source comments citing
-     ledger ids. One of that release's entries was written by a heredoc in a command that then timed out
-     — the entry survived, but nothing had checked. `grep -c '^## OBS-<id>'` for each id the diff
-     introduced. A citation pointing at nothing is the defect the ledger itself files (OBS-604), shipped
-     into `src/`.
+   - **FOR A RELEASE, READ "Release exit" IN `references/release-proof.md` BEFORE STANDING DOWN:** both release
+     proofs, the public CI grade, the registry, the memory index and the cited ids.
    - **STAND DOWN THE BEAT THROUGH `--stand-down`, THEN VERIFY THE `--loop` EXITS.** The shipped loop
      observes the recorded marker and exits within one interval; it does not re-arm after the stand-down.
      Verify `status` reads `DISARMED` — which means *handed off*, distinct from `STALE` (armed then died)

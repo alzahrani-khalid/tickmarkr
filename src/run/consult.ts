@@ -84,7 +84,8 @@ export function augmentRetryBrief(
   }
   let body = feedback.trim();
   if (body && LANDED_COMMIT_PREMISE_RE.test(body)) {
-    const falseHash = [...body.matchAll(COMMIT_HASH_RE)].some((m) => !presentLower.has(m[0].toLowerCase()));
+    // The path of a kept output file holds digits that name no commit.
+    const falseHash = [...body.replace(/Full output: .*$/gm, "").matchAll(COMMIT_HASH_RE)].some((m) => !presentLower.has(m[0].toLowerCase()));
     const falseLanded = carried.length === 0 && attempted.length > 0;
     if (falseHash || falseLanded) {
       body = body

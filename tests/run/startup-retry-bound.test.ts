@@ -54,7 +54,7 @@ async function runCell(cell: Cell, exhaust = false) {
     const prompt = readFileSync(ctx.promptFile, "utf8");
     launches.push({
       channel: channelKey(assignment),
-      brief: /^## Repair attempt[\s\S]*?^```diff\n[\s\S]*?^```$/m.exec(prompt)?.[0],
+      brief: /^## Repair attempt[\s\S]*?^- work\.txt \+\d+ -\d+$/m.exec(prompt)?.[0],
     });
     expect(launches.length, JSON.stringify(cell)).toBeLessThanOrEqual(4);
     return invoke(task, cwd, assignment, ctx);
@@ -173,7 +173,7 @@ test("test: every cell of the closed startup retry table keeps its base outcome 
     expect.soft(Boolean(funding), label).toBe(pending);
     if (pending) {
       expect.soft(startup[0]?.brief, label).toContain(finding);
-      expect.soft(startup[0]?.brief, label).toContain("+broken");
+      expect.soft(startup[0]?.brief, label).toContain("- work.txt +1 -0");
     }
     if (pending && !spent && reroutes) expect.soft(startup[1]?.brief, label).toBe(startup[0]?.brief);
   }

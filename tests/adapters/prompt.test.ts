@@ -45,6 +45,10 @@ describe("buildTaskPrompt", () => {
       - No background process may outlive the worker, and no suite may run beside another.
       - Do not ask questions; you are unattended. Make the smallest correct change.
 
+      If something other than your own work stopped you, first print this line, right before the result line below:
+      TICKMARKR_PROBLEM_testnonce {"kind":"environment"|"spec","detail":"<what, and what you tried>"}
+      "environment" is a missing tool, access or service; "spec" is a task that cannot be met as written. The operator reads it; no gate does.
+
       When finished, end your final message with exactly one line (no code fence):
       TICKMARKR_RESULT_testnonce {"ok":true|false,"summary":"<one sentence>","deviations":["<path or reason>"]}
       "

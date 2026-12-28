@@ -212,6 +212,8 @@ open coverage/index.html
 
 **Integration tests:** The majority of the suite. Real git + real temp filesystem + `FakeAdapter`/`SubprocessDriver` as the only substituted seams, exercising multiple modules together: `tests/run/daemon.test.ts` runs the full daemon loop (routing → dispatch → gates → merge → journal) against a real worktree-backed repo; `tests/gates/via-driver.test.ts` and `tests/cli/cli.test.ts` similarly wire several real modules together per test.
 
+**Replaying recorded reviews (spends tokens, never part of a suite):** before a change to the review wording ships, `scripts/gate-prompt-eval.mjs` sends the task and diff of recorded reviews to a real reviewer under the build's wording and counts which known defects still block. Run it for the old build and the new one, on both vendors, and repeat the cases that differ. The case list and the recorded briefs stay out of the repository; the script's header describes their format.
+
 **E2E tests:** `tests/e2e/real-cli.test.ts` only, gated behind `describe.skipIf(process.env.TICKMARKR_E2E !== "1")` so it never runs under plain `npm test`. It probes installed agent CLIs, picks the cheapest available channel, compiles a real one-task PRD, and runs the full daemon against a real (non-fake) `WorkerAdapter` and `SubprocessDriver` — the only test in the repo that spends tokens. It skips gracefully (returns early with a `console.warn`) rather than failing when no agent CLI is installed/authenticated. Run explicitly with `npm run e2e` (sets `TICKMARKR_E2E=1`, raises `--testTimeout` to 900000ms).
 
 ## Common Patterns

@@ -1304,6 +1304,9 @@ export function ownerlessRunningTasks(graph: RunGraph, record: RunRecord | undef
   if (!open) return new Set(running.map(task => task.id));
   const currentEvents = events.slice(boundary + 1).filter(event =>
     typeof event.data.runId !== "string" || event.data.runId === record?.runId);
+  // A resume replays interrupted tasks as pending in memory; the graph on disk keeps their old running flag until
+  // the first dispatch writes it. Until then the flag is the last engagement's, and this daemon owns the task.
+  if (daemon.state === "alive" && engagement === "run-resume" && !currentEvents.some(event => event.event === "task-dispatch")) return new Set();
   const phases = livePhases(currentEvents);
   const dispatched = new Set(currentEvents.filter(event => event.event === "task-dispatch").map(event => event.taskId));
   return new Set(running.filter(task => {
@@ -1445,6 +1448,19 @@ const judgeIndependenceNotes = (events: readonly JournalEvent[]): string[] => {
   });
 };
 
+// WORKER-PROBLEM-REPORT: what a parked task's worker said stopped it, in its own words, until the park is decided.
+const workerProblemNotes = (events: readonly JournalEvent[]): string[] => {
+  const parks = new Map<string, JournalEvent>();
+  for (const event of effectiveEvents(events)) {
+    if (event.taskId && ["task-human", "task-approved", "task-done", "task-failed", "task-dispatch"].includes(event.event)) parks.set(event.taskId, event);
+  }
+  return [...parks].flatMap(([id, park]) => {
+    const problem = park.event === "task-human" ? park.data.workerProblem as { kind?: unknown; detail?: unknown } | undefined : undefined;
+    return typeof problem?.detail === "string"
+      ? [sanitizeTaskText(`${id} worker reported ${problem.kind === "environment" || problem.kind === "spec" ? `${problem.kind} problem` : "a problem"} (its own claim): ${problem.detail.length > 240 ? `${problem.detail.slice(0, 240)}…` : problem.detail}`)] : [];
+  });
+};
+
 // Queue row 363 (D-2187 add.3): one note per task whose current engagement (the rows after its newest
 // task-approved) holds a reroute-unavailable row, until that task is done.
 const rerouteUnavailableNotes = (events: readonly JournalEvent[]): string[] => {
@@ -1463,7 +1479,7 @@ const rerouteUnavailableNotes = (events: readonly JournalEvent[]): string[] => {
 };
 
 /** Every note printed wherever the judge independence notes print (plain body, board, one-line summary). */
-const statusNotes = (events: readonly JournalEvent[]): string[] => [...judgeIndependenceNotes(events), ...rerouteUnavailableNotes(events)];
+const statusNotes = (events: readonly JournalEvent[]): string[] => [...judgeIndependenceNotes(events), ...rerouteUnavailableNotes(events), ...workerProblemNotes(events)];
 
 const renderFrame = (
   cwd: string,

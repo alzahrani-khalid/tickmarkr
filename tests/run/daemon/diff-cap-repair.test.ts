@@ -231,6 +231,9 @@ test("an owed cap repair still launches once when interrupted dispatches reach t
   await resume(repo, runId, [fake]);
   const rows = own(journal).slice(before.length);
   expect(named(rows, "resume-restore").map((row) => row.data.attempts)).toEqual([10]);
+  const prompts = join(repo, ".tickmarkr", "runs", runId, "prompts");
+  expect(readdirSync(prompts).filter((name) => name.endsWith(".md")).map((name) => readFileSync(join(prompts, name), "utf8")).join())
+    .toContain("- Limits: this is one attempt beyond the usual 10, and the last");
   expect(named(rows, "repair-dispatch")).toHaveLength(1);
   expect(named(rows, "worker-launch").map((row) => row.data.retryMode)).toEqual(["repair"]);
   expect(named(rows, "task-human").map((row) => row.data.kind)).toEqual(["diff-cap"]);

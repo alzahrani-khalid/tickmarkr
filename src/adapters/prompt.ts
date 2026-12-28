@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderAcceptanceItem, type Task } from "../graph/schema.js";
 import { classifyVerdictCause, type VerdictUnparseableCause } from "../gates/verdict-cause.js";
-import { CAPACITY_RE, type WorkerResult } from "./types.js";
+import { CAPACITY_RE, type WorkerProblem, type WorkerResult } from "./types.js";
 
 // v1.87 T5: the scope rule states only what the runtime enforces, and no more. What it enforces:
 // `scope.allowDeviations` comes from the operator's config, is snapshotted and frozen when a gate
@@ -38,6 +38,10 @@ ${task.files.length ? `\n## File scope — touch ONLY paths matching:\n${list(ta
 - No background process may outlive the worker, and no suite may run beside another.
 - Do not ask questions; you are unattended. Make the smallest correct change.
 ${feedback ? `\n## Previous attempt failed gates — fix these specifically\n${feedback}\n` : ""}
+If something other than your own work stopped you, first print this line, right before the result line below:
+TICKMARKR_PROBLEM_${nonce} {"kind":"environment"|"spec","detail":"<what, and what you tried>"}
+"environment" is a missing tool, access or service; "spec" is a task that cannot be met as written. The operator reads it; no gate does.
+
 When finished, end your final message with exactly one line (no code fence):
 TICKMARKR_RESULT_${nonce} {"ok":true|false,"summary":"<one sentence>","deviations":["<path or reason>"]}
 `;
@@ -108,6 +112,71 @@ function isTemplateEcho(raw: string, at: number, end: number): boolean {
   return joined.startsWith(TEMPLATE_BODY);
 }
 
+// WORKER-PROBLEM-REPORT (2.41.0): what stopped a worker is a line of its own before the result, so whatever is wrong with
+// it, wrapped, damaged or huge, the result is read as if it were not there. The prompt shows the two lines in the same
+// order, so its own problem line always has its own result line behind it and is never a worker's.
+const problemToken = (nonce: string): string => `TICKMARKR_PROBLEM_${nonce}`;
+const resultToken = (nonce: string): string => `TICKMARKR_RESULT_${nonce}`;
+const PROBLEM_CHARS = 1_000;
+
+/** A report's object, also when an event stream carries it escaped inside its own strings. */
+function reportJson(said: string): { kind?: unknown; detail?: unknown } | undefined {
+  try { return JSON.parse(said) as object; } catch { /* escaped, unbalanced or damaged */ }
+  if (!said.startsWith("{\\")) return undefined;
+  try { return reportJson(JSON.parse(`"${said}"`) as string); } catch { return undefined; }
+}
+
+/**
+ * The report whose token is at `from`, and where it ends: behind its closing brace, or, when it is damaged, at the result
+ * or the end of its line. One in another shape is kept as unreadable: a worker that tried to say something is heard.
+ */
+function reportAt(raw: string, nonce: string, from: number): { problem?: WorkerProblem; end: number } {
+  const start = from + problemToken(nonce).length;
+  const result = raw.indexOf(resultToken(nonce), start);
+  let text = raw.slice(start, Math.min(result === -1 ? raw.length : result, start + 4 * PROBLEM_CHARS));
+  // Inside an event stream the report ends at the latest with the string that carries it: the rest of a report cut in two
+  // is in another event, and what stands between them is not the worker's.
+  const string = /^[^{]*\{(?=\\)(?:[^"\\]|\\[\s\S])*(?=")/.exec(text)?.[0].length;
+  if (string !== undefined) text = text.slice(0, string);
+  // A terminal may have wrapped it, borders and all.
+  const joined = (said: string): string => said.split("\n").map((l) => l.replace(/^[\s│|]+/, "").replace(/[\s│|]+$/, "")).join("");
+  // One printable line: the detail reaches the operator's terminal, and a control character there is not text.
+  const printable = (said: string): string => said.replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, " ").trim().slice(0, PROBLEM_CHARS);
+  const other = (said: string): { problem?: WorkerProblem } => {
+    const detail = printable(joined(said));
+    return detail ? { problem: { kind: "unreadable", detail } } : {};
+  };
+  const open = text.indexOf("{");
+  for (let end = open === -1 ? -1 : text.indexOf("}", open); end !== -1; end = text.indexOf("}", end + 1)) {
+    const said = reportJson(joined(text.slice(open, end + 1)));
+    if (!said) continue; // not yet balanced, or damaged
+    const { kind, detail } = said;
+    return { end: start + end + 1, ...((kind === "environment" || kind === "spec") && typeof detail === "string" && detail.trim()
+      ? { problem: { kind, detail: printable(detail) } } : other(text.slice(0, end + 1))) };
+  }
+  const line = raw.indexOf("\n", start);
+  return { ...other(text), end: string !== undefined ? start + string : result !== -1 ? result : line !== -1 ? line : raw.length };
+}
+
+/** The report printed right before the result at `at`, if there is one. */
+function problemBefore(raw: string, nonce: string, at: number): WorkerProblem | undefined {
+  const from = raw.lastIndexOf(problemToken(nonce), at);
+  return from === -1 || raw.lastIndexOf(resultToken(nonce), at - 1) > from ? undefined : reportAt(raw, nonce, from).problem;
+}
+
+/**
+ * `text` without any problem report in it. What a worker tells the operator is no sign of how its model or CLI died, and
+ * what the CLI printed beside it still is.
+ */
+export function withoutProblemReport(text: string, nonce: string): string {
+  let out = "", at = 0;
+  for (let from = text.indexOf(problemToken(nonce)); from !== -1; from = text.indexOf(problemToken(nonce), at)) {
+    out += text.slice(at, from);
+    at = reportAt(text, nonce, from).end;
+  }
+  return out + text.slice(at);
+}
+
 export function parseWorkerResult(raw: string, nonce: string): ClassifiedWorkerResult {
   const fail = (summary: string, cause: VerdictUnparseableCause): ClassifiedWorkerResult =>
     ({ ok: false, summary, deviations: [], raw, cause });
@@ -129,10 +198,12 @@ export function parseWorkerResult(raw: string, nonce: string): ClassifiedWorkerR
       for (let end = joined.indexOf("}"); end !== -1; end = joined.indexOf("}", end + 1)) {
         try {
           const j = JSON.parse(joined.slice(0, end + 1));
+          const problem = problemBefore(raw, nonce, at);
           return {
             ok: j.ok === true,
             summary: String(j.summary ?? ""),
             deviations: Array.isArray(j.deviations) ? j.deviations.map(String) : [],
+            ...(problem ? { problem } : {}),
             raw,
           };
         } catch {

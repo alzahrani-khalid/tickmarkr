@@ -209,7 +209,7 @@ tickmarkr/
 
 **Runtime state (`.tickmarkr/`, not present until first command):**
 - Purpose: runtime state for compiled graphs and runs, created the first time any command touches a repo
-- Contains: `graph.json`, `doctor.json`, `config.yaml` (repo overlay), `runs/<runId>/{journal.jsonl, telemetry.jsonl, baseline.json, prompts/, consults/}`, `worktrees.noindex/<branch>/` (OBS-49: `.noindex` suffix keeps macOS Spotlight off worktree churn)
+- Contains: `graph.json`, `doctor.json`, `config.yaml` (repo overlay), `runs/<runId>/{journal.jsonl, telemetry.jsonl, baseline.json, prompts/, consults/, gate-output/}`, `worktrees.noindex/<branch>/` (OBS-49: `.noindex` suffix keeps macOS Spotlight off worktree churn)
 - Generated: Yes, entirely at runtime
 - Committed: No — gitignored at the repo level and additionally self-writes its own `.tickmarkr/.gitignore` containing `*` (`tickmarkrDir()`, `src/graph/graph.ts:9-15`)
 

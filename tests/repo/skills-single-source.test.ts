@@ -208,16 +208,16 @@ const OVERSEER_FILES = ["SKILL.md", join("scripts", "watch-panes.sh"),
   ...["pane-mechanics", "watchers", "specialist-pipeline", "security-briefing", "evidence-discipline", "release-proof", "context-supervision"].map(name => join("references", `${name}.md`))];
 
 // Queue row 242; D-2141, D-2152: byte measurements beside fixed caps; 128 bytes reserve
-// the ownership marker. Round size + headroom up to a 4096-byte boundary, never scripts.
+// the ownership marker. A cap is an upper bound only, so a cut never fails; scripts have none.
 const SKILL_SIZE_CAPS: Record<string, number> = {
   "tickmarkr-auto/SKILL.md": 36864, // 35346 bytes after dynamic picks and live ownership checks
   "tickmarkr-loop/SKILL.md": 36864, // 36065 bytes after dynamic picks and live ownership checks
   "tickmarkr-loop/references/cockpit.md": 12288, // 8879 bytes
-  "tickmarkr-overseer/SKILL.md": 114688, // 113656 bytes after dynamic picks and live ownership checks
+  "tickmarkr-overseer/SKILL.md": 106496, // 105041 bytes after the 2.41.0 incident-story cuts
   "tickmarkr-overseer/references/context-supervision.md": 20480, // 16553 bytes
   "tickmarkr-overseer/references/evidence-discipline.md": 45056, // 41385 bytes
   "tickmarkr-overseer/references/pane-mechanics.md": 16384, // 13093 bytes
-  "tickmarkr-overseer/references/release-proof.md": 16384, // 12559 bytes
+  "tickmarkr-overseer/references/release-proof.md": 20480, // 17080 bytes with the release exit section
   "tickmarkr-overseer/references/security-briefing.md": 4096, // 1218 bytes
   "tickmarkr-overseer/references/specialist-pipeline.md": 8192, // 6942 bytes
   "tickmarkr-overseer/references/watchers.md": 24576, // 20817 bytes
@@ -235,10 +235,8 @@ function skillSizeViolations(root: string, caps = SKILL_SIZE_CAPS): Violation[] 
   for (const name of files) {
     const size = readFileSync(join(root, name)).byteLength;
     const cap = caps[name];
-    const expected = Math.ceil((size + 128) / 4096) * 4096;
     if (cap === undefined) violations.push({ name, reason: "missing size cap" });
     else if (size > cap) violations.push({ name, reason: `${size} bytes exceeds size cap ${cap}` });
-    else if (cap !== expected) violations.push({ name, reason: `size cap ${cap} must be ${expected} for ${size} bytes + 128 bytes headroom` });
   }
   for (const name of Object.keys(caps)) {
     if (!files.includes(name)) violations.push({ name, reason: "size cap names no shipped markdown file" });
@@ -255,7 +253,7 @@ describe("T9 overseer skill packaging (canonical tree)", () => {
     expect(lstatSync(watcher).mode & 0o111, "watcher must stay executable").not.toBe(0);
   });
 
-  test("test: each shipped skill file and reference file has a size cap at least its size and at most one four-kilobyte step plus the headroom above it, and a copy of a file grown past its cap fails the guard naming it, so a skill that regrows silently or a cap set far above its file fails", () => {
+  test("test: each shipped skill file and reference file has a size cap at least its size, a copy grown one byte past its cap fails the guard naming it, and a copy a whole block below its cap passes, so a skill that regrows silently fails and a cut never does", () => {
     expect(skillSizeViolations(CANONICAL)).toEqual([]);
     const root = mkdtempSync(join(tmpdir(), "skills-size-caps-"));
     try {
@@ -271,8 +269,9 @@ describe("T9 overseer skill packaging (canonical tree)", () => {
         writeFileSync(path, Buffer.concat([original, Buffer.alloc(cap + 1 - original.byteLength, 0x78)]));
         expect(skillSizeViolations(root), name).toEqual([{ name, reason: `${cap + 1} bytes exceeds size cap ${cap}` }]);
         writeFileSync(path, original);
-        expect(skillSizeViolations(root, { ...SKILL_SIZE_CAPS, [name]: cap + 4096 }), name)
-          .toEqual([{ name, reason: `size cap ${cap + 4096} must be ${cap} for ${original.byteLength} bytes + 128 bytes headroom` }]);
+        writeFileSync(path, original.subarray(0, Math.max(1, original.byteLength - 4096)));
+        expect(skillSizeViolations(root), name).toEqual([]);
+        writeFileSync(path, original);
         const missingCap = { ...SKILL_SIZE_CAPS };
         delete missingCap[name];
         expect(skillSizeViolations(root, missingCap), name).toEqual([{ name, reason: "missing size cap" }]);

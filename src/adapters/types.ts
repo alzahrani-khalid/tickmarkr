@@ -106,7 +106,9 @@ export function modelAuthed(health: AuthHealth | undefined, model: string, allow
 export interface Invocation { command: string }
 // OBS-1175: `cause` is the parse boundary's own answer to "was a trailer parsed?" — present on every
 // unparsed result, absent on every parsed one. A summary is worker-written text, never that answer.
-export interface WorkerResult { ok: boolean; summary: string; deviations: string[]; raw: string; cause?: VerdictUnparseableCause }
+/** What a worker says stopped it, outside its own work. Its own claim: recorded and shown, never evidence for a gate. */
+export interface WorkerProblem { kind: "environment" | "spec" | "unreadable"; detail: string }
+export interface WorkerResult { ok: boolean; summary: string; deviations: string[]; raw: string; problem?: WorkerProblem; cause?: VerdictUnparseableCause }
 
 // v1.69 T6: adapters whose real TUI has no argv-seeding surface can still be launched interactively by
 // opening the TUI first, waiting for a deterministic readiness marker, and then injecting the task as a

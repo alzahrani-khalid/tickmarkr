@@ -1511,8 +1511,8 @@ describe("harvest: finished work is gated, never redispatched (OBS-264)", () => 
       expect(prompt).toContain("## Repair attempt — make the rule these findings name hold");
       expect(prompt).toContain(String(reviewFail.data.details)); // the journal's own bytes, unabridged
       expect(prompt).toContain("`renderRow` in src/ui/row.ts drops the last column");
-      expect(prompt).toContain("diff --git"); // real diff content, not a hash manifest
-      expect(prompt).toContain("+carried");
+      expect(prompt).toMatch(/read it with `git diff [0-9a-f]{40}\.\.HEAD`/); // the command and the files, not a hash manifest
+      expect(prompt).toContain("- repairable.txt +1 -0");
     });
   }, 240_000);
 

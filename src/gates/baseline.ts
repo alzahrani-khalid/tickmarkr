@@ -523,6 +523,11 @@ const namesFailureEitherForm = (l: string): boolean => {
   const stripped = stripTurboPrefix(l);
   return stripped !== undefined && namesFailure(stripped);
 };
+/** The line without its colours when it names a failing test or package, in any runner format the gate reads. */
+export const failureHeadline = (raw: string): string | undefined => {
+  const line = raw.replace(ANSI_RE, "");
+  return namesFailureEitherForm(line) || JEST_IDENTITY_RE.test(line) ? line : undefined;
+};
 const isFailureShaped = (l: string) =>
   namesFailure(l) || SUMMARY_FAIL_RE.test(l) || ERROR_ANCHOR_RE.test(l)
   || TSC_ERROR_RE.test(l) || LINTER_ERROR_RE.test(l) || PATH_FIRST_LINTER_ERROR_RE.test(l) || X_GLYPH_FAIL_RE.test(l);

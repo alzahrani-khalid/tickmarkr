@@ -138,6 +138,11 @@ test("test: a task declaring no out of scope items renders delivered and saved r
     block the merge) or "minor" (style, naming, or preference that should not block). ONLY material findings
     block approval. For a minor concern you have decided not to block on, set "defer": true and give a
     one-line "rationale" — it is recorded in the review, never dropped.
+    Never defer what you can state as an input with a wrong result, a broken goal clause, or a test this diff makes
+    fail or hang. That it fails closed, looks intended, or is explained in a comment does not make it minor.
+    A change that keeps an existing check passing without doing what the check asks is material: a value the check can
+    no longer see (a hidden property, a second definition beside the checked one), or a test edited so that the
+    failure it guarded can no longer happen in it. The comment or title that justifies the change does not settle it.
     A fix you prescribe that would break suites outside the task's declared write scope (files[]) is a scope finding, never a material one.
     Each material finding names the class of defect it belongs to and binds that class to the goal clause or
     acceptance criterion it violates (or to the regression this diff introduces), states its input → consequence,
@@ -325,6 +330,11 @@ test("test: a task whose files[] names no test file receives a brief that says n
     block the merge) or "minor" (style, naming, or preference that should not block). ONLY material findings
     block approval. For a minor concern you have decided not to block on, set "defer": true and give a
     one-line "rationale" — it is recorded in the review, never dropped.
+    Never defer what you can state as an input with a wrong result, a broken goal clause, or a test this diff makes
+    fail or hang. That it fails closed, looks intended, or is explained in a comment does not make it minor.
+    A change that keeps an existing check passing without doing what the check asks is material: a value the check can
+    no longer see (a hidden property, a second definition beside the checked one), or a test edited so that the
+    failure it guarded can no longer happen in it. The comment or title that justifies the change does not settle it.
     A fix you prescribe that would break suites outside the task's declared write scope (files[]) is a scope finding, never a material one.
     Each material finding names the class of defect it belongs to and binds that class to the goal clause or
     acceptance criterion it violates (or to the regression this diff introduces), states its input → consequence,
@@ -2090,6 +2100,11 @@ test("test: a round given no operator context over identical task diff plus carr
     block the merge) or "minor" (style, naming, or preference that should not block). ONLY material findings
     block approval. For a minor concern you have decided not to block on, set "defer": true and give a
     one-line "rationale" — it is recorded in the review, never dropped.
+    Never defer what you can state as an input with a wrong result, a broken goal clause, or a test this diff makes
+    fail or hang. That it fails closed, looks intended, or is explained in a comment does not make it minor.
+    A change that keeps an existing check passing without doing what the check asks is material: a value the check can
+    no longer see (a hidden property, a second definition beside the checked one), or a test edited so that the
+    failure it guarded can no longer happen in it. The comment or title that justifies the change does not settle it.
     A fix you prescribe that would break suites outside the task's declared write scope (files[]) is a scope finding, never a material one.
     Each material finding names the class of defect it belongs to and binds that class to the goal clause or
     acceptance criterion it violates (or to the regression this diff introduces), states its input → consequence,
@@ -2189,6 +2204,11 @@ test("test: a round given no operator context over identical task diff plus carr
     block the merge) or "minor" (style, naming, or preference that should not block). ONLY material findings
     block approval. For a minor concern you have decided not to block on, set "defer": true and give a
     one-line "rationale" — it is recorded in the review, never dropped.
+    Never defer what you can state as an input with a wrong result, a broken goal clause, or a test this diff makes
+    fail or hang. That it fails closed, looks intended, or is explained in a comment does not make it minor.
+    A change that keeps an existing check passing without doing what the check asks is material: a value the check can
+    no longer see (a hidden property, a second definition beside the checked one), or a test edited so that the
+    failure it guarded can no longer happen in it. The comment or title that justifies the change does not settle it.
     A fix you prescribe that would break suites outside the task's declared write scope (files[]) is a scope finding, never a material one.
     Each material finding names the class of defect it belongs to and binds that class to the goal clause or
     acceptance criterion it violates (or to the regression this diff introduces), states its input → consequence,

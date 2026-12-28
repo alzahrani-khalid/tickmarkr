@@ -1,6 +1,6 @@
 {
   "name": "tickmarkr",
-  "version": "2.40.0",
+  "version": "2.41.0",
   "description": "Spec in, verified work out.",
   "type": "module",
   "license": "MIT",
@@ -84,6 +84,7 @@
         "vitest.config.ts",
         ".github/pull_request_template.md",
         "scripts/emit-schema.ts",
+        "scripts/gate-prompt-eval.mjs",
         "scripts/probe-rig.mjs",
         "scripts/run-ci-vitest.sh",
         "scripts/vitest-lease.ts",

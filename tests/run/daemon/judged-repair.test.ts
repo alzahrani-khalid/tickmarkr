@@ -86,7 +86,7 @@ test("the production daemon funds a repair with the class contract for a judged 
       const judgment = rows.find((e) => e.event === "gate-result" && e.data.gate === "acceptance" && e.data.pass === false)!.data.judgment;
       expect(judgment).toMatchObject({ criteria: [{ met: false, paths: ["work.txt"] }] });
       expect(prompt(f.repo, runId, 1)).toContain("### Repair contract — the whole input class");
-      expect(prompt(f.repo, runId, 1)).toContain("+broken");
+      expect(prompt(f.repo, runId, 1)).toContain("- work.txt +1 -0");
     } else {
       expect(funding(rows)).toHaveLength(0);
       if (kind === "inconsistent") {
@@ -140,7 +140,7 @@ test("the production daemon funds exactly one repair carrying both findings for 
     expect(dispatches(rows).map((e) => e.data.retryMode)).toEqual(replay ? ["repair"] : ["fresh", "repair"]);
     const repaired = dispatches(rows).at(-1)!;
     expect(prompt(f.repo, runId, Number(repaired.data.attempt))).toContain(UPHELD);
-    expect(prompt(f.repo, runId, Number(repaired.data.attempt))).toContain("+broken");
+    expect(prompt(f.repo, runId, Number(repaired.data.attempt))).toContain("- work.txt +1 -0");
   }
   // A real scope violation never qualifies for repair, even with an outstanding review red.
   const f = ordinary([greenJudge, greenJudge], true);
@@ -286,8 +286,7 @@ test("the production daemon dispatches an uphold released after the repair budge
     } else {
       expect(funding(rows)).toHaveLength(1);
       expect(brief).toContain("## Repair attempt");
-      expect(brief).toContain("diff --git a/work.txt b/work.txt");
-      expect(brief).toContain("+broken");
+      expect(brief).toContain("- work.txt +1 -0");
     }
   }
 }, 90_000);

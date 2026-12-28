@@ -88,7 +88,7 @@ test("a diff with no data fixture leaves the review brief byte equal", async () 
   const brief = await captureBrief(repo, base);
   const nonce = llm.extractPromptNonce(brief);
   expect(nonce).not.toBeNull();
-  // Digest of the full brief before adding the data section. Only the verdict nonce varies.
+  // Digest of the full brief without a data section. Only the verdict nonce varies; 2.41.0 reworded the review request.
   expect(createHash("sha256").update(brief.replaceAll(nonce!, "<nonce>")).digest("hex"))
-    .toBe("55cc32bc3669be0230a49a165d56b3f61890029ab8dbbfc49082e3d811e61361");
+    .toBe("dc1124887b96dfec4ec594d4f15f71540e17df27fc5e3a7001bdc1a20fdf5930");
 });

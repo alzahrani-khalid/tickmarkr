@@ -249,7 +249,7 @@ test("test: every bundled script an overseer reference names resolves to a file 
     for (const name of assertScripts(dir, text)) names.add(name);
     expect(() => assertScripts(dir, `${text}\n.claude/skills/tickmarkr-overseer/scripts/watch-panes.sh`)).toThrow();
   }
-  expect([...names].sort()).toEqual(["context-statusline.sh", "seat-send.sh", "watch-artifacts.sh", "watch-contamination.sh", "watch-context.sh", "watch-launch.sh", "watch-panes.sh", "watch-pending-input.sh"]);
+  expect([...names].sort()).toEqual(["context-statusline.sh", "grade-ci.sh", "seat-send.sh", "watch-artifacts.sh", "watch-contamination.sh", "watch-context.sh", "watch-launch.sh", "watch-panes.sh", "watch-pending-input.sh"]);
   assertScripts(dir, readFileSync(join(dir, "SKILL.md"), "utf8"));
   expect(() => assertScripts(dir, "<skill-dir>/scripts/missing.sh")).toThrow();
 });
@@ -310,7 +310,22 @@ test("test: every bundled script any shipped skill file or reference names resol
 });
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-function assertSupervisionSection(file: typeof supervisionSections[number][0], text: string) {
+// 2.41.0: the release-only bullets of the clean-state rule follow the moved section under their own heading.
+const releaseExit = "## Release exit\n";
+function assertReleaseExit(text: string) {
+  const parts = text.split(releaseExit);
+  expect(parts).toHaveLength(2);
+  expect(parts[1]!.match(/^- \*\*[^*]+/gm)?.map((line) => line.slice(4))).toEqual([
+    "RUN BOTH RELEASE PROOFS BEFORE STANDING DOWN.",
+    "GRADE PUBLIC CI FROM ITS RUN RECORD AND PROOF GROUPS AT RUN-END ONLY (law 48).",
+    "RE-READ THE REGISTRY BEFORE RULING (law 51).",
+    "REWRITE THE MEMORY INDEX FIRST, and read it back.",
+    "VERIFY EVERY ID THE CODE NOW CITES ACTUALLY EXISTS.",
+  ]);
+}
+function assertSupervisionSection(file: typeof supervisionSections[number][0], whole: string) {
+  if (file === "release-proof.md") assertReleaseExit(whole);
+  const text = whole.split(releaseExit)[0]!;
   const [, title, hash, substitutions] = supervisionSections.find(section => section[0] === file)!;
   expect(text.startsWith(`${title}\n\n`), file).toBe(true);
   expect(text.endsWith("\n\n"), file).toBe(true);
@@ -341,8 +356,10 @@ test("Cite the deleted skill-file hunks of the two sections beside the added ref
   assertSupervisionCore(skill);
   expect(skillCorpus(source).match(/^### A GO has a deadline/gm)).toHaveLength(1);
   for (const [file] of supervisionSections) {
-    const text = readFileSync(join(source, "references", file), "utf8");
-    assertSupervisionSection(file, text);
+    const whole = readFileSync(join(source, "references", file), "utf8");
+    assertSupervisionSection(file, whole);
+    const text = whole.split(releaseExit)[0]!;
+    const rest = whole.slice(text.length);
     const sibling = text.indexOf("##### On Orca") >= 0 ? "##### On Orca" : "#### On Orca";
     for (const mutated of [
       text.replace(" ", "\n"),
@@ -354,7 +371,7 @@ test("Cite the deleted skill-file hunks of the two sections beside the added ref
       text.replaceAll("<skill-dir>/scripts/", ".claude/skills/tickmarkr-overseer/scripts/"),
     ]) {
       expect(mutated).not.toBe(text);
-      expect(() => assertSupervisionSection(file, mutated)).toThrow();
+      expect(() => assertSupervisionSection(file, mutated + rest)).toThrow();
     }
   }
   for (const mutated of [

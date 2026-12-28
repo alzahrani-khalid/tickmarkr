@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { run } from "../../src/cli/commands/run.js";
@@ -9,6 +10,7 @@ import { formatOwnedName } from "../../src/drivers/types.js";
 import { graphDefinitionHash, graphPath, loadGraph } from "../../src/graph/graph.js";
 import { runDaemon } from "../../src/run/daemon.js";
 import { gitHead } from "../../src/run/git.js";
+import { ensureHostIdentity } from "../../src/run/host-identity.js";
 import { Journal } from "../../src/run/journal.js";
 import { COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
@@ -96,6 +98,36 @@ test("status distinguishes ownerless running from current workers and verified d
   expect(events.map(event => event.event)).toContain("run-resume");
   expect(loadGraph(recovery.repo).tasks[0]?.status).toBe("done");
 }, 60_000);
+
+test("a live resume that has dispatched nothing yet shows no ownerless anomaly for the tasks it is about to run again, and the same record under a dead daemon does", async () => {
+  const runId = "run-resume-window";
+  const phase = { phase: "gates" };
+  const read = async (pid: number, ...later: { event: string; taskId?: string; data: Record<string, unknown> }[]) => {
+    const { repo } = setupRepo([running("T1"), T("T2")], {});
+    const daemon = { pid, host: ensureHostIdentity(), engagementId: randomUUID() };
+    const dir = join(repo, ".tickmarkr", "runs", runId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "journal.jsonl"), [
+      { event: "run-start", data: { ...daemon, graphDefinitionHash: graphDefinitionHash(loadGraph(repo)) } },
+      { event: "task-dispatch", taskId: "T1", data: { attempt: 0, assignment } },
+      { event: "run-resume", data: daemon },
+      ...later,
+    ].map((row, at) => JSON.stringify({ ts: new Date(Date.now() - 60_000 + at * 1000).toISOString(), ...row })).join("\n") + "\n");
+    return { line: await status([runId, "--oneline"], repo), json: JSON.parse(await status([runId, "--json"], repo)) };
+  };
+  const live = await read(process.pid);
+  expect(live.json.daemon).toBe("alive");
+  expect(live.line).not.toContain("ownerless running");
+  expect(live.json.tasks[0].now.blocker).not.toBe("ownerless-running");
+  // Another task's recovery work comes first at concurrency 1; the window stays quiet through it.
+  expect((await read(process.pid, { event: "phase-start", taskId: "T2", data: phase })).line).not.toContain("ownerless running");
+  // The first dispatch writes the graph, so a flag that is still there afterwards has no owner.
+  expect((await read(process.pid, { event: "task-dispatch", taskId: "T2", data: { attempt: 0, assignment } })).line)
+    .toContain("anomaly — ownerless running tasks T1.");
+  const dead = await read(2_147_483_000);
+  expect(dead.json.daemon).toBe("dead");
+  expect(dead.line).toContain("anomaly — ownerless running tasks T1.");
+});
 
 test("status stays free of running anomalies while driver projection precedes dispatch", async () => {
   const { repo, fake } = setupRepo([T("T1", {

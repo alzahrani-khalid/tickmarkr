@@ -122,7 +122,7 @@ interface OracleRun {
 }
 const isCommand = (a: AcceptanceItem): a is CommandOracle => typeof a === "object" && a.oracle === "command";
 const isTest = (a: AcceptanceItem): a is TestOracle => typeof a === "object" && a.oracle === "test";
-const isJudge = (a: AcceptanceItem) => typeof a === "string" || (typeof a === "object" && a.oracle === "judge");
+export const isJudge = (a: AcceptanceItem) => typeof a === "string" || (typeof a === "object" && a.oracle === "judge");
 
 // v1.89 T6: Vitest applies -t to the runner-visible full name (enclosing describe titles and the test
 // title, space-joined). Escaping preserves literal criteria; the leaf anchor makes trailing-title

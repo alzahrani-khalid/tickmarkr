@@ -168,3 +168,51 @@ detect: **the ruling would have made the worker commit the violation the task wa
 
 Watch journal gate-result events and load evidence through a file consumer; inspect the seat with `orca terminal read --terminal <handle> --screen --json`. Classify infrastructure failures separately from review findings and record the evidence in files.
 
+## Release exit
+
+Before standing down from a release:
+
+- **RUN BOTH RELEASE PROOFS BEFORE STANDING DOWN.** The first is the exported-tree suite, which
+  maintainers run from the private repo with its `verify:export` script — that tooling is deliberately
+  not part of this package, so the command does not exist in a public checkout; it must install,
+  build, lint, and only then run the suite in the exported tree, and only its zero exit writes the export
+  proof that `export-public.sh --onto` reads before it writes the mirror commit. Then the installed-Orca
+  smoke must exercise its live leg, decided from its own record and never from Vitest's exit status:
+  `TICKMARKR_CI_RECORD=/tmp/tickmarkr-orca-smoke.record.json TICKMARKR_E2E=1 npx --no-install vitest run tests/e2e/orca-smoke.e2e.test.ts`,
+  then
+  `npx --no-install tsx scripts/ci/cli.ts verdict --require-test 'tests/e2e/orca-smoke.e2e.test.ts::e2e: orca driver smoke > live: the real-orca terminal leg — vitest-skipped without the gate or a reachable runtime' /tmp/tickmarkr-orca-smoke.record.json`
+  must exit 0. The forced-stall proof (RELEASING.md step 6) is decided the same way: its record from
+  `TICKMARKR_CI_RECORD=/tmp/tickmarkr-forced-stall.record.json TICKMARKR_TEST_FORCE_STALL=1 npx --no-install vitest run tests/e2e/forced-stall.e2e.test.ts -t 'the enabled forced-stall release proof makes the integration tip verifier recover a real RPC-stranded serial file as parallel exit1 then serial-only exit0 under distinct nonces, so a helper-only green or a full-suite retry fails'`,
+  then
+  `npx --no-install tsx scripts/ci/cli.ts verdict --require-test 'tests/e2e/forced-stall.e2e.test.ts::the enabled forced-stall release proof makes the integration tip verifier recover a real RPC-stranded serial file as parallel exit1 then serial-only exit0 under distinct nonces, so a helper-only green or a full-suite retry fails' /tmp/tickmarkr-forced-stall.record.json`
+  must exit 0. A skipped smoke or stall leaf is not proof: Vitest exits 0 when the named leaf skips (the gate
+  unset, Orca unreachable, a drifted `-t` title), and the verdict reads it RED. Record both results before
+  declaring the release complete.
+
+- **GRADE PUBLIC CI FROM ITS RUN RECORD AND PROOF GROUPS AT RUN-END ONLY (law 48).** A badge is not
+  the grade, and an in-progress run is never graded. At run-end execute
+  `scripts/grade-ci.sh <run-id> <mirror HEAD sha> <mirror clone> <tag>` and require GREEN from every job
+  of the declared inventory it prints first — the sharded twelve, or serial `test` and `test-macos`; a missing, duplicated or
+  unknown job reads UNREADABLE, never a skip, and the sharded twelve grade job by job from each OS's six
+  proof groups (ANL-022 §7.4). The grader is bound to the head: a run of any other commit reads
+  UNREADABLE before anything is downloaded. It reads GitHub's structured step outcomes and conclusions and
+  recomputes each job's uploaded proof group (`proof-<job>`: the Vitest records and the floors sidecar)
+  against the test files that commit tracks in the mirror clone — there is no count to derive, and no job
+  log text is read, so a log gh labels `UNKNOWN STEP` or a test that prints timeout text cannot move the
+  grade. Its UNREADABLE state is a hard stop, not a green default.
+
+- **RE-READ THE REGISTRY BEFORE RULING (law 51).** A successful Release run and the first
+  `npm view` are separate observations: registry propagation can briefly return the prior version.
+  Read `npm view tickmarkr version` again and verify provenance before recording the publish verdict.
+
+- **REWRITE THE MEMORY INDEX FIRST, and read it back.** Minutes after `2.1.1` hit npm, the index line
+  a fresh session loads still read *"⛔ 2.1.1 CANNOT ship from run …2011"* — true when written, and by
+  then the exact opposite of the truth. **The index is what everyone loads and the body is what nobody
+  opens** (Evidence rule 25), so a stale index is not a cosmetic lag; it is the most-read wrong
+  sentence in the project. State what shipped, what did NOT, and the first three things the next seat
+  should do.
+- **VERIFY EVERY ID THE CODE NOW CITES ACTUALLY EXISTS.** A release lands source comments citing
+  ledger ids. One of that release's entries was written by a heredoc in a command that then timed out
+  — the entry survived, but nothing had checked. `grep -c '^## OBS-<id>'` for each id the diff
+  introduced. A citation pointing at nothing is the defect the ledger itself files (OBS-604), shipped
+  into `src/`.

@@ -56,14 +56,9 @@ test("the overseer skill states in both tracked copies that a seat retires only 
   expect(skill).toMatch(/kill-by-pid, arm the replacement,[\s\S]{0,120}two process-table reads/);
   expect(skill).toMatch(/fire-and-exit watcher's wake and re-arming it are the same act[\s\S]{0,160}new recorded pid/);
   expect(skill).toMatch(/stand-down order[\s\S]{0,220}partner's watchers armed on the ordering seat[\s\S]{0,80}must survive it/);
-  expect(skill).toMatch(/duplicate-id check against the committed historical baseline[\s\S]{0,120}print nothing NEW/);
-  expect(skill).toContain("comm -13");
-  for (const id of [
-    "OBS-12", "OBS-24", "OBS-26", "OBS-29", "OBS-35", "OBS-36", "OBS-40", "OBS-41",
-    "OBS-106", "OBS-129", "OBS-148", "OBS-415", "OBS-459", "OBS-463", "OBS-466", "OBS-470",
-    "OBS-472", "OBS-542", "OBS-548", "OBS-552", "OBS-562", "OBS-563", "OBS-564", "OBS-592",
-    "OBS-785", "OBS-791",
-  ]) expect(skill, `${id} committed duplicate baseline`).toContain(id);
+  expect(skill).toMatch(/list the duplicated ids[\s\S]{0,160}the project's own recorded\s+baseline[\s\S]{0,80}print nothing NEW/);
+  // The rule ships; this repository's own list of old duplicates does not.
+  expect(skill).not.toMatch(/OBS-106 OBS-12 OBS-129/);
   for (const law of [
     "CITE-IS-NOT-READ",
     "EXECUTING-FORM PROBE",
@@ -94,4 +89,23 @@ test("T14: both tracked copies key Orca liveness on result.terminal.status, log 
     expect(watchContext, `${root} watch-context.sh`).toContain('[ "$armed" -eq 0 ] && new_arm="--new-arm"');
     expect(watchContext, `${root} watch-context.sh`).toContain('tickmarkr beat "$TIER" --seat "$SEAT" $new_arm');
   }
+});
+
+test("the overseer skill keeps the rule of every incident story it no longer tells", () => {
+  const skill = readFileSync(resolve(canonicalRoot, "SKILL.md"), "utf8");
+  for (const rule of [
+    /An executor choice nobody made is still an executor choice/,
+    /burns the context of the seat that cannot be\s+replaced cheaply/,
+    /record it before a run and at[\s\S]{0,1200}stand the run down at a clean boundary and write the handoff first; afterwards re-resolve seat\s+handles and re-arm watchers\. Never kill or restart launchservicesd yourself/,
+    /kill the process GROUP so forked children die with the parent,\s+and identify the target \*\*by PID from a parse/,
+    /After any sweep, verify what SURVIVED/,
+    /if no credential, tag or public remote is touched by the ACTION/,
+    /STAND DOWN THE BEAT THROUGH/,
+    /RECORD YOUR WATCHERS AS DYING WITH THIS SESSION/,
+    /READ "Release exit" IN `references\/release-proof\.md` BEFORE STANDING DOWN/,
+  ]) expect(skill).toMatch(rule);
+  const description = skill.match(/^description: "(.*)"$/m)?.[1] ?? "";
+  expect(description).toMatch(/oversee, supervise or babysit an autonomous tickmarkr run/);
+  expect(description).toMatch(/argument is the mission/);
+  expect(description.split(/\s+/).length).toBeLessThanOrEqual(45);
 });

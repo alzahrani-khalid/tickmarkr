@@ -2,6 +2,15 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.41.0 — shorter repair briefs, firmer reviews
+
+- A repair brief lists the files the task has changed and the command that shows them, instead of quoting the whole diff. It says each failure once and names the failing tests. Long output is kept in `gate-output/` in the run folder, with secrets masked, and the brief names the file. On 654 saved briefs the median size falls from 55 KB to 11 KB.
+- The review request says what is never a minor finding: an input with a wrong result, a broken goal clause, a test the change makes fail or hang, and a change that keeps a check passing without doing what the check asks. Expect some findings that used to be noted as minor to block. A re-review starts from what changed since the last one, and still gets the full diff and every open finding.
+- Every worker is told which attempt it is on, how many review rounds are left, and how large its diff is against the limit.
+- A worker can report what stopped it: a problem with the environment or with the spec. The parked task and `tickmarkr status` show the report as the worker's own claim. No gate reads it.
+- `tickmarkr status` no longer calls a task "ownerless running" while a resumed run is still starting up.
+- The overseer skill is shorter: its rules stay, and the stories of past incidents are gone.
+
 ## v2.40.0 — spend less time repeating checks
 
 - `tickmarkr report` accounts for a run's whole time. Reviews and judge attempts that gave no verdict, waits for the test slot, host sleep and time waiting for your decision each have their own line. A review that timed out no longer shows as unattributed time. The report also counts full test runs beside the tasks merged.
