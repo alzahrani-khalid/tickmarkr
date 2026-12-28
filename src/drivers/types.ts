@@ -144,6 +144,8 @@ export interface PanesToCloseOpts {
   spareLiveLlm?: boolean;
   endedRunIds?: Set<string>;
   liveSeats?: Set<string>;
+  /** The checkout the run belongs to, for a driver that keeps its records in the run's folder. */
+  repoRoot?: string;
 }
 
 export function panesToClose(

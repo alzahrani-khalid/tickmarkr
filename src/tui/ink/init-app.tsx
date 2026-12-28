@@ -11,12 +11,12 @@ import { clip, INK, inkInput, inkOutput, KeyBar, padCell, Pointer } from "./fram
 // any value the schema does not know.
 type Driver = NonNullable<InitConfigOverlay["driver"]>;
 type VisibilityLlm = NonNullable<NonNullable<InitConfigOverlay["visibility"]>["llm"]>;
-const DRIVERS: readonly Driver[] = ["auto", "herdr", "subprocess", "orca", "herdr-app"];
+const DRIVERS: readonly Driver[] = ["auto", "herdr", "subprocess", "orca", "herdr-app", "rex"];
 
 // One line per driver, shown for the value currently selected: four environments no longer fit on
 // a single description row at 80 columns (the shipped three already clipped). Auto identifies its
-// innermost host from environment markers only (classifyHost: herdr, Herdr app, Orca, else subprocess).
-export type DetectedHost = "herdr" | "herdr-app" | "orca" | "subprocess";
+// innermost host from environment markers only (classifyHost: herdr, Herdr app, Orca, Rex, else subprocess).
+export type DetectedHost = "herdr" | "herdr-app" | "orca" | "rex" | "subprocess";
 
 export function detectedHost(env: NodeJS.ProcessEnv = process.env): DetectedHost {
   // D-2180 add.11: auto's claim is the one resolution (resolveDriver over classifyHost precedence), never a marker read.
@@ -29,17 +29,14 @@ const DRIVER_DESC: Record<Driver, string> = {
   "herdr-app": "herdr-app: visible hc terminals in the Herdr app — picked by auto inside one",
   subprocess: "subprocess: headless child processes — no cockpit, same fail-closed gates",
   orca: "orca: visible terminals in the Orca app — picked by auto inside one; name it elsewhere",
+  rex: "rex: a tab per seat in your Rex session — picked by auto inside a Rex pane",
 };
-
-// Queue row 391 (D-2187 add.263): inside a detected Rex pane auto still resolves to subprocess, and says why.
-const REX_AUTO_DESC = "auto — resolves to subprocess here (Rex detected, no Rex driver: running headless)";
 
 const PI_ROAM_AUTO_DESC = "auto — resolves to subprocess here (Pi Roam detected, no native driver)";
 
-export function driverDescription(driver: Driver, host: DetectedHost = detectedHost(), rex?: boolean): string {
-  const snapshot = captureHost();
-  if (driver === "auto" && host === "subprocess" && snapshot.piRoam) return PI_ROAM_AUTO_DESC;
-  if (driver === "auto") return host === "subprocess" && (rex ?? snapshot.rex) ? REX_AUTO_DESC : `auto — resolves to ${host} here`;
+export function driverDescription(driver: Driver, host: DetectedHost = detectedHost()): string {
+  if (driver === "auto" && host === "subprocess" && captureHost().piRoam) return PI_ROAM_AUTO_DESC;
+  if (driver === "auto") return `auto — resolves to ${host} here`;
   return DRIVER_DESC[driver];
 }
 const VISIBILITY: readonly VisibilityLlm[] = ["pane", "headless"];
@@ -246,8 +243,8 @@ export function InitWizardApp({ fields, frameColumns = 74 }: { fields: InitWizar
         <Text> </Text>
         {rendered}
       </Box>
-      {/* Row 391: wrap host-specific explanations so the detected host stays visible. */}
-      {rows[cursor].desc === REX_AUTO_DESC || rows[cursor].desc === PI_ROAM_AUTO_DESC
+      {/* Wrap the host's explanation so the detected host stays visible. */}
+      {rows[cursor].desc === PI_ROAM_AUTO_DESC
         ? <Text dimColor wrap="wrap">{` ${rows[cursor].desc}`}</Text>
         : <Text dimColor>{` ${clip(rows[cursor].desc, width - 2)}`}</Text>}
       <KeyBar

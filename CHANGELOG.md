@@ -2,6 +2,15 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.42.0 — runs inside Rex are visible
+
+- Start `tickmarkr run` in a Rex pane and every worker gets its own Rex tab, titled with its task and opened without taking your focus. Set `visibility.llm: pane` and judges, reviews and consults get one too. The run board opens beside the pane that started the run. Until now a run inside Rex was headless. See [the README](README.md#rex-a-tab-for-each-seat).
+- A tab goes away when its command ends, and its output stays in the run folder. If you close a worker's tab yourself, its task stops with its work kept and waits for you, and the rest of the run goes on.
+- `auto` picks Rex after herdr, the Herdr app and Orca. If Rex is too old or does not answer, the run continues headless. The run says why when it starts, and so do `tickmarkr plan`, the journal and `tickmarkr doctor`. `--driver rex` refuses instead.
+- `--driver auto` now names what `auto` found, on every host, instead of only the driver it chose.
+- tickmarkr closes only the panes it opened, by Rex's own ids, and it stops a seat's processes before it closes the pane.
+- Tested with Rex 1.0.1. **To keep the old behavior,** pass `--driver subprocess` or set `driver: subprocess`.
+
 ## v2.41.0 — shorter repair briefs, firmer reviews
 
 - A repair brief lists the files the task has changed and the command that shows them, instead of quoting the whole diff. It says each failure once and names the failing tests. Long output is kept in `gate-output/` in the run folder, with secrets masked, and the brief names the file. On 654 saved briefs the median size falls from 55 KB to 11 KB.

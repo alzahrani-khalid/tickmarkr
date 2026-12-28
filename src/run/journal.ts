@@ -3994,7 +3994,8 @@ function publicationFamily(path: string, prefix: JournalEvent[], rows: JournalEv
     && typeof data.baseRef === "string" && typeof data.branch === "string"
     && Number.isSafeInteger(data.pid) && Number(data.pid) > 0
     && prefix.every((prior) => ["exit-cause", "lock-reclaimed", "baseline-start", "baseline-warning", "driver-capability-absent", "watch-placement-failed",
-      "herdr-app-boardless", "herdr-app-cleanup-unconfirmed"].includes(prior.event))) {
+      "herdr-app-boardless", "herdr-app-cleanup-unconfirmed",
+      "rex-admitted", "rex-board-lost", "rex-receipt-lost", "rex-cleanup-unconfirmed"].includes(prior.event))) {
     try {
       const snapshot = JSON.parse(readFileSync(join(dirname(path), "graph.json"), "utf8")) as RunGraph;
       const graph = data.engagementId === undefined ? snapshot : validateGraph(snapshot);

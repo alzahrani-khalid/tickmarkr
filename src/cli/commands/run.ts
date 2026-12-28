@@ -648,14 +648,14 @@ export async function run(argv: string[], cwd = process.cwd()): Promise<{ out: s
     await assertRefsWritable(cwd, "run");
     // Queue row 340 (D-2180): the ONE host snapshot; selection, evidence and the daemon's scope warning all read it.
     const snapshot = captureHost();
-    await preflightHostDriver(cfg, driverOverride, snapshot.host, cwd);
+    const admission = await preflightHostDriver(cfg, driverOverride, snapshot.host, cwd);
     // The run id is minted HERE rather than inside the daemon, because the narration sink has to know
     // which run it is narrating before the first event arrives (the daemon's `narrate` callback is
     // handed an event and nothing else, and `run-start` carries no run id). `runDaemon` uses the id
     // it is given exactly as it would use the one it would otherwise mint itself.
     const runId = newRunId();
-    // Row 391 (D-2187 add.263): the WHOLE snapshot, so the driver line carries the launch instant's Rex fact.
-    const driver = pickDriver(cfg, driverOverride, snapshot);
+    // The whole launch snapshot and the host's one answer: nothing after this asks who the host is.
+    const driver = pickDriver(cfg, driverOverride, snapshot, admission);
     const narrate = await endpointPreflight(driver, narrationSink(runId));
     const s = await runDaemon(cwd, {
       runId,

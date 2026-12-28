@@ -1507,7 +1507,7 @@ export async function cleanupRunWorktrees(
     failed: (data: Record<string, unknown>) => void;
     /** An explicit operator archive in addition to the working tree. */
     archiveIndex?: boolean;
-    preflight?: (task: string, dir: string) => void;
+    preflight?: (task: string, dir: string) => unknown;
     confirm?: (head: string, recovery: string | undefined, staged: string | undefined, task: string, dir: string) => void;
   },
 ): Promise<void> {
@@ -1515,7 +1515,7 @@ export async function cleanupRunWorktrees(
     const dir = worktreePath(repo, `${branch}--${task}`);
     if (!existsSync(dir)) continue;
     try {
-      opts.preflight?.(task, dir);
+      await opts.preflight?.(task, dir);
       const head = await gitHead(dir);
       const producer = opts.producer(task);
       const indexRef = opts.archiveIndex ? await archiveIndex(dir, head) : undefined;

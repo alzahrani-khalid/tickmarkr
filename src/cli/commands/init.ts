@@ -35,8 +35,9 @@ const ENVIRONMENTS_FOOTER = [
   "  herdr — the full cockpit — every worker, judge, and consult is a visible pane you can watch and unblock · https://herdr.dev · auto picks it first when HERDR_ENV=1",
   "  herdr app — visible hc terminals in task tabs beside ORCH — auto picks it after herdr when HC_TERMINAL_ID and HC_TERMINAL_SOCKET are set; outside one pass --driver herdr-app (a config driver: herdr-app is refused off its host)",
   "  orca — visible terminals in the Orca app — auto picks it inside an Orca terminal after herdr and the Herdr app and before subprocess; outside one pass --driver orca (a config driver: orca is refused off its host) · https://onorca.dev",
-  "  claude code — tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (neither herdr nor Orca) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain",
-  "  anywhere — no herdr, Herdr app or Orca terminal? same fail-closed gates, headless subprocess driver",
+  "  rex — a tab per worker in your Rex session (per judge and reviewer too with visibility.llm: pane), opened without taking your focus — auto picks it inside a Rex pane after Orca; a Rex that cannot be driven runs headless and says why (a config driver: rex is refused off its host)",
+  "  claude code — tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (no herdr, Orca or Rex) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain",
+  "  anywhere — no herdr, Herdr app, Orca or Rex terminal? same fail-closed gates, headless subprocess driver",
 ].join("\n");
 
 /** Current run truth, lock first; falls back to an abandoned journal. */
@@ -345,7 +346,7 @@ const describeDrift = (d: SkillDrift) => [
 const skillsInstalled = (cwd: string) =>
   hostTargets(cwd).every((t) => AGENT_SKILLS.every((s) => !guidanceLink(cwd, join(t.skillsDir, s, "SKILL.md"))
     && entryStat(join(t.skillsDir, s, "SKILL.md"))?.isFile()));
-export type DetectedHost = "herdr" | "herdr-app" | "orca" | "subprocess";
+export type DetectedHost = "herdr" | "herdr-app" | "orca" | "rex" | "subprocess";
 
 /** Same classifier as doctor's hostRows and the wizard (queue row 340; D-2180): environment only, no binary call. */
 export function detectedHost(env: NodeJS.ProcessEnv = process.env): DetectedHost {

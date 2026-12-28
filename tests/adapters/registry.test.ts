@@ -40,7 +40,7 @@ const NON_TTY_DOCTOR_PIN = `tickmarkr doctor — capability matrix:
   ✓ opencode       installed
   ✓ pi             installed
   ✗ herdr          not detected — subprocess driver will be used
-  ✓ host           no herdr, Herdr app or Orca host — seats run headless on the subprocess driver with no daemon board
+  ✓ host           no herdr, Herdr app, Orca or Rex host — seats run headless on the subprocess driver with no daemon board
   ✓ disk           4096 MiB free, 0 bytes reclaimable (estimate)
   ✓ locale         LANG=en_US.UTF-8
 workspace trust:

@@ -196,7 +196,7 @@ describe("sh", () => {
     const killed = await sh("sleep 30", "/tmp", 300);
     const killedSpan = Date.now() - killedAt;
     expect(killed.timedOut).toBe(true);
-    expect(killed.durationMs).toBeGreaterThanOrEqual(300);
+    expect(killed.durationMs).toBeGreaterThanOrEqual(299); // a timer may fire a millisecond early by the wall clock (public CI 52222159865)
     // ANL-022 §3 T1 #17 (REL, T-F4): the asked 30 s is outside the measured span, T = 15 s.
     withinSpan(killed.durationMs, killedSpan);
     expect(() => withinSpan(30_000, killedSpan)).toThrow();

@@ -161,14 +161,14 @@ export const COMMAND_HELP = {
     usage: "plan [options]", description: "Print the compiled graph's routing preview, cost estimate and floor lints without dispatching workers.",
     options: {
       "--mode <risk-based|partner-led|staff-led>": "Preview routing under the selected mode.",
-      "--driver <auto|herdr|subprocess|orca|herdr-app>": "Preview the execution driver; auto picks herdr, then herdr-app, then orca from host markers, else subprocess.",
+      "--driver <auto|herdr|subprocess|orca|herdr-app|rex>": "Preview the execution driver; auto picks herdr, then herdr-app, then orca, then rex from host markers, else subprocess.",
     }, examples: ["plan", "plan --mode risk-based --driver subprocess"],
   },
   run: {
     usage: "run [options]", description: "Execute the compiled graph with production preflight, gates and run locking.",
     options: {
       "--concurrency <N>": "Set a positive integer worker concurrency.",
-      "--driver <auto|herdr|subprocess|orca|herdr-app>": "Choose the execution driver; auto picks herdr, then herdr-app, then orca from host markers, else subprocess.",
+      "--driver <auto|herdr|subprocess|orca|herdr-app|rex>": "Choose the execution driver; auto picks herdr, then herdr-app, then orca, then rex from host markers, else subprocess.",
       "--route-strict": "Refuse routing conflicts and lints before dispatch.",
       "--no-explore": "Disable learned routing exploration for this run.",
       "--mode <risk-based|partner-led|staff-led>": "Override the routing mode for this run.",
@@ -220,7 +220,7 @@ export const COMMAND_HELP = {
       "--graph-changed": "Accept and journal a changed graph identity for this run. A parked task whose definition changed is released at that resume as a new engagement with reset round counters when the change is proved, the read of its work proves a committed head or no commits, and the park is not a human-gate or an attempt-cap park. Its committed head is re-gated with no worker or, with no commits, a fresh worker is dispatched. A human-gate park whose definition keeps the gate, an attempt-cap park, an open park whose own definition did not change and an unproved change (a definition unrecorded at the park, or a task-work read that proves neither a committed head nor that there are no commits) keep their park and say so. The release output names the stop path: the run had ended, or the run was stopped before it ended. A grant on a changed task is recorded as incorporated when the loaded files[] cover the full approved scope. If coverage is missing or unproved, fold the named paths into the task’s files[] in the spec, recompile, and resume with --graph-changed.",
       "--retry-failed": "Retry failed tasks.",
       "--readmit <adapter:model>": "Readmit a channel this run excluded run-wide (a no-trailer demotion, a channel exclusion or a dead-channel failover): one channel-readmit journal row per channel is written before the exclusion replay, so the channel routes again and its no-trailer streak starts at zero. Every resume re-queues a task parked because those exclusions emptied its routing pool; a pool still empty parks it again. Repeatable.",
-      "--driver <auto|herdr|subprocess|orca|herdr-app>": "Choose the execution driver; auto picks herdr, then herdr-app, then orca from host markers, else subprocess.",
+      "--driver <auto|herdr|subprocess|orca|herdr-app|rex>": "Choose the execution driver; auto picks herdr, then herdr-app, then orca, then rex from host markers, else subprocess.",
     }, examples: ["resume run-example --driver subprocess", "resume run-example --retry-failed"],
   },
   report: {

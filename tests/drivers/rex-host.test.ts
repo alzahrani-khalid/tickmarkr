@@ -1,31 +1,35 @@
-// Queue row 391, phase 0 (D-2187 add.263): inside a detected Rex pane only the closed set of host lines changes.
+// Queue row 391: a Rex pane selects the Rex driver, and one that cannot be driven runs headless and says why.
 // Every environment is built here; the real environment's TERM_PROGRAM and REX_ values are scrubbed by tests/setup.ts.
 import { execFileSync, spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { writeDoctor } from "../../src/adapters/registry.js";
-import { hostRows } from "../../src/cli/commands/doctor.js";
+import { hostRows, rexRow } from "../../src/cli/commands/doctor.js";
+import { approve } from "../../src/cli/commands/approve.js";
 import { init } from "../../src/cli/commands/init.js";
 import { resume } from "../../src/cli/commands/resume.js";
 import { withoutHostSession } from "../../src/drivers/host-env.js";
 import { plan } from "../../src/cli/commands/plan.js";
 import { run } from "../../src/cli/commands/run.js";
-import { DEFAULT_CONFIG, TickmarkrConfigSchema, type TickmarkrConfig } from "../../src/config/config.js";
-import { captureHost, classifyHost, DRIVER_CHOICES, driverEvidence, parseDriverOverride, pickDriver } from "../../src/drivers/index.js";
+import { DEFAULT_CONFIG, type TickmarkrConfig } from "../../src/config/config.js";
+import { admitRexHost, captureHost, classifyHost, driverEvidence, parseDriverOverride, pickDriver, preflightHostDriver } from "../../src/drivers/index.js";
+import { RexDriver } from "../../src/drivers/rex.js";
+import { formatOwnedName } from "../../src/drivers/types.js";
 import { tickmarkrDir } from "../../src/graph/graph.js";
 import { Journal } from "../../src/run/journal.js";
-import { driverDescription, runInitWizardApp } from "../../src/tui/ink/init-app.js";
+import { runInitWizardApp } from "../../src/tui/ink/init-app.js";
+import { FakeRex, until } from "../helpers/fake-rex.js";
 import { authedModels, COMMIT, setupRepo, T } from "../helpers/tmprepo.js";
 
-const REX_LINE = "auto → subprocess (Rex detected, no Rex driver: running headless)";
-const REX_HOST_ROW = "Rex detected, no Rex driver: running headless on the subprocess driver, with no daemon board";
-const REX_WIZARD = "auto — resolves to subprocess here (Rex detected, no Rex driver: running headless)";
+const REX_LINE = "auto → rex (TERM_PROGRAM+REX_*)";
+const headless = (why: string) => `auto → subprocess (Rex detected but not usable (${why}): running headless; pass --driver subprocess to silence)`;
+const REX_HOST_ROW = "Rex — auto selects the rex driver when it can be driven";
+const REX_WIZARD = "auto — resolves to rex here";
 const BASE_LINE = "auto → subprocess (HERDR_ENV unset)";
-const BASE_HOST_ROW = "no herdr, Herdr app or Orca host — seats run headless on the subprocess driver with no daemon board";
-const BASE_WIZARD = "auto — resolves to subprocess here";
+const BASE_HOST_ROW = "no herdr, Herdr app, Orca or Rex host — seats run headless on the subprocess driver with no daemon board";
 
 type Env = Record<string, string | undefined>;
 const REX_PANES: Env[] = [
@@ -68,85 +72,149 @@ async function mountedWizard(columns: number): Promise<string> {
   return writes.join("").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 }
 
-afterEach(() => vi.unstubAllEnvs());
+let rex: FakeRex;
+beforeEach(() => { rex = new FakeRex(); });
+afterEach(() => { vi.unstubAllEnvs(); rex.dispose(); });
 
-describe("row 391 phase 0: Rex detected, no Rex driver", () => {
-  test("run started in a Rex pane journals the Rex driver line that plan also prints", async () => {
-    stubPane({ TERM_PROGRAM: "rex", REX_SESSION: "s1" });
+describe("queue row 391: a Rex pane", () => {
+  const project = (shell = `echo ok > result.txt && ${COMMIT} ok`) => {
     const { repo, scriptPath } = setupRepo(
       [T("T1", { files: ["result.txt"] })],
-      { tasks: { T1: [{ shell: `echo ok > result.txt && ${COMMIT} ok`, result: { ok: true, summary: "ok" } }] } },
-      "driver: auto\n",
+      { tasks: { T1: [{ shell, result: { ok: true, summary: "ok" } }] } },
+      "driver: auto\nvisibility: { llm: pane }\n",
     );
     writeDoctor(repo, FAKE_DOCTOR);
     vi.stubEnv("TICKMARKR_FAKE_SCRIPT", scriptPath);
-
-    const planned = (await plan([], repo)).split("\n").filter((l) => l.startsWith("driver: "));
-    expect(planned).toEqual([`driver: ${REX_LINE}`]);
-
-    const res = await run([], repo);
-    expect(res.code).toBe(0);
+    return repo;
+  };
+  const startRow = (repo: string) => {
     const runs = readdirSync(join(tickmarkrDir(repo), "runs"));
     expect(runs).toHaveLength(1);
-    const start = Journal.open(repo, runs[0]!).read().find((e) => e.event === "run-start");
-    expect(start?.data?.driver).toBe("subprocess");
-    expect(start?.data?.driverEvidence).toBe(REX_LINE); // R8: run passes the whole snapshot
+    return { runId: runs[0]!, rows: Journal.open(repo, runs[0]!).read() };
+  };
 
-    // R7: the snapshot is the selection instant; removing the REX_ names before the line is formed changes nothing.
-    stubPane({ TERM_PROGRAM: "rex", REX_SERVER: "/tmp/rex.sock" });
-    const snapshot = captureHost();
-    const driver = pickDriver(cfg("auto"), undefined, snapshot);
-    vi.stubEnv("REX_SERVER", undefined);
-    vi.stubEnv("TERM_PROGRAM", undefined);
-    expect(driverEvidence(cfg("auto"), driver)).toBe(REX_LINE);
+  test("runs a task to a green merge in Rex tabs, with a board beside the launching pane, and leaves no tab open", async () => {
+    stubPane(rex.env());
+    const repo = project();
+    expect((await plan([], repo)).split("\n").filter((l) => l.startsWith("driver: "))).toEqual([`driver: ${REX_LINE}`]);
+    const res = await run([], repo);
+    expect(res.code, res.out).toBe(0);
+    const { rows } = startRow(repo);
+    expect(rows.find((e) => e.event === "run-start")!.data).toMatchObject({ driver: "rex", driverEvidence: REX_LINE });
+    expect(rows.find((e) => e.event === "rex-admitted")!.data).toMatchObject({ rexVersion: "1.0.1", apiRevision: 31 });
+    const opened = rex.calls().filter((c) => c.includes("window new") || c.includes(" split "));
+    expect(opened.some((c) => c.includes(" T1 --focus=false"))).toBe(true);
+    expect(opened.every((c) => c.includes("--focus=false"))).toBe(true);
+    expect(Object.keys(rex.panes()).filter((id) => id !== "block:anchor").map((id) => rex.panes()[id])
+      .filter((label) => !label!.includes(":watch:"))).toEqual([]);
+    expect(rows.map((e) => e.event).filter((e) => e.startsWith("rex-") && e !== "rex-admitted")).toEqual([]);
+  }, 120_000);
 
-    // R1, R2 through the production functions
-    for (const env of REX_PANES) expect(lineIn(env)).toBe(REX_LINE);
+  test("parks a worker whose tab was closed by hand at once, with its work kept, and a resume ends a seat an earlier daemon left", async () => {
+    stubPane(rex.env());
+    const repo = project("echo half > result.txt; echo working; sleep 600");
+    const running = run([], repo);
+    await until(() => rex.started().some((_, n) => existsSync(join(rex.root, `screen-${n}`)) && rex.screen(n).includes("working")));
+    const at = rex.started().findIndex((_, n) => rex.screen(n).includes("working"));
+    const closed = Date.now();
+    process.kill(-rex.started()[at]!, "SIGKILL");
+    const res = await running;
+    expect(res.code, res.out).not.toBe(0);
+    expect(Date.now() - closed).toBeLessThan(60_000); // not the 30 minute silence window
+    const { runId: id, rows } = startRow(repo);
+    expect(rows.find((e) => e.event === "task-human")!.data).toMatchObject({ kind: "infra", reason: expect.stringMatching(/tab was closed.*Work preserved at refs\/tickmarkr\/preserved\//) });
+
+    const prompts = join(tickmarkrDir(repo), "runs", id, "prompts");
+    expect(readdirSync(prompts).filter((name) => name.endsWith(".out")).map((name) => readFileSync(join(prompts, name), "utf8")).join("")).toContain("working");
+
+    const left = new RexDriver({ env: rex.env() });
+    const slot = await left.slot(repo, formatOwnedName({ role: "worker", taskId: "T1", attempt: 0, runId: id }));
+    await left.run(slot, "sleep 600");
+    const before = rex.started().length;
+    await resume([id], repo);
+    expect(() => process.kill(-rex.started()[before - 1]!, 0)).toThrow(/ESRCH/);
+
+    // The same when the resumed run has to go on without Rex.
+    await left.run(await left.slot(repo, formatOwnedName({ role: "review", taskId: "T1", attempt: 1, runId: id })), "sleep 600");
+    const last = rex.started().length;
+    rex.whoami({ api_revision: 5 });
+    await resume([id], repo);
+    expect(() => process.kill(-rex.started()[last - 1]!, 0)).toThrow(/ESRCH/);
+
+    // While nobody can say whether an earlier worker still runs, the task waits. That costs it no attempt and no checkout.
+    const dispatched = () => startRow(repo).rows.filter((e) => e.event === "task-dispatch").length;
+    const first = dispatched();
+    writeFileSync(join(tickmarkrDir(repo), "runs", id, "rex-seats.json"), "{");
+    await approve([id, "T1", "--by", "tester", "--reason", "go on"], repo);
+    await resume([id], repo);
+    expect(startRow(repo).rows.filter((e) => e.event === "task-human").at(-1)!.data).toMatchObject({ kind: "infra", reason: expect.stringMatching(/rex-seats\.json is unreadable .* release with/) });
+    expect(dispatched()).toBe(first);
+  }, 240_000);
+
+  test("whose Rex cannot be driven runs headless under auto and says why on the driver line, in the journal and in doctor", async () => {
+    stubPane(rex.env());
+    rex.whoami({ api_revision: 5 });
+    const why = "Rex 1.0.1 has api_revision 5; this tickmarkr needs 24 or newer";
+    const repo = project();
+    expect(await plan([], repo)).toContain(`driver: ${headless(why)}`);
+    const res = await run([], repo);
+    expect(res.code, res.out).toBe(0);
+    expect(startRow(repo).rows.find((e) => e.event === "run-start")!.data).toMatchObject({ launchHost: "rex", driver: "subprocess", driverEvidence: headless(why) });
+    expect(rex.started()).toEqual([]);
+    expect(await rexRow(process.env, { driver: "auto" })).toEqual({ verdict: "warn", detail: expect.stringContaining(why) });
+  }, 120_000);
+
+  test("refuses a chosen Rex that cannot be driven, before any run exists, and names the other choice", async () => {
+    stubPane(rex.env());
+    rex.fail("whoami", 4);
+    const repo = project();
+    await expect(run(["--driver", "rex"], repo)).rejects.toThrow(/refusing driver 'rex': planted whoami failure.*--driver subprocess/);
+    expect(existsSync(join(tickmarkrDir(repo), "runs"))).toBe(false);
+    await expect(admitRexHost(cfg("rex"), undefined, "rex", rex.env())).rejects.toThrow(/refusing driver 'rex'/);
+    expect(await rexRow(rex.env(), cfg("rex"))).toMatchObject({ verdict: "fail" });
+    // off its host the config line is what is refused, and nothing is asked of Rex
+    const before = rex.calls().length;
+    await expect(preflightHostDriver(cfg("rex"), undefined, "none", repo, rex.env())).rejects.toThrow(/refusing driver 'rex' \(config line 'driver: rex'\): detected host is none/);
+    expect(rex.calls()).toHaveLength(before);
+    expect(await admitRexHost(cfg("auto"), undefined, "none", rex.env())).toEqual({});
+    expect(await admitRexHost(cfg("auto"), "subprocess", "rex", rex.env())).toEqual({});
+    expect(rex.calls()).toHaveLength(before);
   });
 
-  test("doctor's host row in a Rex pane reads Rex detected, no Rex driver: running headless on the subprocess driver, with no daemon board", () => {
+  test("is recognised by its terminal and one session name, and selects rex on every surface", async () => {
     for (const env of REX_PANES) {
+      expect(classifyHost(env as NodeJS.ProcessEnv)).toBe("rex");
+      expect(pickDriver(cfg("auto"), undefined, captureHost(env)).id).toBe("rex");
+      expect(lineIn(env)).toBe(REX_LINE);
       expect(hostRow(env)).toBe(REX_HOST_ROW);
-      expect(hostRow(env, "subprocess")).toBe(REX_HOST_ROW); // R5: config subprocess still reads the Rex sentence
-      // the visibility row is unchanged
-      expect(hostRows(env, "pane")[1]).toEqual(hostRows({}, "pane")[1]);
-      // R5: a refused config keeps its own words
-      for (const d of ["herdr", "herdr-app", "orca"] as const) expect(hostRow(env, d)).toBe(hostRow({}, d));
+      expect(lineIn(env, "auto", "subprocess")).toBe("subprocess (--driver)");
+      expect(lineIn(env, "subprocess")).toBe("subprocess (config)");
+      expect(lineIn(env, "rex")).toBe("rex (config)");
     }
-    expect(hostRow({ CLAUDE_CODE_ENTRYPOINT: "claude-desktop", TERM_PROGRAM: "rex", REX_BLOCK: "b" })).toBe(REX_HOST_ROW);
-  });
-
-  test("the mounted init wizard at 74 and at 80 columns shows the whole Rex sentence for auto", async () => {
+    expect(parseDriverOverride("rex")).toBe("rex");
+    expect(await rexRow(rex.env(), cfg("auto"))).toEqual({ verdict: "pass", detail: expect.stringMatching(/^Rex 1\.0\.1 \(api_revision 31\) at /) });
+    rex.whoami({ api_revision: 40 });
+    expect((await rexRow(rex.env(), cfg("auto")))!.detail).toContain("newer than the 31 this tickmarkr was tested with");
+    expect(await rexRow({}, cfg("auto"))).toBeUndefined();
     stubPane({ TERM_PROGRAM: "rex", REX_SESSION: "s1" });
-    expect(driverDescription("auto")).toBe(REX_WIZARD);
-    for (const columns of [74, 80]) {
-      const frames = (await mountedWizard(columns)).replace(/\s+/g, " ");
-      expect(frames).toContain(REX_WIZARD); // wrapped, never clipped
-      expect(frames).not.toContain("running he…");
-    }
+    expect((await mountedWizard(74)).replace(/\s+/g, " ")).toContain(REX_WIZARD);
   });
 
-  test("Rex names without the rex terminal, the rex terminal with only REX_BIN_DIR, or blank names change no line", async () => {
+  test("Rex names without the rex terminal, the rex terminal with only REX_BIN_DIR, or blank names change no line", () => {
     for (const env of NOT_REX) {
-      expect(captureHost(env).rex).toBeUndefined();
+      expect(classifyHost(env as NodeJS.ProcessEnv)).toBe("none");
       expect(lineIn(env)).toBe(BASE_LINE);
       expect(hostRow(env)).toBe(BASE_HOST_ROW);
     }
-    // Outside Rex the snapshot keeps its base shape exactly.
     expect(captureHost({})).toEqual({ host: "none", inheritedScope: false });
     expect(Object.keys(captureHost({}))).toEqual(["host", "inheritedScope"]);
-    stubPane(NOT_REX[1]!);
-    expect(driverDescription("auto")).toBe(BASE_WIZARD);
-    const frames = (await mountedWizard(80)).replace(/\s+/g, " ");
-    expect(frames).toContain(BASE_WIZARD);
-    expect(frames).not.toContain("Rex detected");
   });
 
-  test("a Rex pane inside herdr, the Herdr app or Orca keeps that host's lines, and an explicit subprocess choice keeps its driver line", () => {
-    const rex = { TERM_PROGRAM: "rex", REX_SESSION: "s1" };
+  test("inside herdr, the Herdr app or Orca keeps that host", () => {
+    const pane = { TERM_PROGRAM: "rex", REX_SESSION: "s1" };
     const hosts: [Env, string][] = [
-      [{ ...rex, HERDR_ENV: "1" }, "herdr"],
-      [{ ...rex, HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: "/tmp/hc.sock" }, "herdr-app"],
+      [{ ...pane, HERDR_ENV: "1" }, "herdr"],
+      [{ ...pane, HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: "/tmp/hc.sock" }, "herdr-app"],
       // The Orca pair needs TERM_PROGRAM Orca, so Rex rides only its session names here.
       [{ TERM_PROGRAM: "Orca", ORCA_TERMINAL_HANDLE: "h1", REX_SESSION: "s1", REX_SERVER: "/tmp/rex.sock" }, "orca"],
     ];
@@ -154,20 +222,7 @@ describe("row 391 phase 0: Rex detected, no Rex driver", () => {
       const without = Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith("REX_") && !(k === "TERM_PROGRAM" && env[k] === "rex")));
       expect(captureHost(env)).toEqual({ host, inheritedScope: false });
       expect(hostRow(env)).toBe(hostRow(without));
-      expect(hostRow(env)).not.toContain("Rex");
-      expect(driverDescription("auto", host as "herdr")).toBe(`auto — resolves to ${host} here`);
     }
-    // R5: a choice the user made carries no Rex suffix
-    for (const env of REX_PANES) {
-      expect(lineIn(env, "auto", "subprocess")).toBe("subprocess (--driver)");
-      expect(lineIn(env, "subprocess")).toBe("subprocess (config)");
-      expect(pickDriver(cfg("auto"), undefined, captureHost(env)).id).toBe("subprocess"); // R6: auto → subprocess
-      expect(classifyHost(env as NodeJS.ProcessEnv)).toBe("none");
-    }
-    // R6: Rex is never a driver choice or a schema value
-    expect(DRIVER_CHOICES as readonly string[]).not.toContain("rex");
-    expect(() => parseDriverOverride("rex")).toThrow(/usage: --driver must be one of/);
-    expect(TickmarkrConfigSchema.safeParse({ ...DEFAULT_CONFIG, driver: "rex" }).success).toBe(false);
   });
 });
 

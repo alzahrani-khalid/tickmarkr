@@ -864,7 +864,7 @@ describe("T4 init closing block", () => {
     expect(out).toContain(
       "tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively",
     );
-    expect(out).toContain("no herdr, Herdr app or Orca terminal? same fail-closed gates, headless subprocess driver");
+    expect(out).toContain("no herdr, Herdr app, Orca or Rex terminal? same fail-closed gates, headless subprocess driver");
   });
 
   test("test: init's environments footer keeps the claude code row's existing text and appends the Claude Desktop form, naming the single-tier run on the headless subprocess driver and the status watch view, while the herdr, orca and anywhere rows are unchanged, so a footer that drops the existing claude code text or omits the Desktop form fails", async () => {
@@ -880,7 +880,7 @@ describe("T4 init closing block", () => {
       herdr: "the full cockpit — every worker, judge, and consult is a visible pane you can watch and unblock · https://herdr.dev · auto picks it first when HERDR_ENV=1",
       "herdr app": "visible hc terminals in task tabs beside ORCH — auto picks it after herdr when HC_TERMINAL_ID and HC_TERMINAL_SOCKET are set; outside one pass --driver herdr-app (a config driver: herdr-app is refused off its host)",
       orca: "visible terminals in the Orca app — auto picks it inside an Orca terminal after herdr and the Herdr app and before subprocess; outside one pass --driver orca (a config driver: orca is refused off its host) · https://onorca.dev",
-      anywhere: "no herdr, Herdr app or Orca terminal? same fail-closed gates, headless subprocess driver",
+      anywhere: "no herdr, Herdr app, Orca or Rex terminal? same fail-closed gates, headless subprocess driver",
     };
     // queue row 192: the claude code row keeps its text and appends the Desktop form after it.
     const findings = (text: string) => {
@@ -921,7 +921,7 @@ describe("init guidance (queue row 243; D-2141; D-2152)", () => {
   test("test: the environments footer an init prints names the tickmarkr loop, auto and overseer skills as what agent init installs and no slash command skill, on the plain and the visual surface alike, so a footer still promising the wrapper slash skills fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    const expected = "tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (neither herdr nor Orca) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain";
+    const expected = "tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (no herdr, Orca or Rex) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain";
 
     for (const render of [withoutTTY, withTTY]) {
       await render(async () => {

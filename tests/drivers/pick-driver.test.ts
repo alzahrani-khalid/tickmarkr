@@ -97,10 +97,10 @@ describe("pickDriver", () => {
     expect(legacyPickDriver(DEFAULT_CONFIG, "not-a-driver").id).toBe("fallback");
 
     await expect(run(["--driver", "not-a-driver"], missingRepo)).rejects.toThrow(
-      "usage: --driver must be one of auto | herdr | subprocess | orca | herdr-app (got not-a-driver)",
+      "usage: --driver must be one of auto | herdr | subprocess | orca | herdr-app | rex (got not-a-driver)",
     );
     await expect(resume(["run-test", "--driver", "not-a-driver"], missingRepo)).rejects.toThrow(
-      "usage: --driver must be one of auto | herdr | subprocess | orca | herdr-app (got not-a-driver)",
+      "usage: --driver must be one of auto | herdr | subprocess | orca | herdr-app | rex (got not-a-driver)",
     );
 
     expect(runDaemonSpy).not.toHaveBeenCalled();
@@ -201,7 +201,7 @@ describe("pickDriver", () => {
 
   test("the config template driver comment README and INTEGRATIONS state that auto resolves herdr then orca on both Orca markers then subprocess and that orca is named explicitly outside an Orca terminal as the diff shows in the changed lines of those three files", () => {
     // Queue row 340 (D-2180): the Herdr app sits between herdr and Orca in the one auto order.
-    const expectedRule = "auto: herdr when HERDR_ENV=1, then herdr-app when HC_TERMINAL_ID + HC_TERMINAL_SOCKET, then orca when TERM_PROGRAM=Orca + ORCA_TERMINAL_HANDLE, else subprocess; elsewhere pass --driver herdr-app or --driver orca (a config driver: herdr-app or orca is refused off its host)";
+    const expectedRule = "auto: herdr when HERDR_ENV=1, then herdr-app when HC_TERMINAL_ID + HC_TERMINAL_SOCKET, then orca when TERM_PROGRAM=Orca + ORCA_TERMINAL_HANDLE, then rex inside a Rex pane, else subprocess; elsewhere pass --driver herdr-app or --driver orca (a config driver that names a host is refused off it)";
     const readme = readFileSync(join(import.meta.dirname, "../../README.md"), "utf8");
     const integrations = readFileSync(join(import.meta.dirname, "../../docs/codebase/INTEGRATIONS.md"), "utf8");
 
@@ -217,7 +217,7 @@ describe("pickDriver", () => {
       expect(normalized).toMatch(/Outside an Orca terminal, (?:name|select) it explicitly/);
     }
     // src/config/config.ts:304 — the enum the loader validates against, so the offered value loads.
-    expect(TickmarkrConfigSchema.shape.driver.options).toEqual(["auto", "herdr", "subprocess", "orca", "herdr-app"]);
+    expect(TickmarkrConfigSchema.shape.driver.options).toEqual(["auto", "herdr", "subprocess", "orca", "herdr-app", "rex"]);
     expect(TickmarkrConfigSchema.shape.driver.safeParse("orca").success).toBe(true);
     expect(TickmarkrConfigSchema.shape.driver.safeParse("not-a-driver").success).toBe(false);
     expect(pickDriver({ ...DEFAULT_CONFIG, driver: "orca" }).id).toBe("orca");

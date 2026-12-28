@@ -213,7 +213,7 @@ const SKILL_SIZE_CAPS: Record<string, number> = {
   "tickmarkr-auto/SKILL.md": 36864, // 35346 bytes after dynamic picks and live ownership checks
   "tickmarkr-loop/SKILL.md": 36864, // 36065 bytes after dynamic picks and live ownership checks
   "tickmarkr-loop/references/cockpit.md": 12288, // 8879 bytes
-  "tickmarkr-overseer/SKILL.md": 106496, // 105041 bytes after the 2.41.0 incident-story cuts
+  "tickmarkr-overseer/SKILL.md": 106496, // 105782 bytes with the 2.42.0 Rex run rule
   "tickmarkr-overseer/references/context-supervision.md": 20480, // 16553 bytes
   "tickmarkr-overseer/references/evidence-discipline.md": 45056, // 41385 bytes
   "tickmarkr-overseer/references/pane-mechanics.md": 16384, // 13093 bytes

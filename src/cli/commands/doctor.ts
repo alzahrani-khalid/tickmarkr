@@ -21,8 +21,9 @@ import { catalogModelAdvisory, catalogTierRanking, declaredModelWindow, hasWindo
 import { recordModelFacts } from "../../adapters/model-facts.js";
 import { loadConfig, overlayPreferShapes } from "../../config/config.js";
 import { HerdrDriver } from "../../drivers/herdr.js";
-import { admitHerdrApp, captureHost, classifyHost, configDriverRefused, herdrAppBinary, hostMarkers, resolveDriver, type DriverChoice } from "../../drivers/index.js";
-import { HcClient, HcError, WINDOW_UNAVAILABLE } from "../../drivers/hc-client.js";
+import { admitHerdrApp, admitRexHost, captureHost, classifyHost, configDriverRefused, herdrAppBinary, hostMarkers, resolveDriver, type DriverChoice } from "../../drivers/index.js";
+import { HcClient, HcError, WINDOW_UNAVAILABLE, type HcExecutor } from "../../drivers/hc-client.js";
+import { REX_TESTED_API_REVISION } from "../../drivers/rex-client.js";
 import { canonicalWorktreePath, ORCA_FIXTURE_VERSION, parseEnvelope, resolveOrcaCliBinary } from "../../drivers/orca.js";
 import { localeFinding, protectedFolderFinding } from "../../drivers/host-env.js";
 import type { AuthHealth, WorkerAdapter } from "../../adapters/types.js";
@@ -145,10 +146,11 @@ const ORCA_HOOK_ADAPTERS: Readonly<Record<string, string>> = {
   pi: "pi",
 };
 
-type HostKey = "herdr" | "herdr-app" | "orca";
-const HOST_LABEL: Readonly<Record<HostKey, string>> = { herdr: "herdr", "herdr-app": "Herdr app", orca: "Orca" };
+type HostKey = "herdr" | "herdr-app" | "orca" | "rex";
+const HOST_LABEL: Readonly<Record<HostKey, string>> = { herdr: "herdr", "herdr-app": "Herdr app", orca: "Orca", rex: "Rex" };
 const HOST_EVIDENCE: Readonly<Record<HostKey, string>> = {
   herdr: "HERDR_ENV=1", "herdr-app": "HC_TERMINAL_ID+HC_TERMINAL_SOCKET", orca: "TERM_PROGRAM+ORCA_TERMINAL_HANDLE",
+  rex: "TERM_PROGRAM+REX_*",
 };
 /** One host's selection claim. `unmarked`: no claim at all (detail empty). */
 export type HostClaim = { kind: "auto" | "config" | "refused" | "unselected" | "unmarked"; detail: string };
@@ -1210,8 +1212,8 @@ export function applyRunnerIgnore(cwd: string): { action: "none" | "wrote" | "ma
 type EnvLike = NodeJS.ProcessEnv | Record<string, string | undefined>;
 
 /**
- * Queue row 196 (D-2102 add.1): the host decides where seats run. herdr, Herdr app or Orca markers (classifyHost,
- * queue row 340) name that driver; with neither, seats run headless on the subprocess driver with no daemon board.
+ * Queue row 196 (D-2102 add.1): the host decides where seats run. herdr, Herdr app, Orca or Rex markers (classifyHost,
+ * queue rows 340 and 391) name that driver; with none, seats run headless on the subprocess driver with no daemon board.
  * Only the exact claude-desktop entry point names Claude Desktop — a cli entry point is a terminal seat
  * and no Claude variable alone is a host. Panes configured where no pane host exists cannot be honored.
  */
@@ -1221,21 +1223,28 @@ export function hostRows(env: EnvLike, llm: "pane" | "headless", configDriver: D
   if (host !== "none") {
     // D-2180 add.11: the same one resolution as every other host row; "auto selects" only when auto really does.
     const claim = hostSelection(host, env, configDriver);
-    return [{ verdict: "pass", key: "host", detail: `${HOST_LABEL[host]} — ${claim.kind === "auto" ? `auto selects the ${host} driver` : claim.detail}` }];
+    return [{ verdict: "pass", key: "host", detail: `${HOST_LABEL[host]} — ${claim.kind === "auto" ? `auto selects the ${host} driver${host === "rex" ? " when it can be driven" : ""}` : claim.detail}` }];
   }
-  const name = snapshot.piRoam ? "Pi Roam detected" : env.CLAUDE_CODE_ENTRYPOINT === "claude-desktop" ? "Claude Desktop" : "no herdr, Herdr app or Orca host";
+  const name = snapshot.piRoam ? "Pi Roam detected" : env.CLAUDE_CODE_ENTRYPOINT === "claude-desktop" ? "Claude Desktop" : "no herdr, Herdr app, Orca or Rex host";
   // A config naming a host-specific driver here is refused by run and resume: no headless-subprocess claim either.
   const refused = configDriver !== "auto" && configDriver !== "subprocess" ? hostSelection(configDriver, env, configDriver).detail : undefined;
-  // Queue row 391 (D-2187 add.263): a detected Rex pane (read only when the host is none) says so; a refusal keeps its words.
-  const detail = refused === undefined && snapshot.rex
-    ? "Rex detected, no Rex driver: running headless on the subprocess driver, with no daemon board"
-    : `${name} — ${refused ?? "seats run headless on the subprocess driver with no daemon board"}`;
   return [
-    { verdict: "pass", key: "host", detail },
+    { verdict: "pass", key: "host", detail: `${name} — ${refused ?? "seats run headless on the subprocess driver with no daemon board"}` },
     ...(llm === "pane"
-      ? [{ verdict: "warn" as const, key: "visibility", detail: "visibility.llm is pane, but panes cannot be honored on this host — run under herdr, the Herdr app or Orca, or set visibility.llm: headless" }]
+      ? [{ verdict: "warn" as const, key: "visibility", detail: "visibility.llm is pane, but panes cannot be honored on this host — run under herdr, the Herdr app, Orca or Rex, or set visibility.llm: headless" }]
       : []),
   ];
+}
+
+/** Queue row 391: whether the Rex this run would use answers, in the words the run itself would use. Asked only when Rex is the resolved driver. */
+export async function rexRow(env: NodeJS.ProcessEnv, cfg: { driver: DriverChoice; visibility?: { llm: string } }, executor?: HcExecutor): Promise<{ verdict: "pass" | "warn" | "fail"; detail: string } | undefined> {
+  const host = classifyHost(env);
+  if (resolveDriver(cfg.driver, host) !== "rex" || configDriverRefused(cfg.driver, host)) return undefined;
+  try {
+    const { rex, rexHeadless } = await admitRexHost(cfg, undefined, host, env, executor);
+    return rex ? { verdict: "pass", detail: `Rex ${rex.rexVersion} (api_revision ${rex.apiRevision}${rex.apiRevision > REX_TESTED_API_REVISION ? `, newer than the ${REX_TESTED_API_REVISION} this tickmarkr was tested with` : ""}) at ${rex.bin}: each worker opens its own tab${cfg.visibility?.llm === "pane" ? ", and so do judges, reviews and consults" : ""}` }
+      : { verdict: "warn", detail: rexHeadless ?? "Rex did not answer" };
+  } catch (e) { return { verdict: "fail", detail: (e as Error).message.split("\n")[0]! }; }
 }
 
 /**
@@ -1788,6 +1797,8 @@ export async function doctor(
     herdrClaim.kind === "unselected" || herdrClaim.kind === "refused" ? `${herdrDetail} — ${herdrClaim.detail}` : herdrDetail));
   // Queue rows 196 and 197 (D-2102 add.1): where seats run, and the locale every gate inherits.
   for (const row of hostRows(process.env, cfg.visibility.llm, cfg.driver)) rows.push(alignedStatusRow(row.verdict, row.key, row.detail));
+  const rex = await rexRow(process.env, cfg);
+  if (rex) rows.push(alignedStatusRow(rex.verdict, "rex", rex.detail));
   const disk = cleanupDiagnostic(cwd);
   rows.push(alignedStatusRow(disk.verdict, "disk", disk.detail));
   if (process.platform === "darwin" && !hasTmpdir(process.env.TMPDIR)) {

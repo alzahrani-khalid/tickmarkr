@@ -32,7 +32,7 @@ import { channelKey, shq, type Assignment, type BillingChannel, type WorkerAdapt
 import { shGit } from "../../run/git.js";
 import { retiredSeats } from "../../run/seat-readmit.js";
 import { runLockRunId, runStatusLine } from "../../run/lock.js";
-import { driverEvidence, pickDriver } from "../../drivers/index.js";
+import { admitRexHost, captureHost, driverEvidence, pickDriver } from "../../drivers/index.js";
 
 // T4 (v1.50): TTY-only brand pass — the title helper frames the routing table, lint/unroutable
 // markers carry the attention glyph, section labels dim to chrome (the doctor/status system).
@@ -297,7 +297,10 @@ export async function plan(
     inputRefusals.set(finding.taskId, [...(inputRefusals.get(finding.taskId) ?? []), finding.detail]);
   }
   const { cfg, mode, source } = resolveRunMode(cwd, { flag: values.mode as RoutingMode | undefined, spec: g.mode });
-  const selectedDriver = pickDriver(cfg, values.driver);
+  // A preview refuses nothing: Rex is asked only where auto would pick it, so the driver line says what the run will use.
+  const host = captureHost();
+  const auto = (values.driver ?? cfg.driver) === "auto";
+  const selectedDriver = pickDriver(cfg, values.driver, host, auto ? await admitRexHost(cfg, values.driver, host.host) : {});
   const { cached, health, inventory } = await routingEvidence(cwd, cfg, adapters);
   const { pools, snapshot: team } = admitFleet(cwd, { cfg, mode }, adapters, health, inventory, g.tasks, matchingEvents);
   const authorChannels = discoverChannelIdentities(cfg, adapters, health);

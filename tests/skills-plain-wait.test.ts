@@ -131,7 +131,7 @@ test("Cite the replaced watcher line in each of the three plain-host sections, v
   const baseline = {
     loop: "acf0e9bd5d208105796e32ed1a5f1c42175ffeb7c4e8de929ad4174de8749fc2",
     auto: "4be5660b9df916c6eda3e05cb6e886630b656378d75de6bd02760b1a535d0377",
-    overseer: "35f794db9189d201a5552d969e4a9895b2ffa58febf6848e692de9ef34f66fef",
+    overseer: "116de4ffcca7086c2f59b5410876b321628dc946ba3fc38473426b78268a3c89",
   };
   for (const name of SKILLS) {
     const markdown = readSkill(name);

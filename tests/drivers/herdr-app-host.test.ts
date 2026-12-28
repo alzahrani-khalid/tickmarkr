@@ -82,7 +82,7 @@ describe("Herdr app host — contract H and E (queue row 340; D-2180)", () => {
     const explicit = pickDriver(DEFAULT_CONFIG, "herdr-app", "none");
     expect(explicit).toBeInstanceOf(HerdrAppDriver);
     expect(driverEvidence(DEFAULT_CONFIG, explicit)).toBe("herdr-app (--driver)");
-    expect(() => pickDriver(DEFAULT_CONFIG, "herdr_app", "none")).toThrow("usage: --driver must be one of auto | herdr | subprocess | orca | herdr-app (got herdr_app)");
+    expect(() => pickDriver(DEFAULT_CONFIG, "herdr_app", "none")).toThrow("usage: --driver must be one of auto | herdr | subprocess | orca | herdr-app | rex (got herdr_app)");
     const configured = { ...DEFAULT_CONFIG, driver: "herdr-app" as const };
     expect(driverEvidence(configured, pickDriver(configured, undefined, "none"))).toBe("herdr-app (config)");
 
@@ -126,8 +126,8 @@ describe("Herdr app host — contract H and E (queue row 340; D-2180)", () => {
       preflightHostDriver(cfg, override, host, repo, process.env, { hcBin, timeoutMs: 1_500 });
 
     // Base: a detected host and an explicit selection outside any shown window both admit on one status call.
-    await expect(admit(undefined, "herdr-app")).resolves.toBeUndefined();
-    await expect(admit("herdr-app", "none")).resolves.toBeUndefined();
+    await expect(admit(undefined, "herdr-app")).resolves.toEqual({});
+    await expect(admit("herdr-app", "none")).resolves.toEqual({});
     expect(f.calls()).toEqual([{ tool: "hc", argv: ["server", "status", "--json"] }, { tool: "hc", argv: ["server", "status", "--json"] }]);
 
     // Every failure refuses visibly, naming herdr-app and never another driver.
@@ -155,7 +155,7 @@ describe("Herdr app host — contract H and E (queue row 340; D-2180)", () => {
       "refusing driver 'herdr-app' (config line 'driver: herdr-app'): detected host is none; use --driver subprocess to override");
     await expect(admit(undefined, "herdr-app", { ...DEFAULT_CONFIG, driver: "herdr" })).rejects.toThrow(
       "refusing driver 'herdr' (config line 'driver: herdr'): detected host is herdr-app; use --driver herdr-app to override");
-    await expect(admit(undefined, "herdr-app", { ...DEFAULT_CONFIG, driver: "subprocess" })).resolves.toBeUndefined();
+    await expect(admit(undefined, "herdr-app", { ...DEFAULT_CONFIG, driver: "subprocess" })).resolves.toEqual({});
     expect(f.calls()).toEqual([]);
     // The declared host guidance states that same rule: --driver selects a host-specific driver elsewhere, and a config
     // line naming one is refused off its host — never recommended there as a way in.
@@ -184,7 +184,7 @@ describe("Herdr app host — contract H and E (queue row 340; D-2180)", () => {
       [{ HERDR_ENV: "1", ...HC }, "herdr", "herdr — auto selects the herdr driver"],
       [{ ...HC, ...ORCA }, "herdr-app", "Herdr app — auto selects the herdr-app driver"],
       [ORCA, "orca", "Orca — auto selects the orca driver"],
-      [{ HC_TERMINAL_ID: "t4" }, "subprocess", "no herdr, Herdr app or Orca host — seats run headless on the subprocess driver with no daemon board"],
+      [{ HC_TERMINAL_ID: "t4" }, "subprocess", "no herdr, Herdr app, Orca or Rex host — seats run headless on the subprocess driver with no daemon board"],
     ];
     for (const [env, detected, row] of hosts) {
       expect(initDetectedHost(env as NodeJS.ProcessEnv)).toBe(detected);
@@ -257,7 +257,7 @@ describe("Herdr app host — contract H and E (queue row 340; D-2180)", () => {
     // naming subprocess, herdr or orca on a Herdr app host leaves herdr-app unselected: capability only, no run claim.
     // The reviewer's reproducer: HC pair + config subprocess + absent hc admits and runs subprocess — so no refusal.
     const subprocessCfg = { ...DEFAULT_CONFIG, driver: "subprocess" as const };
-    await expect(preflightHostDriver(subprocessCfg, undefined, "herdr-app", ROOT, HC as NodeJS.ProcessEnv, { hcBin: join(f.dir, "absent-hc") })).resolves.toBeUndefined();
+    await expect(preflightHostDriver(subprocessCfg, undefined, "herdr-app", ROOT, HC as NodeJS.ProcessEnv, { hcBin: join(f.dir, "absent-hc") })).resolves.toEqual({});
     expect(pickDriver(subprocessCfg, undefined, "herdr-app").id).toBe("subprocess");
     for (const driver of ["subprocess", "herdr", "orca"] as const) {
       expect(await probe(HC, driver, absent), driver).toEqual({ verdict: "fail",

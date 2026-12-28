@@ -3,27 +3,32 @@ import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { stateDirName } from "../graph/graph.js";
 import { PI_ROAM_ENV, hcScopePresent, localeFinding, protectedFolderFinding } from "./host-env.js";
-import { HcClient } from "./hc-client.js";
+import { HcClient, type HcExecutor } from "./hc-client.js";
 import { HerdrDriver } from "./herdr.js";
 import { HerdrAppDriver } from "./herdr-app.js";
 import { shq } from "../adapters/types.js";
 import { sh } from "../run/git.js";
 import { canonicalWorktreePath, OrcaDriver, OrcaError, parseEnvelope, resolveOrcaCliBinary, terminalWorktree } from "./orca.js";
+import { admitRex, rexHeadless, type RexAdmission } from "./rex-client.js";
+import { RexDriver } from "./rex.js";
 import { SubprocessDriver } from "./subprocess.js";
 import type { ExecutorDriver } from "./types.js";
 
-export const DRIVER_CHOICES = ["auto", "herdr", "subprocess", "orca", "herdr-app"] as const;
+export const DRIVER_CHOICES = ["auto", "herdr", "subprocess", "orca", "herdr-app", "rex"] as const;
 export type DriverChoice = (typeof DRIVER_CHOICES)[number];
-export type ClassifiedHost = "herdr" | "herdr-app" | "orca" | "none";
-/** Run/resume's one captured launch instant: the host, and whether an hc scope token was inherited (boolean only).
- * `rex` (queue row 391, D-2187 add.263) is present, true, only when the host is none and a Rex pane was detected. */
-export interface HostSnapshot { readonly host: ClassifiedHost; readonly inheritedScope: boolean; readonly rex?: true; readonly piRoam?: true }
+export type ClassifiedHost = "herdr" | "herdr-app" | "orca" | "rex" | "none";
+/** Run/resume's one captured launch instant: the host, and whether an hc scope token was inherited (boolean only). */
+export interface HostSnapshot { readonly host: ClassifiedHost; readonly inheritedScope: boolean; readonly piRoam?: true }
+/** What the resolved host answered when it was asked (queue row 391). Only Rex answers today: its pinned session, or why
+ * auto runs headless in this Rex pane. */
+export interface HostAdmission { readonly rex?: RexAdmission; readonly rexHeadless?: string }
 
 const overrideByDriver = new WeakMap<ExecutorDriver, DriverChoice>();
 // The host snapshot the driver was selected under: driverEvidence reads this, never process.env,
 // so preflight, selection and the journal row all describe the same instant.
 const hostByDriver = new WeakMap<ExecutorDriver, ClassifiedHost>();
 const diagnosticHost = new WeakMap<ExecutorDriver, "rex" | "pi-roam">();
+const headlessReason = new WeakMap<ExecutorDriver, string>();
 
 /** The launch surface is separate from both the execution driver and the machine identity. */
 export function launchHost(driver: ExecutorDriver): string | undefined {
@@ -33,7 +38,7 @@ export function launchHost(driver: ExecutorDriver): string | undefined {
 /**
  * One host classifier beside the driver chooser reads the launching environment (CASE H, queue row 340; D-2180), in
  * order: classic herdr only when HERDR_ENV is exactly 1; the Herdr app when BOTH HC_TERMINAL_ID and HC_TERMINAL_SOCKET
- * are nonblank after trim; Orca only when TERM_PROGRAM is Orca and ORCA_TERMINAL_HANDLE is nonblank; none otherwise
+ * are nonblank after trim; Orca only when TERM_PROGRAM is Orca and ORCA_TERMINAL_HANDLE is nonblank; Rex as rexDetected says; none otherwise
  * (either HC marker alone, blank markers or ghostty alone). Environment only: it executes no binary. run and resume
  * call captureHost once at the refs-preflight point and thread the snapshot into pickDriver; nothing downstream reads
  * the markers again.
@@ -48,6 +53,7 @@ const HOST_MARKERS: readonly (readonly [Exclude<ClassifiedHost, "none">, (env: N
   ["herdr-app", (env) => nonblank(env.HC_TERMINAL_ID) && nonblank(env.HC_TERMINAL_SOCKET)],
   // A whitespace-only handle is no handle: the narrator trims it and would refuse the split.
   ["orca", (env) => env.TERM_PROGRAM === "Orca" && nonblank(env.ORCA_TERMINAL_HANDLE)],
+  ["rex", rexDetected],
 ];
 
 /** Every host whose markers are present, in precedence order, BEFORE precedence picks one (D-2180 add.11): a row whose
@@ -64,14 +70,12 @@ export function resolveDriver(want: DriverChoice, host: ClassifiedHost): Exclude
 
 /** A config driver naming a host-specific driver off its own host: run and resume refuse it (an explicit --driver bypasses). */
 export function configDriverRefused(cfgDriver: DriverChoice, host: ClassifiedHost): boolean {
-  return (cfgDriver === "herdr" || cfgDriver === "herdr-app" || cfgDriver === "orca") && cfgDriver !== host;
+  return cfgDriver !== "auto" && cfgDriver !== "subprocess" && cfgDriver !== host;
 }
 
 /**
- * Queue row 391, phase 0 (D-2187 add.263): a Rex pane, from the environment only and executing nothing — TERM_PROGRAM
- * rex in any case and at least one of REX_SERVER, REX_SESSION, REX_BLOCK nonblank after trim (REX_BIN_DIR alone only
- * locates a CLI). Ranked after Orca: read only when classifyHost returns none. Rex is detected, never a ClassifiedHost
- * or a driver choice: auto still resolves to subprocess, and only the closed set of host lines says Rex was seen.
+ * Queue row 391: a Rex pane, from the environment only and executing nothing — TERM_PROGRAM rex in any case and at least
+ * one of REX_SERVER, REX_SESSION, REX_BLOCK nonblank after trim (REX_BIN_DIR alone only locates a CLI). Ranked after Orca.
  */
 function rexDetected(env: NodeJS.ProcessEnv | Record<string, string | undefined>): boolean {
   return (env.TERM_PROGRAM ?? "").toLowerCase() === "rex"
@@ -86,11 +90,8 @@ export function piRoamDetected(env: NodeJS.ProcessEnv | Record<string, string | 
 /** The immutable launch snapshot: later environment mutation (the daemon deletes HC_SCOPE) cannot change it. */
 export function captureHost(env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): HostSnapshot {
   const host = classifyHost(env as NodeJS.ProcessEnv);
-  // Row 391: the Rex fact rides the snapshot so no line formed after selection reads process.env.
-  const rex = host === "none" && rexDetected(env);
-  const piRoam = host === "none" && !rex && piRoamDetected(env);
-  return Object.freeze({ host, inheritedScope: hcScopePresent(env),
-    ...(rex ? { rex: true as const } : {}), ...(piRoam ? { piRoam: true as const } : {}) });
+  const piRoam = host === "none" && piRoamDetected(env);
+  return Object.freeze({ host, inheritedScope: hcScopePresent(env), ...(piRoam ? { piRoam: true as const } : {}) });
 }
 
 const UNMANAGED_CHECKOUT = "checkout is not Orca-managed; run from an orca worktree create checkout or pass --driver subprocess";
@@ -174,10 +175,27 @@ export async function admitHerdrApp(
 }
 
 /**
- * A config driver of herdr, herdr-app or orca whose host is not the classified one is refused naming the detected
- * host, the config line and the --driver remedy. Any explicit --driver value bypasses that; auto and subprocess are
- * never refused. Then the RESOLVED driver is admitted before any run directory, journal row or dispatch exists: orca
- * by its checkout probe, herdr-app by hc server status. Subprocess and herdr selections probe nothing.
+ * Queue row 391: ask Rex once, before anything exists. A chosen Rex (--driver, or config) that cannot be driven is
+ * refused. Under auto the run goes headless and says why on its driver line, in its journal and in doctor: a Rex update
+ * must not stop every run started inside it.
+ */
+export async function admitRexHost(
+  cfg: { driver: DriverChoice }, driverOverride: string | undefined, host: ClassifiedHost, env: NodeJS.ProcessEnv = process.env, executor?: HcExecutor,
+): Promise<HostAdmission> {
+  const want = parseDriverOverride(driverOverride) ?? cfg.driver;
+  if (resolveDriver(want, host) !== "rex") return {};
+  const asked = await admitRex(env, { executor });
+  if (asked.ok) return { rex: asked.admission };
+  if (want === "auto") return { rexHeadless: rexHeadless(asked.reason) };
+  throw new Error(`refusing driver 'rex': ${asked.reason}; no other driver is substituted (start from a Rex pane, or pass --driver subprocess)`);
+}
+
+/**
+ * A config driver that names a host which is not the classified one is refused naming the detected host, the config
+ * line and the --driver remedy. Any explicit --driver value bypasses that; auto and subprocess are never refused. Then
+ * the RESOLVED driver is admitted before any run directory, journal row or dispatch exists: orca by its checkout probe,
+ * herdr-app by hc server status, rex by admitRexHost, whose answer the caller hands to pickDriver. Subprocess and herdr
+ * selections probe nothing.
  */
 export async function preflightHostDriver(
   cfg: TickmarkrConfig,
@@ -185,8 +203,8 @@ export async function preflightHostDriver(
   host: ClassifiedHost,
   runRoot: string,
   env: NodeJS.ProcessEnv = process.env,
-  opts: { hcBin?: string; timeoutMs?: number } = {},
-): Promise<void> {
+  opts: { hcBin?: string; timeoutMs?: number; rexExecutor?: HcExecutor } = {},
+): Promise<HostAdmission> {
   const locale = localeFinding(env);
   if (locale.verdict === "warn") console.warn(`tickmarkr: warning: locale — ${locale.detail}`);
   const root = canonicalWorktreePath(runRoot);
@@ -203,6 +221,9 @@ export async function preflightHostDriver(
   const resolved = resolveDriver(want, host);
   if (resolved === "orca") await admitOrcaCheckout(runRoot, env);
   if (resolved === "herdr-app") await admitHerdrApp(env, opts.hcBin, opts.timeoutMs);
+  const admission = await admitRexHost(cfg, driverOverride, host, env, opts.rexExecutor);
+  if (admission.rexHeadless) process.stderr.write(`warning: ${admission.rexHeadless}\n`); // queue row 391: said at the start, not only in the journal
+  return admission;
 }
 
 /**
@@ -224,23 +245,24 @@ export function parseDriverOverride(override?: string): DriverChoice | undefined
 export function driverEvidence(cfg: TickmarkrConfig, driver: ExecutorDriver, override?: string): string {
   const selectedOverride = override ?? overrideByDriver.get(driver);
   const want = parseDriverOverride(selectedOverride) ?? cfg.driver;
-  if (selectedOverride !== undefined) return `${driver.id} (--driver)`;
+  if (selectedOverride !== undefined && want !== "auto") return `${driver.id} (--driver)`; // --driver auto is auto, reasons included
   if (want !== "auto") return `${driver.id} (config)`;
   const host = hostByDriver.get(driver);
   if (host === "herdr" && driver.id === "herdr") return "auto → herdr (HERDR_ENV=1)";
   if (host === "herdr-app" && driver.id === "herdr-app") return "auto → herdr-app (HC_TERMINAL_ID+HC_TERMINAL_SOCKET)";
   if (host === "orca" && driver.id === "orca") return "auto → orca (TERM_PROGRAM+ORCA_TERMINAL_HANDLE)";
+  if (host === "rex" && driver.id === "rex") return "auto → rex (TERM_PROGRAM+REX_*)";
+  const headless = headlessReason.get(driver);
+  if (headless) return `auto → subprocess (${headless})`;
   if (host === "none" && driver.id === "subprocess") {
-    if (launchHost(driver) === "pi-roam") return "auto → subprocess (Pi Roam detected, no native driver)";
-    return launchHost(driver) === "rex" ? "auto → subprocess (Rex detected, no Rex driver: running headless)" : "auto → subprocess (HERDR_ENV unset)";
+    return launchHost(driver) === "pi-roam" ? "auto → subprocess (Pi Roam detected, no native driver)" : "auto → subprocess (HERDR_ENV unset)";
   }
   return `auto → ${driver.id} (runtime)`;
 }
 
 const herdrAppDriver = () => new HerdrAppDriver({ hcBin: herdrAppBinary("hc"), appBin: herdrAppBinary("herdr-app") });
 
-export function pickDriver(cfg: TickmarkrConfig, override?: string, launch: ClassifiedHost | HostSnapshot = captureHost()): ExecutorDriver {
-  // Row 391 (D-2187 add.263): run passes its whole launch snapshot, so the Rex fact is the selection instant's.
+export function pickDriver(cfg: TickmarkrConfig, override?: string, launch: ClassifiedHost | HostSnapshot = captureHost(), admission: HostAdmission = {}): ExecutorDriver {
   const snapshot = typeof launch === "string" ? undefined : launch;
   const host = snapshot?.host ?? (launch as ClassifiedHost);
   const selectedOverride = parseDriverOverride(override);
@@ -256,10 +278,13 @@ export function pickDriver(cfg: TickmarkrConfig, override?: string, launch: Clas
       // Orca is an operator-selected execution surface. Its runtime failure stays on Orca; selection
       // must never substitute a hidden subprocess worker after an explicit or detected choice.
       : resolved === "orca" ? new OrcaDriver()
-        : new SubprocessDriver();
+        : resolved === "rex" && !admission.rexHeadless ? new RexDriver({ admission: admission.rex })
+          : new SubprocessDriver();
   if (selectedOverride !== undefined) overrideByDriver.set(driver, selectedOverride);
   hostByDriver.set(driver, host);
-  if (snapshot?.rex) diagnosticHost.set(driver, "rex");
-  else if (snapshot?.piRoam) diagnosticHost.set(driver, "pi-roam");
+  if (resolved === "rex" && admission.rexHeadless) {
+    diagnosticHost.set(driver, "rex");
+    headlessReason.set(driver, admission.rexHeadless);
+  } else if (snapshot?.piRoam) diagnosticHost.set(driver, "pi-roam");
   return driver;
 }

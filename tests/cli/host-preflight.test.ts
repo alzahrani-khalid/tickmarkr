@@ -303,7 +303,7 @@ describe("HD-1 host-driver truth (OBS-1003 / RULING-232-01 add.3)", () => {
         expect(picked!.id).toBe(want);
         const start = startRow(repo);
         expect(start?.data?.driver).toBe(want);
-        expect(start?.data?.driverEvidence).toBe(`${want} (--driver)`);
+        expect(start?.data?.driverEvidence).toBe(d === "auto" ? combo.evidence : `${want} (--driver)`);
       }
     }
 

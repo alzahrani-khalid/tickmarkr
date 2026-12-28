@@ -20,7 +20,7 @@ export async function resume(argv: string[], cwd = process.cwd()): Promise<{ out
     allowPositionals: true,
   });
   const runId = positionals[0];
-  if (!runId) throw new Error("usage: tickmarkr resume <run-id> [--graph-changed] [--retry-failed] [--readmit <adapter:model>]... [--driver <auto|herdr|subprocess|orca|herdr-app>]");
+  if (!runId) throw new Error("usage: tickmarkr resume <run-id> [--graph-changed] [--retry-failed] [--readmit <adapter:model>]... [--driver <auto|herdr|subprocess|orca|herdr-app|rex>]");
   const driverOverride = parseDriverOverride(values.driver);
   // T3: --graph-changed is the operator's audited release of the engagement-identity guard (Sol #2 /
   // Fable F2) — the daemon refuses a mismatched/unbound journal unless this is set, then journals a
@@ -45,8 +45,8 @@ export async function resume(argv: string[], cwd = process.cwd()): Promise<{ out
   await assertRefsWritable(cwd, "resume");
   // Queue row 340 (D-2180): the ONE host snapshot; selection, evidence and the daemon's scope warning all read it.
   const snapshot = captureHost();
-  await preflightHostDriver(cfg, driverOverride, snapshot.host, cwd);
-  const driver = pickDriver(cfg, driverOverride, snapshot);
+  const admission = await preflightHostDriver(cfg, driverOverride, snapshot.host, cwd);
+  const driver = pickDriver(cfg, driverOverride, snapshot, admission);
   const narrate = await endpointPreflight(driver, narrationSink(runId));
   const s = await runDaemon(cwd, {
     runId,

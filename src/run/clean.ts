@@ -10,6 +10,7 @@ import { checkoutIncarnation, cleanupRunWorktrees, removeWorktree, sanitizeBranc
 import { ensureHostIdentity } from "./host-identity.js";
 import { Journal, parseRunId, readJournalSnapshot, removedTasks, runHasEnded, visibleControls, type JournalEvent } from "./journal.js";
 import { acquireRunLock, isRunLockLive, recordedDaemonDead, releaseRunLock, runLockOwner, unverifiedOwnerText } from "./lock.js";
+import { workerMayRun } from "../drivers/rex-seat.js";
 import { assertStoredFiles, checkoutAdmin, checkoutChanges, readOnlyGit, scratchRefusal, verifyStateDir, type ScratchKind } from "./scratch-owner.js";
 
 export interface CleanOptions {
@@ -76,7 +77,8 @@ function localHistory(dir: string): JournalEvent[] {
       claims.delete(key);
     }
   }
-  if (claims.size) fail("a worker of the interrupted attempt may still be writing here. Resume the run, or check that no agent uses this checkout and remove it with git worktree remove");
+  // Queue row 391: a Rex seat is in the run's registry before its launch row is written.
+  if (claims.size || workerMayRun(dir)) fail("a worker of the interrupted attempt may still be writing here. Resume the run, or check that no agent uses this checkout and remove it with git worktree remove");
   return snapshot.events;
 }
 

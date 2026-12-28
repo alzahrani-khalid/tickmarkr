@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { RexFamily } from "./rex-client.js";
 
 // Queue row 340; D-2180 — the ONE JSON client for the Herdr app's two CLIs: `hc` (herdr-core terminals) and
 // `herdr-app` (spaces/tabs/panes). Every call is argv (no shell, no login profile), bounded by a deadline and an
@@ -58,7 +59,7 @@ interface Parsed {
 export interface HcDiagnostics { op: string; exit: number | null; signal: string | null; timedOut: boolean; stdout: string; stderr: string }
 
 export class HcError extends Error {
-  constructor(readonly family: HcFamily | AppFamily, readonly reason: string, readonly diagnostics: HcDiagnostics, readonly kind?: string) {
+  constructor(readonly family: HcFamily | AppFamily | RexFamily, readonly reason: string, readonly diagnostics: HcDiagnostics, readonly kind?: string) {
     const d = diagnostics;
     super(`${family} response family failed — ${reason} [op ${d.op}; exit ${d.exit ?? "none"}; signal ${d.signal ?? "none"}; ` +
       `timedOut ${d.timedOut}]${d.stderr ? `\nstderr: ${d.stderr}` : ""}${d.stdout ? `\nstdout: ${d.stdout}` : ""}`);
@@ -66,10 +67,12 @@ export class HcError extends Error {
   }
 }
 
+/** The kind of a read that can never succeed again: the seat ended without finishing, so asking twice is pointless. */
+export const SEAT_GONE = "seat-gone";
 /** An unreadable observation supplies no pane text, host state or verdict. */
 export class HcReadUnavailableError extends HcError {
-  constructor(reason: string, diagnostics: HcDiagnostics, family: HcFamily | AppFamily = "read") {
-    super(family, reason, diagnostics);
+  constructor(reason: string, diagnostics: HcDiagnostics, family: HcFamily | AppFamily = "read", kind?: string) {
+    super(family, reason, diagnostics, kind);
     this.name = "HcReadUnavailableError";
   }
 }

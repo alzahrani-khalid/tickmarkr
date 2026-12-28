@@ -50,6 +50,9 @@ tickmarkr/
 │   │   ├── herdr.ts               # visible-pane driver (shells out to the `herdr` CLI)
 │   │   ├── herdr-app.ts           # Herdr-app driver: owned hc terminals (labels + checkout + core), pinned input
 │   │   ├── hc-client.ts           # bounded argv JSON client for `hc`/`herdr-app`, closed response-family validation
+│   │   ├── rex.ts                 # Rex driver: one unfocused tab per seat, the run board, cleanup by recorded receipts
+│   │   ├── rex-client.ts          # bounded argv JSON client for `rex`, and admission
+│   │   ├── rex-seat.ts            # a Rex seat's files (log, exit code, start claim, environment) and the run's seat registry
 │   │   └── subprocess.ts          # plain child-process driver (fallback, no operator visibility)
 │   ├── gates/                    # quality gates + shared LLM dispatch
 │   │   ├── types.ts               # GateResult
@@ -147,7 +150,7 @@ tickmarkr/
 **`src/drivers/`:**
 - Purpose: abstract "where a command runs and how it's observed" behind one interface
 - Contains: the `ExecutorDriver`/`Slot` contract, the herdr (visible pane) implementation, the Herdr-app (hc terminal) implementation and its shared JSON client, the subprocess (child process) fallback, and `pickDriver()` auto-selection
-- Key files: `src/drivers/types.ts`, `src/drivers/herdr.ts`, `src/drivers/herdr-app.ts`, `src/drivers/hc-client.ts`, `src/drivers/subprocess.ts`
+- Key files: `src/drivers/types.ts`, `src/drivers/herdr.ts`, `src/drivers/herdr-app.ts`, `src/drivers/hc-client.ts`, `src/drivers/rex.ts`, `src/drivers/subprocess.ts`
 
 **`src/gates/`:**
 - Purpose: independently re-verify every worker claim before a task can merge

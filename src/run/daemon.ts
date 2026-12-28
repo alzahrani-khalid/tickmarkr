@@ -48,9 +48,10 @@ import {
 import { HC_SCOPE_ENV, HC_SCOPE_WARNING, hcScopePresent, SEAT_MARKER_ENV } from "../drivers/host-env.js";
 import { agentEnvShellPrefix, stripArtificialAnalysisKeyFromDaemon } from "../drivers/agent-env.js";
 import { DeliveryReadinessError } from "../drivers/herdr.js";
-import { HcError, HcReadUnavailableError } from "../drivers/hc-client.js";
+import { HcError, HcReadUnavailableError, SEAT_GONE } from "../drivers/hc-client.js";
 import { driverEvidence, launchHost, type DriverChoice } from "../drivers/index.js";
 import { OrcaError } from "../drivers/orca.js";
+import { endLeftSeats, requireWorkersEnded } from "../drivers/rex.js";
 import { herdrSealShellPrefix, MAX_BUF, SubprocessDriver } from "../drivers/subprocess.js";
 import { formatOwnedName, type ExecutorDriver, type Slot } from "../drivers/types.js";
 import { type Baseline, type BaselineProvenance, captureBaseline, detectVacuousOracles, effectiveCeilingMs, type GateEvidenceOptions, hostStarvedRerunNote } from "../gates/baseline.js";
@@ -164,6 +165,8 @@ export interface DispatchObservation {
   authoritative: true;
 }
 
+const seatIsGone = (error: unknown): error is HcError => error instanceof HcError && error.kind === SEAT_GONE;
+
 export function heldWorkerTransport(driver: ExecutorDriver, slot: Slot, dispatchId: string,
   held: (data: Record<string, unknown>) => void,
   sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
@@ -174,7 +177,8 @@ export function heldWorkerTransport(driver: ExecutorDriver, slot: Slot, dispatch
       try { return await call(); }
       catch (error) {
         // Row 360; D-2184 add.19: exhausted hc read responses hold the worker like transport timeouts.
-        if (!isTransportTimeout(error) && !(error instanceof HcReadUnavailableError)) throw error;
+        // Queue row 391: a seat that is gone answers the same however often it is asked.
+        if (seatIsGone(error) || (!isTransportTimeout(error) && !(error instanceof HcReadUnavailableError))) throw error;
         held({ operation, retry, state: "held", error: String(error), backoffMs: delays[retry] });
         if (retry === delays.length) throw new HeldProbeExhausted(`${operation} transport retry budget exhausted`);
         await sleep(delays[retry]!);
@@ -1798,7 +1802,8 @@ async function captureWorkerStream(
 ): Promise<{ path: string; output: string; sha256: string }> {
   let captured = fallback;
   try {
-    captured = await driver.read(slot, PANE_READ_ROWS);
+    // A Rex seat's log is whole, and is removed with the seat (queue row 391).
+    captured = await driver.read(slot, driver.id === "rex" ? Number.MAX_SAFE_INTEGER : PANE_READ_ROWS);
   } catch (error) {
     if (error instanceof HeldProbeExhausted) throw error;
     // Earlier successful reads are still a captured stream. Persist them rather than losing the
@@ -3117,7 +3122,8 @@ async function removeJournaledTaskWorktrees(repo: string, owner: Journal, curren
     // Row 581: a removed task's worktree, branch and refs stay, at run end and in a later dead-run sweep alike.
     removeTaskIds: events.flatMap((e) => e.event === "task-dispatch" && e.taskId && !removedTasks(events).has(e.taskId) ? [e.taskId] : []),
     run: owner.runId, by: current.runId,
-    ...(owner === current ? {} : deadTaskGuard(repo, owner.dir, branch)),
+    // Queue row 391: a checkout stays while a worker of its task may still run in it.
+    ...(owner === current ? { preflight: (task: string) => requireWorkersEnded(owner.dir, task) } : deadTaskGuard(repo, owner.dir, branch)),
     producer: (task) => knownProducer(events, task),
     append: (event, task, data) => {
       // Queue row 240 (D-2138): the recovery handle retains its terminal task reason without reopening the decision.
@@ -4769,7 +4775,9 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // herdr's watches bookkeeping lives in close(), and a raw pane-close in the sweep would
       // leave narrator() a stale cache) — the driver always sees it as desired; its lifecycle is
       // decided here from the fold alone.
-      await driver.reconcile?.(new Set([...desired, watchName]), runId, { ...sweep, endedRunIds });
+      const spared = new Set([...desired, watchName]);
+      if (driver.id !== "rex") await endLeftSeats(repoRoot, desired, runId, { ...sweep, endedRunIds }, (...row) => journal.append(...row));
+      await driver.reconcile?.(spared, runId, { ...sweep, endedRunIds, repoRoot });
       // OBS-103: when the fold retires the watch (run-end boundary), close the narrator. The
       // decision keys on the run identity in the pane name — narrator() adopts a prior daemon
       // instance's pane under the same owned name, so a stop→resume cycle's leftover narrator
@@ -5703,6 +5711,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     const producerNow = (): PreserveProducer => knownProducer(journal.read(), t.id);
     const readTaskWork = taskWorkReader(t.id);
     const recreateTaskWorktree = async (taskBranch: string, taskBase: string, priorWt: string) => {
+      await requireWorkersEnded(journal.dir, t.id); // queue row 391: every replaced checkout, a recheck's included
       await diskRoom(priorWt); // before the snapshot below, so an edit made during the wait is in it
       const producer = producerNow();
       const ref = await preserveWorktree(priorWt, producer);
@@ -7143,11 +7152,13 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       const uncertain = await reapOwned(ownedSlot, launch);
       if (uncertain) return decline(uncertain);
       const commits = await commitsAheadOf(taskBase, wt); // re-measured: the reaped writer is gone now
+      // What it printed goes with its seat. Finished work is never held back because that could not be saved.
+      const kept = await captureWorkerStream(journal.dir, t.id, journal.read().filter((e) => e.event === "task-dispatch" && e.taskId === t.id).length - 1, driver, ownedSlot, pane).catch(() => undefined);
       // The source tag makes a death between these two rows recoverable: the next resume finishes the record.
       checkNodeRuntimes();
       journal.append("worker-result", t.id, {
         ok: parsed.ok, summary: parsed.summary, deviations: parsed.deviations, ...(parsed.problem ? { problem: parsed.problem } : {}), finished, exitCode: null, attempt,
-        source: RESUME_HARVEST_SOURCE, ...(parsed.cause ? { cause: parsed.cause } : {}),
+        ...(kept ? { stream: kept.path, streamSha256: kept.sha256 } : {}), source: RESUME_HARVEST_SOURCE, ...(parsed.cause ? { cause: parsed.cause } : {}),
       });
       recordHarvest(commits, finished, parsed.summary);
       return found.assignment;
@@ -8245,6 +8256,13 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           return;
         }
       }
+      // Queue row 391: before the dispatch row, so a wait for an earlier worker costs the task no attempt.
+      try { await requireWorkersEnded(journal.dir, t.id); }
+      catch (error) {
+        await park(t, parkApprovalReason(t.id, (error as Error).message, { kind: "infra", failedGate: undefined, tombstone: false }), "infra", assignment,
+          attempt, startMs, gateFails, consults, tokens, metered, retryMode);
+        return;
+      }
       // Projection can block or terminate the run before this attempt is dispatched.
       await trackedDriver.project?.(t.id, "in-progress");
       hostSignal().throwIfAborted();
@@ -8827,6 +8845,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       let earlyLaunchDead = false;
       let startupFailure = false;
       let startupEvidence: StartupFailureEvidence | undefined;
+      const streamOrdinal = () => journal.read().filter((event) => event.event === "task-dispatch" && event.taskId === t.id).length - 1;
       const startupDetector = new StartupFailureDetector(adapter, {
         interactive, dispatchMarker: `TICKMARKR_DISPATCH_${nonce}`, promptEnd: brief.trimEnd().split("\n").at(-1),
       });
@@ -9669,7 +9688,10 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           // T2 (OBS-264): same probe cadence the interactive loop uses — see harvestSliceMs.
           slice = Math.min(slice, harvestSliceMs(workerInactivity(lastProgressAt)));
           slice = Math.min(slice, remainingExecutionMs() ?? slice);
-          const matched = await workerTransport.waitOutput(slot, `TICKMARKR_EXIT_${nonce}:\\d`, slice, { regex: true });
+          // Queue row 391: a worker whose tab was closed may have answered first, so what it printed is read before its end counts.
+          let gone: HcError | undefined;
+          const matched = await workerTransport.waitOutput(slot, `TICKMARKR_EXIT_${nonce}:\\d`, slice, { regex: true })
+            .catch((error: unknown) => { if (!seatIsGone(error)) throw error; gone = error; return false; });
           if (Date.now() >= hardDeadline) break;
           if (matched) {
             processExited = true;
@@ -9679,6 +9701,11 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           // The hold protects a live turn. Completion releases every holding leg before another probe.
           trailerSeen = completionTrailer.test(paneText);
           if (trailerSeen) break;
+          if (gone) {
+            checkNodeRuntimes();
+            await captureWorkerStream(journal.dir, t.id, streamOrdinal(), { ...trackedDriver, ...workerTransport }, slot, paneText);
+            throw gone;
+          }
           if (paneText.length > 0) everHadOutput = true;
           if (startupFailureInWindow(paneText, workerLaunchedAt)) {
             startupFailure = true;
@@ -9731,9 +9758,9 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         }
       }
       // Free availability reroutes deliberately reuse the charged-attempt ordinal. Stream artifacts
-      // cannot: every dispatch owns bytes that must remain independently recoverable, so derive the
+      // cannot: every dispatch owns bytes that must remain independently recoverable, so streamOrdinal derives the
       // append-only dispatch ordinal from the journal instead of overwriting an earlier a<n>.out.
-      const streamAttempt = journal.read().filter((event) => event.event === "task-dispatch" && event.taskId === t.id).length - 1;
+      const streamAttempt = streamOrdinal();
       checkNodeRuntimes(childCouldNotStart({ code: exitCode }) || /\[tickmarkr subprocess error\]/.test(output));
       const capturedStream = await captureWorkerStream(journal.dir, t.id, streamAttempt, { ...trackedDriver, ...workerTransport }, slot, output);
       // An interactive settle already selected the bounded parse it is allowed to use. Every other
@@ -10822,7 +10849,10 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
               const reason = runtimeUnavailable
                 ? parkApprovalReason(t.id, `The orca driver refused dispatch (${err.code}). ${ref ? `Work preserved at ${ref}. ` : ""}Retry once the runtime is available`,
                   { kind: "infra", failedGate: undefined, tombstone: false })
-                : err.message;
+                : seatIsGone(err)
+                  ? parkApprovalReason(t.id, `${err.reason}. ${ref ? `Work preserved at ${ref}. ` : ""}What it printed is in the run's prompts folder. Retry when you want this task to go on`,
+                    { kind: "infra", failedGate: undefined, tombstone: false })
+                  : err.message;
               const kept = withKeptSafetyRefs(wt, reason,
                 { disposition: err instanceof ContactUnreadableExhausted ? "contact-unreadable" : "transport-uncertain", ...(ref ? { ref } : {}), ...cleanupEvidence });
               await park(t, kept.message, "infra", null, 0, Date.now(), 0, 0, undefined, 0, "fresh", kept.data);

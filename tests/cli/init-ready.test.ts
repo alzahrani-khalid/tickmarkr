@@ -119,9 +119,9 @@ describe("init's non-interactive readiness card", () => {
       expect.soft(probeAll, context).toHaveBeenCalled();
       expect.soft(at, context).toBeGreaterThan(0);
       expect.soft(lines.slice(at, at + 3), context).toEqual([FAKE_READY, MORE, NEXT]);
-      // Queue row 340 (D-2180): the footer gained the Herdr app row (six lines with its heading).
-      expect.soft(lines.slice(at + 3, -6), context).toEqual(args.includes("--yes") ? [] : [HINT]);
-      expect.soft(lines.at(-6), context).toBe("environments:");
+      // Queue rows 340 and 391: the footer lists the Herdr app and Rex too (seven lines with its heading).
+      expect.soft(lines.slice(at + 3, -7), context).toEqual(args.includes("--yes") ? [] : [HINT]);
+      expect.soft(lines.at(-7), context).toBe("environments:");
       expect.soft(out, context).not.toContain("using probe results");
       expect.soft(out, context).not.toMatch(DOCTOR_REPORT);
       expect.soft(out, context).not.toContain("paste-ready overlay");
@@ -198,6 +198,7 @@ describe("init's non-interactive readiness card", () => {
       expect.stringMatching(/^ {2}herdr — /),
       expect.stringMatching(/^ {2}herdr app — /),
       expect.stringMatching(/^ {2}orca — /),
+      expect.stringMatching(/^ {2}rex — /),
       expect.stringMatching(/^ {2}claude code — /),
       expect.stringMatching(/^ {2}anywhere — /),
     ]);

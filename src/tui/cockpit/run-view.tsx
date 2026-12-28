@@ -414,10 +414,10 @@ export function paneLocator(task: OperatorTask, rows: readonly RunEvidenceRow[],
   if (slot?.name !== expected) return { status: "unavailable", reason: `launch #L${launch.line} names ${slotNameOf(d) ?? "no pane"}, not this attempt's owned pane${recorded}`, line: launch.line };
   // Finding 3: only a host whose focus capability VERIFIES the recorded identity can ever confirm it —
   // herdr needs the launch's workspace (HerdrDriver.focus rejects a target without one), orca verifies
-  // ownership but cannot focus, subprocess and unknown drivers verify nothing. Reading asks no host.
+  // ownership but cannot focus, rex reads its own receipt; subprocess and unknown drivers verify nothing. Reading asks no host.
   const driver = String(d.driver);
   if (driver === "herdr" && str(d.workspace) === undefined) return { status: "unavailable", reason: `launch #L${launch.line} records no workspace; herdr cannot verify the pane${recorded}`, line: launch.line };
-  if (driver !== "herdr" && driver !== "orca") return { status: "unavailable", reason: `launch #L${launch.line} driver ${driver} cannot verify a pane${recorded}`, line: launch.line };
+  if (driver !== "herdr" && driver !== "orca" && driver !== "rex") return { status: "unavailable", reason: `launch #L${launch.line} driver ${driver} cannot verify a pane${recorded}`, line: launch.line };
   const stale = ordered.find((r) => {
     if (r.line <= launch.line) return false;
     const event = r.event!;

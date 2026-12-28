@@ -35,7 +35,8 @@
         "herdr",
         "subprocess",
         "orca",
-        "herdr-app"
+        "herdr-app",
+        "rex"
       ]
     },
     "integrationBranchPrefix": {

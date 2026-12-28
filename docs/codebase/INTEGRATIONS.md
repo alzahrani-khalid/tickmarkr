@@ -194,6 +194,14 @@ does not establish a security boundary against other same-user programs reaching
   - *Merge* — only green tasks are consolidated, by `mergeTask` (`src/run/merge.ts:59`), onto the run-scoped `tickmarkr/<runId>` branch (`integrationBranch`, `:34-36`) and never onto `main` (CLAUDE.md invariant); orca has no merge path
 - Smoke-tested against a real Orca by `tests/e2e/orca-smoke.e2e.test.ts`, which is doubly self-gated (`TICKMARKR_E2E=1` **and** the production reachability probe), launches no agent CLI, and reports the absence of either as a runner-visible vitest skip of its live leg (`ctx.skip()`, counted under `skipped`) rather than as a pass
 
+**rex (Rex terminal CLI) — detected inside a Rex pane (queue row 391):**
+- `auto` resolves `RexDriver` (`src/drivers/rex.ts`) after Orca when `TERM_PROGRAM` is `rex` in any case and `REX_SERVER`, `REX_SESSION` or `REX_BLOCK` is nonblank. Selection reads the environment only
+- `admitRex` (`src/drivers/rex-client.ts`) then asks Rex once, before a run directory exists: `whoami` for the version, session and pane, and `block inspect` of that pane. The binary is `REX_BIN_DIR/rex`, else the first absolute `PATH` entry. Under `auto` a refusal runs headless and its reason is printed at the start, on plan's driver line, in `run-start` and in doctor's `rex` row; a chosen Rex refuses. The session is the one `block inspect` gives, the later of the two answers
+- Every call is argv with a deadline and an output cap, starts with `--autostart=false`, and is never repeated by the client. `RexError` extends `HcError`, so a failed call parks the task as infrastructure with its work kept
+- A seat is `rex window new --focus=false --shell=none -- /usr/bin/env -i /bin/sh -c <payload>` (`src/drivers/rex-seat.ts`). The payload claims its start in an exclusively created file, loads and deletes a mode-0600 environment file, and pipes the command through `tee -a` to the seat's log. The daemon reads the newest 2 MiB of that log, never `rex block capture`. A seat whose processes are gone without the log's last line answers a wait with `SEAT_GONE`: a worker's task parks with its work kept, and a gate seat gave no verdict
+- `runs/<runId>/rex-seats.json` holds each seat's owner, files, block id and starting process, and is written before Rex is asked. A process id is the seat's only while its command line carries the seat's tag; closing ends its whole process group, tools left behind included. A run resumed under another driver ends those processes too (`endLeftSeats`), and a task is dispatched only once its earlier worker is proven ended (`requireWorkersEnded`). Cleanup, adoption on resume and focus use it and nothing else; a pane's label is for people
+- Tested against `tests/helpers/fake-rex.ts`, which starts real processes, and against an installed Rex on a server of its own by `tests/e2e/rex-smoke.e2e.test.ts` (`TICKMARKR_E2E=1`)
+
 ## Data Storage
 
 **Databases:**
@@ -247,6 +255,7 @@ does not establish a security boundary against other same-user programs reaching
 - `HERDR_ENV=1` - makes auto select the herdr visible-pane driver before any other host
 - `HC_TERMINAL_ID` together with `HC_TERMINAL_SOCKET` (both nonblank) - makes auto select the Herdr app after herdr and before Orca; outside a Herdr app terminal, name `--driver herdr-app` explicitly. `HC_SCOPE` never selects a host: an inherited one is stripped from the daemon's children and warned about once (queue row 340; D-2180)
 - `TERM_PROGRAM=Orca` together with `ORCA_TERMINAL_HANDLE` - makes auto select Orca; outside an Orca terminal, name `--driver orca` explicitly
+- `TERM_PROGRAM=rex` with `REX_SERVER`, `REX_SESSION` or `REX_BLOCK` - makes auto select Rex after Orca. `REX_BIN_DIR` alone selects nothing; it only locates the `rex` command
 - `TICKMARKR_FAKE_SCRIPT=<path>` - enables the deterministic fake adapter (tests only)
 - `TICKMARKR_E2E=1` - unskips the real-CLI e2e suite
 - `XDG_CONFIG_HOME=<dir>` - relocates the global config directory

@@ -91,8 +91,8 @@ test("resume help describes the graph changed release of a parked task whose def
   expect(entry.usage).toBe("resume <run-id> [options]");
   expect(entry.description).toBe("Continue a run from its journal through production preflight and gates.");
   expect(entry.options["--retry-failed"]).toBe("Retry failed tasks.");
-  expect(entry.options["--driver <auto|herdr|subprocess|orca|herdr-app>"]).toBe(
-    "Choose the execution driver; auto picks herdr, then herdr-app, then orca from host markers, else subprocess.",
+  expect(entry.options["--driver <auto|herdr|subprocess|orca|herdr-app|rex>"]).toBe(
+    "Choose the execution driver; auto picks herdr, then herdr-app, then orca, then rex from host markers, else subprocess.",
   );
   expect(entry.examples).toEqual(["resume run-example --driver subprocess", "resume run-example --retry-failed"]);
 

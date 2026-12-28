@@ -5,7 +5,7 @@ import { discoverChannels, getAdapter, probeAll, readDoctor } from "../adapters/
 import type { Assignment, AuthHealth, BillingChannel, WorkerAdapter } from "../adapters/types.js";
 import { compileNative, LEGACY_PREFIX } from "../compile/native.js";
 import type { TickmarkrConfig } from "../config/config.js";
-import { pickDriver } from "../drivers/index.js";
+import { admitRexHost, captureHost, pickDriver } from "../drivers/index.js";
 import type { ExecutorDriver } from "../drivers/types.js";
 import { extractJson, runLlm } from "../gates/llm.js";
 import { type Task, TaskSchema } from "../graph/schema.js";
@@ -242,7 +242,8 @@ export async function scopeIntent(intentFile: string, repoRoot: string, options:
     ? bindCandidate(options.candidate, channels)
     : route(scopePlanningTask(), options.cfg, channels).assignment;
   const adapter = getAdapter(assignment.adapter, options.adapters);
-  const driver = options.cfg.visibility.llm === "pane" ? options.driver ?? pickDriver(options.cfg) : undefined;
+  const host = captureHost();
+  const driver = options.cfg.visibility.llm === "pane" ? options.driver ?? pickDriver(options.cfg, undefined, host, await admitRexHost(options.cfg, undefined, host.host)) : undefined;
   const name = basename(specFile, ".spec.md");
   let prompt = scopePrompt(intent);
   for (let attempts = 1; attempts <= MAX_SCOPE_ATTEMPTS; attempts++) {

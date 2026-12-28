@@ -69,7 +69,7 @@ usage: tickmarkr <command>
   scope <intent> preview locally with --preview; draft after confirmation or --yes (--force to overwrite)
   plan          dry-run routing table + cost estimate + floor lints
   eval          discover and validate fixtures, seed isolated temp repos, then clean them up
-  run           execute the graph (--concurrency N --driver auto|herdr|subprocess|orca|herdr-app --route-strict; auto: herdr, herdr-app, orca, else subprocess)
+  run           execute the graph (--concurrency N --driver auto|herdr|subprocess|orca|herdr-app|rex --route-strict; auto: herdr, herdr-app, orca, rex, else subprocess)
   status        live run state (--watch --events: JSON documents on stdout, keepalives on stderr; 2>&1 corrupts the stream)
   wait [<run>]  block until attention or run end (--after <line> --timeout <n>s|m|h --json)
   board --json  print the newest run as one JSON line for the Claude Code board pane (--root <dir|glob> --release <dir|glob>, each repeatable). --remote=COMMAND prefers a remote run (10 s bound, one board JSON line), e.g. '--remote=ssh board.example tickmarkr board --json'

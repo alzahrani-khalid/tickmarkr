@@ -733,9 +733,9 @@ The Pi coding-agent CLI is a separate worker adapter.
 The Herdr app runs tickmarkr's workers as visible `hc` terminals, one task tab each, with the run
 board beside the terminal that launched the run (ORCH). `auto` resolves herdr first when
 `HERDR_ENV=1`, then the Herdr app when both `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` are set
-(nonblank), then Orca, then subprocess; either HC variable alone selects nothing. Selection reads the
+(nonblank), then Orca, then Rex, then subprocess; either HC variable alone selects nothing. Selection reads the
 environment only. Outside a Herdr app terminal, select it with `--driver herdr-app`. A config
-`driver: herdr-app` (like `driver: herdr` or `driver: orca`) is host-specific: it holds only where
+`driver: herdr-app` (like `driver: herdr`, `driver: orca` or `driver: rex`) is host-specific: it holds only where
 that host's markers are present, and on any other host `run` and `resume` refuse it before any hc
 call, naming the config line, the detected host and the `--driver` remedy. Once selected, `run` and
 `resume` admit it with one `hc server status --json` against the launcher's core before any run
@@ -770,7 +770,7 @@ cd <repo> && env -u HC_SCOPE HC_TERMINAL_ID="<ORCH terminal>" HC_TERMINAL_SOCKET
 [Orca](https://onorca.dev) is another execution surface. `auto` resolves herdr first when
 `HERDR_ENV=1`, then the Herdr app when `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` are both set,
 then Orca only when both Orca-authored markers `TERM_PROGRAM=Orca` and
-`ORCA_TERMINAL_HANDLE` are present, then subprocess. This environment-only choice executes no
+`ORCA_TERMINAL_HANDLE` are present, then Rex, then subprocess. This environment-only choice executes no
 binary or runtime probe. Outside an Orca terminal, name it explicitly with `--driver orca`; a
 config `driver: orca` holds only inside an Orca terminal and is refused elsewhere. Once selected, an unreachable Orca stays a loud Orca driver
 failure and is never silently replaced by a hidden subprocess worker.
@@ -782,6 +782,18 @@ evidence, scope, acceptance, review — against the commits that land there, and
 authority**, consolidating only green tasks onto the run's `tickmarkr/<runId>` integration branch.
 Orca is given no say over any of the three. Merging that branch to your mainline remains your call,
 exactly as with every other driver.
+
+### Rex: a tab for each seat
+
+Inside a Rex terminal pane, `auto` picks Rex after herdr, the Herdr app and Orca. Each worker gets its own tab, titled with
+its task and opened without taking your focus. With `visibility.llm: pane` in the config, judges, reviews and consults get one
+too. The run board opens beside the pane that launched the run. A tab goes away when its command ends. Its output is already in
+the run folder. If you close a worker's tab yourself, its task stops, keeps its work and waits for your decision. For a judge or a
+reviewer, another one is asked.
+
+Rex 1.0.1 is the tested version. When Rex is too old or does not answer, a run that only used `auto` continues headless. The run
+says why when it starts, and so do `tickmarkr plan`, the journal and `tickmarkr doctor`. `--driver rex` refuses instead. tickmarkr never starts a Rex
+server, and it closes only the panes it opened.
 
 tickmarkr borrows audit-firm vocabulary for its roles: **you** are the *Partner* (final sign-off),
 workers are the *field team*, the acceptance judge is the *EQR* (engagement quality reviewer), and

@@ -15,7 +15,7 @@ hierarchy of VISIBLE agents (you → orchestrator → tickmarkr's own worker fle
 to the user with evidence.
 
 Apply [Direct agent permissions](#direct-agent-permissions) before dispatch; the mission is the remaining skill argument. If empty, ask the user what to run end-to-end before doing anything else.
-Requires a supported host: herdr (`HERDR_ENV=1`) or Orca (`TERM_PROGRAM=Orca` and non-empty `ORCA_TERMINAL_HANDLE`) for that hierarchy, or the Herdr app — both `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` nonblank without `HERDR_ENV=1`, which outranks Orca's markers — two-tier through [On the Herdr app (HC pair, no classic marker)](#on-the-herdr-app-hc-pair-no-classic-marker); if none is detected, do not stop: this is a plain host — follow [On a plain host (neither herdr nor Orca)](#on-a-plain-host-neither-herdr-nor-orca) and run single-tier as the orchestrator.
+Requires a supported host: herdr (`HERDR_ENV=1`) or Orca (`TERM_PROGRAM=Orca` and non-empty `ORCA_TERMINAL_HANDLE`) for that hierarchy, or the Herdr app — both `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` nonblank without `HERDR_ENV=1`, which outranks Orca's markers — two-tier through [On the Herdr app (HC pair, no classic marker)](#on-the-herdr-app-hc-pair-no-classic-marker); if none is detected, do not stop: this is a plain host — follow [On a plain host (neither herdr nor Orca)](#on-a-plain-host-neither-herdr-nor-orca) and run single-tier as the orchestrator. Rex is one too, with the differences in [On Rex](#on-rex).
 
 Use the canonical loop skill's [cockpit, parked decisions and printed twins](../tickmarkr-loop/SKILL.md#cockpit-parked-decisions-and-printed-twins)
 when reading or relaying operator evidence. Delivered views are **1 Home, 4 Run, 5 Evidence**;
@@ -179,7 +179,8 @@ by directory glob, directory sweep or worktree-list inventory. For each owned li
 
 ## On a plain host (neither herdr nor Orca)
 
-Run single-tier as the orchestrator with headless workers, no board and no pane briefs.
+Run single-tier as the orchestrator with headless workers, no board and no pane briefs. In Rex the run
+opens worker tabs and a board of its own: [On Rex](#on-rex) goes before what this section says of them.
 Skip Setup steps 1–4 and the other hosts' seat recipes. Read
 [the orchestrator's duties](#what-the-orchestrator-does-and-what-you-require-of-it).
 Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
@@ -215,6 +216,12 @@ Follow [Tabs and waiting watchers](#tabs-and-waiting-watchers).
   confinement. Do not change the current session's permissions. Stop and report a prompt or denial.
 
 ### On Rex
+
+A run started in a Rex pane opens a tab per worker and a board beside that pane, unfocused. Judges, reviews and
+consults get tabs only with `visibility.llm: pane`. They belong to the run: its folder's `rex-seats.json` lists them.
+Read a seat through `tickmarkr status <runId>` and the journal, and leave closing to the run: a worker's tab closed by
+hand parks its task. If the start prints `Rex detected but not usable`, the run is headless: report the reason.
+The rest of this section is for tabs you open yourself.
 
 Require `TERM_PROGRAM` equal to `rex` ignoring case and at least one of
 `REX_SERVER`, `REX_SESSION` or `REX_BLOCK` nonblank after trimming. Otherwise open no Rex tab.
@@ -710,7 +717,7 @@ For Leg-2 (both hosts), a Codex reviewer under `workspace-write` must be briefed
 Launch the daemon DETACHED, with no pane of its own: one `tickmarkr run` or `tickmarkr resume <runId>`
 process in its own session, its stdout and stderr appended to `<state-dir>/daemon.log`, and on
 herdr or Orca the ORCH's recorded address as its board anchor, so the daemon self-places its one
-board beside the ORCH in the ORCH tab; with neither host it carries no address and places no board.
+board beside the ORCH in the ORCH tab; in Rex it finds the launching pane itself, and on a plain host it places no board.
 Never launch it in a visible split, pane or tab, as an agent harness background task, or tied to
 an agent session: the launching shell may end, and the daemon keeps running and logging. The
 detach wrapper is `node`, which tickmarkr already requires — no private script, no extra visible
@@ -922,7 +929,7 @@ journal tail to decide what happens next, or sweeping orphans — you have taken
 ### What the ORCHESTRATOR does, and what you require of it
 
 - **The live surface arrives with the run.** `tickmarkr run` is stdout-silent until run-end by design.
-  With neither host there is no board: the plain-host scope's status view is the live surface.
+  On a plain host there is no board: that scope's status view is the live surface. In Rex the board is the run's own.
   - **On herdr (`HERDR_ENV=1`)**: its daemon self-places one shipped `role: "watch"` board BESIDE the
     supervising seat — the right half of the tab, narration on the left — and pins that board to the
     daemon's run id. **Look for the matching daemon-placed pane.** If it is absent, treat that as a
