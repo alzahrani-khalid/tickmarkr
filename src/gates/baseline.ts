@@ -18,6 +18,7 @@ import type { GateResult } from "./types.js";
 import { stampStructuredInfra } from "./cache.js";
 import { shq } from "../adapters/types.js";
 import { testReporterSource } from "./test-reporter.js";
+import { inParts, type Parts, UNSEEN_PARTS, type WorsePart } from "./command-parts.js";
 import { captureTestManifest, commandsOf, isVitestTestCommand, leftTestsOut, manifestChildEnv, manifestFileCount, ownFileCount, oneWorker, ownPool, provesBaselineRerun, reachesVitest, readTestReport, reportedTestFailures, singleForkRetryCommand, verifyManifestReport, vitestMajor, withoutBail, withoutCoverage, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
 import { limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
 import { runToTheEnd, type StoppedEarly, stoppedEarly, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
@@ -61,11 +62,23 @@ const BENIGN_ENV_KEYS = ["HOME", "TMPDIR"] as const;
 
 const REDACTION_CATEGORIES = ["token", "assignment", "secretEnv", "benignEnv"] as const;
 
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|(?:^|_)PASS(?:WD|PHRASE)?$|PASSPHRASE|_PWD$|CREDENTIAL|AUTH/i;
+/** What scripts set under the name of a secret, or with a password in it: `API_TOKEN=... node check.js`. Any other value, such as `production`, is an ordinary word. */
+export const secretsIn = (lines: readonly string[]): string => lines
+  .flatMap((line) => [...line.matchAll(/(?:^|[\s;&|('"])([A-Za-z_]\w*)=(?:'[^']*'|"[^"$]*"|[^\s;&|'"]+)/g)].filter(([all, name]) => SECRET_NAME.test(name!) || /:\/\/[^/\s:@]*:[^/\s@]+@/.test(all)).map(([all]) => all.replace(/^[\s;&|('"]/, ""))).join(" ");
+
+/** The command and each script that it starts, as they are written. */
+export const scriptLines = (command: string, cwd: string): string[] => [command, ...commandsOf(command, cwd, false, [], true).flatMap(({ through }) => through.map(({ line }) => line))];
+/** A log that is kept as it was printed, only without those values: npm prints each script that it starts. */
+export const withoutSecrets = (text: string, lines: readonly string[]): string => gateEvidencePairs({}, secretsIn(lines), {})
+  .reduce((all, [, value]) => value.length > 3 ? all.replaceAll(value, () => "[REDACTED]") : all, text)
+  .replace(/(\b[a-z][a-z0-9+.-]{0,30}:\/\/[^/\s:@"']*:)[^/\s@"']+@/gi, "$1[REDACTED]@");
+
 /** Keep inherited, evidence, and inline values as separate pairs, including overridden values. */
 function gateEvidencePairs(env: NodeJS.ProcessEnv, command: string, inheritedEnv: NodeJS.ProcessEnv): [string, string][] {
   const pairs = [...Object.entries(inheritedEnv), ...Object.entries(env)]
     .filter((entry): entry is [string, string] => entry[1] !== undefined);
-  for (const match of command.matchAll(/(?:^|\s)([A-Za-z_][A-Za-z_0-9]*)=(?:'([^']*)'|"([^"$]*)"|([^\s;&|]+))/g)) {
+  for (const match of command.matchAll(/(?:^|[\s;&|(])([A-Za-z_][A-Za-z_0-9]*)=(?:'([^']*)'|"([^"$]*)"|([^\s;&|]+))/g)) {
     pairs.push([match[1]!, match[2] ?? match[3] ?? match[4]!]);
   }
   return pairs;
@@ -91,20 +104,21 @@ export function classifyGateOutput(text: string, env: NodeJS.ProcessEnv, command
       continue;
     } else if (value.length >= 8) {
       secrets.add(value);
-    } else if (/KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH/i.test(name)
+    } else if (SECRET_NAME.test(name)
       && !/^(?:0|1|true|false|yes|no|on|off)$/i.test(value) && !/^[0-9]+$/.test(value)) {
       secrets.add(value);
     }
   }
   const literal = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const tokens = String.raw`\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b`;
+  const inAddresses = String.raw`\b[a-z][a-z0-9+.-]*://[^/\s:@"']*:[^/\s@"']+@`; // `postgres://user:password@`, however its other parts were put together
   const assignments = String.raw`(?:authorization\s*:\s*bearer|(?:api[_-]?key|token|password|secret)\s*[:=])\s*[^\s"']+`;
   // Every value scans the original text on its own: an alternation would consume the first match and
   // skip a longer overlapping value's tail, so precedence is resolved on the collected spans instead.
   const scan = (source: string, rank: number, label?: string) =>
     [...text.matchAll(new RegExp(source, "gi"))].map(m => ({ start: m.index, end: m.index + m[0].length, rank, label }));
   const spans = [
-    ...scan(tokens, 0), ...scan(assignments, 1),
+    ...scan(tokens, 0), ...scan(assignments, 1), ...scan(inAddresses, 1),
     ...[...secrets].flatMap(v => scan(literal(v), 2)),
     ...benign.flatMap(b => scan(literal(b.value), 3, b.label)),
   ].sort((a, b) => a.start - b.start || b.end - a.end);
@@ -166,6 +180,8 @@ export function beginGateEvidence(cwd: string, gate: string, command: string, op
   const root = opts.artifactDir ?? join(tmpdir(), "tickmarkr-gate-evidence", createHash("sha256").update(cwd).digest("hex"));
   const inheritedEnv = { ...process.env };
   const evidenceEnv = { ...opts.env };
+  // The scripts that the command starts can set secrets of their own.
+  const told = `${command} ${secretsIn(scriptLines(command, cwd))}`;
   let observed: ShellReceipt | undefined;
   let pendingId: string | undefined;
   const history: GateEvidenceReceipt[] = [];
@@ -193,7 +209,7 @@ export function beginGateEvidence(cwd: string, gate: string, command: string, op
         exitCode: observed?.exitCode ?? null, signal: observed?.signal ?? null,
         timedOut: observed ? observed.outcome === "timed-out" : null,
       };
-      const classified = [classifyGateOutput(stdout, evidenceEnv, command, inheritedEnv), classifyGateOutput(stderr, evidenceEnv, command, inheritedEnv)];
+      const classified = [classifyGateOutput(stdout, evidenceEnv, told, inheritedEnv), classifyGateOutput(stderr, evidenceEnv, told, inheritedEnv)];
       const clean = classified.map(c => c.text);
       const counts: RedactionCounts = { token: 0, assignment: 0, secretEnv: 0, benignEnv: 0 };
       for (const c of classified) for (const k of Object.keys(counts) as (keyof RedactionCounts)[]) counts[k] += c.counts[k];
@@ -276,6 +292,9 @@ export interface BaselineCommand {
   missedLimits?: string[];
   /** Queue row 639: Vitest stopped at a failure here, and what it names is not known to be all. */
   stoppedEarly?: true;
+  /** Queue row 647: the command failed, and how each of its parts ended (command-parts.ts), if it has any. A check of the branch then runs
+   * each part as well: the branch can make a chain of a command that was none. */
+  parts?: Record<string, number>;
   /** v2.51.0: the file in which the branch replaces packages of the base. The base failed here, but it ran with the packages of the branch. */
   replacedPackages?: string;
   /**
@@ -1058,6 +1077,14 @@ export function freshFailures(entry: BaselineCommand | undefined, raw: string, r
   return { failing: fresh, unreadable: current.includes(UNRECOGNIZED_FAILURE),
     forgiven: current.filter((f) => known.has(f)), failingLines: fresh, state, ...(why ? { why } : {}), baselineRed, ...kill };
 }
+
+/** Queue row 647: a part of the command that passed at the base fails now, although nothing that it printed reads as a new failure. The
+ * end of the output goes with it, as nobody knows which lines tell what is wrong. */
+export function withWorsePart(verdict: FreshFailureVerdict, worse: WorsePart | undefined, raw: string): FreshFailureVerdict {
+  if (worse === undefined || verdict.failing.length || !verdict.baselineRed) return verdict;
+  const said = worse.tell(raw).split("\n").map((line) => line.replace(ANSI_RE, "").trimEnd()).filter((line) => line.trim() && !/^(?:npm (?:error|ERR!)|> )/.test(line)).slice(-15);
+  return { ...verdict, failing: [worse.line], failingLines: [[worse.line, ...said].join("\n")] };
+}
 export type PackageManager = "npm" | "pnpm" | "yarn" | "bun";
 
 /**
@@ -1315,14 +1342,17 @@ export function vitestArgumentBase(cmd: string, cwd: string): string | undefined
 async function runCapture(name: string, cmd: string, cwd: string, ceilingMs: number, opts: BaselineReceiptOptions, env: NodeJS.ProcessEnv | undefined, reporterBase?: string) {
   const nonce = reporterBase ? randomUUID() : undefined;
   const evidence = beginGateEvidence(cwd, name, cmd, opts.evidence, nonce);
-  const run = async (command: string) => {
+  const run = async (command: string, parts?: Parts) => {
     const result = await sh(command, cwd, ceilingMs, {
-      env, gateInvocation: evidence.invocation("scripted"),
+      env: parts?.env ?? env, ...(parts?.runs === undefined ? {} : { runs: parts.runs }), gateInvocation: evidence.invocation("scripted"),
       onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
     });
     return { result, receipt: evidence.finish(result.stdout, result.stderr) };
   };
-  if (!reporterBase || !nonce) return { ...await run(cmd), report: undefined };
+  if (!reporterBase || !nonce) {
+    const parts = inParts(cmd, cwd, env);
+    try { return { ...await run(cmd, parts), report: undefined, parts: { stopped: parts?.stopped(), results: parts?.results() ?? {} } }; } finally { parts?.dispose(); }
+  }
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-capture-"));
   try {
     const path = join(dir, "report.json");
@@ -1331,7 +1361,7 @@ async function runCapture(name: string, cmd: string, cwd: string, ceilingMs: num
     // Keep the runner's ordinary output for the existing verdict and fingerprint readers.
     const invocation = await run(`${reporterBase} --reporter=default --reporter=${shq(reporter)}`);
     const report = readTestReport(path);
-    return { ...invocation, report: report?.nonce === nonce ? report : undefined };
+    return { ...invocation, report: report?.nonce === nonce ? report : undefined, parts: undefined };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -1557,10 +1587,11 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       base.commands[name] = { ...invalidCaptureEntry(durationMs, "infra", withoutVitestEchoBlocks(combinedOutput).filter((line) => isInfraLine(line.replace(ANSI_RE, "")))), ...await captureFileCount(cwd, name, cmd, raw, opts.evidence) };
       continue;
     }
-    const stop = r.code === 0 || runnerVerdict === "green-teardown" ? undefined : stoppedCommand(cmd, raw, cwd);
+    const stop = r.code === 0 || runnerVerdict === "green-teardown" ? undefined : stoppedCommand(cmd, raw, cwd) ?? capture.parts?.stopped;
     if (stop !== undefined) stopped.push(stoppedCapture(name, stop));
     base.commands[name] = {
       exitCode: runnerVerdict === "green-teardown" ? 0 : r.code,
+      ...(capture.parts && r.code !== 0 ? { parts: capture.parts.results } : {}),
       ...(runnerVerdict === "green-teardown" ? { teardownFingerprint: true as const } : {}),
       // a command that exits 0 has no failures to fingerprint — recording any would be a lie the
       // compare step then has to forgive. S22: one v2 identity per occurrence, sorted.
@@ -1717,14 +1748,19 @@ async function compareToBaselineFresh(
     const refusal = baselineEntryRefusal(name, entryRead);
     const ceilingMs = effectiveCeilingMs(entry);
     const evidence = beginGateEvidence(cwd, name, cmd, opts.evidence);
+    const env = ownRunnerEnv(name, cmd, cwd, opts.evidence?.env), parts = entry?.parts ? inParts(cmd, cwd, env, entry.parts) : undefined;
     let r: ShResult;
+    let partStop: StoppedEarly | undefined, worse: WorsePart | undefined, unseen = false;
     try {
       r = await sh(cmd, cwd, ceilingMs, {
-        env: ownRunnerEnv(name, cmd, cwd, opts.evidence?.env),
+        env: parts?.env ?? env, ...(parts?.runs === undefined ? {} : { runs: parts.runs }),
         gateInvocation: evidence.invocation("scripted"),
         onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
         ...(name === "build" ? { receiptAttribution: opts.taskBuildAttribution } : {}),
       });
+      partStop = parts?.stopped();
+      worse = parts?.worse(entry?.parts ?? {});
+      unseen = parts?.seen() === false;
     } catch (error) {
       if (error instanceof GateInvocationRefusal) throw error;
       const evidenceReceipt = evidence.finish();
@@ -1733,7 +1769,7 @@ async function compareToBaselineFresh(
       results.push({ gate: name, pass: false, details: `infra; command failed to launch: ${String(error)}`,
         meta: { classification: "infra", infra: true }, evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt] });
       continue;
-    }
+    } finally { parts?.dispose(); }
     const evidenceReceipt = evidence.finish(r.stdout, r.stderr);
     if (evidenceReceipt.termination.kind === "not-started") {
       results.push({ gate: name, pass: false, details: `infra; command failed to launch: ${r.stderr}`,
@@ -1799,7 +1835,7 @@ async function compareToBaselineFresh(
       record({
         gate: name,
         pass: false,
-        details: `unreadable — ${cause}; runner ${JSON.stringify(runner)} did not produce a trustworthy verdict`,
+        details: r.code === 127 && worse ? `unreadable — ${worse.line}` : `unreadable — ${cause}; runner ${JSON.stringify(runner)} did not produce a trustworthy verdict`,
         meta: { unreadable: true, runner },
       });
       continue;
@@ -1816,7 +1852,7 @@ async function compareToBaselineFresh(
     }
     // OBS-885/887: the same classifier the capture applied names a completed green suite on both sides.
     const runnerVerdict = classifyRunnerOutput(raw, r.code);
-    if (runnerVerdict === "green-teardown" && !r.signalExit) {
+    if (runnerVerdict === "green-teardown" && !r.signalExit && worse === undefined) {
       record({ gate: name, pass: true, details: `exit ${r.code} after a green suite summary; only the runner's teardown fingerprint followed it`, meta: { teardownFingerprint: true } });
       continue;
     }
@@ -1827,7 +1863,7 @@ async function compareToBaselineFresh(
     // below rather than reading as a verified green. Raise the ceiling by teaching isFailureShaped
     // that runner's position rule (leading verdict + identifier, or identifier + separator + trailing
     // verdict); loosening back to vocabulary re-opens OBS-278.
-    const verdict = freshFailures(entry, raw, name === "test");
+    const verdict = withWorsePart(freshFailures(entry, raw, name === "test"), worse, raw);
     const { failing, unreadable, forgiven, failingLines, baselineRed, killLine } = verdict;
     // OBS-1123: which baseline-recorded fingerprints this verdict carried, and the capture that
     // recorded them. Observational only — nothing below reads it to decide a verdict.
@@ -1950,7 +1986,7 @@ async function compareToBaselineFresh(
       });
       continue;
     }
-    const stop = stoppedCommand(cmd, raw, cwd);
+    const stop = stoppedCommand(cmd, raw, cwd) ?? partStop;
     if (stop !== undefined) {
       record({
         gate: name, pass: false, details: stoppedEarlyDetails(name, r.code, stop),
@@ -1963,7 +1999,7 @@ async function compareToBaselineFresh(
       pass: true,
       details: `exit ${r.code} but only pre-existing failures (forgiven)${
         unreadable ? " — no failure shape recognized in this output, so a new failure from this runner is invisible to the baseline gate" : ""
-      }`,
+      }${unseen ? ` — ${UNSEEN_PARTS}` : ""}`,
       meta: { ...(classification ? { classification } : {}), forgivenFingerprints: forgiven, ...provenance, ...(name === "test" ? { killTextRead: true } : {}) },
     });
   }

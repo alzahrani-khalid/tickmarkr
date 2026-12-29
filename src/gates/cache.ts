@@ -425,8 +425,8 @@ export function resolveVerdictStoreDir(stateDir: string): string {
 }
 
 export interface StoredVerdictRecord {
-  /** Since 2.52.0: a command that ended with a failure was asked whether it ran to its end. */
-  stopRead?: true;
+  /** A command that ended with a failure was asked whether it ran to its end (`true`, 2.52.0), and each of its parts (2, 2.53.0). */
+  stopRead?: true | 2;
   nodeVersions?: NodeVersions;
   key: string;
   identity: VerificationIdentity;
@@ -494,7 +494,7 @@ export class VerdictStore {
         const exit = verdict.evidenceReceipt?.termination.exitCode ?? verdict.exitCode ?? 0;
         if (verdict.pass && KILLED_EXITS.has(exit)) return undefined;
         // Row 639: earlier versions forgave a command that had stopped at an old failure as well, or called that failure a new one.
-        if (exit !== 0 && raw.stopRead !== true) return undefined;
+        if (exit !== 0 && raw.stopRead !== 2) return undefined;
         // The lookup key describes the intended environment. The verdict describes what ran.
         if (id.gate === "test" && !sameGateCapacity(verdict, id.envParts?.capacity)) return undefined;
         return verdict;
@@ -516,7 +516,7 @@ export class VerdictStore {
     const bound = testCacheBound ?? DEFAULT_VERDICT_CACHE_BOUND;
 
     const record: StoredVerdictRecord = {
-      stopRead: true,
+      stopRead: 2,
       key,
       identity: id,
       ...(id.envParts ? {} : { nodeVersions: runtime }),

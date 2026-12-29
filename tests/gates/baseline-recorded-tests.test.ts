@@ -169,6 +169,7 @@ test("a scripted command keeps its baseline entry byte for byte", async () => {
   const baseline = await captureBaseline(repo, { test: script });
   expect(JSON.stringify(baseline.commands.test)).toBe(JSON.stringify({
     exitCode: 1,
+    parts: {}, // v2.53.0: how each part of a command that is made of several ended; none here
     fingerprints: ["FAIL old.test.ts > existing failure"],
     fingerprintVersion: 2,
     listedFailures: [], // v2.50.0: which tests a runner such as Jest listed as failed; none here

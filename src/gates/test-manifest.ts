@@ -7,7 +7,8 @@ import { type FailureWindow, interruptedReason, LISTING_INVOCATION_SUFFIX } from
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
 import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { errorAfterLimits, failedTeardown, limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
-import { packageFolders } from "./package-folders.js";
+import { HOOKS_OPTION, hooksRun, isWorkspace, packageFolders, scriptsRun } from "./package-folders.js";
+import { startsScript } from "./program-words.js";
 import { stoppedBaseDetails, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
 import { shq } from "../adapters/types.js";
 import { throwIfStopped } from "../run/execution-budget.js";
@@ -46,7 +47,7 @@ export function worktreeVitestCache(cwd: string, inherited?: string): string {
 
 /** Parse the supported simple shell invocation, retaining quoted argument values. Shell programs
  * are deliberately outside this contract: forwarding reporter options to their last command is unsafe. */
-function shellTokens(command: string): string[] {
+export function shellTokens(command: string): string[] {
   return command.match(/(?:[^\s'"\\&|;<>]+|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+|[&|;<>]+/g) ?? [];
 }
 function words(command: string): string[] {
@@ -63,7 +64,7 @@ function takesOptions([manager = "", ...rest]: string[]): boolean {
   return managers.includes(manager) && rest.slice(0, end < 0 ? undefined : end).some((word) => word.startsWith("-") && !["-s", "--silent", "-y", "--yes", "--no", "--no-install"].includes(word));
 }
 /** `rest` as the script gets it, and `post`: the manager runs another script when this one is done. */
-function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean; before?: string; after?: string } | undefined {
+function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean; before?: string; after?: string; hooks?: boolean } | undefined {
   const argv = words(cmd);
   const raw = shellTokens(cmd);
   let manager = 0;
@@ -71,7 +72,7 @@ function scriptInvocation(cmd: string, cwd: string): { body: string; rest: strin
   if (!managers.includes(argv[manager] ?? "")) return undefined;
   // `pnpm -s run test` is what detectGateCommands writes for pnpm. Any other option may mean another package.
   let start = manager + 1;
-  while (["-s", "--silent"].includes(argv[start] ?? "")) start++;
+  while (["-s", "--silent", "-q", "--quiet", "--if-present"].includes(argv[start] ?? "") || HOOKS_OPTION.test(argv[start] ?? "")) start++;
   const run = ["run", "run-script"].includes(argv[start] ?? "");
   let offset = start + (run ? 1 : 0);
   // OBS-1044: `npm run -s test` — the very spelling detectGateCommands synthesizes — carries the
@@ -79,6 +80,7 @@ function scriptInvocation(cmd: string, cwd: string): { body: string; rest: strin
   // npm repository past the manifest. Skip flags, never a `--` (which ends the manager's arguments).
   while (run && /^-(?!-$)/.test(argv[offset] ?? "")) offset++;
   if (argv[manager] === "bun" && !run && argv[offset] === "test") return undefined; // Bun's own runner
+  if (!run && !startsScript(argv[manager]!, argv[offset] ?? "")) return undefined; // `npm ci`, beside a script of that name
   const name = !run && ["t", "tst"].includes(argv[offset]!) ? "test" : argv[offset]!;
   try {
     const scripts = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts;
@@ -86,7 +88,7 @@ function scriptInvocation(cmd: string, cwd: string): { body: string; rest: strin
     const own = argv[manager] === "npm" ? argv.indexOf("--", offset + 1) : -1; // npm keeps the first one for itself
     const rest = raw.filter((_word, i) => i > offset && i !== own);
     return typeof body === "string" ? { body, rest, environment: raw.slice(0, manager), post: typeof scripts[`post${name}`] === "string",
-      before: scripts[`pre${name}`], after: scripts[`post${name}`] } : undefined;
+      before: scripts[`pre${name}`], after: scripts[`post${name}`], hooks: hooksRun(argv.slice(manager, argv[manager] !== "npm" ? offset : own < 0 ? undefined : own)) } : undefined;
   } catch { return undefined; }
 }
 const OPERATOR = /^[&|;<>]+$/;
@@ -208,24 +210,57 @@ export function directCommands(line: string, lost = false): Array<{ words: strin
     return [{ words: words(raw.join(" ")), raw, lost: computed || ends.slice(n, -1).some((i) => tokens[i] !== "&&"), filed: !/^&?>>?$/.test(tokens[end] ?? "") || raw.at(-1) === "2" ? undefined : joined || tokens[end]!.startsWith("&") ? "all" : "output" }];
   });
 }
-/** Every command that `command` runs in the end, read through the scripts too. `around`: with the scripts that npm runs before and
- * after one, and with those of the package that an option chooses. */
-export function commandsOf(command: string, cwd: string, lost = false, scripts: readonly string[] = [], around = false): Array<{ words: string[]; lost: boolean; filed: Filed }> {
+/** The parts of a line that is nothing but `a && b && c`, as they are written. Undefined for any other line. */
+export function directParts(line: string): string[] | undefined {
+  // As `2>&1` holds no operator between two commands, it is hidden here, by as many letters.
+  const text = line.replace(JOINED, (joined) => "x".repeat(joined.length));
+  const tokens = [...text.matchAll(/(?:[^\s'"\\&|;<>]+|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+|[&|;<>]+/g)];
+  const operators = tokens.filter(([token]) => OPERATOR.test(token));
+  if (!operators.length || operators.some(([token]) => token !== "&&") || /[`\n]|\$\(/.test(line) || tokens.some(([token]) => /^(?:[(#)]|[{}]$)/.test(token) || (/[)}]$/.test(token) && !token.includes("{")))) return undefined;
+  const at = operators.map(({ index }) => index);
+  const parts = [...at, line.length].map((end, i) => line.slice(i ? at[i - 1]! + 2 : 0, end).replace(/^\s+|(?<!\\)\s+$/g, ""));
+  return parts.every(Boolean) ? parts : undefined;
+}
+/** A script on the way to a command. `behind`: what its package manager starts behind it, and only when it is good. `rest`: the words
+ * that it gets besides its own. `off`: the managers that run no `pretest` in there. */
+export interface ScriptLine { line: string; folder: string; behind?: string; rest?: string[]; off?: readonly string[] }
+/** Scripts that start scripts. No project has as many, and beyond it nothing is read. */
+const DEEPEST = 60, MOST = 2_000;
+/** Every command that `command` runs in the end, read through the scripts too, and the folder that it runs in. `around`: with the scripts that npm runs before and
+ * after one, and with those of the package that an option or an earlier `cd` chooses. `through`: the scripts on the way to it, and their folders. A function: the same, and it names the managers that run no script before or
+ * after another by the settings of a folder. `off`: those of this folder. */
+export function commandsOf(command: string, from: string, lost = false, scripts: readonly string[] = [], around: boolean | ((project: string) => readonly string[]) = false, budget = { left: MOST },
+  off: readonly string[] = typeof around === "function" ? around(from) : []): Array<{ words: string[]; lost: boolean; filed: Filed; through: ScriptLine[]; folder: string }> {
+  let cwd = from, none = off;
+  // npm hands its own settings on to what its scripts start, and pnpm finds those of its workspace.
+  const settings = (project: string): readonly string[] => typeof around !== "function" ? [] : [...around(project), ...off.filter((manager) => manager !== "npm" || scripts.length > 0)];
+  if (scripts.length > DEEPEST || --budget.left < 0) return [];
   return directCommands(command, lost).flatMap(({ words: argv, raw, lost: own, filed }) => {
-    const inner = (line: string, folder: string, seen: string) => commandsOf(line, folder, own, [...scripts, seen], around).map((one) => ({ ...one, filed: filed || one.filed }));
+    if (around && argv[0] === "cd" && argv.length === 2) {
+      cwd = resolve(cwd, argv[1]!);
+      none = isWorkspace(from, cwd) ? off : settings(cwd);
+    }
+    const inner = (line: string, folder: string, seen: string, shown = seen, more: Pick<ScriptLine, "behind" | "rest"> = {}, without = none) => {
+      const step = { line: shown, folder, ...more, ...(typeof around === "function" ? { off: without } : {}) }; // one for each time that the script starts
+      return commandsOf(line, folder, own, [...scripts, seen], around, budget, without).map((one) => ({ ...one, filed: filed || one.filed, through: [step, ...one.through] }));
+    };
     const manager = Math.max(0, managerIn(argv));
     const elsewhere = around && managers.includes(argv[manager] ?? "") ? packageFolders(argv.slice(manager), cwd) : undefined;
-    const there = elsewhere?.flatMap(({ folder, command: other }) => {
+    const there = elsewhere?.flatMap(({ folder, command: other, project }) => {
       const known = `${folder}\0${other}`;
-      return scripts.includes(known) ? [] : inner(other, folder, known);
+      return scripts.includes(known) ? [] : inner(other, folder, known, known, {}, project === cwd ? none : settings(project));
     });
     if (there?.length) return there;
+    const tasks = around ? scriptsRun(argv, cwd)?.flatMap(({ script: task, command: other }) => scripts.includes(`${cwd}\0${task}`) ? [] : inner(other, cwd, `${cwd}\0${task}`)) : undefined;
+    if (tasks?.length) return tasks;
     const script = scriptInvocation(raw.slice(manager).join(" "), cwd);
     const shell = script ? undefined : handedOn(argv, cwd);
     const { body, rest } = script ?? { body: shell?.body, rest: raw.slice(shell?.from) };
-    if (body === undefined || scripts.includes(body)) return [{ words: argv, lost: own, filed }];
-    const others = around ? [script?.before, script?.after].map((other) => typeof other === "string" ? inner(other, cwd, body) : []) : [];
-    return [...(others[0] ?? []), ...inner([body, ...rest].join(" "), cwd, body), ...(others[1] ?? [])];
+    if (body === undefined || scripts.includes(body)) return [{ words: argv, lost: own, filed, through: [], folder: cwd }];
+    // An option says more than every setting, and npm hands it on as well.
+    const others = none.filter((one) => one !== argv[manager]), without = script?.hooks === undefined ? none : script.hooks ? others : [...others, argv[manager]!];
+    const [before, after] = around && !without.includes(argv[manager]!) ? [script?.before, script?.after].map((other) => typeof other === "string" ? other : undefined) : [];
+    return [...(before === undefined ? [] : inner(before, cwd, body, before, { behind: body }, without)), ...inner([body, ...rest].join(" "), cwd, body, body, { behind: after, rest }, without), ...(after === undefined ? [] : inner(after, cwd, body, after, {}, without))];
   });
 }
 /** `cmd` as a file or an option can be appended to it. Each npm on the way takes a `--` of its own. */

@@ -744,6 +744,9 @@ async function checkInvocation<T>(step: "authorization" | "closing", check: () =
 }
 
 export interface ShellOptions {
+  /** Queue row 647: what the shell gets for the command, the same parts one by one (command-parts.ts). The command stays the name of
+   * this run: in its lease, its admission and its receipts. */
+  runs?: string;
   /** tickmarkr's own look at the machine, such as `ps`. It runs no code of the project, so Git is not asked for Python files (queue row 113). */
   looksOnly?: true;
   gateInvocation?: {
@@ -982,9 +985,9 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       if (opening !== undefined && opening !== true) throw new GateInvocationRefusal("opening");
       observation.checkAbort();
     }
-    if (!hook || !invocation) return spawnAndWait(gitArgv, actualCommand, childEnv);
+    if (!hook || !invocation) return spawnAndWait(gitArgv, options.runs ?? actualCommand, childEnv);
     let measured: GateInvocationClose | undefined;
-    try { return await spawnAndWait(gitArgv, actualCommand, childEnv, close => { measured = close; }); }
+    try { return await spawnAndWait(gitArgv, options.runs ?? actualCommand, childEnv, close => { measured = close; }); }
     finally {
       const admitted = invocation;
       await checkInvocation("closing", () => hook.checkClosing(admitted, witness, measured));
@@ -1358,10 +1361,11 @@ export class WorktreeAdminRaceError extends Error {
   }
 }
 
-const siblingAdminReadFailed = (stderr: string): boolean => {
+/** Another task's worktree was being made or removed while git went through all of them. */
+export const siblingAdminReadFailed = (stderr: string): boolean => {
   for (const line of stderr.split("\n")) {
     const read = /^(?:fatal: |error: )?failed to read (?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^:\r\n]+))(?::|$)/.exec(line);
-    if (read && /(?:^|\/)worktrees\/[^/\r\n]+\/(?:commondir|gitdir|HEAD)$/.test(read[1] ?? read[2] ?? read[3]!)) return true;
+    if (read && /(?:^|\/)worktrees\/[^/\r\n]+\/(?:commondir|gitdir|HEAD|locked)$/.test(read[1] ?? read[2] ?? read[3]!)) return true;
   }
   return false;
 };

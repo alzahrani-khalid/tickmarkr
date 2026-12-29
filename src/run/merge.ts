@@ -23,9 +23,13 @@ import {
   type FailureClassification,
   fingerprint,
   freshFailures,
+  withWorsePart,
   ownRunnerEnv,
+  scriptLines,
+  withoutSecrets,
 } from "../gates/baseline.js";
-import { stoppedEarlyDetails } from "../gates/stopped-early.js";
+import { inParts, UNSEEN_PARTS, type WorsePart } from "../gates/command-parts.js";
+import { type StoppedEarly, stoppedEarlyDetails } from "../gates/stopped-early.js";
 import { candidateChangedPaths, evaluateManifestedTest, isVitestTestCommand } from "../gates/test-manifest.js";
 import {
   computeVerificationIdentity,
@@ -561,15 +565,21 @@ export async function verifyIntegrationTip(
     // running it under 600000ms here SIGKILLed a green tip three times while every per-task gate passed.
     const ceilingMs = effectiveCeilingMs(entry);
     const evidenceReceipts: GateEvidenceReceipt[] = [];
+    let partStop: StoppedEarly | undefined, worse: WorsePart | undefined, unseen = false;
+    const hide = (text: string): string => withoutSecrets(text, scriptLines(cmd, intWt));
     const execute = async () => {
       const evidence = beginGateEvidence(intWt, gate, cmd, evidenceSetup, candidate ? randomUUID() : undefined);
       evidenceRoots.set(gate, evidence.root);
       await checkRuntime();
       const result = await (async () => {
+        const env = ownRunnerEnv(gate, cmd, intWt, evidenceOptions.env), parts = entry?.parts ? inParts(cmd, intWt, env, entry.parts) : undefined;
         try {
-          const result = await sh(cmd, intWt, ceilingMs, { env: ownRunnerEnv(gate, cmd, intWt, evidenceOptions.env),
+          const result = await sh(cmd, intWt, ceilingMs, { env: parts?.env ?? env, ...(parts?.runs === undefined ? {} : { runs: parts.runs }),
             gateInvocation: evidence.invocation("scripted"), onReceipt: receipt => evidence.observe(receipt) });
           evidenceReceipts.push(...evidence.history, evidence.finish(result.stdout, result.stderr));
+          partStop = parts?.stopped();
+          worse = parts?.worse(entry?.parts ?? {});
+          unseen = parts?.seen() === false;
           return result;
         } catch (error) {
           if (error instanceof GateInvocationRefusal) throw error;
@@ -577,7 +587,7 @@ export async function verifyIntegrationTip(
           if (receipt.termination.kind !== "not-started" || executionSignal()?.aborted) throw error;
           evidenceReceipts.push(...evidence.history, receipt);
           return { code: -1, stdout: "", stderr: String(error) };
-        }
+        } finally { parts?.dispose(); }
       })();
       await checkRuntime(evidenceReceipts.at(-1)?.termination.kind === "not-started" || childCouldNotStart(result));
       return result;
@@ -618,7 +628,7 @@ export async function verifyIntegrationTip(
     // operator cannot act on. The kill reader's own text (ceiling + elapsed) and cause replace it.
     const killed = ceilingKillResult(gate, r, ceilingMs);
     if (killed) {
-      writeTipLog(artifact, raw);
+      writeTipLog(artifact, hide(raw));
       await record({
         gate,
         cmd,
@@ -633,16 +643,16 @@ export async function verifyIntegrationTip(
       });
       continue;
     }
-    const verdict = freshFailures(entry, stripped, candidate || gate === "test");
+    const verdict = withWorsePart(freshFailures(entry, stripped, candidate || gate === "test"), worse, stripped);
     const { failing, unreadable } = verdict;
     // S22: a missing or unreadable entry forgives nothing; the red names it rather than a bare exit code.
     const refusal = baselineEntryRefusal(gate, verdict);
     const deficit = fileCountDeficit(entry, stripped, { cwd: intWt, base: baseline?.provenance?.baseRef });
     const cause = deficit ? "infra" : classifyFreshRunnerOutput(entry, stripped, r.code);
-    const greenTeardown = !candidate && !r.signalExit && classifyRunnerOutput(stripped, r.code) === "green-teardown";
+    const greenTeardown = !candidate && !r.signalExit && worse === undefined && classifyRunnerOutput(stripped, r.code) === "green-teardown";
     const signalled = !greenTeardown && signalExitResult(gate, r, verdict, cause, stripped);
     if (signalled) {
-      writeTipLog(artifact, raw);
+      writeTipLog(artifact, hide(raw));
       await record({ ...signalled, cmd, evidenceReceipt, evidenceReceipts, exitCode: r.code, fingerprints: fingerprint(stripped),
         details: signalled.details + (refusal ? `; ${refusal}` : ""), cause: "infra", artifact });
       continue;
@@ -667,17 +677,17 @@ export async function verifyIntegrationTip(
     // often the previous session's — so a capture taken under a different resolved capacity forgives
     // nothing at the tip either. An absent capacity is a pre-T7 baseline and keeps today's verdict.
     const comparable = sameCapacity(entry?.capacity, r.capacity);
-    const candidateFingerprints = candidate ? candidateForgiveness(baseline, gate, cmd, stripped, r.code, r.capacity, intWt) : undefined;
+    const candidateFingerprints = candidate && worse === undefined ? candidateForgiveness(baseline, gate, cmd, stripped, r.code, r.capacity, intWt) : undefined;
     const forgivable = candidate ? candidateFingerprints !== undefined
       : r.code !== 0 && baselineRed && failing.length === 0 && !unreadable && cause !== "infra" && comparable;
     // S19m4 (battery parity): kill text beside forgivable failures means the suite never completed — red, infra.
     const killLine = forgivable && !greenTeardown && !deficit ? verdict.killLine : undefined;
     // Battery parity (queue row 639): a command that stopped at an old failure says nothing of what it left out.
-    const stop = r.code !== 0 && !greenTeardown && !deficit && baselineRed && !failing.length && killLine === undefined ? stoppedCommand(cmd, stripped, intWt) : undefined;
+    const stop = r.code !== 0 && !greenTeardown && !deficit && baselineRed && !failing.length && killLine === undefined ? stoppedCommand(cmd, stripped, intWt) ?? partStop : undefined;
     const forgiven = forgivable && killLine === undefined && stop === undefined;
     const rowCause = killLine !== undefined || stop !== undefined ? "infra" : cause;
     const pass = !deficit && (r.code === 0 || greenTeardown || forgiven);
-    if (!pass) writeTipLog(artifact, raw);
+    if (!pass) writeTipLog(artifact, hide(raw));
     const tipResult: TipVerifyResult = {
       gate,
       cmd,
@@ -688,7 +698,7 @@ export async function verifyIntegrationTip(
       fingerprints: candidateFingerprints ?? (r.code !== 0 && !greenTeardown ? fingerprint(stripped) : []),
       details: `${rowCause === "infra" ? "infra; " : ""}${rerun ? `${rerun}: ` : ""}` + (deficit?.replace(/^infra; /, "") ?? (r.code === 0 ? "exit 0"
         : greenTeardown ? `exit ${r.code} after a green suite summary; only the runner's teardown fingerprint followed it`
-        : forgiven ? `exit ${r.code} but only baseline-recorded failures (forgiven vs baseline)`
+        : forgiven ? `exit ${r.code} but only baseline-recorded failures (forgiven vs baseline)${unseen ? ` — ${UNSEEN_PARTS}` : ""}`
         : stop !== undefined ? stoppedEarlyDetails(gate === "test" && commands.tipTest ? "tipTest" : gate, r.code, stop)
         : killLine !== undefined ? `exit ${r.code}; every failure is baseline-recorded, but the runner printed kill text — `
           + `it never completed a suite, so nothing is forgiven: ${killLine}`
@@ -696,7 +706,7 @@ export async function verifyIntegrationTip(
           ? `exit ${r.code}; every failure is baseline-recorded, but that capture ran under `
             + `${describeCapacity(entry?.capacity)} and this verification ran under ${describeCapacity(r.capacity)} `
             + `— forgiveness across a changed capacity is not evidence`
-          : `exit ${r.code}`))
+          : `exit ${r.code}${worse !== undefined && failing[0] === worse.line ? `; ${worse.line}` : ""}`))
         // S22: every red here names a missing or unreadable entry beside its own cause, deficit included
         + (!pass && refusal ? `; ${refusal}` : ""),
       ...(forgiven && !deficit ? { forgiven: true, ...(baseline?.provenance ? { baselineProvenance: baseline.provenance } : {}) } : {}),

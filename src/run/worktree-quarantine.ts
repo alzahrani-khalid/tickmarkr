@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, lstatSync, readdirSync, realpathSync, renameSync } from "node:fs";
 import { join, relative } from "node:path";
 import { shq } from "../adapters/types.js";
-import { shGit } from "./git.js";
+import { shGit, siblingAdminReadFailed } from "./git.js";
 import { withoutExecutionBudget } from "./execution-budget.js";
 import { GitTrustRefusal, trustedCommonDir } from "./git-trust.js";
 
@@ -74,7 +74,12 @@ export async function isRegisteredWorktree(dir: string, repo?: string): Promise<
     at = dir;
   }
   const list = "git worktree list --porcelain -z";
-  const listed = await probe(list, at);
+  let listed = await probe(list, at);
+  // As for an add (queue row 223): git reads the files of every worktree here, and one that another task makes or removes is gone in a moment.
+  for (let wait = 40; listed.code !== 0 && wait < 1_000 && siblingAdminReadFailed(listed.stderr); wait *= 2) {
+    await new Promise((done) => setTimeout(done, wait));
+    listed = await probe(list, at);
+  }
   if (listed.code !== 0) throw unknown(dir, list, at, listed);
   if (!listed.stdout.split("\0").some((field) => field.startsWith("worktree ") && real(field.slice(9)) === self)) return false;
   const toplevel = "git rev-parse --show-toplevel";

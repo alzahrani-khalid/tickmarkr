@@ -30,7 +30,8 @@ const VITEST = [program("vitest(?:\\.mjs)?")];
 /** A package manager repeats a script before it runs it, unless it is told to be silent. */
 const REPEATED = /^(?:> |\$ |Task \S+ )/;
 
-export interface StoppedEarly { line: string; remedy: string }
+/** `remedy`: the option that lets the command run on. A chain of commands has none. */
+export interface StoppedEarly { line: string; remedy?: string }
 /** A command that another one starts in the end, through the project's scripts. `filed`: its output goes to a file, or all that it prints. */
 interface Command { words: readonly string[]; filed: "output" | "all" | undefined }
 type Read = (command: string) => Command[];
@@ -163,8 +164,9 @@ export function stoppedEarly(command: string, output: readonly string[], read: R
 }
 
 /** The remedy, for a red and for a base that stopped. */
-export const runToTheEnd = (gate: string, { remedy }: StoppedEarly): string =>
-  `Let the command run to its end (${remedy}): in the project's own script, or as gates.${gate} in .tickmarkr/config.yaml.`;
+export const runToTheEnd = (gate: string, { remedy }: StoppedEarly): string => remedy === undefined
+  ? `tickmarkr goes on behind a failed part only where that is safe. Repair that failure first, or leave out what need not run here: in the project's own script, or as gates.${gate} in .tickmarkr/config.yaml.`
+  : `Let the command run to its end (${remedy}): in the project's own script, or as gates.${gate} in .tickmarkr/config.yaml.`;
 /** What a red says where only old failures are left. */
 export const stoppedEarlyDetails = (gate: string, code: number, stop: StoppedEarly): string =>
   `exit ${code}; every failure is recorded in the baseline, but the command stopped there and left the rest out, so a new failure can stand behind it: ${stop.line}\n${runToTheEnd(gate, stop)}`;

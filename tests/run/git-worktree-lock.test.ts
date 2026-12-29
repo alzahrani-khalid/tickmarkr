@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { SubprocessDriver } from "../../src/drivers/subprocess.js";
@@ -7,6 +7,7 @@ import { runDaemon } from "../../src/run/daemon.js";
 import { addDetachedWorktree, createWorktree, removeWorktree, WorktreeAdminRaceError, worktreePath } from "../../src/run/git.js";
 import { GitTrustRefusal } from "../../src/run/git-trust.js";
 import { Journal } from "../../src/run/journal.js";
+import { isRegisteredWorktree } from "../../src/run/worktree-quarantine.js";
 import { COMMIT, makeRepo, makeTestTempDir, setupRepo, T } from "../helpers/tmprepo.js";
 
 const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
@@ -244,7 +245,7 @@ describe("queue row 223 (D-2118)", () => {
   test("queue row 223 (D-2118): only add stderr naming a direct sibling admin file gets the exported error", async () => {
     const repo = makeRepo({ "base.txt": "base\n" });
     const recorder = recordingGit();
-    for (const leaf of ["commondir", "gitdir", "HEAD"]) {
+    for (const leaf of ["commondir", "gitdir", "HEAD", "locked"]) {
       const evidence = `fatal: failed to read ${repo}/.git/worktrees/sibling/${leaf}: No such file or directory`;
       recorder.configure({ failures: "always", evidence });
       await expect(createWorktree(repo, `typed-${leaf}`, "HEAD")).rejects.toMatchObject({ name: "WorktreeAdminRaceError", evidence });
@@ -257,5 +258,20 @@ describe("queue row 223 (D-2118)", () => {
     }
     recorder.configure({});
     await expect(createWorktree(repo, "after-errors", "HEAD")).resolves.toBe(worktreePath(repo, "after-errors"));
+  });
+
+  test("a worktree that another task makes or removes at this moment does not hide the others: the list is read again", async () => {
+    const repo = makeRepo({ "base.txt": "base\n" });
+    const mine = await createWorktree(repo, "mine", "HEAD");
+    // While git makes a worktree, it holds a file there that is gone a moment later.
+    const held = join(repo, ".git/worktrees/other-one/locked");
+    git(repo, "worktree", "add", "-b", "other-one", join(makeTestTempDir("other-"), "other-one"));
+    mkdirSync(held); // nobody can read it as a file, whoever runs this
+    expect(() => git(repo, "worktree", "list", "--porcelain")).toThrow("failed to read");
+    const free = setTimeout(() => rmdirSync(held), 60);
+    try { expect(await isRegisteredWorktree(mine, repo)).toBe(true); } finally { clearTimeout(free); }
+    // One that stays like this is told, and no answer is made up.
+    mkdirSync(held);
+    await expect(isRegisteredWorktree(mine, repo)).rejects.toThrow("failed to read");
   });
 }, 120_000);

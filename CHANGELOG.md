@@ -2,6 +2,13 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.53.0 — every part of a command is checked
+
+- **Fixed:** a script such as `eslint . && tsc` stops at its first failed part. One old ESLint error was enough, and a type error in a new change passed, because `tsc` never ran. Where the base fails, every part runs now, at the base and in each check. This also holds for scripts that start other scripts with npm, pnpm or Yarn 1, for `run-s` and `run-p`, and for a command in `.tickmarkr/config.yaml`. You do not have to change anything.
+- **Behavior change:** a part that passed before the work began and fails now is a new failure, even when its output does not look like one. Before, a new Prettier warning beside an old type error passed.
+- **Behavior change:** behind a failed part, only known checks, tests and builds and the project's own files run. Nothing publishes, deploys, installs or starts containers there, and nothing runs behind a failed condition such as `test -f file`. Where a check was left out for that reason, the result is red and names it. With Bun and with Yarn 2 or later, the parts of a script cannot be told apart. The check then says so.
+- **Fixed:** in a run with parallel tasks, a task could stop and wait for you with "git probe … failed", because another task's worktree was being made at that moment. tickmarkr now asks Git again.
+
 ## v2.52.0 — what did not run is no longer passed over
 
 This release also brings everything listed below under v2.51.0, which was not published on its own.

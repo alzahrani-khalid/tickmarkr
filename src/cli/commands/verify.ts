@@ -200,7 +200,9 @@ const hashParts = (parts: Array<string | Buffer>): string => {
  * that the branch replaces (replacedPackages): the root lockfiles alone miss a package.json without one, and those of a part. */
 export function baselineCachePath(cwd: string, baseSha: string, commands: Record<string, string>, replaced?: string): string {
   // Queue row 646: a base measured before 2.52.0 could have run the Python code of the branch.
-  const lockParts: Array<string | Buffer> = [...(replaced === undefined ? [] : ["replaced", replaced]), ...(pythonProject(cwd) ? ["python-worktree"] : [])];
+  const lockParts: Array<string | Buffer> = [...(replaced === undefined ? [] : ["replaced", replaced]), ...(pythonProject(cwd) ? ["python-worktree"] : []),
+    // Row 647: before 2.53.0 a base did not say how the parts of its command ended.
+    "parts"];
   for (const file of LOCKFILES) {
     const path = join(cwd, file);
     lockParts.push(file, existsSync(path) ? lockfileKeyBytes(file, readFileSync(path)) : "<absent>");

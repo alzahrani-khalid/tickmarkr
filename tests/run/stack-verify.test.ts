@@ -6,7 +6,7 @@ import {
 import { basename, join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { shq } from "../../src/adapters/types.js";
-import { fingerprint, type Baseline } from "../../src/gates/baseline.js";
+import { captureBaseline, fingerprint, type Baseline } from "../../src/gates/baseline.js";
 import { computeVerificationIdentity, getVerdictStore } from "../../src/gates/cache.js";
 import * as gitTools from "../../src/run/git.js";
 import { COMMAND_LEASE_TOKEN_ENV, readHolder, runWithCommandLease } from "../../src/run/lease.js";
@@ -166,6 +166,21 @@ function fixtureAgain(first: ReturnType<typeof fixture>, command: string, base: 
   return again.run({ test: command.replaceAll(first.trace, again.trace) }, { register: () => {}, baseline: { ...base, provenance: { ...base.provenance!, baseRef: again.rawS },
     commands: { ...base.commands, test: { ...base.commands.test!, commandIdentity: sha256(command.replaceAll(first.trace, again.trace)) } } } });
 }
+
+test("a chain is admitted as the command that it is, and each of its parts is compared", async () => {
+  for (const [code, kind] of [["0", "forgiven"], ["1", "failed"]] as const) {
+    const f = fixture();
+    const command = `sh -c "echo 'FAIL recorded-baseline'; exit 1" && node -e 'require("node:fs").appendFileSync(process.env.TRACE_647, "second\\n"); process.exit(Number(process.env.SECOND_PART))'`;
+    vi.stubEnv("TRACE_647", f.trace);
+    vi.stubEnv("SECOND_PART", "0");
+    const base = { ...await captureBaseline(f.repo, { test: command }), provenance: baseline(f.rawS, command).provenance! };
+    vi.stubEnv("SECOND_PART", code);
+    const result = await f.run({ test: command }, { baseline: base, register: () => {} });
+    expect(["details" in result ? result.details : "", result.kind]).toEqual([expect.any(String), kind]);
+    expect(proved(result)[0]!.opening).toMatchObject({ role: "scripted", configuredCommand: command, actualCommand: command });
+    expect(f.lines()).toEqual(["second", "second"]);
+  }
+}, 60_000);
 
 test("a missed limit on coverage in the final check is an old failure where the base missed it, and else a new one", async () => {
   for (const missedLimits of [["Coverage for lines does not meet global threshold (90%)"], undefined]) {
