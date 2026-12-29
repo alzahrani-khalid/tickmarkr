@@ -8,7 +8,7 @@ import { NO_EXPLORE_ENV, QUALITY_ENV } from "../../src/route/router.js";
 import { diagnosticAdmission } from "../../src/gates/run-gates.js";
 import { fileHangBudgetMs } from "../../src/gates/test-manifest.js";
 import { DEFAULT_SHELL_TIMEOUT_MS, FORK_CAP_ENV, resetSpawnForTests, runWithVerificationBudget, setSpawnForTests, sh, type AdmittedGateInvocation, type ShellOptions, type ShResult } from "../../src/run/git.js";
-import { makeRepo } from "../helpers/tmprepo.js";
+import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 // The ceiling a battery runs under is an ARGUMENT to the shell, and an argument is only observable at
 // the seam that receives it. This spy passes every call through to the real shell — so every other test
@@ -163,7 +163,7 @@ test("test: a baseline capture over a runner naming no per-file durations record
     ? { code: 0, stdout: "3 checks passed\n", stderr: "", durationMs: 250 }
     : undefined;
   try {
-    const entry = (await captureBaseline("/tmp/tickmarkr-timing", { test: "untimed-runner" })).commands.test;
+    const entry = (await captureBaseline(makeTestTempDir("timing-"), { test: "untimed-runner" })).commands.test;
     expect(entry.durationMs).toBe(250);
     expect(entry).toMatchObject({
       fileDurationSumMs: null,

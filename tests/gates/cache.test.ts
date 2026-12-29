@@ -1332,7 +1332,7 @@ test("test: baseline/candidate cache lookups match production shell effective pr
         const lines = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [];
         const ran = lines.slice(seen).map(line => ({ cwd: line.slice(0, line.lastIndexOf("|")), nodeOptions: line.slice(line.lastIndexOf("|") + 1) }));
         seen = lines.length;
-        const at = JSON.stringify({ i, ...step, ran });
+        const at = JSON.stringify({ i, ...step, ran, ...(rows.length === 1 ? {} : { last: Journal.open(repo, runId).read().slice(-8) }) });
         expect(rows.length, at).toBe(1);
         expect(rows[0]!.data.pass, at).toBe(true);
         expect(rows[0]!.data.reused === true, at).toBe(step.reused);

@@ -249,6 +249,9 @@ test("what cannot be compared says why: a run that stopped early, other packages
 
   const packages = fixture({ "package.json": scripted("vitest run", { version: "1.0.0", dependencies: { a: "1" } }) });
   expect(await packages.verified({ "package.json": scripted("vitest run", { version: "1.0.1", dependencies: { a: "1" } }) })).toMatchObject({ code: 0 });
+  // The base cannot have its own package here: there is no network, and nobody had it before.
+  vi.stubEnv("npm_config_offline", "true");
+  vi.stubEnv("npm_config_cache", makeTestTempDir("npm-cache-"));
   const dropped = await packages.verified({ "package.json": scripted("vitest run", { version: "1.0.1" }) });
   expect(dropped).toMatchObject({ code: 2, row: { pass: false }, atBase: [] });
   expect(dropped.row.details).toContain("This branch replaces packages (package.json), and the base can only run with the new ones here, so every failure counts as new.");

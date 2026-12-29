@@ -394,8 +394,10 @@ export interface Baseline {
   evidenceReceipts?: Record<string, GateEvidenceReceipt>;
   recoveryEvidenceReceipts?: Record<string, GateEvidenceReceipt>;
   commands: Record<string, BaselineCommand>;
-  /** v2.51.0: `verify` compared the packages of the branch with those of the base before it kept this. */
-  packagesCompared?: true;
+  /** v2.51.0: `verify` compared the packages of the branch with those of the base before it kept this. 2: and the base had its own (v2.56.0), but for the ones in `replacedIn`.
+   * 3: also where the main checkout is outdated (v2.57.0). */
+  packagesCompared?: true | 2 | 3;
+  replacedIn?: string;
   warnings?: BaselineWarning[];
 }
 
@@ -998,8 +1000,13 @@ const entryState = (entry: BaselineCommand | undefined): { state: BaselineEntryS
 /** A red base that ran with the packages of the branch can be red because of them. It forgives nothing, and keeps what it measured. */
 export const withReplacedPackages = (entry: BaselineCommand, file: string): BaselineCommand => !entry.exitCode || entry.infra ? entry
   : { ...entry, exitCode: 0, fingerprints: [], unlistedFingerprints: undefined, ...(entry.listedFailures ? { listedFailures: [] } : {}),
-    recordedTests: undefined, missedLimits: undefined, replacedPackages: file };
-export const ranWithReplacedPackages = (file: string): string => file ? `This branch replaces packages (${file}), and the base can only run with the new ones here`
+    recordedTests: undefined, missedLimits: undefined, replacedPackages: file,
+    // The program can be one of the packages that are not there, and then a task has it.
+    ...(file.startsWith(OUTDATED) ? { missingCommand: undefined } : {}) };
+/** v2.57.0: the same for a base that ran where what is installed is not what this lockfile names. */
+export const OUTDATED = "outdated ";
+export const ranWithReplacedPackages = (file: string): string => file.startsWith(OUTDATED) ? `The installed packages are not those that ${file.slice(OUTDATED.length)} names, so what failed at the base can have failed because of that`
+  : file ? `This branch replaces packages (${file}), and the base can only run with the new ones here`
   : "The packages of this branch and of the base could not be compared, and the base can only run with the packages of the branch here";
 
 /** The red reason a missing or unreadable entry owes in BOTH readers; undefined for every other state. */

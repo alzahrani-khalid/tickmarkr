@@ -8,7 +8,7 @@ import { DEFAULT_CONFIG } from "../../src/config/config.js";
 import { captureBaseline } from "../../src/gates/baseline.js";
 import { type GateEvent, runGates } from "../../src/gates/run-gates.js";
 import { validateGraph } from "../../src/graph/schema.js";
-import { inventoryDependencyLinks, linkNodeModules } from "../../src/run/git.js";
+import { inventoryDependencyLinks } from "../../src/run/git.js";
 import { verifyIntegrationTip } from "../../src/run/merge.js";
 import { makeRepo, makeTestTempDir, T } from "../helpers/tmprepo.js";
 
@@ -30,7 +30,8 @@ function workspace() {
   git(repo, "worktree", "add", "--detach", worktree, "HEAD");
   mkdirSync(join(repo, "node_modules/@fixture"), { recursive: true });
   symlinkSync("../../packages/sibling", join(repo, "node_modules/@fixture/sibling"), "dir");
-  linkNodeModules(repo, worktree);
+  // As somebody's own worktree has it: one link to the whole folder. Those that tickmarkr sets up are in monorepo-worktrees.test.ts.
+  symlinkSync(join(repo, "node_modules"), join(worktree, "node_modules"), "dir");
   const marker = join(parent, "commands-ran");
   const commands = { build: `node packages/app/check.cjs ${shq(marker)}`, test: `node packages/app/check.cjs ${shq(marker)}` };
   const runDir = join(parent, "run");
@@ -97,17 +98,17 @@ test("test: standalone verify refuses a base worktree whose workspace link resol
   writeFileSync(join(f.repo, "feature.txt"), "change\n");
   git(f.repo, "add", "feature.txt");
   git(f.repo, "commit", "--no-gpg-sign", "-m", "feature");
-  // Main's link is local to main, but becomes outside when linked into the detached base.
+  // v2.55.0: the base has a link of its own for each package, and is measured on its own code.
   expect(inventoryDependencyLinks(f.repo)[0]!.classification).toBe("worktree");
   const command = `node packages/app/check.cjs ${shq(f.marker)}`;
   mkdirSync(join(f.repo, ".tickmarkr"), { recursive: true });
   writeFileSync(join(f.repo, ".tickmarkr/config.yaml"), `gates:\n  build: ${JSON.stringify(command)}\n`);
   vi.spyOn(console, "error").mockImplementation(() => {});
   const result = await verify(["--base", "main", "--no-review", "--no-acceptance"], f.repo);
-  expect(result.code).not.toBe(0);
-  namesOutside(result.out, f.target);
-  expect(existsSync(f.marker)).toBe(false);
-  expect(existsSync(baselineCachePath(f.repo, f.baseRef, { build: command }))).toBe(false);
+  expect(result.out).not.toContain("OBS-1118");
+  expect(result.code).toBe(0);
+  expect(existsSync(f.marker)).toBe(true);
+  expect(existsSync(baselineCachePath(f.repo, f.baseRef, { build: command }))).toBe(true);
 });
 
 test("test: a worktree whose links resolve inside itself or inside the real dependency directory and a repository with no dependency directory run their batteries exactly as today, so a refusal of an installed or in tree link fails", async () => {
@@ -117,8 +118,8 @@ test("test: a worktree whose links resolve inside itself or inside the real depe
   mkdirSync(join(f.repo, "node_modules/.store/installed"), { recursive: true });
   symlinkSync(".store/installed", join(f.repo, "node_modules/installed"), "dir");
   expect(inventoryDependencyLinks(f.worktree)).toEqual([
-    { link: "@fixture/sibling", target: join(f.worktree, "packages/sibling"), classification: "worktree" },
-    { link: "installed", target: join(f.repo, "node_modules/.store/installed"), classification: "node_modules" },
+    { link: "@fixture/sibling", target: join(f.worktree, "packages/sibling"), classification: "worktree", place: "packages/sibling" },
+    { link: "installed", target: join(f.repo, "node_modules/.store/installed"), classification: "node_modules", place: ".store/installed" },
   ]);
   const empty = realpathSync(makeRepo({ ".gitignore": "node_modules\n.tickmarkr/\n", "file.txt": "base\n" }));
   expect(inventoryDependencyLinks(empty)).toEqual([]);
@@ -148,12 +149,12 @@ test("dependency inventory names every package link, respects path boundaries, a
   mkdirSync(join(f.repo, "node_modules/@fixture/installed"));
   symlinkSync(adjacent, join(f.repo, "node_modules/@fixture/installed/nested"), "dir");
   expect(inventoryDependencyLinks(f.worktree)).toEqual([
-    { link: "@fixture/sibling", target: f.target, classification: "outside" },
-    { link: "plain", target: adjacent, classification: "outside" },
+    { link: "@fixture/sibling", target: f.target, classification: "outside", place: f.target },
+    { link: "plain", target: adjacent, classification: "elsewhere", place: adjacent },
   ]);
   const result = await battery(f.worktree, f.baseRef, f.commands, f.runDir);
   namesOutside(result.results[0]!.details, f.target);
-  expect(result.results[0]!.details).toContain(`node_modules/plain -> ${adjacent}`);
+  expect(result.results[0]!.details).not.toContain("node_modules/plain"); // another project: no change here can reach it
   expect(result.results[0]!.details).not.toContain("nested");
   expect(existsSync(f.marker)).toBe(false);
 });

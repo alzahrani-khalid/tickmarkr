@@ -5,7 +5,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 // which schedules by file, stops serialising the whole suite behind one 400s+ file. This file keeps
 // the `daemon integration` block and stays the path the shipped testing guide cites; the retry,
 // stall, harvest and fleet/gate blocks moved beside it unchanged — same describe and test titles.
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -1561,7 +1561,8 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-dependency-install" });
 
     expect(s.done).toEqual(["T1"]);
-    expect(readFileSync(join(repo, "node_modules", "added-dep", "marker.txt"), "utf8")).toBe("dependency\n");
+    // v2.56.0: into an installation of its own; the main checkout stays as it is.
+    expect(readdirSync(join(repo, "node_modules"))).toEqual([]);
     const gateResults = Journal.open(repo, "run-dependency-install").read().filter((e) => e.event === "gate-result");
     expect(gateResults[0]?.data).toMatchObject({ gate: "build", pass: true });
   });
@@ -1599,7 +1600,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
         tasks: {
           T1: [{
             shell: [
-              `node -e ${shq(`const fs=require("node:fs");const p=JSON.parse(fs.readFileSync("package.json","utf8"));p.dependencies={"must-fail":"file:./missing-dependency"};fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\\n")`)}`,
+              `node -e ${shq(`const fs=require("node:fs");const p=JSON.parse(fs.readFileSync("package.json","utf8"));p.dependencies={"must-fail":"file:./missing-dependency.tgz"};fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\\n")`)}`,
               `${COMMIT} dependency`,
             ].join(" && "),
             result: { ok: true, summary: "install will fail" },
@@ -1619,10 +1620,11 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
 
     const s = await runDaemon(repo, { adapters: [fake], runId: "run-dependency-install-fail" });
 
-    expect(s.failed).toEqual(["T1"]);
-    const events = Journal.open(repo, "run-dependency-install-fail").read();
-    expect(events.some((e) => e.event === "gate-result")).toBe(false);
-    expect(events.find((e) => e.event === "task-failed")?.data.error).toMatch(/dependency install failed/i);
+    // v2.56.0: a red of the attempt that its worker is told, in place of the end of the task.
+    expect(s.done).toEqual([]);
+    const results = Journal.open(repo, "run-dependency-install-fail").read().filter((e) => e.event === "gate-result");
+    expect(results.every((e) => e.data.gate === "build" && e.data.pass === false && /packages that this change names cannot be installed/.test(String(e.data.details)))).toBe(true);
+    expect(results.length).toBeGreaterThan(0);
   });
 
   test("OBS-47: the composed worker prompt states the worktree layout contract", async () => {

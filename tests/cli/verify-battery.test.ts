@@ -432,14 +432,17 @@ test("two verifies of one checkout allocated in the same millisecond each write 
 test("a suite baseline refused after the unleased gates answered is a failed test row inside the one accumulated verdict and artifact", async () => {
   const repo = makeRepo({
     ".gitignore": "node_modules/\n",
-    "package.json": JSON.stringify({ scripts: { test: "true" } }),
+    "package.json": JSON.stringify({ workspaces: ["packages/*"], scripts: { test: "true" } }),
+    "packages/pkg/package.json": JSON.stringify({ name: "pkg" }),
     "packages/pkg/index.js": "module.exports = 1;\n",
     "src.txt": "base\n",
   });
-  // A workspace link resolves inside the candidate, but from the base worktree (whose node_modules
-  // links back here) it resolves outside both — so only the deferred suite capture refuses.
-  mkdirSync(join(repo, "node_modules"));
+  // An installed package that uses one of the project is copied for the base worktree. This one cannot
+  // be read, so only the base is refused.
+  mkdirSync(join(repo, "node_modules", "adapter"), { recursive: true });
   symlinkSync("../packages/pkg", join(repo, "node_modules", "pkg"), "dir");
+  writeFileSync(join(repo, "node_modules/adapter/package.json"), JSON.stringify({ name: "adapter", dependencies: { pkg: "*" } }));
+  writeFileSync(join(repo, "node_modules/adapter/index.js"), "", { mode: 0 });
   git(repo, "checkout", "-q", "-b", "feature");
   writeFileSync(join(repo, "src.txt"), "base\nfeature\n");
   commit(repo);
@@ -450,7 +453,7 @@ test("a suite baseline refused after the unleased gates answered is a failed tes
   const report = JSON.parse(r.out) as { green: boolean; artifactPath: string; artifactAvailability: string; results: Row[] };
   expect(report.green).toBe(false);
   expect(report.results.map((row) => [row.gate, row.pass])).toEqual([["build", true], ["test", false], ["lint", true], ["evidence", true]]);
-  expect(report.results[1]!.details).toContain("OBS-1118 refusing verification");
+  expect(report.results[1]!.details).toContain("the checkout of the merge-base has no installed packages: tickmarkr could not give this worktree its packages: EACCES");
   expect(report.artifactAvailability).toBe("available");
   const artifact = JSON.parse(readFileSync(report.artifactPath, "utf8")) as { green: boolean; gateRows: Row[] };
   expect(artifact.green).toBe(false);

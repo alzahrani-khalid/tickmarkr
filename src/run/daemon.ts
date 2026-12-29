@@ -25,6 +25,7 @@ import { isVitestTestCommand, VITEST_CACHE_ENV, worktreeVitestCache } from "../g
 import { journalInterruption, runWithInterruptionSink, withSleepObserver, type SleepObserver } from "./host-interruption.js";
 import { startKeepAwake, sleepText, type KeepAwakeOptions, type SleepTotal } from "./keep-awake.js";
 import { COMMAND_LEASE_TOKEN_ENV, CommandLeases, isRunnerCommand, runWithCommandLease } from "./lease.js";
+import { AsyncResource } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { createHash, type Hash, randomBytes, randomUUID } from "node:crypto";
 import { promptFitsArgv, shq } from "../adapters/types.js";
@@ -57,7 +58,7 @@ import { OrcaError } from "../drivers/orca.js";
 import { endLeftSeats, requireWorkersEnded } from "../drivers/rex.js";
 import { herdrSealShellPrefix, MAX_BUF, SubprocessDriver } from "../drivers/subprocess.js";
 import { formatOwnedName, type ExecutorDriver, type Slot } from "../drivers/types.js";
-import { type Baseline, type BaselineProvenance, captureBaseline, detectVacuousOracles, effectiveCeilingMs, type GateEvidenceOptions, hostStarvedRerunNote } from "../gates/baseline.js";
+import { type Baseline, type BaselineProvenance, captureBaseline, detectVacuousOracles, effectiveCeilingMs, type GateEvidenceOptions, hostStarvedRerunNote, OUTDATED, withReplacedPackages } from "../gates/baseline.js";
 import { isJudge, JUDGE_TIMEOUT_MS } from "../gates/acceptance.js";
 import { reobserveTestFiles, runGates, type GateCandidateControl, type GateContext, type GateEvent } from "../gates/run-gates.js";
 import { canonicalJson, computeVerificationIdentity, environmentFingerprint, getVerdictStore, getWorktreeTree, isInfraResult, resolveStateDir, stampStructuredInfra, verdictOrigin, verificationIdentityKey, type StructuredInfraStamp } from "../gates/cache.js";
@@ -75,9 +76,10 @@ import { repairSelectionDecision, repairSelectionEnabled } from "./repair-select
 import { candidateReservations, executedFullTest, keyedTest, readCandidateHistory, witnessedCandidateTest, type CandidateTestEvidence, failureDisposition, INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT, interruptedLedger, isInterruptedResult, LISTING_INVOCATION_SUFFIX, readAccountingJournal, refusedLedger, reserveInfrastructureRetry, type InterruptedLedger } from "./recovery.js";
 import { runEnvironment } from "./environment.js";
 import { isRegisteredWorktree, ownSafetyRefs, withKeptSafetyRefs, quarantineAndRetry, WorktreeInfraError, WorktreePathExistsError } from "./worktree-quarantine.js";
-import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, pythonWorktreeExport, workerForkCap, workerLimitExport, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, verificationProtocol, withPlainShell, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
+import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, linkNodeModules, FORK_CAP_ENV, pythonWorktreeExport, workerForkCap, workerLimitExport, gitHead, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, verificationProtocol, withPlainShell, WorktreeAdminRaceError, worktreeLayoutContract, WORKTREES_DIR, worktreePath } from "./git.js";
 import { MASK } from "./redact.js";
 import { committedWork, gateFailure } from "./repair-brief.js";
+import { INSTALL_TIMEOUT_MS, installerOf, installsOf, namesOthers, outdatedIn, owedFor, provide, type Provided, removeInstallations } from "./installation.js";
 import { shGitOk } from "./git.js";
 import { recordedTestIntent, resolveTestIntent, TEST_INTENT_REMEDY } from "./test-intent.js";
 import { runInteractiveSeed, type InteractiveSeedResult } from "./interactive-seed.js";
@@ -390,6 +392,8 @@ export interface RunSummary {
   resumedPendingScopeGrants?: string[];
   /** OBS-1123: every baseline-recorded red a standing green carried, with the capture that recorded it */
   forgiven?: ForgivenFingerprints[];
+  /** v2.56.0: what the main checkout still has to install after the merge, and lockfiles that the work left behind its manifests */
+  packages?: { install: string[]; lockfiles?: string[] };
 }
 
 /** OBS-1123: one forgiveness — the fingerprints a green carried and the capture that recorded them. */
@@ -468,6 +472,13 @@ export function pendingDaemonApprovalActions(events: JournalEvent[]) {
   return pendingApprovalActions(events);
 }
 
+/** v2.56.0: what the main checkout has to install after the merge. Only a run in which a finished task got packages of its own is asked. */
+async function changedPackages(repo: string, branch: string, events: readonly JournalEvent[], done: readonly string[]): Promise<RunSummary["packages"]> {
+  if (!events.some((e) => e.event === "dependency-install" && e.data.ok === true && e.taskId !== undefined && done.includes(e.taskId))) return undefined;
+  try { return await owedFor(repo, `refs/heads/${branch}`); }
+  catch (error) { console.error(`tickmarkr: whether the merged work needs other packages could not be read: ${error instanceof Error ? error.message : String(error)}`); return undefined; }
+}
+
 /** Unanswered decisions, including stale lines still awaiting a refusal. */
 export function outstandingApprovals(history: JournalEvent[]): string[] {
   return [...foldDecisions(history).outstanding].sort();
@@ -500,8 +511,10 @@ export function formatSummary(s: RunSummary): string {
     ...(s.resumedPendingScopeGrants ?? []).filter((line) => !s.pendingScopeGrants?.includes(line)).map((line) => `at resume, ${line}`),
     ...(s.pendingScopeGrants ?? []),
   ].map((line) => `\n${line}`).join("");
+  const packages = s.packages ? `\npackages changed: after the merge run ${s.packages.install.map((one) => `\`${one}\``).join(" and ")}${s.packages.lockfiles
+    ? ` and commit ${s.packages.lockfiles.join(", ")}, which the work did not bring up to date` : ""}` : "";
   const forgiven = (s.forgiven ?? []).map((f) => `\nforgiven vs baseline — ${formatForgiven(f)}`).join("");
-  return `done: ${s.done.length}, failed: ${s.failed.length}, human: ${s.human.length}, blocked: ${s.blocked.length}, pending: ${s.pending.length}\nintegration branch: ${s.branch}${test}${tip}${outstanding}${stopped}${pendingScope}${forgiven}${s.hostSleep ? `\n${sleepText(s.hostSleep)}` : ""}`;
+  return `done: ${s.done.length}, failed: ${s.failed.length}, human: ${s.human.length}, blocked: ${s.blocked.length}, pending: ${s.pending.length}\nintegration branch: ${s.branch}${test}${tip}${outstanding}${stopped}${pendingScope}${packages}${forgiven}${s.hostSleep ? `\n${sleepText(s.hostSleep)}` : ""}`;
 }
 
 /** The narrator enters the production Run cockpit for this exact run. The
@@ -2300,7 +2313,7 @@ async function verifyTipCycle(intWt: string, commands: Record<string, string>, j
   }
   let checkout: string | undefined;
   let cleanupCancelled = false;
-  const openCheckout = () => openVerificationCheckout(identity!.repo, tip, (dir) => { checkout = dir; });
+  const openCheckout = () => openVerificationCheckout(identity!.repo, tip, (dir) => { checkout = dir; }, undefined, opts.signal);
   let close: boolean | TipClose;
   try {
     const earlyCheckout = relativeLookup ? await openCheckout() : undefined;
@@ -3159,6 +3172,12 @@ async function removeJournaledTaskWorktrees(repo: string, owner: Journal, curren
   });
 }
 
+/** v2.56.0: installations that no checkout leads to any more. One that cannot be removed waits for `tickmarkr clean`. */
+async function dropInstallations(repo: string, journal: Journal): Promise<void> {
+  try { await removeInstallations(repo, installsOf(repo)); }
+  catch (error) { journal.append("worktree-removal-failed", undefined, { dir: installsOf(repo), error: error instanceof Error ? error.message : String(error) }); }
+}
+
 async function sweepDeadRunWorktrees(repo: string, current: Journal): Promise<void> {
   let runs: string[];
   try { runs = readdirSync(join(tickmarkrDir(repo), "runs")); } catch { return; }
@@ -3353,6 +3372,9 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   let runtimeStop: RuntimeChangedError | undefined;
   let diskStop: DiskSpacePause | undefined;
   let runtimeReap: Promise<void> | undefined;
+  let signalReap: Promise<void> | undefined;
+  /** A signal comes from outside this run, so it does not see the run's commands by itself. */
+  const stopCommands = AsyncResource.bind(stopRuntimeCommands);
   let runEnded = false;
   const fatalStop = new AbortController();
   const hostStop = new AbortController();
@@ -3809,10 +3831,14 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     } else countDeferred(); // a second signal exits before the first reaper finishes
     await closeFocusedAttempts();
     awake?.close();
+    // A check would go on without anybody who reads it. What it says now is no result, and this process does not hear it.
+    if (sig) stopCommands();
     exit(changed ? 2 : sig === "SIGINT" ? 130 : 143);
   };
   onTermination = (sig) => {
-    if (!runtimeStop && !diskStop) void terminate(sig);
+    if (runtimeStop || diskStop) return;
+    const ending = terminate(sig);
+    signalReap ??= ending;
   };
 
   if (!opts.resume) journal = Journal.create(repoRoot, runId, observeJournalAppend);
@@ -4418,7 +4444,13 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     }));
   };
 
-  const captureForEngagement = async (cwd: string, priors?: Record<string, unknown>) => {
+  /** v2.57.0: the main checkout has other versions than its lockfile names. Tasks get the named ones, and the base runs with those that are there, so nothing that fails at the base is an old failure for sure. */
+  const outdatedMain = Object.keys(commands).length > 0 ? outdatedIn(repoRoot) : undefined;
+  const forgivesNothing = (measured: Baseline): Baseline => outdatedMain?.old === undefined ? measured
+    : { ...measured, commands: Object.fromEntries(Object.entries(measured.commands).map(([name, entry]) => [name, withReplacedPackages(entry, `${OUTDATED}${outdatedMain.old!.lockfile}`)])) };
+  // A run from before 2.57.0 is resumed: nobody looked at the packages when its base was measured.
+  if (baseline?.commands && !baseline.packagesCompared) baseline = forgivesNothing(baseline);
+  const captureForEngagement = async (cwd: string, priors?: Record<string, unknown>): Promise<Baseline> => {
     checkNodeRuntimes();
     const captured = await withRuntimeCommandCleanup(() => captureBaseline(cwd, commands, {
       priors,
@@ -4426,10 +4458,37 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       onReceipt: checkRuntimeReceipt,
     }));
     checkNodeRuntimes();
-    return captured;
+    return { ...forgivesNothing(captured), packagesCompared: 3 };
+  };
+  const sayOutdated = (): void => {
+    if (!outdatedMain) return;
+    const { said, command, old } = outdatedMain;
+    journal.append("outdated-packages", undefined, { said, command, ...old });
+    console.error(`tickmarkr ${runId}: ${said}. ${old ? `The tasks get their own, and a failure from before this run counts as new. Run ${command}, best before a new run` : `Run ${command}: without it a check can fail for every task`}`);
   };
 
   let baselinePending = false;
+  /** v2.56.0: the packages that a task names. `worker`: a failure is told by the gates of the attempt that brought it. */
+  const givePackages = async (taskId: string, wt: string, stage: "worker" | "gates"): Promise<Provided> => {
+    checkNodeRuntimes();
+    const signal = hostSignal(), work = trackHost(provide(repoRoot, wt, { place: installsOf(repoRoot), signal,
+      run: (command, cwd) => withRuntimeCommandCleanup(() => sh(command, cwd, INSTALL_TIMEOUT_MS, { onReceipt: checkRuntimeReceipt, signal })) }));
+    await work.catch(() => {});
+    fatalStop.signal.throwIfAborted();
+    // A signal is ending this process. Failing here would record the interrupted task as failed.
+    if (deliberateTermination) await new Promise(() => {});
+    const provided = await work;
+    checkNodeRuntimes();
+    if (!provided.ok) journal.append("dependency-install", taskId, { ok: false, stage, cause: provided.cause, details: provided.error });
+    else if (provided.installation && (stage === "gates" || !provided.installation.reused)) {
+      const { commands: ran, durationMs, reused, lockfiles } = provided.installation;
+      journal.append("dependency-install", taskId, { ok: true, stage, commands: ran, durationMs, reused, ...(lockfiles.length ? { lockfiles } : {}) });
+    }
+    return provided;
+  };
+  const ungiven = (taskId: string, { cause, error }: Extract<Provided, { ok: false }>): string => cause === "links"
+    ? "environmental: node_modules link could not be re-asserted before gates (OBS-47)"
+    : parkApprovalReason(taskId, `the packages of this task could not be installed, for a reason outside the task: ${error}`, { kind: "infra", failedGate: undefined, tombstone: false });
   const waitForBaseline = async (taskId: string) => {
     if (baselinePending) journal.append("baseline-wait", taskId, { baseRef });
     const signal = executionSignal();
@@ -4570,6 +4629,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     releaseApprovalSerialization = undefined;
     warnInheritedScope();
     sayCount();
+    sayOutdated();
     await placeBoard();
     if (baselineRuntimeUnrecorded) journal.append("baseline-runtime-unrecorded", undefined, { current: sessionNodeVersions });
     if (baselineRuntimeMismatch) journal.append("baseline-runtime-mismatch", undefined, baselineRuntimeMismatch);
@@ -4597,7 +4657,9 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           const added = await addDetachedWorktree(repoRoot, pristine, baseRef);
           if (added.code !== 0) throw new Error(`baseline recapture: journaled base ${baseRef} cannot be checked out: ${added.stderr.trim()}`);
           markScratch(repoRoot, pristine, "baseline-recapture", baseRef);
-          if (!linkNodeModules(repoRoot, pristine, { force: true })) throw new Error("baseline recapture: pristine node_modules link could not be provisioned");
+          const provided: Provided = outdatedMain?.old ? linkNodeModules(repoRoot, pristine, { force: true }) ? { ok: true } : { ok: false, cause: "links", error: "they cannot be linked" }
+            : await trackHost(provide(repoRoot, pristine, installerOf(repoRoot, undefined, hostSignal())));
+          if (!provided.ok) throw new Error(`baseline recapture: the packages of the recorded base are missing: ${provided.error}`);
           await initializeHost();
           const captured: Baseline = { ...await captureForEngagement(pristine, newestCapturePriors(repoRoot, runId)),
             provenance: { baseRef, capturedAt: new Date().toISOString() } };
@@ -4676,6 +4738,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     }
     warnInheritedScope();
     sayCount();
+    sayOutdated();
     baselinePending = true;
     // Workers can run beside capture, but no gate may observe an absent or partial baseline.
     // Keep publication and warnings inside the same barrier as the suite's final verdict.
@@ -4818,6 +4881,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   await reconcile();
 
   if (!keepForever) await sweepDeadRunWorktrees(repoRoot, journal);
+  await dropInstallations(repoRoot, journal);
 
   // v1.4 self-reference guard: a random nonce on the worker trailer AND exit marker. Displayed
   // source/diffs (e.g. a worker editing tickmarkr's own prompt.ts/daemon.ts) can't know it, so an echoed
@@ -4993,7 +5057,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       const askWorld = async () => candidateFinal && !commands.tipTest
         ? commandWorld(repoRoot, process.env, AbortSignal.any([hostStop.signal, fatalStop.signal, signal, executionSignal()].filter((s): s is AbortSignal => !!s))) : undefined;
       const world = await askWorld();
-      const result = await withCommandContext(t.id, () => settleCandidateRound({
+      const result = await withCommandContext(t.id, () => withRuntimeCommandCleanup(() => settleCandidateRound({
         repo: repoRoot, journal, control, subject: request.subject, baseline, signal, approvalLine,
         singleExecution: request.singleExecution ? true : undefined,
         enterTestPhase: () => activeGatePhases.set(t.id, new Set(["test"])),
@@ -5001,7 +5065,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         ...(nodePathDependsOnCheckout() ? {} : { nodeVersions: nodeVersions(readNodeRuntimes(request.wt)) }),
         evidence: { quotaBytes: cfg.gates?.evidenceQuotaBytes },
         job: { ...joined, closeKey, taskId: t.id, rawS: S, engineVersion: "tickmarkr-candidate/v1" },
-      }), signal);
+      })), signal);
       checkNodeRuntimes(); // a changed Node runtime cannot answer for this run's candidate
       const closing = environment();
       serialization = await acquireApprovalSerialization(repoRoot, runId);
@@ -7429,19 +7493,11 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           return;
         }
       }
-      if (!linkNodeModules(repoRoot, wt, { force: true })) {
-        await park(t, "environmental: node_modules link could not be re-asserted before gates (OBS-47)", "setup",
+      const provided = await givePackages(t.id, wt, "gates");
+      if (!provided.ok && provided.cause !== "change") {
+        await park(t, ungiven(t.id, provided), provided.cause === "links" ? "setup" : "infra",
           assignment, rs?.attempts ?? 0, startMs, gateFails, consults, tokens, metered, retryMode);
         return;
-      }
-      if (await npmDependencyManifestChanged(wt, taskBase)) {
-        const installCommand = npmDependencyInstallCommand(wt);
-        checkNodeRuntimes();
-        const installed = await withRuntimeCommandCleanup(() => sh(installCommand, repoRoot, 10 * 60_000, { onReceipt: checkRuntimeReceipt }));
-        checkNodeRuntimes();
-        if (installed.code !== 0) {
-          throw new Error(`dependency install failed (exit ${installed.code}): ${installed.stderr || installed.stdout}`);
-        }
       }
 
       const workerEvent = [...journal.read()].reverse()
@@ -7846,6 +7902,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           producer: producerNow(),
           operatorContext,
           worktree: wt, baseRef: taskBase, result: priorResult, author: gateAuthor,
+          ...(provided.ok ? {} : { missingPackages: provided.error }),
           commands, testProof, ...testIntentGate(force.kind !== "none"), baseline, channels: pools.review, modelAuthExclusions: modelAuthExclusions(cfg, adapters, health), judgeChannels: pools.judge, authorChannels, health, adapters, cfg: batteryConfig, artifactDir: journal.dir,
           collateral: collateral.get(t.id) ?? [],
           // a recheck re-verifies a human's release: it never selects tests down, it runs the suite.
@@ -8552,6 +8609,14 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       if (dispatchFeedback || priorNamed.length > 0) {
         dispatchFeedback = augmentRetryBrief(dispatchFeedback, { attempted: commitsToCarry, carried: carriedCommits, present: presentCommits });
       }
+      // Those of merged tasks, or of this one's own earlier attempt. What the work itself names wrongly is told by its gates.
+      const given = await givePackages(t.id, wt, "worker");
+      // Where the task itself has changed no package yet, what it starts from cannot be installed, such as two merged changes that do not fit together.
+      const merged = !given.ok && given.cause === "change" && !namesOthers(wt, (await shGit(`git merge-base HEAD ${shq(branch)}`, wt)).stdout.trim());
+      if (!given.ok && (given.cause !== "change" || merged)) {
+        await park(t, ungiven(t.id, given), given.cause === "links" ? "setup" : "infra", assignment, attempt, startMs, gateFails, consults, tokens, metered, retryMode);
+        return;
+      }
       if (cfg.setup) {
         // v1.22 T3: setup runs inside the task worktree — seal herdr control vars so a setup script
         // cannot mutate the operator's panes. Worker/judge/review/consult are sealed at the driver
@@ -8577,7 +8642,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           parentDir: journal.dir, signal,
           budgetMs: paths => focusedBudgetMs(paths, baseline?.commands.test),
           execute: (request, requestSignal, admit, deadline) => withCommandContext(t.id, () =>
-            executeFocusedRequest({ repoRoot, workerTree: wt, taskBase, parentDir: journal.dir, command: focusedCommand },
+            executeFocusedRequest({ repoRoot, workerTree: wt, parentDir: journal.dir, command: focusedCommand },
               request, requestSignal, admit, deadline), requestSignal),
           record: ({ attemptToken: _token, ...result }, { paths }) => {
             journal.append("focused-verify-result", t.id, { attempt, workerDispatchOrdinal, paths, ...result });
@@ -8608,7 +8673,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // itself before gates regardless of what the worker does with it.
       const brief = readFileSync(promptFile, "utf8");
       const workerBrief = (withExchange: boolean) =>
-        `${WORKTREE_LAYOUT_CONTRACT}\n\n${workerContract}${adapter.workerBriefLine ? `\n${adapter.workerBriefLine}` : ""}${withExchange ? focusedContract : ""}\n\n${brief}`;
+        `${worktreeLayoutContract(wt)}\n\n${workerContract}${adapter.workerBriefLine ? `\n${adapter.workerBriefLine}` : ""}${withExchange ? focusedContract : ""}\n\n${brief}`;
       const paneWorker = cfg.visibility.worker === "interactive" && driver.interactive;
       const resuming = retryMode === "resume";
       const hasSeed = !resuming && paneWorker && !!adapter.interactiveSeed;
@@ -10332,7 +10397,6 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         return;
       }
 
-      // Provisioning can mutate the shared dependency tree the pristine capture is still using.
       await waitForBaseline(t.id);
       stallReaps = 0; stallSeat = undefined;
       graph = setStatus(graph, t.id, "gated");
@@ -10343,22 +10407,12 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // can never fail a later attempt's gates. Gates never trust worker claims — this runs
       // unconditionally, never on worker say-so. Restoration can fail (EPERM/busy); fail closed with a
       // named environmental verdict instead of letting the test gate mask it as a code red.
-      if (!linkNodeModules(repoRoot, wt, { force: true })) {
-        await park(t, "environmental: node_modules link could not be re-asserted before gates (OBS-47)", "setup", assignment, attempt + 1, startMs, gateFails, consults, tokens, metered, retryMode);
+      // v2.56.0 (OBS-126 before): an attempt that names other packages than the main checkout has gets an installation of its own. What
+      // cannot be installed is a red of this attempt, and what no change can help waits for the operator.
+      const provided = await givePackages(t.id, wt, "gates");
+      if (!provided.ok && provided.cause !== "change") {
+        await park(t, ungiven(t.id, provided), provided.cause === "links" ? "setup" : "infra", assignment, attempt + 1, startMs, gateFails, consults, tokens, metered, retryMode);
         return;
-      }
-      // OBS-126: workers cannot write the provisioned node_modules target outside their sandbox.
-      // Once the link is known-good, the daemon installs only attempts whose npm manifest differs
-      // from the integration-tip baseline. Keep lock/package manifests untouched: the worker's
-      // committed files are the deliverable, while this step only provisions the gate-visible tree.
-      if (await npmDependencyManifestChanged(wt, taskBase)) {
-        const installCommand = npmDependencyInstallCommand(wt);
-        checkNodeRuntimes();
-        const installed = await withRuntimeCommandCleanup(() => sh(installCommand, repoRoot, 10 * 60_000, { onReceipt: checkRuntimeReceipt }));
-        checkNodeRuntimes();
-        if (installed.code !== 0) {
-          throw new Error(`dependency install failed (exit ${installed.code}): ${installed.stderr || installed.stdout}`);
-        }
       }
       const onGate = async (e: GateEvent, reserveAtTest?: () => void) => {
         if (!liveEngagement()) return;
@@ -10482,6 +10536,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
             producer: producerNow(),
             operatorContext,
             worktree: wt, baseRef: taskBase, result, author: assignment,
+            ...(provided.ok ? {} : { missingPackages: provided.error }),
             commands, testProof, ...testIntentGate(force.kind !== "none"), baseline, channels: pools.review, modelAuthExclusions: modelAuthExclusions(cfg, adapters, health), judgeChannels: pools.judge, authorChannels, health, adapters, cfg: batteryConfig, artifactDir: journal.dir,
             collateral: collateral.get(t.id) ?? [],
             selectTests: !testGateFailed,
@@ -11162,6 +11217,9 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       }
     }
 
+    const packages = await changedPackages(repoRoot, branch, journal.read(), summary.done);
+    if (packages) summary.packages = packages;
+
     // T14: read the journal, not the startup `approved` set — an approval appended DURING this run is
     // exactly the one the set cannot see, and it is the one the record has to name.
     //
@@ -11232,6 +11290,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     // unless keepPanes is forever. A dead run's leftovers go at the next daemon start in the same checkout.
     // Only journaled task checkouts are touched; no directory listing or in-use check exists.
     if (!keepForever) await removeJournaledTaskWorktrees(repoRoot, journal, journal, branch);
+    await dropInstallations(repoRoot, journal);
     // VIS-02: name each blocked subtree by its nearest parked/failed root, e.g. "3 blocked behind P40-02".
     const attribution = [...attributeBlocked(graph).entries()]
       .sort(([a], [b]) => a.localeCompare(b))
@@ -11285,6 +11344,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     throw diskStop ?? runtimeStop ?? err;
   } finally {
     stopQuietBeat?.();
+    // The caller ends the process, and the workers would stay. The reaper ends it when they are gone.
+    await signalReap;
     // Startup/dispatch errors must not leave a capture running after its daemon releases the lock.
     awake?.close();
     await closeFocusedAttempts();

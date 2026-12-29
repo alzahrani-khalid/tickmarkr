@@ -10,7 +10,7 @@ import { hash } from "../../fleet/policy-store.js";
 import { readEnvironment } from "../../fleet/qualification-runner.js";
 import { withApprovedSeatEnvironment } from "../../gates/llm.js";
 import { tickmarkrDir } from "../../graph/graph.js";
-import { linkNodeModules } from "../../run/git.js";
+import { installerOf, provide } from "../../run/installation.js";
 import { acquireRunLock, releaseRunLock } from "../../run/lock.js";
 import { describeVerification, evaluateVerification } from "../do-proof.js";
 import { cleanHead, commitProposal, git, isolated } from "../do-git.js";
@@ -97,7 +97,8 @@ export async function doCommand(argv: string[], cwd = process.cwd(), injected?: 
         }
         recheck();
         const head = proposal?.commit ?? current.head;
-        if (!linkNodeModules(repo, dir)) throw new Error("Cannot safely provision project dependencies in the review checkout.");
+        const provided = await provide(repo, dir, installerOf(repo));
+        if (!provided.ok) throw new Error(`Cannot safely provision project dependencies in the review checkout: ${provided.error}`);
         const args = ["--json", `--base=${current.base}`, `--criteria=${current.criteria}`, `--author=${current.author}`,
           ...current.files.map(f => `--files=${f}`), ...(input.noReview ? ["--no-review"] : [])];
         const checked = await withApprovedSeatEnvironment(readEnvironment, () => verify(args, dir, { routed: {

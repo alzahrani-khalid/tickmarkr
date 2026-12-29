@@ -155,6 +155,10 @@ export const RAIL_ROWS: Record<string, { label: string; tone: RailTone }> = {
   "phase-start": { label: "gate start", tone: "active" },
   "gate-result": { label: "gate", tone: "pass" },
   "baseline-wait": { label: "baseline wait", tone: "active" },
+  // v2.56.0: the packages of a task that names others than the main checkout has
+  "dependency-install": { label: "packages", tone: "pass" },
+  // v2.57.0: the installed packages are not those that the project names
+  "outdated-packages": { label: "packages", tone: "attention" },
   "suite-wait": { label: "suite wait", tone: "active" },
   "suite-wait-ceiling": { label: "suite wait ceiling", tone: "attention" },
   "worker-reaped-before-harvest": { label: "worker reaped", tone: "attention" },
@@ -388,6 +392,9 @@ const RAIL_PROJECTION: Record<string, (data: Record<string, unknown>) => string 
     typeof d.adapter === "string" ? `${d.adapter}${typeof d.phase === "string" ? ` ${d.phase}` : ""}` : undefined,
   // SB-1: the census the ceiling released beside, and the budget the round ran under versus the one it
   // would have had on an empty census — none of `{count, occupancyCap, conservativeCap}` is on the ladder
+  "outdated-packages": (d) => `${String(d.said)}; run ${String(d.command)}`,
+  "dependency-install": (d) => d.ok === true ? `${Array.isArray(d.commands) ? d.commands.join(", ") : "installed"}${d.reused === true ? ", as before" : typeof d.durationMs === "number" ? `, ${Math.round(d.durationMs / 1000)}s` : ""}`
+    : typeof d.details === "string" ? d.details : undefined,
   "suite-wait": (d) => typeof d.count === "number" ? `waiting for ${d.count} command(s)` : undefined,
   "suite-wait-ceiling": (d) => typeof d.count === "number" ? `${d.count} still live after ${d.waitedMs}ms` : undefined,
   "suite-budget": (d) =>

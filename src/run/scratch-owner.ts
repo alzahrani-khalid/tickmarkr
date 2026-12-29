@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { qualifiedId } from "../board/host.js";
-import { checkoutIncarnation, gitSync, rawGitBytes } from "./git.js";
+import { checkoutIncarnation, gitSync, isGiven, rawGitBytes } from "./git.js";
 import { trustedCommonDir } from "./git-trust.js";
 import { readHostIdentity } from "./host-identity.js";
 import { isPidLive, localReader } from "./lock.js";
@@ -55,8 +55,11 @@ export function readOnlyGit(dir: string, ...args: string[]): string {
   return result.stdout;
 }
 
-/** Git status includes ignored files. Only the harness's dependency symlink
- * is disposable. The link target is never traversed or counted. */
+/** The installed packages that the harness gave this folder of the checkout, and nothing else. */
+const given = (repo: string, dir: string, folder: string): boolean => { try { return isGiven(repo, dir, folder); } catch { return false; } };
+
+/** Git status includes ignored files. Only the harness's dependency links
+ * are disposable. A link target is never traversed or counted. */
 export function checkoutChanges(repo: string, dir: string): string[] {
   const status = readOnlyGit(dir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching");
   const rows: string[] = [];
@@ -64,10 +67,8 @@ export function checkoutChanges(repo: string, dir: string): string[] {
   for (let i = 0; i < fields.length; ++i) {
     const row = fields[i]!;
     if (!row) continue;
-    if (row === "!! node_modules" || row === "?? node_modules") {
-      const link = join(dir, "node_modules");
-      if (lstatSync(link).isSymbolicLink() && realpathSync(link) === realpathSync(join(repo, "node_modules"))) continue;
-    }
+    const [, modules] = /^(?:!!|\?\?) ((?:.+\/)?node_modules)\/?$/.exec(row) ?? [];
+    if (modules !== undefined && given(repo, dir, modules.slice(0, -"/node_modules".length))) continue;
     rows.push(row);
     if (/[RC]/.test(row.slice(0, 2))) ++i;
   }
@@ -138,10 +139,9 @@ export function assertStoredFiles(repo: string, dir: string, working: string, in
       const file = join(dir, path);
       const stat = lstatSync(file);
       if (ignored.has(stat.isDirectory() ? path + "/" : path)) continue;
-      if (stat.isDirectory()) { scan(path); continue; }
       const blob = tree.get(path);
-      if (!blob && path === "node_modules" && stat.isSymbolicLink()
-        && realpathSync(file) === realpathSync(join(repo, "node_modules"))) continue;
+      if (name === "node_modules" && !blob && given(repo, dir, parent)) continue;
+      if (stat.isDirectory()) { scan(path); continue; }
       if (!blob) throw changed();
       const [mode, oid] = blob.split(" ");
       const hash = createHash(oid!.length === 40 ? "sha1" : "sha256");

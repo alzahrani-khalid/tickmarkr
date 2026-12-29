@@ -357,7 +357,7 @@ test("test: through the production daemon a witness read returning no line or a 
   const f19 = await before("run-e-f19", () => {
     vi.spyOn(git, "linkNodeModules").mockImplementation((repo, dir, o) => basename(dir).startsWith("tip-verify-") ? false : realLink(repo, dir, o));
   });
-  expect(expectIdentityFailure(f19, "setup", `loose:${tipHead(f19)}`).data).toMatchObject({ infra: true, details: "verification checkout setup failed (node_modules link returned false)" });
+  expect(expectIdentityFailure(f19, "setup", `loose:${tipHead(f19)}`).data).toMatchObject({ infra: true, details: "verification checkout setup failed (packages: the packages cannot be linked into the worktree)" });
 }, 600_000);
 
 test("test: through the production daemon a close held by an approval landing after the battery and a battery cancelled by an approval and a held close whose approved task then merges write no verdict-store entry from that close and remove its checkout so the next close reuses the unchanged cycle without a checkout or runs a fresh battery at the new tip versus a green close writing its deferred verdicts only after the closing check (E-P11 P12 P13)", async () => {

@@ -6,9 +6,11 @@ import { basename, dirname, join } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { stateDirName } from "../graph/graph.js";
 import { claudeSessions, sessionsOf } from "./agent-sessions.js";
+import { INSTALLS } from "./dependency-paths.js";
 import { availableMiB, diskReserveMiB } from "./disk-space.js";
 import { checkoutIncarnation, cleanupRunWorktrees, removeWorktree, sanitizeBranch, WORKTREES_DIR } from "./git.js";
 import { ensureHostIdentity } from "./host-identity.js";
+import { removeInstallation, unusedInstallations } from "./installation.js";
 import { Journal, parseRunId, readJournalSnapshot, removedTasks, runHasEnded, visibleControls, type JournalEvent } from "./journal.js";
 import { acquireRunLock, isRunLockLive, recordedDaemonDead, releaseRunLock, runLockOwner, unverifiedOwnerText } from "./lock.js";
 import { workerMayRun } from "../drivers/rex-seat.js";
@@ -24,7 +26,7 @@ export interface CleanOptions {
 
 interface Item {
   path: string;
-  kind: "task" | "worker-log" | "agent-sessions" | ScratchKind;
+  kind: "task" | "worker-log" | "agent-sessions" | "installation" | ScratchKind;
   task?: string;
   run?: string;
   bytes: number;
@@ -189,6 +191,21 @@ function scratchPlan(repo: string, path: string, kind: ScratchKind, pid?: number
   } catch (error) { item.reason = message(error); return { item }; }
 }
 
+/** v2.56.0: packages that were installed for a change, once no checkout leads to them. */
+function installationPlans(repo: string, place: string): Plan[] {
+  if (!stat(place)?.isDirectory()) return [];
+  return unusedInstallations(repo, place).sort().map((path) => {
+    const item: Item = { kind: "installation", path, action: "keep", bytes: 0 };
+    try {
+      item.bytes = bytes(path);
+      item.action = "remove";
+      return { item, execute: async () => {
+        if (!(await removeInstallation(repo, place, path))) fail("in use");
+      } };
+    } catch (error) { item.reason = message(error); return { item }; }
+  });
+}
+
 function logPlans(repo: string, dir: string, events: JournalEvent[], days: number): Plan[] {
   if (!runHasEnded(events) || !stat(join(dir, "prompts"))?.isDirectory()) return [];
   const plans: Plan[] = [];
@@ -287,6 +304,7 @@ function inventory(repo: string, opts: CleanOptions): Plan[] {
       const match = /^base-[a-f0-9]{12}-(\d+)-\w{6}$/.exec(name);
       if (match) plans.push(scratchPlan(repo, join(tmp, name), "verify-base", Number(match[1])));
     }
+    for (const place of [join(state, INSTALLS), join(tmp, INSTALLS)]) plans.push(...installationPlans(repo, place));
   }
 
   const runs = join(state, "runs");
@@ -363,7 +381,7 @@ export async function cleanRepository(repo: string, opts: CleanOptions) {
     }
     return { apply, blocked, reclaimableBytes: 0, items: [] as Item[] };
   }
-  const first = inventory(repo, opts);
+  const first = inventory(repo, opts), state = join(repo, stateDirName(repo));
   const locked = apply && first.some(p => p.execute);
   if (locked) acquireRunLock(repo, "clean", { host: ensureHostIdentity(), engagementId: randomUUID() });
   try {
@@ -373,7 +391,7 @@ export async function cleanRepository(repo: string, opts: CleanOptions) {
       if (!execute) continue;
       try {
         if (realpathSync(dirname(item.path)) !== join(realpathSync(repo), dirname(item.path).slice(repo.length))
-          && item.kind !== "verify-base" && item.kind !== "agent-sessions") fail("checkout parent changed");
+          && item.kind !== "verify-base" && item.kind !== "agent-sessions" && (item.kind !== "installation" || item.path.startsWith(state))) fail("checkout parent changed");
         await execute();
         item.removed = true;
       } catch (error) { item.error = message(error); item.removed = false; }

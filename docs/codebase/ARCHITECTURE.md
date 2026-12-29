@@ -58,6 +58,8 @@ spec ── compile ── RunGraph ── plan ── run / resume ── worke
 | Daemon | Main dispatch loop: ready-task selection, concurrency cap, escalation, journaling | `src/run/daemon.ts` |
 | Journal / ledger | Append-only event log + telemetry log; resumable status replay | `src/run/journal.ts` |
 | Git worktree ops | `git worktree add/remove`, HEAD lookup, shell helper | `src/run/git.ts` |
+| Installed packages of a worktree | One link for a project of one package. In a monorepo a link for each package, copies of what uses the project's own ones, and a barrier in `.tickmarkr/node_modules` against finding them further up | `src/run/dependency-links.ts`, `src/run/dependency-barrier.ts`, `src/run/dependency-inventory.ts` |
+| Packages that a change adds | One installation per state of the manifests in `.tickmarkr/installs.noindex`, made with the project's own package manager. Checkouts with that state link there, and the main checkout's packages are never changed. An outdated main checkout counts as another state: its installed versions are compared with the lockfile | `src/run/installation.ts`, `src/run/installed-packages.ts` |
 | Merge | Integration-branch lifecycle, serialized task-branch merges | `src/run/merge.ts` |
 | Consult | Frontier-model escalation on stall/gate-fail/merge-conflict, structured verdict | `src/run/consult.ts` |
 | Run lock | Advisory per-run lock over `.tickmarkr/graph.json` (link idiom + heartbeat) | `src/run/lock.ts` |

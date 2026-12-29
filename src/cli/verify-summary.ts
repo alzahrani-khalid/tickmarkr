@@ -6,6 +6,7 @@ import { isUnconfiguredProof, UNCONFIGURED_PROOF_TEXT } from "../run/outcome.js"
 /** Presentation only. A skipped gate can be non-blocking without having passed. */
 export function verifySummary(rows: GateResult[], opts: {
   green: boolean; range: string; artifact?: string; recordRefused?: boolean; verbose: boolean; gates: GateName[]; disabledAcceptance: boolean;
+  /** What to do first: the installed packages are not those that the project names. */ first?: string;
 }): string[] {
   const subject = opts.recordRefused ? "battery" : "verify";
   const lines = [`${subject} ${opts.green ? "GREEN" : "RED"} — ${opts.range} (no merge)`];
@@ -42,6 +43,7 @@ export function verifySummary(rows: GateResult[], opts: {
   if (omitted.length) lines.push(`Omitted: ${omitted.join(", ")}`);
   const missing = opts.gates.filter(gate => !rows.some(r => r.gate === gate));
   if (missing.length) lines.push(`No result: ${missing.join(", ")}`);
+  if (opts.first) lines.push(`Packages: ${opts.first}`);
   if (!opts.green) lines.push("Next: address the failed check, commit any fixes and rerun verify.");
   lines.push(`Details: ${opts.artifact ?? "artifact unavailable"}${opts.verbose ? "" : " (rerun with --verbose for diagnostics)"}`);
   return lines;

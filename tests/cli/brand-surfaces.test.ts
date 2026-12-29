@@ -304,6 +304,8 @@ const RAIL_SPEC: RailSpec[] = [
   { event: "phase-start", label: "gate start", tone: "active", data: { phase: "gate:test", gate: "test", index: 2, total: 7 } },
   { event: "gate-result", label: "gate", tone: "pass", renders: "fail", data: { gate: "test", pass: false, details: "1 failed" } },
   { event: "baseline-wait", label: "baseline wait", tone: "active", data: { baseRef: "abc123" } },
+  { event: "outdated-packages", label: "packages", tone: "attention", run: true, salient: "kept 1.0.0 is installed, package-lock.json names 2.0.0; run npm install", data: { said: "kept 1.0.0 is installed, package-lock.json names 2.0.0", command: "npm install", name: "kept", installed: "1.0.0", named: "2.0.0" } },
+  { event: "dependency-install", label: "packages", tone: "pass", salient: "pnpm install, 12s", data: { ok: true, stage: "gates", commands: ["pnpm install"], durationMs: 12_000, reused: false } },
   // SB-1 (v2.5.2): a verdict round released at the suite-wait ceiling beside a foreign suite ran
   // under the conservative budget — the row names the census and both caps.
   { event: "suite-wait", label: "suite wait", tone: "active", data: { count: 1 } },
@@ -353,7 +355,7 @@ const RETAINED_EVENTS = RAIL_SPEC.map(specEvent);
 // Keep the existing golden's event corpus stable. The new row is covered by the complete rail
 // specification below and by the real journal event in gates/seat-litter.test.ts.
 // Row 372's release and kept-park rows are likewise covered by the specification, not the golden bytes.
-const GOLDEN_RETAINED_EVENTS = RETAINED_EVENTS.filter((event) => !["worktree-litter-cleared", "task-approved", "graph-change-park-kept", "concurrency-changed", "concurrency-set-refused", "post-merge-failed"].includes(event.event));
+const GOLDEN_RETAINED_EVENTS = RETAINED_EVENTS.filter((event) => !["worktree-litter-cleared", "task-approved", "graph-change-park-kept", "concurrency-changed", "concurrency-set-refused", "post-merge-failed", "dependency-install", "outdated-packages"].includes(event.event));
 
 /**
  * The ONE rejection oracle every rail row is judged by — the shipped rows and every control alike.

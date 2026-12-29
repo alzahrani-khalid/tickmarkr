@@ -591,7 +591,6 @@
     "tests/run/narration.test.ts": 51333,
     "tests/run/no-trailer-streak.test.ts": 91517,
     "tests/run/notify-identity.test.ts": 12192,
-    "tests/run/npm-range.test.ts": 102,
     "tests/run/operator-page-summary.test.ts": 106,
     "tests/run/operator-state.test.ts": 13,
     "tests/run/operator-summary.test.ts": 145,

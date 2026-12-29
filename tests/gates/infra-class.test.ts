@@ -109,8 +109,11 @@ describe("row 557: infra comes from structured fields only", () => {
     const blocked = await oracle(repo, base, "echo 'Error: spawn EAGAIN' >&2; exit 1");
     expect(blocked).toMatchObject({ infraStructured: true, meta: { classification: "infra", infra: true } });
     expect(isInfraResult(blocked)).toBe(true);
+    // A package of another checkout of the same project: its code is not what is tested here.
+    const sibling = join(mkdtempSync(join(tmpdir(), "tickmarkr-outside-")), "sibling");
+    execSync(`git worktree add -q --detach ${sibling}`, { cwd: repo });
     mkdirSync(join(repo, "node_modules"));
-    symlinkSync(mkdtempSync(join(tmpdir(), "tickmarkr-outside-")), join(repo, "node_modules", "escaped"), "dir");
+    symlinkSync(sibling, join(repo, "node_modules", "escaped"), "dir");
     const commands = { test: "true" };
     const captured = await captureBaseline(repo, commands);
     expect(captured.commands.test).toMatchObject({ infra: true, invalidCause: "infra" });

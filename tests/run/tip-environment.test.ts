@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -109,9 +110,11 @@ test("test: the integration tip verification runs its commands again after the s
   expect(cached(f.events)).toHaveLength(2);
   expectStamped(cycle(f.events), beforeContent);
 
-  // Queue row 24 (D-2134): even a matching historical stamp cannot carry an outside dependency link.
+  // Queue row 24 (D-2134): even a matching historical stamp cannot carry a dependency link into another checkout of the project.
   unlinkSync(join(modules, "linked"));
-  symlinkSync(makeTestTempDir("tip-env-outside-"), join(modules, "linked"), "dir");
+  const sibling = join(makeTestTempDir("tip-env-outside-"), "sibling");
+  execFileSync("git", ["worktree", "add", "-q", "--detach", sibling], { cwd: f.repo });
+  symlinkSync(sibling, join(modules, "linked"), "dir");
   for (const row of cycle(f.events)) row.data.tipEnvironment = stamp(f.repo);
   for (let attempt = 0; attempt < 2; attempt++) {
     expect(await f.verify()).toBe(true);

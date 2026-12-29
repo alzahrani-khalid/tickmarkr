@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { verify } from "../../src/cli/commands/verify.js";
 import { replacedPackages } from "../../src/gates/base-dependencies.js";
-import { ranWithReplacedPackages } from "../../src/gates/baseline.js";
+import { captureBaseline, compareToBaseline, OUTDATED, ranWithReplacedPackages, withReplacedPackages } from "../../src/gates/baseline.js";
 import type { GateResult } from "../../src/gates/types.js";
 import { COMMIT, makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
@@ -142,10 +142,20 @@ test("a branch replaces packages when one that the base uses has another version
   expect(replacedPackages(apart, "main")).toBeUndefined();
 }, 120_000);
 
+test("a program that is missing because the installed packages are old is no missing program for a task that has it", async () => {
+  const repo = makeRepo({ "note.txt": "x" }), commands = { build: "./tool" }, { commands: { build: entry }, ...rest } = await captureBaseline(repo, commands);
+  expect(entry).toMatchObject({ exitCode: 127, missingCommand: true });
+  writeFileSync(join(repo, "tool"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const gate = async (file: string): Promise<GateResult> => (await compareToBaseline(repo, commands, { ...rest, commands: { build: withReplacedPackages(entry!, file) } }, ["build"]))[0]!;
+  expect(await gate(`${OUTDATED}package-lock.json`)).toMatchObject({ gate: "build", pass: true });
+  writeFileSync(join(repo, "tool"), "#!/bin/sh\nexit 1\n");
+  expect(await gate(`${OUTDATED}package-lock.json`)).toMatchObject({ gate: "build", pass: false });
+});
+
 test("an update that breaks the build and a test is no old failure, and an old failure stays one beside a new package", async () => {
-  // A stand-in for a runner that is judged by its printed output, and a build. Both use the installed package.
+  // A stand-in for a runner that is judged by its printed output, and a build. Both use the installed package. What the base names cannot be installed, so it has no other.
   const repo = makeRepo({ ".gitignore": "node_modules/\n.tickmarkr/\n",
-    "package.json": JSON.stringify({ scripts: { build: "node build.js", test: "node test.js" }, dependencies: { dep: "1" } }),
+    "package.json": JSON.stringify({ scripts: { build: "node build.js", test: "node test.js" }, dependencies: { "a-package-that-is-nowhere": "file:nowhere.tgz", dep: "1" } }),
     "build.js": "if (require('dep').v !== 1) { console.error('src/a.ts(1,1): error TS2322: dep is another one'); process.exit(1); }\n",
     "test.js": "const v = require('dep').v; const old = require('fs').existsSync('old.txt');\n"
       + "if (old) console.log('FAIL is old'); if (v !== 1) console.log('FAIL works with dep'); process.exit(old || v !== 1 ? 1 : 0);\n", "old.txt": "x\n" });
@@ -160,21 +170,21 @@ test("an update that breaks the build and a test is no old failure, and an old f
     const rows = (JSON.parse(result.out) as { results: GateResult[] }).results;
     return { code: result.code, build: rows.find((r) => r.gate === "build")!, test: rows.find((r) => r.gate === "test") };
   };
-  const manifest = (dependencies: object) => ({ "package.json": JSON.stringify({ scripts: { build: "node build.js", test: "node test.js" }, dependencies }) });
+  const manifest = (dependencies: object) => ({ "package.json": JSON.stringify({ scripts: { build: "node build.js", test: "node test.js" }, dependencies: { "a-package-that-is-nowhere": "file:nowhere.tgz", ...dependencies } }) });
 
   commit(repo, manifest({ dep: "1", more: "1" }));
   expect(await verified()).toMatchObject({ code: 0, build: { pass: true }, test: { pass: true } });
 
-  // An earlier version kept what a base did without a look at its packages. A red one of these is measured again.
+  // An earlier version kept what a base did without a look at its packages. It is measured again.
   const cache = join(process.env.TMPDIR!, "tickmarkr-verify/cache");
   for (const file of readdirSync(cache)) {
     const { packagesCompared, ...rest } = JSON.parse(readFileSync(join(cache, file), "utf8")) as Record<string, unknown>;
-    expect(packagesCompared).toBe(true);
+    expect(packagesCompared).toBe(3);
     writeFileSync(join(cache, file), JSON.stringify(rest));
   }
   vi.mocked(console.error).mockClear();
   expect(await verified()).toMatchObject({ code: 0 });
-  expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("cached baseline for test was taken before tickmarkr compared the packages of the branch and the base; it will be recaptured");
+  expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain("cached baseline for build was taken before tickmarkr compared the packages of the branch and the base; it will be recaptured");
 
   install(2);
   commit(repo, manifest({ dep: "2" }));

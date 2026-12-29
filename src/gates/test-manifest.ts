@@ -17,7 +17,7 @@ import {
   type BaselineCommand, type BaselineProvenance, type GateEvidenceOptions, type BaselineFileDuration,
 } from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
-import { GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, workerLimits, verificationProtocol, withoutGitReplacements, sameCapacity, type ShResult, type PhaseCapacityStamp } from "../run/git.js";
+import { foldersOfPackages, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, workerLimits, verificationProtocol, withoutGitReplacements, sameCapacity, type ShResult, type PhaseCapacityStamp } from "../run/git.js";
 
 import type { HostClock, HostInterruption, TimeoutObservation } from "../run/host-interruption.js";
 import { describeTimeout } from "../run/host-interruption.js";
@@ -291,9 +291,12 @@ function vitestInvocation(cmd: string, cwd: string): { runner: string; node: boo
   return { runner: argv[at]!, node: starter === "node", environment, args: raw.slice(at + 1), npms };
 }
 
-/** The installed Vitest. One that cannot be read counts as a current one. */
+/** The installed Vitest, or the oldest one in the packages of a monorepo that has none at its root (row 644). One that cannot be read counts as a current one. */
 export function vitestMajor(cwd: string): number {
-  try { return Number.parseInt(JSON.parse(readFileSync(join(cwd, "node_modules/vitest/package.json"), "utf8")).version, 10) || Infinity; } catch { return Infinity; }
+  const at = (folder: string): number | undefined => {
+    try { return Number.parseInt(JSON.parse(readFileSync(join(cwd, folder, "node_modules/vitest/package.json"), "utf8")).version, 10) || Infinity; } catch { return undefined; }
+  };
+  return at("") ?? Math.min(Infinity, ...foldersOfPackages(cwd).map((folder) => at(folder) ?? Infinity));
 }
 
 /** The test gate takes such a command's word per file (see above). v2.50.0: `tsc && vitest run`, or Vitest under a program that

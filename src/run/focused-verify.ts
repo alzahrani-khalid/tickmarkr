@@ -12,9 +12,9 @@ import { classifiedFileDurations, effectiveCeilingMs, redactGateOutput, vitestAr
 import { fileHangBudgetMs, manifestChildEnv, MIN_FILE_HANG_BUDGET_MS, readTestReport, toManifestPath, type TestReport } from "../gates/test-manifest.js";
 import { testReporterSource } from "../gates/test-reporter.js";
 import {
-  addDetachedWorktree, dependencyLinkRefusal, linkNodeModules, npmDependencyInstallCommand,
-  npmDependencyManifestChanged, removeWorktree, shGit, shell, withoutGitReplacements, type GateInvocationRole,
+  addDetachedWorktree, dependencyLinkRefusal, removeWorktree, sh, shGit, shell, withoutGitReplacements, type GateInvocationRole,
 } from "./git.js";
+import { installsOf, provide } from "./installation.js";
 import { withFreshCommandLease, withRepositoryLease } from "./lease.js";
 import { isPidLive } from "./lock.js";
 
@@ -258,7 +258,6 @@ interface ExecutionOptions {
   repoRoot: string;
   workerTree: string;
   parentDir: string;
-  taskBase: string;
   command: string;
 }
 
@@ -377,7 +376,7 @@ const regularInCheckout = (dir: string, path: string): boolean => {
 export async function executeFocusedRequest(options: ExecutionOptions, request: FocusedRequest, signal: AbortSignal,
   admit: () => void, deadline: number): Promise<Measurement> {
   return withoutGitReplacements(async () => {
-    const { command, repoRoot, taskBase, workerTree } = options;
+    const { command, repoRoot, workerTree } = options;
     const remaining = () => {
       signal.throwIfAborted();
       const ms = deadline - Date.now();
@@ -410,16 +409,13 @@ export async function executeFocusedRequest(options: ExecutionOptions, request: 
         .catch((error: unknown) => { if (error instanceof DiskSpacePause) return undefined; throw error; });
       if (!added || added.code !== 0 || !await atCommit(dir)) return inconclusive;
       markScratch(repoRoot, dir, "focused-checkout", request.head);
-      if (!linkNodeModules(repoRoot, dir, { force: true })) return inconclusive;
+      const installer = { place: installsOf(repoRoot), run: (install: string, cwd: string) => sh(install, cwd, remaining(), { signal }), signal: AbortSignal.any([signal, AbortSignal.timeout(remaining())]) };
+      if (!(await provide(repoRoot, dir, installer)).ok) return inconclusive;
       const commands = focusedCommands(command, dir, request.paths);
       if (!commands) return inconclusive;
       // Use a fresh daemon reservation even if the daemon inherited an outer runner token.
       return await withFreshCommandLease("vitest run", () => withRepositoryLease(dir, async () => {
         if (!await atCommit(workerTree)) return inconclusive;
-        if (await npmDependencyManifestChanged(dir, taskBase)) {
-          const installed = await shell(npmDependencyInstallCommand(dir), repoRoot, remaining(), false, { signal });
-          if (installed.code !== 0) return inconclusive;
-        }
         if (dependencyLinkRefusal(dir) || !request.paths.every(path => regularInCheckout(dir, path))) return inconclusive;
 
         const nonce = randomUUID();

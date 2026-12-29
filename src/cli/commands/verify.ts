@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { allAdapters, discoverChannelIdentities, discoverChannels, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
 import { globalConfigDir, loadConfigWithMode, parseVerifyOverlay, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig, type VerifyOverlay, type VerifyOverlayRecord } from "../../config/config.js";
-import { captureBaseline, commandIdentity, staleFileCountCommands, unlistedCommands, withReplacedPackages, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
+import { captureBaseline, commandIdentity, OUTDATED, staleFileCountCommands, unlistedCommands, withReplacedPackages, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
 import { getVerdictStore, lockfileKeyBytes, runnerInputsHash } from "../../gates/cache.js";
 import { gateReviewerFloor, modelProvider } from "../../gates/review.js";
 import { runGates, testCommandForFiles } from "../../gates/run-gates.js";
@@ -21,11 +21,13 @@ import { exclusionCollector } from "../../route/preference.js";
 import { effectiveReviewPool } from "../../route/seat-resolver.js";
 import { executionSignal, pastStopping, throwIfStopped, withoutExecutionBudget } from "../../run/execution-budget.js";
 import { assertCheckoutRefStore } from "../../run/git-trust.js";
-import { addDetachedWorktree, gitSync, linkNodeModules, pythonProject, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
+import { addDetachedWorktree, dependencyLinkRefusal, gitSync, linkNodeModules, pythonProject, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
 import {
   decidedOn, effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
   supersedeContainment, type JournalEvent, type OwedCheck, type OwedFold, type OwedSupersede,
 } from "../../run/journal.js";
+import { installerOf, outdatedIn, provide, type Provided, removeInstallations } from "../../run/installation.js";
+import { INSTALLS } from "../../run/dependency-paths.js";
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
 import { withApprovalRecoveryLock } from "../../run/lock.js";
 import { defaultBase, repositoryGap } from "../repository-gap.js";
@@ -73,6 +75,9 @@ export function parseCriteria(text: string): AcceptanceItem[] {
 // verify models the author as a "human" vendor channel — resolvable, excludes nothing real.
 export const HUMAN_CHANNEL: BillingChannel = { adapter: "human", vendor: "human", model: "human", channel: "sub", tier: "frontier" };
 export const HUMAN_AUTHOR: Assignment = { adapter: "human", model: "human", channel: "sub", tier: "frontier" };
+
+/** The checkout of the merge-base could not be given the installed packages. */
+class NoPackages extends Error {}
 
 // The battery's own dirty-worktree refusal, mirrored from run-gates.ts:220-232 — that check lives in
 // a closure this command cannot reach, and verify may not reshape it. run-gates stays the authority:
@@ -920,6 +925,10 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // captures no base suite; its gate reads only timing, sourced under contract C inside the lease. See failedAtBase for a red one.
   const manifested = !values.baseline && leased.length > 0 && isVitestTestCommand(commands.test!, cwd);
   const replaced = values.baseline ? undefined : replacedPackages(cwd, mergeBase, noLazy);
+  // v2.57.0: the merge-base gets the packages that it names, and this checkout runs with those that are there.
+  const old = Object.keys(commands).length ? outdatedIn(cwd) : undefined;
+  const first = old && `${old.said}. Run ${old.command}: a check can fail or pass only because of that`;
+  if (first) console.error(`verify: ${first}`);
   // A prior verdictless capture is announced before any gate runs, whichever phase will recapture it.
   if (!values.baseline) {
     for (const subset of manifested ? [cheapCommands] : [cheapCommands, suiteCommands]) {
@@ -929,9 +938,9 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     }
   }
 
-  /** v2.51.0: the base runs with the packages that are installed for the branch. */
-  const withOwnPackages = (baseline: Baseline): Baseline => replaced === undefined ? baseline
-    : { ...baseline, commands: Object.fromEntries(Object.entries(baseline.commands).map(([name, entry]) => [name, withReplacedPackages(entry, replaced.file)])) };
+  /** v2.51.0: the base ran with packages that are installed for the branch. `file` is where the branch replaces one of them. */
+  const withOwnPackages = (baseline: Baseline, file: string | undefined): Baseline => file === undefined ? baseline
+    : { ...baseline, commands: Object.fromEntries(Object.entries(baseline.commands).map(([name, entry]) => [name, withReplacedPackages(entry, file)])) };
 
   async function baselineFor(subset: Record<string, string>): Promise<Baseline> {
     if (values.baseline) return JSON.parse(readFileSync(values.baseline, "utf8")) as Baseline;
@@ -965,7 +974,9 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
         console.error(`verify: cached baseline for ${unlisted.join(", ")} was taken before tickmarkr read the failed tests by name; it will be recaptured`);
         cached = undefined;
       }
-      const uncompared = cached && !cached.packagesCompared ? names.filter((name) => cached!.commands[name]?.exitCode) : [];
+      // What it forgives, it forgives with the packages that are named.
+      if (cached && old?.old && names.some((name) => cached!.commands[name]?.exitCode)) return withOwnPackages(cached, `${OUTDATED}${old.old.lockfile}`);
+      const uncompared = cached && cached.packagesCompared !== 3 ? names : [];
       if (uncompared.length) {
         console.error(`verify: cached baseline for ${uncompared.join(", ")} was taken before tickmarkr compared the packages of the branch and the base; it will be recaptured`);
         cached = undefined;
@@ -974,10 +985,10 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     }
     if (cached) {
       if (!routed) console.error(`verify: reusing cached baseline for ${mergeBase.slice(0, 12)} (${names.join(", ")}${diagnostics ? `: ${cachePath}` : ""})`);
-      return withOwnPackages(cached);
+      return withOwnPackages(cached, cached.replacedIn);
     }
     if (!routed) console.error(`verify: capturing baseline at merge-base ${mergeBase.slice(0, 12)} for ${names.join(", ")}${diagnostics ? ` (cached by base, lockfile, command and effective runner hashes at ${cachePath})` : ""}`);
-    return atBase(async (baseDir) => {
+    return atBase(async (baseDir, { replacedIn, incomplete }) => {
       const baseline = await captureBaseline(baseDir, subset, { priors });
       if (baseline.refusal) return baseline;
       throwIfStopped();
@@ -989,15 +1000,17 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
         writeFileSync(verdictlessMarker, JSON.stringify({ base: mergeBase, commands: missing, measurements }) + "\n");
         rmSync(cachePath, { force: true });
       } else {
-        writeFileSync(cachePath, JSON.stringify({ ...baseline, packagesCompared: true } satisfies Baseline, null, 2));
+        // Once the packages of the base can be installed again, a base that failed without them says more. What old packages say holds for no others.
+        if (!old?.old && (!incomplete || Object.values(baseline.commands).every((entry) => !entry.exitCode))) writeFileSync(cachePath, JSON.stringify({ ...baseline, packagesCompared: 3, ...(replacedIn === undefined ? {} : { replacedIn }) } satisfies Baseline, null, 2));
         rmSync(verdictlessMarker, { force: true });
       }
-      return withOwnPackages(baseline);
+      return withOwnPackages(baseline, replacedIn);
     });
   }
 
-  /** Runs something in a checkout of the merge-base and removes that checkout. */
-  async function atBase<T>(run: (baseDir: string) => Promise<T>): Promise<T> {
+  /** Runs something in a checkout of the merge-base and removes that checkout. `replacedIn`: the file in which the branch replaces a package that this
+   * checkout has only as the branch does. `incomplete`: its own packages could not be installed now. */
+  async function atBase<T>(run: (baseDir: string, packages: { replacedIn?: string; incomplete: boolean }) => Promise<T>): Promise<T> {
     // Unleased captures of the SAME checkout overlap, so each owns a unique base worktree and removes
     // only its own. A later sweep requires the matching local Git registration and a clean checkout.
     for (const entry of readdirSync(stateDir)) {
@@ -1013,10 +1026,16 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       const added = await addDetachedWorktree(cwd, baseDir, mergeBase);
       if (added.code !== 0) throw new Error(`command failed (${added.code}): git worktree add --detach '${baseDir}' '${mergeBase}'\n${added.stderr || added.stdout}`);
       markScratch(cwd, baseDir, "verify-base", mergeBase);
-      linkNodeModules(cwd, baseDir, { force: true });
-      return await run(baseDir);
+      // With old packages here nothing of the base is forgiven, so it needs no others.
+      const outdated = old?.old && `${OUTDATED}${old.old.lockfile}`, installs = join(stateDir, INSTALLS);
+      const provided: Provided = outdated ? { ok: false, cause: "links", error: "" } : await provide(cwd, baseDir, installerOf(cwd, installs));
+      if (!provided.ok && provided.cause !== "links") console.error(`verify: the packages that merge-base ${mergeBase.slice(0, 7)} names cannot be installed, so its tests run with those of this checkout. ${provided.error}`);
+      if (!provided.ok && !linkNodeModules(cwd, baseDir, { force: true })) throw new NoPackages(`the checkout of the merge-base has no installed packages: ${(dependencyLinkRefusal(baseDir) ?? "no link can be made").replace(/^.*?(?=tickmarkr could not give)/s, "")}`);
+      const own = provided.ok ? provided.installation?.folders ?? [] : [];
+      return await run(baseDir, { replacedIn: outdated ?? (replaced && (own.length ? replacedPackages(cwd, mergeBase, noLazy, own) : replaced)?.file), incomplete: outdated !== undefined || (!provided.ok && provided.cause === "environment") });
     } finally {
       await withoutExecutionBudget(() => removeWorktree(cwd, baseDir));
+      await removeInstallations(cwd, join(stateDir, INSTALLS));
     }
   }
 
@@ -1031,8 +1050,8 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       return undefined;
     }
     if (!files.length) return undefined;
-    if (replaced !== undefined) return { entry: { fingerprints: [], replacedPackages: replaced.file } };
-    return atBase(async (baseDir) => {
+    return atBase(async (baseDir, { replacedIn }) => {
+      if (replacedIn !== undefined) return { entry: { fingerprints: [], replacedPackages: replacedIn } };
       const there = files.filter((file) => existsSync(join(baseDir, file)));
       if (!there.length) return undefined;
       console.error(`verify: a test failed in ${files.length === 1 ? files[0] : `${files.length} files`}; running ${files.length === 1 ? "it" : there.length === files.length ? "them" : `the ${there.length} that exist there`} at merge-base ${mergeBase.slice(0, 12)} to see what failed before`);
@@ -1068,7 +1087,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     result: { ok: true, summary: "standalone verify — no worker claims to trust", deviations: [], raw: "" },
     author, authorChannels: recordedAuthorChannels, ...(carriedAuthors.length ? { carriedAuthors } : {}), commands, baseline, channels, modelAuthExclusions: reviewModelAuthExclusions, ...(judgeChannels ? { judgeChannels } : {}), adapters, cfg,
     evidence: options.evidence,
-    verificationScope: "standalone", ...(manifested || values.baseline ? { baseTests: failedAtBase } : {}), testProof, artifactDir, stateDir: stage.stateDir,
+    verificationScope: "standalone", ...(old?.old ? { installed: old.said } : {}), ...(manifested || values.baseline ? { baseTests: failedAtBase } : {}), testProof, artifactDir, stateDir: stage.stateDir,
     ...(reviewerKey !== undefined ? { reviewHead: head } : {}),
     onGate: async (e) => {
       throwIfStopped(); // before a stopped gate is announced as red
@@ -1128,7 +1147,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
           if (!routed) console.error(ceilingLine(ceiling));
           rows = (await gateRun(leased, manifestedBaseline(ceiling))).map((row) => manifestedRow(row, ceiling, cachePath, mergeBase));
         } else {
-          const baseline = await baselineFor(suiteCommands);
+          const baseline = await baselineFor(suiteCommands).catch((error: unknown): Baseline => { if (error instanceof NoPackages) return { commands: {}, refusal: error.message }; throw error; });
           // The earlier gates already answered: a refused suite baseline is the test gate's red, and it
           // joins their rows in the one verdict and artifact rather than discarding them.
           if (baseline.refusal) return [{ gate: "test", pass: false, details: baseline.refusal, meta: { infra: true, classification: "infra", retryable: false, kind: "workspace-dependency" } }];
@@ -1362,7 +1381,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     green, range: `${mergeBase.slice(0, 12)}..${head.slice(0, 12)}`,
     artifact: artifactAvailability === "available" ? artifactPath : undefined,
     verbose: values.verbose, gates, recordRefused: !!dischargeRefusal,
-    disabledAcceptance: values["no-acceptance"],
+    disabledAcceptance: values["no-acceptance"], first,
   });
   if (configOverlay) lines.push(overlayLine(configOverlay));
   // A passing battery does not mean the requested proof was recorded. Lead with

@@ -9,11 +9,10 @@ import {
 } from "./lease.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants as osConstants, homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { isDeepStrictEqual } from "node:util";
 import { shq } from "../adapters/types.js";
 import { tickmarkrDir } from "../graph/graph.js";
 import { ROUTING_ENV_SEAMS } from "../route/router.js";
@@ -21,8 +20,10 @@ import { HERDR_CONTROL_VARS, HOST_SESSION_VARS, SEAT_MARKER_ENV } from "../drive
 import { agentEnv, agentShellCommand, isAgentEnv } from "../drivers/agent-env.js";
 import { hasPython, pythonCheckoutEnv, pythonCheckoutExport } from "./python-checkout.js";
 import { titleEnvironment } from "./title-environment.js";
+import { type DependencyLink, givenLinks, inventoryLinks, isGiven } from "./dependency-inventory.js";
+import { hasInstalled, linkDependencies } from "./dependency-links.js";
+import { GIVEN, isLeft, packagesOf } from "./dependency-paths.js";
 import { isRegisteredWorktree, pathPresent, withBranchSafety, WorktreePathExistsError } from "./worktree-quarantine.js";
-import { npmLockKeeps } from "./npm-range.js";
 import { assertGitTrust, GitTrustRefusal, ownGitPin, protectedGitEnv, trustedCommonDir, type DetachedAddCapability, type OwnGitCapability, type TrustedStoreCapability, type WorktreeRollback } from "./git-trust.js";
 
 export { ROUTING_ENV_SEAMS };
@@ -1457,105 +1458,6 @@ async function dropWorktreeHeld(store: string, { dir, branch }: WorktreeRollback
   if (failed.length) throw new Error(`cleanup of ${dir} through ${store} failed: ${failed.join("; ")}`);
 }
 
-const NPM_DEPENDENCY_MANIFESTS = ["package.json", "package-lock.json", "npm-shrinkwrap.json"];
-const NPM_DEPENDENCY_GROUPS = ["peerDependencies", "devDependencies", "dependencies", "optionalDependencies"] as const;
-
-// Only the groups consumed by the install below matter in package.json; publishing metadata must
-// not re-provision dependencies. Lockfiles still compare byte-for-byte, including untracked files.
-export async function npmDependencyManifestChanged(cwd: string, baselineRef: string): Promise<boolean> {
-  const lockfiles = NPM_DEPENDENCY_MANIFESTS.slice(1).map(shq).join(" ");
-  const diff = await shGit(`git diff --quiet ${shq(baselineRef)} -- ${lockfiles}`, cwd);
-  if (diff.code === 1) return true;
-  if (diff.code !== 0) {
-    throw new Error(`dependency manifest comparison failed (${diff.code}): ${diff.stderr || diff.stdout}`);
-  }
-  const untracked = await shGit(`git ls-files --others --exclude-standard -- ${NPM_DEPENDENCY_MANIFESTS.map(shq).join(" ")}`, cwd);
-  if (untracked.code !== 0) {
-    throw new Error(`dependency manifest comparison failed (${untracked.code}): ${untracked.stderr || untracked.stdout}`);
-  }
-  if (untracked.stdout.trim().length > 0) return true;
-  const baseline = await shGit(`git show ${shq(`${baselineRef}:package.json`)}`, cwd);
-  const manifestPath = join(cwd, "package.json");
-  if (baseline.code !== 0) return existsSync(manifestPath);
-  try {
-    const before = JSON.parse(baseline.stdout) as Record<string, unknown>;
-    const after = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-    return NPM_DEPENDENCY_GROUPS.some((group) => !isDeepStrictEqual(before[group], after[group]));
-  } catch { return true; }
-}
-
-interface NpmDependencyLock {
-  lockfileVersion?: number;
-  packages?: Record<string, { name?: string; version?: string }>;
-  dependencies?: Record<string, { name?: string; version?: string }>;
-}
-
-function npmDependencyLock(cwd: string): NpmDependencyLock | undefined {
-  // npm gives shrinkwrap precedence even when package-lock.json contains a matching entry.
-  for (const file of ["npm-shrinkwrap.json", "package-lock.json"]) {
-    try {
-      try { lstatSync(join(cwd, file)); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-      const lock: unknown = JSON.parse(readFileSync(join(cwd, file), "utf8"));
-      if (!lock || typeof lock !== "object" || Array.isArray(lock)) throw new Error("expected a JSON object");
-      return lock as NpmDependencyLock;
-    } catch (error) {
-      throw new Error(`dependency install failed: ${file} unreadable — ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  return undefined;
-}
-
-// npm reifies a worktree's node_modules symlink as a private directory, which makes a successful
-// install disappear at worktree cleanup. Build positional specs from the attempt manifest so the
-// daemon can install them at the main repo root (the provisioned link's target) without saving them
-// into that baseline manifest. Pin registry specs only when npm would keep the attempt's locked
-// version for that range or tag (aliases use their own range). Let npm read the repository lock
-// to retain its transitive versions. `--no-save` leaves both root files untouched.
-// `--install-links` packs file: dependencies before the attempt is removed.
-export function npmDependencyInstallCommand(cwd: string): string {
-  const manifestPath = join(cwd, "package.json");
-  const manifest = existsSync(manifestPath)
-    ? JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>
-    : {};
-  const lock = npmDependencyLock(cwd);
-  const dependencies: Record<string, string> = {};
-  for (const key of NPM_DEPENDENCY_GROUPS) {
-    const group = manifest[key];
-    if (!group || typeof group !== "object" || Array.isArray(group)) continue;
-    for (const [name, spec] of Object.entries(group)) {
-      if (typeof spec === "string") dependencies[name] = spec;
-    }
-  }
-  const specs = Object.entries(dependencies).map(([name, rawSpec]) => {
-    let spec = rawSpec;
-    if (spec.startsWith("file:")) spec = `file:${resolve(cwd, spec.slice("file:".length))}`;
-    else if (spec.startsWith("./") || spec.startsWith("../")) spec = resolve(cwd, spec);
-    else {
-      const entry = lock?.lockfileVersion === 1 ? lock.dependencies?.[name]
-        : lock?.lockfileVersion === 2 || lock?.lockfileVersion === 3 ? lock.packages?.[`node_modules/${name}`] : undefined;
-      if (typeof entry?.version === "string") {
-        if (spec.startsWith("npm:")) {
-          const alias = spec.slice(4);
-          const separator = alias.lastIndexOf("@");
-          const packageName = separator > 0 ? alias.slice(0, separator) : alias;
-          const range = separator > 0 ? alias.slice(separator + 1) || "*" : "*";
-          // v1 records aliases in version itself; v2/v3 record the real package's name separately.
-          const locked = entry.version.startsWith("npm:") ? entry.version.slice(entry.version.lastIndexOf("@") + 1) : entry.version;
-          if (npmLockKeeps(range, locked)) {
-            spec = entry.version.startsWith("npm:") ? entry.version : `npm:${entry.name ?? packageName}@${entry.version}`;
-          }
-        } else if (!/[:/\\]/.test(spec) && npmLockKeeps(spec, entry.version)) spec = entry.version;
-      }
-    }
-    return shq(`${name}@${spec}`);
-  });
-  return [
-    "npm install --no-save --no-audit --no-fund --install-links",
-    ...specs,
-  ].join(" ");
-}
-
 export async function gitHead(cwd: string): Promise<string> {
   return (await shGitOk("git rev-parse HEAD", cwd)).trim();
 }
@@ -1787,7 +1689,7 @@ async function createWorktreeHeld(repo: string, branch: string, baseRef: string)
 // Idempotent (appends only when no entry exists) and best-effort, like the link itself.
 // v2.6.7 T4 (W1): the common dir is the independently derived one (trustedCommonDir), never what a
 // seat-writable commondir names — a redirected commondir never receives the write.
-function excludeNodeModules(dir: string): void {
+export function excludeNodeModules(dir: string): void {
   try {
     lstatSync(join(dir, ".git")); // only the checkout itself, never an enclosing repository
     const gitDir = trustedCommonDir(dir);
@@ -1799,42 +1701,14 @@ function excludeNodeModules(dir: string): void {
   } catch { /* not a git checkout (bare tmpdir in tests) — never fail provisioning over the exclude */ }
 }
 
-export interface DependencyLink {
-  /** Package link, relative to node_modules (including @scope/name). */
-  link: string;
-  target: string;
-  classification: "worktree" | "node_modules" | "outside";
-}
-
+export type { DependencyLink };
 /** Inventory only package-level links; never descend into installed packages. */
-export function inventoryDependencyLinks(worktree: string): DependencyLink[] {
-  const dependencyPath = join(worktree, "node_modules");
-  try { lstatSync(dependencyPath); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  const root = realpathSync(worktree);
-  const dependencies = realpathSync(dependencyPath);
-  const inside = (parent: string, target: string): boolean => {
-    const rel = relative(parent, target);
-    return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
-  };
-  const links: DependencyLink[] = [];
-  const inspect = (link: string): void => {
-    const path = join(dependencies, link);
-    if (!lstatSync(path).isSymbolicLink()) return;
-    const target = realpathSync(path);
-    links.push({ link, target, classification: inside(root, target) ? "worktree"
-      : inside(dependencies, target) ? "node_modules" : "outside" });
-  };
-  for (const entry of readdirSync(dependencies).sort()) {
-    inspect(entry);
-    if (entry.startsWith("@") && statSync(join(dependencies, entry)).isDirectory()) {
-      for (const child of readdirSync(join(dependencies, entry)).sort()) inspect(join(entry, child));
-    }
-  }
-  return links;
-}
+export const inventoryDependencyLinks = (worktree: string): DependencyLink[] => inventoryLinks(worktree, gitSync);
+/** v2.55.0: the folders of a checkout, below the first, that have a package.json in Git. */
+export const foldersOfPackages = (dir: string): string[] => packagesOf(dir, gitSync);
+/** v2.55.0: every link that the harness set there, for a check that a test left them alone. */
+export const provisionedLinks = (worktree: string): Map<string, string> => givenLinks(worktree, gitSync);
+export { isGiven };
 
 /** Shared pre-command refusal; unreadable inventories cannot establish isolation either. */
 export function dependencyLinkRefusal(worktree: string): string | undefined {
@@ -1842,28 +1716,16 @@ export function dependencyLinkRefusal(worktree: string): string | undefined {
     const outside = inventoryDependencyLinks(worktree).filter(link => link.classification === "outside");
     if (!outside.length) return undefined;
     return "infra: OBS-1118 refusing verification: dependency links resolve outside the worktree and real node_modules:\n"
-      + outside.map(({ link, target }) => `node_modules/${link} -> ${target}`).join("\n");
+      + outside.map(({ link, target }) => `${join("node_modules", link)} -> ${target}`).join("\n");
   } catch (error) {
     return `infra: OBS-1118 refusing verification: cannot inventory dependency links in ${worktree}: ${String(error)}`;
   }
 }
 
 export function linkNodeModules(repo: string, dir: string, { force = false } = {}): boolean {
-  const src = join(repo, "node_modules");
-  const dest = join(dir, "node_modules");
-  if (!existsSync(src)) return true; // nothing provisioned to link — correct state is no link (OBS-27 best-effort)
+  if (!hasInstalled(repo, dir, gitSync) && !(force && isLeft(join(dir, "node_modules")))) return true; // nothing provisioned to link — correct state is no link (OBS-27 best-effort)
   excludeNodeModules(dir); // OBS-78: the link must never be stageable in this worktree
-  try {
-    if (lstatSync(dest).isSymbolicLink() && readlinkSync(dest) === src) return true; // already the provisioned link
-  } catch { /* dest absent — fall through to create */ }
-  if (!force && existsSync(dest)) return false; // lenient provisioning (OBS-41): never clobber an existing entry
-  try {
-    rmSync(dest, { recursive: true, force: true }); // force tolerates absent; clears a wrong link / real dir / file
-    symlinkSync(src, dest, "dir");
-    return true;
-  } catch {
-    return false;
-  }
+  return linkDependencies(repo, dir, force, gitSync);
 }
 
 // OBS-47: the worktree layout the harness provisions, stated in the worker prompt so cheap-tier workers
@@ -1872,6 +1734,13 @@ export function linkNodeModules(repo: string, dir: string, { force = false } = {
 // worker from spending an attempt on environment repair.
 export const WORKTREE_LAYOUT_CONTRACT = `## Worktree layout contract (harness-provisioned — do not modify)
 - node_modules is a symlink into the main repo's node_modules, provisioned by tickmarkr. Never commit, delete, or replace it — the harness re-asserts this link before gates run, so modifying it cannot help and may fail your attempt.`;
+
+/** v2.55.0: the same with what holds in this worktree. */
+export const worktreeLayoutContract = (dir: string): string => existsSync(join(dir, "node_modules", GIVEN)) && !lstatSync(join(dir, "node_modules")).isSymbolicLink()
+  ? `${WORKTREE_LAYOUT_CONTRACT}\n- Here it is a folder of such symlinks. The project's own packages lead to this worktree.${addingPackages(dir)}` : `${WORKTREE_LAYOUT_CONTRACT}${addingPackages(dir)}`;
+/** v2.56.0: what holds for a worktree does not say how a task changes its packages. */
+const addingPackages = (dir: string): string => ["package.json", "pnpm-workspace.yaml"].some((file) => existsSync(join(dir, file)))
+  ? "\n- To add, update or remove a package, use this project's own package manager here, for example `npm install --ignore-scripts <name>` or `pnpm add --ignore-scripts <name>`, and commit package.json together with the lockfile. Leave out install scripts as shown, since one of them can change the Git hooks of the repository (Yarn 2 or later: `--mode=skip-build`). If a package does not work without its own script, run that alone, for example `npm rebuild <package>`. It changes this worktree only, even where a link becomes a folder. If you cannot reach the registry, edit package.json alone and say so. Before the gates run, the harness installs what the committed files name." : "";
 
 /** A declared patch this probe could not find in the target's history, with the paths it touched. */
 export interface MissingDeclaredPatch { commit: string; paths: string[]; merge: boolean }

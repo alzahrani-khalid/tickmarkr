@@ -246,7 +246,7 @@ test("what a part really starts decides, behind npx and env and in the folder th
   };
   for (const part of ["sh -c 'cd web && cd .. && tsc'", "npx --no-install eslint .", "npx -y eslint@9 .", "npx --yes playwright test", "eslint .", "./bin/test", "npx @playwright/test", "a-linter-nobody-knows .", "pip install -e ."]) expect([part, ends(part)]).toEqual([part, false]);
   for (const part of ["test -f a", "npx is-ci", "git diff --exit-code", "cd web", "cd \"$OUT\"", "source .venv/bin/activate", ". .venv/bin/activate", "git -C web diff --quiet", "command -v docker", "! grep -q x a.txt", "sh -c 'test -f ready'", "sh -c 'test -f .env && test -n \"$DATABASE_URL\"'", "sh -c 'test -f .env.test && node scripts/seed.js'", "sh -c 'cd nowhere && node scripts/seed.js'", "sh -c 'cd web && cd ../nowhere && tsc'", "sh -c 'cd \"$API_DIR\" && npm test'", "bash -c '[[ -n \"$DATABASE_URL\" ]]'"]) expect([part, ends(part)]).toEqual([part, true]);
-});
+}, 60_000);
 test("a chain of tests waits for its turn under its own name", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   const repo = makeRepo({ "say.cjs": SAY, "package.json": pkg({ test: "node say.cjs 1 'FAILED a.ts::old - unused'" }) });

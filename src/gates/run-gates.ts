@@ -212,12 +212,16 @@ export interface GateContext {
    * and no stale-proof replacement job: a stale green fails closed instead. */
   singleExecution?: true;
   verificationScope?: VerificationScope;
+  /** v2.57.0: see GateEnvironmentInput. */
+  installed?: string;
   testProof?: typeof UNCONFIGURED_PROOF;
   /** A recorded test intent that no longer matches (mismatch, drift): a commandless test is refused, never skipped green. */
   testIntentRefusal?: string;
   worktree: string;
   /** Only the daemon may clear preserved seat litter from its own task checkout. */
   ownsWorktree?: true;
+  /** v2.56.0: why the packages that this change names cannot be installed. No command can say anything without them. */
+  missingPackages?: string;
   baseRef: string;
   result: WorkerResult;
   author: Assignment;
@@ -1020,6 +1024,16 @@ export async function runGates(
     results.push(result);
     return { results: projectResults(), commits: [] };
   }
+  if (ctx.missingPackages !== undefined) {
+    const gate = GATE_NAMES.find(g => task.gates.includes(g)) ?? "build";
+    const result = await withTestTree({ gate, pass: false, details: `the packages that this change names cannot be installed, so nothing was checked. ${ctx.missingPackages}`, meta: { kind: "dependency-install" } });
+    await noBuild("refused", "the packages of this change cannot be installed");
+    checkNodeRuntimes();
+    await ctx.onGate?.({ phase: "end", gate, result });
+    checkNodeRuntimes();
+    results.push(result);
+    return { results: projectResults(), commits: [] };
+  }
   const stateDir = ctx.stateDir ?? resolveStateDir(ctx.worktree, ctx.artifactDir);
   const verdictStore = getVerdictStore(stateDir);
   // R41: the verification protocol and the EFFECTIVE npm lifecycle policy measured for THIS
@@ -1528,6 +1542,7 @@ export async function runGates(
     worktree: ctx.worktree,
     gate: "test",
     scope: ctx.verificationScope,
+    installed: ctx.installed,
     command: ctx.commands.test!,
     baseline: ctx.baseline,
     selectedSet: undefined,
@@ -1627,6 +1642,7 @@ export async function runGates(
           worktree: ctx.worktree,
           gate: g,
           scope: ctx.verificationScope,
+          installed: ctx.installed,
           command: cmd,
           baseline: ctx.baseline,
           selectedSet: g === "test" ? selected : undefined,

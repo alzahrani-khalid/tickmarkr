@@ -1,6 +1,6 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { SubprocessDriver } from "../../../src/drivers/subprocess.js";
 import { graphDefinitionHash, loadGraph } from "../../../src/graph/graph.js";
 import { formatSummary, runDaemon, type RunOptions } from "../../../src/run/daemon.js";
@@ -33,6 +33,20 @@ const projectWith = (action: () => void) => Object.assign(new SubprocessDriver()
   async project(taskId: string, state: string) {
     if (taskId === "T1" && state === "in-progress") action();
   },
+});
+
+test("a signal ends a check that is running, and the caller hears of the stop after everything is ended", async () => {
+  const { repo, fake } = setupRepo([T("T1", { files: ["work.txt"] })], {
+    tasks: { T1: [{ shell: `echo work > work.txt && ${COMMIT} work`, result: { ok: true, summary: "work" } }] },
+  }, `gates:\n  build: ${JSON.stringify("[ ! -f work.txt ] || { echo $$ > \"$(git rev-parse --git-common-dir)/check.pid\"; sleep 600; }")}\n`);
+  const pid = join(repo, ".git/check.pid"), order: string[] = [];
+  const watching = setInterval(() => { if (existsSync(pid) && readFileSync(pid, "utf8").trim()) { clearInterval(watching); process.emit("SIGTERM", "SIGTERM"); } }, 50);
+  try {
+    await expect(runDaemon(repo, { adapters: [fake], runId: "run-stopped-check", approvalWindowMs: 0, exit: (code) => { order.push(`exit ${code}`); } })
+      .catch((error: Error) => { order.push(error.message); throw error; })).rejects.toThrow("terminated by SIGTERM");
+  } finally { clearInterval(watching); }
+  expect(order).toEqual(["exit 143", "terminated by SIGTERM"]);
+  await vi.waitFor(() => expect(() => process.kill(-Number(readFileSync(pid, "utf8")), 0)).toThrow());
 });
 
 test("a task that failed by itself before dispatch stays closed to a retry of failed tasks, also in an engagement that was stopped later", async () => {

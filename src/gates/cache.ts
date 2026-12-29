@@ -1,7 +1,7 @@
 import { nodeVersions, readNodeRuntimes, sameNodeVersions, type NodeVersions } from "../run/node-runtime.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Baseline } from "./baseline.js";
 import type { GateResult } from "./types.js";
@@ -137,6 +137,8 @@ export interface GateEnvironmentInput {
   capacity?: RunCapacity;
   selectedSet?: readonly string[];
   scope?: VerificationScope;
+  /** v2.57.0: how the installed packages differ from those that the lockfile names. A verdict with them holds for no others. */
+  installed?: string;
   /** R41: the verification protocol + runner lifecycle policy; defaults to this process's. */
   verification?: VerificationProtocol;
 }
@@ -162,13 +164,7 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
   const verification = env.verification ?? verificationProtocol(process.env, env.worktree ?? process.cwd());
   // Admitted links still affect resolution. Normalize against the classified root so relocating
   // an otherwise identical checkout (including its dependency store) preserves the identity.
-  const resolution = env.worktree ? inventoryDependencyLinks(env.worktree).map(({ link, target, classification }) => ({
-    link,
-    classification,
-    target: classification === "outside" ? target : relative(realpathSync(
-      classification === "worktree" ? env.worktree! : join(env.worktree!, "node_modules"),
-    ), target),
-  })).sort((a, b) => a.link < b.link ? -1 : a.link > b.link ? 1 : 0) : [];
+  const resolution = env.worktree ? inventoryDependencyLinks(env.worktree).map(({ link, place, classification }) => ({ link, classification, target: place })).sort((a, b) => a.link < b.link ? -1 : a.link > b.link ? 1 : 0) : [];
 
   // R41: the protocol and the EFFECTIVE lifecycle are IN the hashed payload, so every entry written
   // before this stamp — green or red — keys differently and is never answered; no store surgery is
@@ -188,6 +184,8 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
     ...(inPlainShell() ? { shell: "plain" } : {}),
     // Queue row 646: before 2.52.0, Python in a worktree could test the code of the main checkout.
     ...(env.worktree && pythonWorktreeExport(env.worktree) ? { python: "worktree" } : {}),
+    // Until 2.56.0 nobody knew. So no verdict from then is used again.
+    installed: env.installed ?? "as named",
   });
   const fingerprint = createHash("sha256").update(payload).digest("hex").slice(0, 16);
   return {
@@ -223,6 +221,7 @@ export async function computeVerificationIdentity(params: {
   command: string;
   baseline?: Baseline;
   selectedSet?: readonly string[];
+  installed?: string;
   capacity?: RunCapacity;
   tree?: string;
   lockfile?: string;
@@ -245,6 +244,7 @@ export async function computeVerificationIdentity(params: {
     nodeRuntime: params.nodeRuntime,
     gateNodeVersion: params.gateNodeVersion,
     scope: params.scope,
+    installed: params.installed,
     verification: params.verification,
   });
 

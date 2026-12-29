@@ -2,6 +2,31 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.57.0 — old packages
+
+2.55.0 and 2.56.0 were not published on their own. This version has their changes too; they are described below.
+
+- **Fixed:** after a pull without `npm install`, `tickmarkr verify` could be GREEN while the build and the tests failed. The base failed in the same way, so each failure was called an old one. Now the result is red, and a line says which package is old and what to run.
+- A run in such a checkout says the same, and goes on with the right packages in a folder of tickmarkr's own. Your main checkout stays as it is.
+- This works with npm, pnpm, Yarn and Bun. You do not have to change anything. The first `tickmarkr verify` after the update measures the base once more.
+
+## v2.56.0 — a task may add a package
+
+- **Fixed:** a task that adds, upgrades or removes a package had `npm install` run in your main checkout, also in a project with pnpm, Yarn or Bun. Now its packages are installed in a folder of tickmarkr's own, with your package manager, and your main checkout stays as it is. You do not have to change anything.
+- Two tasks can need different versions of a package, and a task that removes one no longer finds it.
+- **Behavior change:** after a run that changed packages, run your package manager's install once. The end of the run says so, and names a lockfile that the work did not bring up to date.
+- A package that cannot be installed goes back to the worker, with the words of the package manager. Without a network, the task waits for you instead.
+- **Fixed:** `tickmarkr verify` measured the base with the packages of your change. A failure that an upgrade causes was called an old one.
+- **Fixed:** after Ctrl-C, a check that a run had started went on in the background. Now it ends with the run.
+
+## v2.55.0 — monorepos
+
+- **Fixed:** in a monorepo with npm or Yarn workspaces, every check ended with "refusing verification: dependency links resolve outside the worktree". With pnpm and Bun, tests in a run said "Cannot find module". Each worktree now has links of its own: installed packages come from your main checkout, and the packages of your project from the worktree. You do not have to change anything.
+- An installed package that uses one of your packages gets the one of the worktree too, and so do programs in `node_modules/.bin`.
+- **Fixed:** a folder with its own `package.json` and `node_modules`, such as `frontend`, had no installed packages in a worktree.
+- **Fixed:** with pnpm 11 and later, each `pnpm test` in a worktree installed into your main checkout first. It no longer does.
+- **Fixed:** a package that is linked from another project, for example with `npm link` or `file:../shared`, stopped every check. It no longer does.
+
 ## v2.54.0 — adding a package is no longer too large
 
 - **Fixed:** a change that adds a package was refused as too large to review, because every line of the lockfile counted: `npm i -D jest` alone changes 137 KB of `package-lock.json`. tickmarkr now reads the lockfile, and the reviewer gets what it installs: 7 KB. This works for npm, pnpm, Yarn, Bun, uv, Poetry, PDM, Pipenv and Cargo.

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -156,6 +156,8 @@ describe("claudeCode.collectUsage — fail-open matrix + happy path", () => {
     // newest file (highest mtime) carries the usage we assert on
     for (let i = 0; i < 25; i++) {
       plantSession(cwd, [rec(cwd, T1, { input_tokens: 1, output_tokens: 0 })], [], `s${i}.jsonl`);
+      // Linux gives files that are written within a few milliseconds the same time, so the order says nothing (red Linux proof of 2.55.0).
+      utimesSync(join(slugDir(cwd), `s${i}.jsonl`), 1_000 + i, 1_000 + i);
     }
     plantSession(cwd, [rec(cwd, T3, { input_tokens: 500, output_tokens: 50 })], [], "zz-newest.jsonl");
     const u = collect(cwd, Date.parse(T3))!;

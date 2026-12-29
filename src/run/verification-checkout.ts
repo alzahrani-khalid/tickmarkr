@@ -9,8 +9,9 @@ import { join } from "node:path";
 import { shq } from "../adapters/types.js";
 import type { Baseline, GateEvidenceOptions } from "../gates/baseline.js";
 import { tickmarkrDir } from "../graph/graph.js";
-import { addDetachedWorktree, type AdmittedGateInvocation, dependencyLinkRefusal, type GateInvocationClose, inPlainShell, linkNodeModules, rawGitBytes, reflogWitness, removeWorktree, resolvedCapacity, shGit, SUITE_PARENT_ENV, withoutGitReplacements, WORKTREES_DIR } from "./git.js";
+import { addDetachedWorktree, type AdmittedGateInvocation, dependencyLinkRefusal, type GateInvocationClose, inPlainShell, provisionedLinks, rawGitBytes, reflogWitness, removeWorktree, resolvedCapacity, shGit, SUITE_PARENT_ENV, withoutGitReplacements, WORKTREES_DIR } from "./git.js";
 import { checkedAuthority } from "./git-trust.js";
+import { installerOf, provide } from "./installation.js";
 import type { Journal } from "./journal.js";
 import { COMMAND_LEASE_TOKEN_ENV, commandLeaseEnvironment, currentCommandLeaseToken, withCommandLease, withFreshCommandLease } from "./lease.js";
 import type { TipVerifyResult, verifyIntegrationTip } from "./merge.js";
@@ -255,7 +256,7 @@ export async function cancellableTipBattery(
 }
 
 /** C: a fresh detached checkout of `expected` whose HEAD reflog is established and validated before the battery. */
-export async function openVerificationCheckout(repo: string, expected: string, created: (dir: string) => void, candidateSignal?: AbortSignal):
+export async function openVerificationCheckout(repo: string, expected: string, created: (dir: string) => void, candidateSignal?: AbortSignal, installSignal = candidateSignal):
 Promise<{ ok: true; dir: string; h0: string[] } | { ok: false; leg: "setup" | "witness"; details: string; infra?: true }> {
   const parent = join(tickmarkrDir(repo), WORKTREES_DIR);
   requireDiskSpace(parent, "verify");
@@ -282,7 +283,9 @@ Promise<{ ok: true; dir: string; h0: string[] } | { ok: false; leg: "setup" | "w
   candidateSignal?.throwIfAborted();
   if (added.code !== 0) return { ok: false, leg: "setup", infra: true, details: `verification checkout setup failed (add: ${(added.stderr || added.stdout).trim()})` };
   markScratch(repo, dir, candidateSignal ? "candidate-verify" : "tip-verify", expected);
-  if (!linkNodeModules(repo, dir, { force: true })) return { ok: false, leg: "setup", infra: true, details: "verification checkout setup failed (node_modules link returned false)" };
+  const provided = await provide(repo, dir, installerOf(repo, undefined, installSignal));
+  installSignal?.throwIfAborted();
+  if (!provided.ok) return { ok: false, leg: "setup", infra: true, details: `verification checkout setup failed (packages: ${provided.error})` };
   const h0 = await (candidateSignal ? withoutGitReplacements(() => reflogWitness(dir, "HEAD")) : reflogWitness(dir, "HEAD"));
   if (h0.code !== 0 || h0.lines[0] !== expected) {
     const why = h0.code !== 0 ? `exit ${h0.code}` : h0.lines.length === 0 ? "no reflog" : `newest is ${short(h0.lines[0])}`;
@@ -371,9 +374,12 @@ export function candidateCheckoutWitness(dir: string, rawS: string, opening?: Ca
   if (!gitdir || (opening && gitdir !== opening.gitdir)) throw new Error("candidate checkout has no matching Git directory");
   const index = join(gitdir, "index");
   const log = join(gitdir, "logs", "HEAD");
-  const dependencies = join(root, "node_modules");
-  const dependencyTarget = lstatSync(dependencies, { throwIfNoEntry: false })?.isSymbolicLink()
-    ? realpathSync(dependencies) : undefined;
+  // The one link, or all of them in a monorepo.
+  const provisioned = (): string | undefined => {
+    const links = provisionedLinks(root), one = links.get(join(root, "node_modules"));
+    return links.size === 1 && one ? one : links.size ? `${links.size} links ${sha256(Buffer.from(JSON.stringify([...links])))}` : undefined;
+  };
+  const dependencyTarget = provisioned();
   const head = () => {
     if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== root || checkedAuthority(root)?.gitdir !== gitdir
       || !regularBytes(join(gitdir, "HEAD")).equals(Buffer.from(rawS + "\n"))) {
@@ -444,8 +450,7 @@ export function candidateCheckoutWitness(dir: string, rawS: string, opening?: Ca
         .update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
       if (actual !== oid) throw new Error(`candidate tracked bytes changed: ${path}`);
     }
-    if (state.dependencyTarget !== undefined
-      && (!lstatSync(dependencies, { throwIfNoEntry: false })?.isSymbolicLink() || realpathSync(dependencies) !== state.dependencyTarget)) {
+    if (state.dependencyTarget !== undefined && provisioned() !== state.dependencyTarget) {
       throw new Error("candidate dependency link changed");
     }
     const refusal = dependencyLinkRefusal(root);

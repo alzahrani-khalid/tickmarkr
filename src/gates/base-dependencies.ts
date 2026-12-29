@@ -25,8 +25,9 @@ function workspace(manifest: string | undefined, pnpm: string | undefined): (fol
 
 /** v2.51.0: the file in which HEAD replaces or drops a package that `base` uses. A checkout of the base runs with the packages that are
  * installed for HEAD, so what fails there can fail because of them. A package that HEAD only adds is none that the base knows.
- * No name stands for a comparison that failed. `key` tells one such change from another: what failed with these packages holds for no other branch. */
-export function replacedPackages(repo: string, base: string, noLazy = false): { file: string; key: string } | undefined {
+ * No name stands for a comparison that failed. `key` tells one such change from another: what failed with these packages holds for no other branch.
+ * `own`: the folders for which the base has packages of its own (installation.ts), as Node finds them. */
+export function replacedPackages(repo: string, base: string, noLazy = false, own: readonly string[] = []): { file: string; key: string } | undefined {
   const git = (...args: string[]): string => {
     const run = gitSync(repo, args, noLazy ? { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } } : {});
     if (run.status !== 0) throw new Error(`git ${args[0]} exited ${run.status}`);
@@ -84,7 +85,7 @@ export function replacedPackages(repo: string, base: string, noLazy = false): { 
   };
   /** A package.json counts where somebody installed it: at the root, in a part of the workspace, or beside packages of its own. A template does not. */
   const counts = (path: string): boolean => {
-    if (SAMPLES.test(path)) return false;
+    if (SAMPLES.test(path) || (ofNode(path) && own.includes(dirname(path) === "." ? "" : dirname(path)))) return false;
     if (ofNode(path)) return dirname(path) === "." || part(dirname(path)) || existsSync(join(repo, dirname(path), "node_modules"));
     return ofPython(path) || included().has(path);
   };
