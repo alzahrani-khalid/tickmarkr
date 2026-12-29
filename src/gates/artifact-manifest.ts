@@ -274,9 +274,12 @@ const SET_ASIDE_RECEIPT = /(?<=^|\n)set aside: regenerable capture ("(?:[^"\\\r\
 // R199: consume a complete JSON string before looking for the byte count and declaring glob.
 const DATA_FIXTURE_RECEIPT = /(?<=^|\n)set aside: data fixture ("(?:[^"\\\r\n]|\\.)*") — \d+ bytes withheld \(declared by gates\.dataFixtures /;
 
+// v2.54.0, row 218: what stands for the text of a lockfile.
+const LOCKFILE_RECEIPT = /(?<=^|\n)set aside: lockfile ("(?:[^"\\\r\n]|\\.)*") — \d+ bytes read\b/;
+
 /** The path named by a citable capture receipt, or null when there is none. */
 export function setAsideReceiptPath(section: string): string | null {
-  const fixture = DATA_FIXTURE_RECEIPT.exec(section)?.[1];
+  const fixture = (DATA_FIXTURE_RECEIPT.exec(section) ?? LOCKFILE_RECEIPT.exec(section))?.[1];
   if (fixture !== undefined) {
     try { return JSON.parse(fixture) as string; } catch { return null; }
   }
@@ -409,6 +412,8 @@ export function measureArtifactDiff(
   manifest: unknown = CAPTURE_ARTIFACT_MANIFEST,
   // The caller has projected these object-proven additions out of the Git patch.
   dataFixtures: ReadonlyMap<string, DataFixtureAdmission> = new Map(),
+  // Row 218: what each changed lockfile installs, for those that could be read whole.
+  lockfiles: ReadonlyMap<string, readonly string[]> = new Map(),
 ): ArtifactDiffMeasurement {
   const rawSections = diff.includes("diff --git ") ? diff.split(DIFF_SECTIONS) : [];
   const kindOnly = kindOnlyPaths(rawSections);
@@ -422,6 +427,15 @@ export function measureArtifactDiff(
     const validCapture = sameCaptureProducer(classifications);
     const producer = validCapture ? classifications[0] : undefined;
     const isKindOnly = paths.some((path) => kindOnly.has(path));
+    const installs = parsed && paths.length === 1 ? lockfiles.get(paths[0]!) : undefined;
+    if (parsed && installs) {
+      const bytes = Buffer.byteLength(parsed.lines.slice(parsed.minus).join("\n"), "utf8");
+      const compact = [...parsed.lines.slice(0, parsed.minus), `set aside: lockfile ${receiptString(paths[0]!)} — ${bytes} bytes read. What they install (the file itself has the rest):`,
+        ...installs.map((line) => `  ${line}`), ""].join("\n");
+      rendered.push(compact);
+      measurements.push({ paths, kind: "logic", reason: "lockfile", logicBytes: Buffer.byteLength(compact, "utf8"), captureBytes: 0 });
+      continue;
+    }
     if (!parsed || !validCapture || !producer || isKindOnly) {
       rendered.push(section);
       measurements.push({

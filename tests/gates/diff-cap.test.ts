@@ -112,7 +112,7 @@ describe("diff cap — OBS-48 zero-context metric", () => {
     expect(calls).toBe(0);
     expect(isDiffCapPark(r)).toBe(true);
     const prior = checkDiffCap("acceptance", forCap.length, CAP)!;
-    expect(r.details.endsWith(prior.details)).toBe(true);
+    expect(r.details).toContain(`${prior.details}; the largest: `);
     expect(r.meta).toEqual(prior.meta);
   });
 });

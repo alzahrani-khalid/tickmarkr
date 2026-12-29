@@ -37,6 +37,7 @@ import {
   type ArtifactDiffSection,
 } from "./artifact-manifest.js";
 import { quoteGitPath } from "./git-paths.js";
+import { readLockfiles } from "./lockfile-account.js";
 
 export {
   isProtectedEvidence,
@@ -176,6 +177,13 @@ function cappedReproducer(text: string): string {
 // OBS-48: cap on zero-context diff bytes (git diff -U0), not context-padded full diff — scattered
 // one-line hunks no longer trip at ~370 diff-bytes per changed line. Full diff still goes to the judge.
 const DIFF_CAP_REMEDY = "split the task, or raise gates.diffCap";
+/** Row 628: which files make the change large. */
+type Weight = { readonly path: string; readonly bytes: number };
+const heaviest = (weights: readonly Weight[]): Weight[] => [...weights].filter(({ bytes }) => bytes > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 3);
+/** Of two ranges that count together: a change that was taken back stands in one of them alone. */
+const together = (a: readonly Weight[] = [], b: readonly Weight[] = []): Weight[] =>
+  heaviest([...new Set([...a, ...b].map(({ path }) => path))].map((path) => ({ path, bytes: [...a, ...b].reduce((sum, one) => one.path === path ? sum + one.bytes : sum, 0) })));
+const naming = (weights: readonly Weight[] = []): string => weights.length ? `; the largest: ${weights.map(({ path, bytes }) => `${quoteGitPath(path)} (${bytes} bytes)`).join(", ")}` : "";
 
 /**
  * The paths this task's diff ACTUALLY touched. `-z` so a path carrying spaces or non-ASCII bytes is
@@ -215,10 +223,12 @@ export type TaskDiffMeasurement = {
   readonly logicBytes: number;
   /** UTF-8 bytes withheld by those receipts and charged to the larger cap. */
   readonly captureBytes: number;
+  /** Row 628: what weighs most, of the part a reader has to read and of the part set aside. */
+  readonly largest?: { readonly logic: readonly Weight[]; readonly capture: readonly Weight[] };
   readonly classifications: readonly ArtifactDiffSection[];
   readonly fullMeasurement: ArtifactDiffMeasurement;
   readonly capMeasurement: ArtifactDiffMeasurement;
-  readonly incremental?: Pick<TaskDiffMeasurement, "full" | "logicBytes" | "captureBytes">;
+  readonly incremental?: Pick<TaskDiffMeasurement, "full" | "logicBytes" | "captureBytes" | "largest">;
 };
 
 async function readTaskPatch(
@@ -242,12 +252,16 @@ async function readTaskPatch(
     shGitOk(`${gitDiff} -U0 ${range}${pathArgs}`, worktree),
   ]);
   const receipts = incremental ? undefined : fixtures;
-  const fullMeasurement = measureArtifactDiff(rawFull, undefined, receipts);
-  const capMeasurement = measureArtifactDiff(rawForCap, undefined, receipts);
+  const lockfiles = await readLockfiles(worktree, base, head, measureArtifactDiff(rawForCap).sections);
+  const fullMeasurement = measureArtifactDiff(rawFull, undefined, receipts, lockfiles);
+  const capMeasurement = measureArtifactDiff(rawForCap, undefined, receipts, lockfiles);
+  const logic = reviewableLogicDiff(capMeasurement.rendered);
+  const weights = (sections: readonly ArtifactDiffSection[], kind: "logicBytes" | "captureBytes"): Weight[] => heaviest(sections.map((section) => ({ path: section.paths.at(-1) ?? "", bytes: section[kind] })).filter(({ path }) => path));
   return {
+    largest: { logic: weights(measureArtifactDiff(logic).sections, "logicBytes"), capture: weights(capMeasurement.sections, "captureBytes") },
     full: fullMeasurement.rendered,
     forCap: capMeasurement.rendered,
-    logicBytes: Buffer.byteLength(reviewableLogicDiff(capMeasurement.rendered), "utf8"),
+    logicBytes: Buffer.byteLength(logic, "utf8"),
     captureBytes: capMeasurement.captureBytes,
     classifications: capMeasurement.sections,
     fullMeasurement,
@@ -299,12 +313,12 @@ export async function readReviewedDiffCommit(worktree: string, commit?: string):
   return object.code === 0 && object.stdout.trim() === "commit" ? commit : undefined;
 }
 
-export function checkDiffCap(gate: string, measured: number, cap: number, prefix = ""): GateResult | null {
+export function checkDiffCap(gate: string, measured: number, cap: number, prefix = "", largest?: readonly Weight[]): GateResult | null {
   if (measured <= cap) return null;
   return stampStructuredInfra({
     gate,
     pass: false,
-    details: prefix + `diff exceeds verifiable cap (${measured} > ${cap}) — ${DIFF_CAP_REMEDY}`,
+    details: prefix + `diff exceeds verifiable cap (${measured} > ${cap}) — ${DIFF_CAP_REMEDY}${naming(largest)}`,
     meta: {
       park: "diff-cap",
       parkKind: "diff-cap",
@@ -319,11 +333,11 @@ export function checkDiffCap(gate: string, measured: number, cap: number, prefix
 /** Apply the strict reviewable-logic cap and the finite, larger capture cap independently. */
 export function checkTaskDiffCaps(
   gate: string,
-  measured: Pick<TaskDiffMeasurement, "logicBytes" | "captureBytes">,
+  measured: Pick<TaskDiffMeasurement, "logicBytes" | "captureBytes" | "largest">,
   logicCap: number,
   prefix = "",
 ): GateResult | null {
-  const logicFail = checkDiffCap(gate, measured.logicBytes, logicCap, prefix);
+  const logicFail = checkDiffCap(gate, measured.logicBytes, logicCap, prefix, measured.largest?.logic);
   if (logicFail) return logicFail;
   const captureCap = captureDiffCapFor(logicCap);
   if (measured.captureBytes <= captureCap) return null;
@@ -331,7 +345,7 @@ export function checkTaskDiffCaps(
     gate,
     pass: false,
     details: prefix
-      + `captured artifact diff exceeds verifiable capture cap (${measured.captureBytes} > ${captureCap}) — ${DIFF_CAP_REMEDY}`,
+      + `captured artifact diff exceeds verifiable capture cap (${measured.captureBytes} > ${captureCap}) — ${DIFF_CAP_REMEDY}${naming(measured.largest?.capture)}`,
     meta: {
       park: "diff-cap",
       parkKind: "diff-cap",
@@ -1033,7 +1047,7 @@ async function reviewGateFresh(
   const diffCap = cfg.gates.diffCap ?? DEFAULT_DIFF_CAP;
   let priorBrief = priorMaterials.length ? `${renderPriorMaterials(priorMaterials)}\n\n` : "";
   let diffBrief = `## Diff\n\`\`\`diff\n${diff}\n\`\`\``;
-  let budget: Pick<TaskDiffMeasurement, "logicBytes" | "captureBytes"> = measuredDiff;
+  let budget: Pick<TaskDiffMeasurement, "logicBytes" | "captureBytes" | "largest"> = measuredDiff;
   if (closure && measuredDiff.incremental) {
     const incremental = measuredDiff.incremental;
     const otherFindings = closure.findings.filter((finding) => finding.class !== "review:material");
@@ -1054,6 +1068,7 @@ async function reviewGateFresh(
     // Both ranges still share the logic budget. Under R199 the capture verdict is the
     // whole task-base measure, so a closure edit cannot charge the same fixture twice.
     budget = {
+      largest: { logic: together(measuredDiff.largest?.logic, incremental.largest?.logic), capture: together(measuredDiff.largest?.capture, fixturePolicy ? [] : incremental.largest?.capture) },
       logicBytes: measuredDiff.logicBytes + incremental.logicBytes,
       captureBytes: measuredDiff.captureBytes + (fixturePolicy ? 0 : incremental.captureBytes),
     };

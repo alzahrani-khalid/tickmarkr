@@ -27,7 +27,7 @@ test("a diff cap park on a granted task names only the raise and the recheck whi
     await runDaemon(repo, { adapters: [fake], runId: "run-cap-granted", resume: true, approvalWindowMs: 1 });
     const park = capPark(repo, "run-cap-granted");
     expect(park.data.kind).toBe("diff-cap");
-    expect(String(park.data.reason)).toMatch(/diff exceeds verifiable cap \(\d+ > 500\) — raise gates\.diffCap, then approve --recheck$/);
+    expect(String(park.data.reason)).toMatch(/diff exceeds verifiable cap \(\d+ > 500\) — raise gates\.diffCap, then approve --recheck; the largest: t1\.txt \(\d+ bytes\)$/);
     expect(String(park.data.reason)).not.toContain("split the task");
   }
   // control: an ungranted diff-cap park keeps the gate's base remedy text.
@@ -36,6 +36,6 @@ test("a diff cap park on a granted task names only the raise and the recheck whi
     await runDaemon(repo, { adapters: [fake], runId: "run-cap-plain", approvalWindowMs: 1 });
     const park = capPark(repo, "run-cap-plain");
     expect(park.data.kind).toBe("diff-cap");
-    expect(String(park.data.reason)).toMatch(/diff exceeds verifiable cap \(\d+ > 500\) — split the task, or raise gates\.diffCap$/);
+    expect(String(park.data.reason)).toMatch(/diff exceeds verifiable cap \(\d+ > 500\) — split the task, or raise gates\.diffCap; the largest: t1\.txt \(\d+ bytes\)$/);
   }
 });

@@ -2,6 +2,13 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.54.0 — adding a package is no longer too large
+
+- **Fixed:** a change that adds a package was refused as too large to review, because every line of the lockfile counted: `npm i -D jest` alone changes 137 KB of `package-lock.json`. tickmarkr now reads the lockfile, and the reviewer gets what it installs: 7 KB. This works for npm, pnpm, Yarn, Bun, uv, Poetry, PDM, Pipenv and Cargo.
+- The reviewer is told what stands out in a lockfile: a known version with another checksum, a package that does not come from its registry, one without a checksum, and one that runs a script when it is installed. A lockfile with anything in it that tickmarkr does not know is shown in full, as before.
+- A change that is too large is refused with the names and sizes of its three largest files.
+- A new version of a workspace package no longer makes `tickmarkr verify` measure the base again.
+
 ## v2.53.0 — every part of a command is checked
 
 - **Fixed:** a script such as `eslint . && tsc` stops at its first failed part. One old ESLint error was enough, and a type error in a new change passed, because `tsc` never ran. Where the base fails, every part runs now, at the base and in each check. This also holds for scripts that start other scripts with npm, pnpm or Yarn 1, for `run-s` and `run-p`, and for a command in `.tickmarkr/config.yaml`. You do not have to change anything.

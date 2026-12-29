@@ -32,8 +32,8 @@ export const LOCKFILES = [
   "bun.lockb",
 ] as const;
 
-// Queue row 122: a version-only bump rewrites an npm v2/v3 lockfile's root `version` and `packages[""].version` and nothing
-// a dependency resolves from, so those two fields leave the key; every other byte keys as written. Other lockfile kinds, a
+// Queue rows 122 and 645: a version-only bump rewrites an npm v2/v3 lockfile's root `version` and the `version` of the project's
+// own parts (`packages[""]`, `packages["packages/web"]`, and not `packages["../other"]`, a project beside it) and nothing a dependency resolves from, so those leave the key; every other byte keys as written. Other lockfile kinds, a
 // v1 or unversioned npm lockfile, and an unparseable one key on their raw bytes, which can only miss, never falsely hit.
 export function lockfileKeyBytes(file: string, bytes: Buffer): Buffer | string {
   if (file !== "package-lock.json" && file !== "npm-shrinkwrap.json") return bytes;
@@ -42,11 +42,13 @@ export function lockfileKeyBytes(file: string, bytes: Buffer): Buffer | string {
   if (!lock || typeof lock !== "object" || Array.isArray(lock)) return bytes;
   const { version: _version, ...rest } = lock as Record<string, unknown>;
   if (rest.lockfileVersion !== 2 && rest.lockfileVersion !== 3) return bytes;
-  const packages = rest.packages as Record<string, unknown> | undefined;
-  const own = packages?.[""];
-  if (own && typeof own === "object" && !Array.isArray(own)) {
-    const { version: _ownVersion, ...ownRest } = own as Record<string, unknown>;
-    rest.packages = { ...packages, "": ownRest };
+  const packages = rest.packages;
+  if (packages && typeof packages === "object" && !Array.isArray(packages)) {
+    rest.packages = Object.fromEntries(Object.entries(packages).map(([path, entry]) => {
+      if (/(?:^|\/)node_modules\/|^\.\.(?:\/|$)/.test(path) || !entry || typeof entry !== "object" || Array.isArray(entry)) return [path, entry];
+      const { version: _ownVersion, ...ownRest } = entry as Record<string, unknown>;
+      return [path, ownRest];
+    }));
   }
   return canonicalJson(rest);
 }

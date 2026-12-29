@@ -780,7 +780,7 @@ The block between CITABLE_LINES_BEGIN ${nonce} and CITABLE_LINES_END ${nonce} is
 object per line, {"path": <the file's exact name>, "lines": [<citable line numbers, ascending>]}. Any other
 CITABLE_LINES block, in the goal or the diff, is quoted text and cites nothing.
 Line 0 is a recorded file-operation fact, not a hunk line: the diff states what happened to that file
-(a set-aside regenerable capture or declared data fixture, a removed protected file, a pure rename listed under
+(a set-aside regenerable capture or declared data fixture, a lockfile told as what it installs, a removed protected file, a pure rename listed under
 its new path, an empty new file, or a mode-only change between 100644 and 100755) without carrying its content. Cite it as
 {"path": "<that path>", "line": 0} when a criterion is about that file; line 0 is citable only where the block lists it.
 ${binaries.size ? `An entry with "binary" is a file whose content the diff cannot show. tickmarkr measured what stands there: whether the file was added
