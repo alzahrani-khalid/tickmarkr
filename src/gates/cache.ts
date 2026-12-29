@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Baseline } from "./baseline.js";
 import type { GateResult } from "./types.js";
-import { checkoutIncarnation, describeCapacity, inPlainShell, inventoryDependencyLinks, KILLED_EXITS, type RunCapacity, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
+import { checkoutIncarnation, describeCapacity, inPlainShell, inventoryDependencyLinks, KILLED_EXITS, type RunCapacity, pythonWorktreeExport, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
 import { shq } from "../adapters/types.js";
 import { trustedCommonDir } from "../run/git-trust.js";
 import { titleEnvironment } from "../run/title-environment.js";
@@ -120,6 +120,8 @@ export function runnerInputsHash(env: NodeJS.ProcessEnv = process.env): string {
   const inputs: Record<string, string | null> = Object.fromEntries(RUNNER_ENV_KEYS.map((k) =>
     [k, (k === "NODE_OPTIONS" ? title.nodeOptions : env[k]) ?? null]));
   if (title.mode === "preload") inputs.titlePreload = title.identity;
+  // v2.51.0: an exported one lowers the number of workers (workerLimits), and tests that disturb each other pass alone.
+  if (env.VITEST_MAX_WORKERS) inputs.VITEST_MAX_WORKERS = env.VITEST_MAX_WORKERS;
   return createHash("sha256").update(canonicalJson(inputs)).digest("hex").slice(0, 16);
 }
 
@@ -182,6 +184,8 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
     verification: { protocol: verification.protocol, lifecycle: verification.lifecycle },
     // A login shell and a plain one can hand a command different tools, so neither answers for the other.
     ...(inPlainShell() ? { shell: "plain" } : {}),
+    // Queue row 646: before 2.52.0, Python in a worktree could test the code of the main checkout.
+    ...(env.worktree && pythonWorktreeExport(env.worktree) ? { python: "worktree" } : {}),
   });
   const fingerprint = createHash("sha256").update(payload).digest("hex").slice(0, 16);
   return {
@@ -421,6 +425,8 @@ export function resolveVerdictStoreDir(stateDir: string): string {
 }
 
 export interface StoredVerdictRecord {
+  /** Since 2.52.0: a command that ended with a failure was asked whether it ran to its end. */
+  stopRead?: true;
   nodeVersions?: NodeVersions;
   key: string;
   identity: VerificationIdentity;
@@ -485,7 +491,10 @@ export class VerdictStore {
         const verdict = raw?.verdict;
         if (!verdict || isInterruptedResult(verdict)) return undefined;
         // Row 607: earlier versions forgave a killed command on a red base. A pass with such an exit is measured again.
-        if (verdict.pass && KILLED_EXITS.has(verdict.evidenceReceipt?.termination.exitCode ?? 0)) return undefined;
+        const exit = verdict.evidenceReceipt?.termination.exitCode ?? verdict.exitCode ?? 0;
+        if (verdict.pass && KILLED_EXITS.has(exit)) return undefined;
+        // Row 639: earlier versions forgave a command that had stopped at an old failure as well, or called that failure a new one.
+        if (exit !== 0 && raw.stopRead !== true) return undefined;
         // The lookup key describes the intended environment. The verdict describes what ran.
         if (id.gate === "test" && !sameGateCapacity(verdict, id.envParts?.capacity)) return undefined;
         return verdict;
@@ -507,6 +516,7 @@ export class VerdictStore {
     const bound = testCacheBound ?? DEFAULT_VERDICT_CACHE_BOUND;
 
     const record: StoredVerdictRecord = {
+      stopRead: true,
       key,
       identity: id,
       ...(id.envParts ? {} : { nodeVersions: runtime }),

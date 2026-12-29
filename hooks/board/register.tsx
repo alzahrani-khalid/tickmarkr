@@ -1,9 +1,11 @@
 import { atom, read, update } from "claude-code";
 import type { ClientElements, ClientSurface, EngineInterface, Register } from "claude-code";
 import Board from "./board";
-import { boardArgs, boardController, copyTarget, view } from "./model";
+import { boardArgs, boardController, copyTarget, startFailure, view } from "./model";
 
 const PANE = "tickmarkr-board";
+/** A task's worktree: src/run/git.ts WORKTREES_DIR. */
+const WORKTREES = "/.tickmarkr/worktrees.noindex/";
 const runBoard = atom({ plugin: "tickmarkr", key: "runBoard" } as const, { snapshot: null, empty: null, error: null });
 
 /**
@@ -91,13 +93,22 @@ export const register: Register = (on, options) => {
     // `.tickmarkr/worktrees.noindex/`, src/run/git.ts WORKTREES_DIR) starts as not interactive — no autoload, so no
     // pane cuts a worker's result trailer. The /tickmarkr-board command below opens the board by hand as before.
     // The host awaits session.start before the first prompt, so neither the guard nor the first read holds it up (row 338).
+    let seat = false;
     void (async () => {
-      const seat = ((await $.env.get("TICKMARKR_SEAT")) ?? "").trim() !== "";
-      const worktree = (await $.session.cwd()).includes("/.tickmarkr/worktrees.noindex/");
+      seat = ((await $.env.get("TICKMARKR_SEAT")) ?? "").trim() !== "";
+      const worktree = (await $.session.cwd()).includes(WORKTREES);
       // ended or replaced while the guard read: the controller's own session check cannot see an end that came first
       if (mine !== generation) return;
       await started.start(e.isInteractive && !seat && !worktree);
-    })().catch(() => undefined);
+    })().catch(async (thrown: unknown) => {
+      // Queue row 600: a start that failed says so in the status line, where the board's own line stands. Silent as before
+      // for a seat, in a task's worktree, in a folder without tickmarkr, and in a session that nobody watches.
+      if (!e.isInteractive || seat) return;
+      const host = deps($, args);
+      const cwd = await host.cwd().catch(() => undefined);
+      if (cwd !== undefined && (cwd.includes(WORKTREES) || !(await host.isDirectory(`${cwd.replace(/\/+$/, "")}/.tickmarkr`)))) return;
+      if (mine === generation) host.status(startFailure(thrown));
+    }).catch(() => undefined);
     return next(e);
   });
 

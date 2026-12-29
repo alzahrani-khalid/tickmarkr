@@ -131,15 +131,8 @@ test("a partial recovery keeps the still red test and records no entry for the o
 }, 60_000);
 
 test("a capture that was killed or has no bound report or carries a load or runner error records no list", async () => {
-  for (const mode of ["missing", "load", "suite", "runner", "exhaustion"] as const) {
-    const extra = mode === "suite" ? `
-      describe('suite with a broken hook', () => {
-        afterAll(() => {
-          if (process.env.BASELINE_TEST_PHASE === 'first') throw new Error('outside the test body');
-        });
-        test('runs', () => {});
-      });
-    ` : mode === "runner" ? `
+  for (const mode of ["missing", "runner", "exhaustion"] as const) {
+    const extra = mode === "runner" ? `
       test('unhandled exception', async () => {
         if (process.env.BASELINE_TEST_PHASE === 'first') {
           setTimeout(() => { throw new Error('unhandled runner error'); }, 0);
@@ -151,7 +144,7 @@ test("a capture that was killed or has no bound report or carries a load or runn
     expect(entry, mode).not.toHaveProperty("recordedTests");
     if (mode === "missing") expect(entry.invalidCause).toBe("infra");
     if (mode === "exhaustion") expect(entry.invalidCause).toBe("resource-exhaustion");
-    if (mode === "load" || mode === "suite" || mode === "runner") expect(entry.exitCode, mode).toBe(1);
+    if (mode === "runner") expect(entry.exitCode, mode).toBe(1);
   }
   const shell = git.sh;
   vi.spyOn(git, "sh").mockImplementation((cmd, cwd, timeout, options) =>
@@ -191,3 +184,17 @@ test("a scripted command keeps its baseline entry byte for byte", async () => {
     commandIdentity: createHash("sha256").update(script).digest("hex"),
   }));
 });
+
+test("a file that does not load or a hook that fails is recorded beside the failed tests, and one that recovered is not", async () => {
+  const suite = (when: string) => `
+    describe('suite with a broken hook', () => {
+      afterAll(() => { if (${when}) throw new Error('outside the test body'); });
+      test('runs', () => {});
+    });
+  `;
+  const body = { project: "unit", file, title: "stable", messages: ["constant failure"] };
+  expect((await capture(fixture(stable, "load"))).recordedTests).toEqual([body]);
+  expect((await capture(fixture(stable + suite("process.env.BASELINE_TEST_PHASE === 'first'"), "suite"))).recordedTests).toEqual([body]);
+  expect((await capture(fixture(stable + suite("true"), "suite"))).recordedTests).toEqual([body,
+    { project: "unit", file, title: "suite with a broken hook", messages: ["outside the test body"], outside: true }]);
+}, 60_000);

@@ -1166,7 +1166,8 @@ test("test: production beat start/stop/legacy writers reclaim the exact dead cla
     ["stop live", async () => { const r = mkRepo(); await ownedFixture(r, "overseer", "s"); return [r, ["stop", "overseer", "--seat", "s"]]; }],
     ["stop dead", async () => { const r = mkRepo(); await killAndReap((await ownedFixture(r, "overseer", "s")).child); return [r, ["stop", "overseer", "--seat", "s"]]; }],
     ["legacy one-shot", async () => [mkRepo(), ["overseer", "--seat", "s"]]],
-    ["legacy existing-arm beat", async () => { const r = mkRepo(); expect((await run(r, ["overseer", "--seat", "s"])).code).toBe(0); return [r, ["overseer", "--seat", "s"]]; }],
+    // A second beat within the millisecond of the first is the same record, and publishes nothing.
+    ["legacy existing-arm beat", async () => { const r = mkRepo(); expect((await run(r, ["overseer", "--seat", "s"])).code).toBe(0); await new Promise((done) => setTimeout(done, 2)); return [r, ["overseer", "--seat", "s"]]; }],
     ["legacy new-arm", async () => [mkRepo(), ["overseer", "--seat", "s", "--new-arm"]]],
     ["legacy stand-down", async () => [mkRepo(), ["overseer", "--seat", "s", "--stand-down"]]],
     ["launcher-claim one-shot", launcherClaim([])],

@@ -19,6 +19,7 @@ import { limitWords, readUsageLimit } from "./usage-limit.js";
 import { reviewableLogicDiff } from "./artifact-manifest.js";
 import { diffSidePath } from "./git-paths.js";
 import { classifyFailureOutput } from "./baseline.js";
+import { type BinaryFact, binaryFacts } from "./binary-facts.js";
 import { operationFactsAtHead, readOperationFacts } from "./operation-facts.js";
 import { commandsOf, manifestChildEnv, npmForwarded, reachesVitest, readTestReport, type TestReport, toManifestPath, withoutCoverage } from "./test-manifest.js";
 import { testReporterSource } from "./test-reporter.js";
@@ -554,8 +555,8 @@ export function changedLinesByFile(diff: string): Map<string, Set<number>> {
 // S23: the citable index is one JSON line per changed path between nonce-framed markers. JSON escapes every
 // line terminator but U+2028/U+2029, which are written as their six-character ASCII escapes, so no name can end
 // an entry line, forge a marker or a heading, and JSON.parse of the line gives the name back exactly.
-function citableIndexEntry(path: string, lines: Iterable<number>): string {
-  return JSON.stringify({ path, lines: [...lines].sort((a, b) => a - b) })
+function citableIndexEntry(path: string, lines: Iterable<number>, binary?: BinaryFact): string {
+  return JSON.stringify({ path, lines: [...lines].sort((a, b) => a - b), ...(binary ? { binary: { ...binary, path: undefined } } : {}) })
     .replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
 }
 
@@ -741,9 +742,11 @@ async function acceptanceGateFresh(
   // clause 7: fold the recorded operation facts into the same index the validator checks, so a change
   // made only of set-aside captures, removed protected evidence or a typed git fact still yields citable evidence.
   const witness = typed ?? await readOperationFacts(worktree, subject?.base ?? baseRef);
-  const typedPaths = witness.ok && (!subject || witness.commit === subject.head)
-    ? (await operationFactsAtHead(worktree, witness)).map((fact) => fact.path) : [];
-  for (const path of [...operationFactPaths(diff), ...typedPaths]) {
+  const typedNow = witness.ok && (!subject || witness.commit === subject.head)
+    ? await operationFactsAtHead(worktree, witness) : { facts: [], blobs: [] };
+  // Queue row 627: the diff says of an image or a font only that it differs. Its measurements are the evidence for it.
+  const binaries = new Map((await binaryFacts(worktree, typedNow.blobs.filter(({ path }) => !changed.has(path)))).map((fact) => [fact.path, fact]));
+  for (const path of [...operationFactPaths(diff), ...typedNow.facts.map((fact) => fact.path), ...binaries.keys()]) {
     let set = changed.get(path);
     if (!set) { set = new Set(); changed.set(path, set); }
     set.add(OPERATION_FACT_LINE);
@@ -751,7 +754,7 @@ async function acceptanceGateFresh(
   const nonce = generateVerdictNonce();
   // S23: the gate's one index, framed by this call's verdict nonce. It is written after the goal and the diff, so
   // a block quoted in either precedes it; a diff with no changed lines gives the two markers with nothing between.
-  const citable = [`CITABLE_LINES_BEGIN ${nonce}`, ...[...changed].map(([p, set]) => citableIndexEntry(p, set)),
+  const citable = [`CITABLE_LINES_BEGIN ${nonce}`, ...[...changed].map(([p, set]) => citableIndexEntry(p, set, binaries.get(p))),
     `CITABLE_LINES_END ${nonce}`].join("\n");
   const prompt = `TICKMARKR-JUDGE
 You are a strict acceptance judge. Decide whether the diff satisfies EVERY acceptance criterion.
@@ -780,7 +783,11 @@ Line 0 is a recorded file-operation fact, not a hunk line: the diff states what 
 (a set-aside regenerable capture or declared data fixture, a removed protected file, a pure rename listed under
 its new path, an empty new file, or a mode-only change between 100644 and 100755) without carrying its content. Cite it as
 {"path": "<that path>", "line": 0} when a criterion is about that file; line 0 is citable only where the block lists it.
-
+${binaries.size ? `An entry with "binary" is a file whose content the diff cannot show. tickmarkr measured what stands there: whether the file was added
+or changed, its format, its size in bytes and, for a picture, its width and height. That proves a criterion about the file being there,
+its format or its size. tickmarkr read only the name and the beginning of the file. So it says nothing about what the file shows, sounds like or
+holds, and not whether it is damaged: a criterion about that is not met, and its reason says that a person has to look.
+` : ""}
 ${verdictNonceLine(nonce)}
 
 Respond with ONLY this JSON (no prose before or after):

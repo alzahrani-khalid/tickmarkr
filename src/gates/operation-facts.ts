@@ -25,14 +25,16 @@ import { shGit } from "../run/git.js";
  *   empty add         A whose blob id equals this repository's empty blob (git hash-object -t blob /dev/null)
  *   mode-only change  M, equal blob ids, modes 100644 and 100755 exchanged
  * Every other record is no fact: binary adds and modifications (git's binary decision follows worker-writable
- * attributes, and the judge cannot read the content), deletions (an empty file's included), renames below 100 or with
+ * attributes, and the judge cannot read the content; binary-facts.ts measures the known formats by their bytes), deletions (an empty file's included), renames below 100 or with
  * a mode change, copies, type changes and every other status. A non-zero or killed read gives no facts, and so does a
  * HEAD that resolves to another commit after the judged diff was read (operationFactsAtHead).
  */
 export type OperationFactKind = "pure rename" | "empty add" | "mode-only change";
 export interface OperationFact { kind: OperationFactKind; path: string }
+/** A regular file that got new content, by the id of its new blob (queue row 627). */
+export interface BlobChange { path: string; change: "added" | "changed"; id: string }
 export type OperationFactsRead =
-  | { ok: true; commit: string; facts: OperationFact[] }
+  | { ok: true; commit: string; facts: OperationFact[]; blobs: BlobChange[] }
   | { ok: false; error: string };
 
 const RECORD_HEADER = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) ([RC][0-9]{3}|[ADMTUX])$/;
@@ -42,8 +44,8 @@ function decodeName(bytes: Buffer): string | null {
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; }
 }
 
-/** The facts in raw `-z` output, or null when any record falls outside the closed grammar. */
-export function parseOperationFacts(raw: Buffer, emptyBlob: string): OperationFact[] | null {
+/** The facts and the new contents in raw `-z` output, or null when any record falls outside the closed grammar. */
+export function parseOperationFacts(raw: Buffer, emptyBlob: string): { facts: OperationFact[]; blobs: BlobChange[] } | null {
   const fields: Buffer[] = [];
   for (let start = 0; start < raw.length; ) {
     const end = raw.indexOf(0, start);
@@ -52,6 +54,7 @@ export function parseOperationFacts(raw: Buffer, emptyBlob: string): OperationFa
     start = end + 1;
   }
   const facts: OperationFact[] = [];
+  const blobs: BlobChange[] = [];
   for (let i = 0; i < fields.length; ) {
     // latin1 maps each byte to one code point, so a non-ASCII byte can never satisfy the ASCII header grammar
     const header = RECORD_HEADER.exec(fields[i]!.toString("latin1"));
@@ -68,9 +71,11 @@ export function parseOperationFacts(raw: Buffer, emptyBlob: string): OperationFa
     else if (status === "A" && newId === emptyBlob) facts.push({ kind: "empty add", path });
     else if (status === "M" && oldId === newId && oldMode !== newMode && EXECUTABLE_EXCHANGE.has(oldMode) && EXECUTABLE_EXCHANGE.has(newMode)) {
       facts.push({ kind: "mode-only change", path });
+    } else if (oldId !== newId && /^[AMR]/.test(status!) && EXECUTABLE_EXCHANGE.has(newMode!)) {
+      blobs.push({ path, change: status === "A" ? "added" : "changed", id: newId! });
     }
   }
-  return facts;
+  return { facts, blobs };
 }
 
 async function resolveHead(worktree: string): Promise<string | null> {
@@ -90,15 +95,16 @@ export async function readOperationFacts(worktree: string, baseRef: string): Pro
     if (raw.code !== 0 || raw.signalExit || raw.timedOut || !raw.stdoutBytes) {
       return { ok: false, error: `git diff --raw exited ${raw.code}${raw.signalExit ? " (killed)" : ""}` };
     }
-    const facts = parseOperationFacts(raw.stdoutBytes, empty.stdout.trim());
-    return facts ? { ok: true, commit, facts } : { ok: false, error: "a raw diff record is outside the closed grammar" };
+    const read = parseOperationFacts(raw.stdoutBytes, empty.stdout.trim());
+    return read ? { ok: true, commit, ...read } : { ok: false, error: "a raw diff record is outside the closed grammar" };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-/** The read's facts only while HEAD still resolves to the commit they measured; call it after the judged diff is read. */
-export async function operationFactsAtHead(worktree: string, read: OperationFactsRead): Promise<OperationFact[]> {
-  if (!read.ok) return [];
-  try { return (await resolveHead(worktree)) === read.commit ? read.facts : []; } catch { return []; }
+/** What was read, only while HEAD still resolves to the commit that it measured; call it after the judged diff is read. */
+export async function operationFactsAtHead(worktree: string, read: OperationFactsRead): Promise<{ facts: OperationFact[]; blobs: BlobChange[] }> {
+  const none = { facts: [], blobs: [] };
+  if (!read.ok) return none;
+  try { return (await resolveHead(worktree)) === read.commit ? { facts: read.facts, blobs: read.blobs } : none; } catch { return none; }
 }

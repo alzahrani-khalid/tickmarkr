@@ -569,6 +569,9 @@ describe("baseline forgiveness", () => {
       "",
       "error: test failed, to rerun pass `--lib`",
       "",
+      "error: 1 target failed:", // with --no-fail-fast
+      "    `--lib`",
+      "",
     ].join("\n");
     const regressedOut = [
       ...CARGO_HEAD,
@@ -602,6 +605,9 @@ describe("baseline forgiveness", () => {
       "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
       "",
       "error: test failed, to rerun pass `--lib`",
+      "",
+      "error: 1 target failed:", // with --no-fail-fast
+      "    `--lib`",
       "",
     ].join("\n");
 

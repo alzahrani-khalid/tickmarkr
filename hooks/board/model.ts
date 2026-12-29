@@ -83,6 +83,10 @@ export function copyTarget(snapshot: RunSnapshot | null, posted: unknown): strin
   return matches.size === 1 ? [...matches][0] : undefined;
 }
 
+/** Queue row 600: what the status line says when the board could not start by itself: one line, with the way to open it. */
+export const startFailure = (thrown: unknown): string =>
+  visible(`tickmarkr board did not start: ${(thrown instanceof Error ? thrown.message : String(thrown)).split("\n")[0]!.slice(0, 120)}. /tickmarkr-board opens it.`);
+
 /** The reference register's status line, through `visible`. */
 export function boardStatusLine(s: RunSnapshot): string {
   const done = s.tasks.filter(t => t.state === "done").length;
@@ -205,13 +209,14 @@ export function boardController(deps: BoardDeps) {
    * The session folder when its own `.tickmarkr` is a directory. `rejected` is a thrown check, distinct from an
    * answer that the path is not a directory (B7, D-2184).
    */
-  const probe = async (): Promise<{ ok: true; cwd: string } | { ok: false; rejected: boolean }> => {
+  const probe = async (): Promise<{ ok: true; cwd: string } | { ok: false; rejected: boolean; reason?: unknown }> => {
+    let cwd: string | undefined;
     try {
-      const cwd = await deps.cwd();
+      cwd = await deps.cwd();
       const dir = await deps.isDirectory(`${cwd.replace(/\/+$/, "")}/.tickmarkr`);
       return dir === true ? { ok: true, cwd } : { ok: false, rejected: false };
-    } catch {
-      return { ok: false, rejected: true };
+    } catch (reason) {
+      return { ok: false, rejected: true, ...(cwd === undefined ? { reason } : {}) };
     }
   };
 
@@ -325,8 +330,13 @@ export function boardController(deps: BoardDeps) {
       if (!interactive) return;
       const live = session;
       const found = await probe();
-      // A rejected, missing or not-a-directory check still has no board effect (B7).
-      if (!found.ok || live !== session) return;
+      if (live !== session) return;
+      // A rejected, missing or not-a-directory check still has no board effect (B7). The caller hears of it where the
+      // session did not even name its folder (queue row 600).
+      if (!found.ok) {
+        if ("reason" in found) throw found.reason;
+        return;
+      }
       const mine = await refresh(found.cwd, false);
       if (live !== session || mine !== current) return;
       // An ended, empty, failed or still-unplaced read keeps watching the folder. The open itself is one cheap

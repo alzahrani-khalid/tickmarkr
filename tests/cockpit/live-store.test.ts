@@ -13,6 +13,7 @@ import { readOperatorState } from "../../src/run/operator-state.js";
 import { boardFrame, renderBoard, stripBoardAnsi } from "../../src/tui/cockpit/board.js";
 import { createLiveStore, journalBasis, JournalTail, STORE_LIMITS, type LiveStore } from "../../src/tui/cockpit/live-store.js";
 import { decidedLiveStore, runConsolidatedCockpit, type ShellDelivery } from "../../src/tui/cockpit/live-runtime.js";
+import { rewriteFile } from "../helpers/rewrite-file.js";
 import { ttyInput } from "../helpers/tty-input.js";
 import { graph, partial, rawOf, ev } from "../fixtures/operator-state/fixture.js";
 
@@ -70,7 +71,7 @@ test("The production-facing tail interface reads append bytes once, carries torn
   expect(corrupt.history.at(-1)!.id).toBe(`${path}#L11`);
   expect(tail.page(9, 3).map(r => [r.line, !!r.error])).toEqual([[9, true], [10, false], [11, false]]);
   const same = rawOf([ev("run-start", { text: "aaaa" })]); writeFileSync(path, same); tail.poll();
-  writeFileSync(path, same.replace("aaaa", "bbbb")); const rewrite = tail.poll();
+  rewriteFile(path, same.replace("aaaa", "bbbb")); const rewrite = tail.poll();
   expect(rewrite.history).toHaveLength(1); expect(rewrite.history[0]!.event!.data.text).toBe("bbbb"); expect(rewrite.errors).toEqual([]);
   const oldGeneration = rewrite.generation; const replacement = path + ".replacement";
   writeFileSync(replacement, same.replace("aaaa", "cccc")); renameSync(replacement, path);
@@ -491,7 +492,7 @@ test("test: production live store and decided wrapper retain an obligation older
   appendFileSync(r.path, rawOf([ev("worker-nudge", {})]));
   const raw = readFileSync(r.path, "utf8");
   const waiver = raw.split("\n").find(l => l.includes('"task-approved"'))!;
-  fsFault.beforeLedger = () => writeFileSync(r.path, raw.replace(waiver, "{}".padEnd(waiver.length)));
+  fsFault.beforeLedger = () => rewriteFile(r.path, raw.replace(waiver, "{}".padEnd(waiver.length)));
   rv.store.refresh();
   expect(fsFault.beforeLedger).toBeUndefined();
   for (const s of [rv.store, rv.decided]) expect(s.snapshot().operator).toMatchObject({ lifecycle: "PARTIAL", debt: "unknown", green: false });
@@ -511,7 +512,7 @@ test("test: production live store and decided wrapper retain an obligation older
     const row = JSON.parse(line) as JournalEvent;
     return raw.replace(line, JSON.stringify({ ...row, data: { ...row.data, obligation: undefined } }).padEnd(line.length));
   };
-  paths.forEach((path, i) => writeFileSync(path, legacy(originals[i]!)));
+  paths.forEach((path, i) => rewriteFile(path, legacy(originals[i]!)));
   expect(paths.map(path => readFileSync(path).length)).toEqual(originals.map(raw => Buffer.byteLength(raw)));
   // Unbound, each wrapper serves only its store's own observation (the refold path's raw fold reads the
   // refused decision as a release): debt unknown and never COMPLETE or GREEN.
@@ -522,7 +523,7 @@ test("test: production live store and decided wrapper retain an obligation older
   }
   dv.refresh();
   expect(dv.read()).toEqual(allPartial("unknown"));
-  paths.forEach((path, i) => writeFileSync(path, originals[i]!)); dv.refresh();
+  paths.forEach((path, i) => rewriteFile(path, originals[i]!)); dv.refresh();
   expect(dv.read()).toEqual(allComplete);
 });
 
@@ -557,9 +558,9 @@ test("test: production live store and decided wrapper satisfy every row of the g
   expect(v.store.snapshot().sequence).toBe(sequence + 1);
   expect(v.store.diagnostics().pendingReads).toBe(0);
   // Merge eligibility is rechecked every fold: without the merge row the memoised proof does not discharge.
-  writeFileSync(f.path, readFileSync(f.path, "utf8").replace(`"commit":"${f.merge}"`, `"commit":"${"0".repeat(40)}"`)); v.refresh();
+  rewriteFile(f.path, readFileSync(f.path, "utf8").replace(`"commit":"${f.merge}"`, `"commit":"${"0".repeat(40)}"`)); v.refresh();
   expect(v.read().debts).toEqual(["unknown", "unknown", "unknown"]);
-  writeFileSync(f.path, readFileSync(f.path, "utf8").replace(`"commit":"${"0".repeat(40)}"`, `"commit":"${f.merge}"`)); v.refresh();
+  rewriteFile(f.path, readFileSync(f.path, "utf8").replace(`"commit":"${"0".repeat(40)}"`, `"commit":"${f.merge}"`)); v.refresh();
   expect(v.read()).toEqual(allComplete);
   // (4) a stale fold result is unknown debt: one computed over another journal basis never completes.
   const snap = v.refusedStore.snapshot();

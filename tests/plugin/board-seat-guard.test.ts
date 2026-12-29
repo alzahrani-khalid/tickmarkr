@@ -30,8 +30,15 @@ type Hold = "register" | "env" | "cwd";
  * The production register on a recording engine: one session folder (holding a `.tickmarkr` directory) and one env.
  * `hold` parks the FIRST call of that read until `release()`, so a session can end or be replaced while it is pending.
  */
-function rig(cwd: string, env: Record<string, string>, hold?: Hold) {
+function rig(cwd: string, env: Record<string, string>, hold?: Hold, fails: { env?: number; cwd?: number; timer?: number; folder?: boolean; cwdAfter?: number } = {}) {
   let parked = false;
+  /** Throws as many times as `fails` says for this read. */
+  const failing = (kind: "env" | "cwd" | "timer"): void => {
+    const left = fails[kind] ?? 0;
+    if (left <= 0) return;
+    fails = { ...fails, [kind]: left - 1 };
+    throw new Error(`no ${kind} here\nsecond line`);
+  };
   let release = (): void => undefined;
   const held = <T>(kind: Hold, value: T): Promise<T> => {
     if (kind !== hold || parked) return Promise.resolve(value);
@@ -55,9 +62,13 @@ function rig(cwd: string, env: Record<string, string>, hold?: Hold) {
   const element = (type: unknown, props: unknown) => ({ type, props });
   const $ = {
     command: { register: () => held("register", undefined) },
-    session: { cwd: () => held("cwd", cwd) },
-    env: { get: (name: string) => { world.envReads.push(name); return held("env", env[name]); } },
-    fs: { stat: async (path: string) => { world.stats.push(path); return { kind: "dir" }; } },
+    session: { cwd: async () => {
+      if (fails.cwdAfter !== undefined) { const wait = fails.cwdAfter - 1; fails = { ...fails, cwdAfter: wait < 0 ? undefined : wait }; if (wait < 0) fails.cwd = 1; }
+      failing("cwd");
+      return held("cwd", cwd);
+    } },
+    env: { get: async (name: string) => { world.envReads.push(name); failing("env"); return held("env", env[name]); } },
+    fs: { stat: async (path: string) => { world.stats.push(path); if (fails.folder === false) throw new Error("ENOENT"); return { kind: "dir" }; } },
     process: { run: async (argv: readonly string[], opts: { cwd: string }) => {
       world.runs.push({ argv: [...argv], cwd: opts.cwd });
       return { exitCode: 0, stdout: JSON.stringify(SNAPSHOT), stderr: "" };
@@ -67,7 +78,7 @@ function rig(cwd: string, env: Record<string, string>, hold?: Hold) {
       status: (text: string | undefined) => { world.statuses.push(text); },
       copy: async () => undefined,
     },
-    clock: { every: (ms: number) => { world.timers.push(ms); return { cancel: () => undefined }; } },
+    clock: { every: (ms: number) => { failing("timer"); world.timers.push(ms); return { cancel: () => undefined }; } },
   };
 
   const loaded = new Map<string, Exports>();
@@ -92,7 +103,7 @@ function rig(cwd: string, env: Record<string, string>, hold?: Hold) {
   };
   (require("./register").register as (on: unknown, options?: unknown) => void)(on, {});
   const fire = (event: string, e: unknown = {}): Promise<unknown> => handlers.get(event)!($, e, (x: unknown) => x);
-  const start = async (): Promise<void> => { await fire("session.start", { isInteractive: true }); await flush(); };
+  const start = async (isInteractive = true): Promise<void> => { await fire("session.start", { isInteractive }); await flush(); };
   return { world, fire, start, release: () => release() };
 }
 
@@ -191,6 +202,42 @@ describe("row 395: the board never auto-opens inside a tickmarkr seat or task wo
     const world = await raced("cwd", "end");
     expect(world.envReads).toEqual(["TICKMARKR_SEAT"]);
     expectNothing(world);
+  });
+
+  test("row 600: a board that could not start says so in one line, and the command still opens it", async () => {
+    const said = (kind: string): string => `tickmarkr board did not start: no ${kind} here. /tickmarkr-board opens it.`;
+    for (const kind of ["env", "cwd", "timer"] as const) {
+      const r = rig(OPERATOR, {}, undefined, { [kind]: 1 });
+      await r.start();
+      expect([kind, r.world.opens, r.world.statuses.at(-1)]).toEqual([kind, [], said(kind)]);
+      await r.fire("command.run", {});
+      await flush();
+      expect(r.world.opens).toEqual([{ id: "tickmarkr-board", title: "tickmarkr run" }]);
+      expect(r.world.statuses.at(-1)).not.toBe(said(kind));
+    }
+    // The guard's own question was answered, and the board's first one is not.
+    const second = rig(OPERATOR, {}, undefined, { cwdAfter: 1 });
+    await second.start();
+    expect([second.world.runs, second.world.timers, second.world.statuses]).toEqual([[], [], [said("cwd")]]);
+    // The folder itself cannot be read: nothing says that this is no tickmarkr project, so the line comes.
+    const unread = rig(OPERATOR, {}, undefined, { cwd: 9 });
+    await unread.start();
+    expect(unread.world.statuses).toEqual([said("cwd")]);
+  });
+
+  test("row 600: a failed start stays silent in a task worktree, without tickmarkr, unwatched and after its session", async () => {
+    const quiet = [rig(OPERATOR, { TICKMARKR_SEAT: "worker" }, undefined, { cwd: 1 }), rig(WORKTREE, {}, undefined, { env: 1 }), rig("/work/other", {}, undefined, { env: 1, folder: false })];
+    for (const r of quiet) await r.start();
+    const unwatched = rig(OPERATOR, {}, undefined, { env: 1 });
+    await unwatched.start(false);
+    const ended = rig(OPERATOR, {}, "cwd", { env: 1 });
+    const starting = ended.fire("session.start", { isInteractive: true });
+    await flush();
+    await ended.fire("session.end");
+    ended.release();
+    await starting;
+    await flush();
+    for (const r of [...quiet, unwatched, ended]) expect({ statuses: r.world.statuses, opens: r.world.opens, timers: r.world.timers }).toEqual({ statuses: [], opens: [], timers: [] });
   });
 
   test("every read session.start awaits loses to an end or a replacement start that lands while it is pending", async () => {

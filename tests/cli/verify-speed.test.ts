@@ -77,9 +77,10 @@ async function verified(repo: string, args: string[] = []) {
   return { code: result.code, row, out };
 }
 
-const noBaseSuite = (f: ReturnType<typeof fixture>) => {
+/** `again`: how often the failed file alone ran at the merge-base (v2.51.0). */
+const noBaseSuite = (f: ReturnType<typeof fixture>, again = 0) => {
   const root = realpathSync(f.repo);
-  expect(f.runs().every((r) => realpathSync(r.cwd) === root)).toBe(true); // no capture worktree ever ran the suite
+  expect(f.runs().filter((r) => r.phase === "run" && r.cwd !== root).length).toBe(again); // no capture worktree ever ran the suite
   expect(existsSync(f.cache)).toBe(false);
   expect(readdirSync(verifyStateDir(f.repo)).filter((d) => d.startsWith("base-"))).toEqual([]);
   expect(errors().some((l) => l.includes("capturing baseline at merge-base"))).toBe(false);
@@ -131,7 +132,7 @@ test("contract V green ordinary red exact-base cache candidate killed or infra a
   expect(runCount(f)).toBe(1);
   noBaseSuite(f);
 
-  // ordinary red: stands red, executed once, no base capture or second execution.
+  // ordinary red: stands red, executed once, no base suite. Only its file runs at the merge-base, which here gives no clear result.
   commit(f.repo, "red\n");
   writeFileSync(f.mode, "red");
   const red = await verified(f.repo);
@@ -140,8 +141,9 @@ test("contract V green ordinary red exact-base cache candidate killed or infra a
   expect(red.row.meta?.infra).not.toBe(true);
   expect(red.row.details).toContain("boom");
   expect(red.row.meta).toMatchObject({ baselineCapture: "not-required-manifested-vitest", ceilingSource: "floor-kill-equivalent", ceilingMs: floor });
-  expect(runCount(f)).toBe(2);
-  noBaseSuite(f);
+  expect(runCount(f)).toBe(3);
+  expect(errors().join("\n")).toContain("so every failed test counts as new");
+  noBaseSuite(f, 1);
 
   // infra that is not a ceiling kill (no report, quick exit): infra, never green, no healing marker.
   writeFileSync(f.mode, "noreport");
@@ -150,7 +152,7 @@ test("contract V green ordinary red exact-base cache candidate killed or infra a
   expect(infra.row.meta).toMatchObject({ infra: true, missingReport: true, ceilingSource: "floor-kill-equivalent" });
   expect(ceilingKillDurationMs(infra.row, floor)).toBeUndefined();
   expect(existsSync(`${f.cache}.verdictless`)).toBe(false);
-  noBaseSuite(f);
+  noBaseSuite(f, 1);
 
   // candidate killed at a floor-kill-equivalent ceiling (armed tiny here): infra, and the marker heals the next one.
   const real = speed.resolveManifestedCeiling;
@@ -174,7 +176,7 @@ test("contract V green ordinary red exact-base cache candidate killed or infra a
   expect(healed.code).toBe(0);
   expect(healed.row.meta).toMatchObject({ ceilingSource: "prior-measurement", ceilingMs: CAPTURE_CEILING_MS, ceilingSourcePath: `${f.cache}.verdictless` });
   expect(errors().some((l) => l.includes(`ceiling source prior-measurement (${basename(f.cache)}.verdictless), armed ceiling ${CAPTURE_CEILING_MS}ms`))).toBe(true);
-  noBaseSuite(f); // the marker is timing only; no capture file was written
+  noBaseSuite(f, 1); // the marker is timing only; no capture file was written
 
   // exact-base cache: read as today (its own ceiling), no capture; its kill writes no marker and re-arms as today.
   rmSync(`${f.cache}.verdictless`);
@@ -186,7 +188,7 @@ test("contract V green ordinary red exact-base cache candidate killed or infra a
   expect(exactKill.row.meta).toMatchObject({ infra: true, kind: "hang", hangBudgetMs: 3_000, ceilingSource: "exact-base-cache", ceilingMs: 3_000, ceilingSourcePath: f.cache });
   expect(existsSync(`${f.cache}.verdictless`)).toBe(false);
   expect(JSON.parse(readFileSync(f.cache, "utf8"))).toEqual(exact);
-  expect(f.runs().every((r) => realpathSync(r.cwd) === realpathSync(f.repo))).toBe(true);
+  expect(f.runs().filter((r) => r.phase === "run" && r.cwd !== realpathSync(f.repo))).toHaveLength(1);
   expect(errors().some((l) => l.includes("capturing baseline at merge-base"))).toBe(false);
 }, 120_000);
 

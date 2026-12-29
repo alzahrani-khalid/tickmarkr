@@ -4,6 +4,7 @@ import { paneLaunchCommand } from "../brand.js";
 import { agentShellCommand } from "../drivers/agent-env.js";
 import { DeliveryReadinessError } from "../drivers/herdr.js";
 import type { ExecutorDriver, Slot } from "../drivers/types.js";
+import { pythonWorktreeExport } from "./git.js";
 import { answerTrustDialog, type TrustAnswer } from "./trust-dialog.js";
 
 export interface InteractiveSeedResult {
@@ -143,9 +144,8 @@ export async function runInteractiveSeed(opts: {
   // when an exchange is supplied or the caller carries inherited credentials.
   const needsExchangeEnvironment = opts.adapter.id === "codex" || opts.adapter.id === "claude-code" ||
     opts.adapter.id === "agy" || opts.focusedVerify || FOCUSED_VERIFY_DIR in process.env || FOCUSED_VERIFY_TOKEN in process.env;
-  const launch = needsExchangeEnvironment
-    ? `( ${seatExchangeEnvironment("worker", opts.focusedVerify)}; ${command} )`
-    : command;
+  const sets = [needsExchangeEnvironment ? seatExchangeEnvironment("worker", opts.focusedVerify) : "", pythonWorktreeExport(opts.slot.cwd)].filter(Boolean);
+  const launch = sets.length ? `( ${[...sets, command].join("; ")} )` : command;
   await opts.driver.run(opts.slot, paneLaunchCommand(agentShellCommand(launch)));
 
   // `trustAnswered` rides EVERY return below, including both early ones: the daemon initializes its

@@ -102,6 +102,17 @@ test.each([
   expect({ asked: isVitestTestCommand(command, repo), reached: reachesVitest(command, repo), forwarded: npmForwarded(command, repo) }).toEqual({ asked, reached, forwarded });
 });
 
+test("the installed Vitest decides whether the gate can ask it: one before 3 is judged by its exit", () => {
+  const repo = makeRepo({ "package.json": JSON.stringify({ scripts: { test: "vitest run" } }) });
+  expect(isVitestTestCommand("npm test", repo)).toBe(true); // not installed yet
+  mkdirSync(join(repo, "node_modules/vitest"), { recursive: true });
+  for (const [version, asked] of [["1.6.1", false], ["2.1.9", false], ["3.0.0", true], ["5.1.2", true], [undefined, true]] as const) {
+    writeFileSync(join(repo, "node_modules/vitest/package.json"), JSON.stringify({ version }));
+    expect({ version, asked: isVitestTestCommand("npm test", repo) }).toEqual({ version, asked });
+    expect(reachesVitest("npm test", repo)).toBe(true); // a named test asks each of them
+  }
+});
+
 test("a report file that the script names itself is left alone", () => {
   const repo = makeRepo({ "package.json": JSON.stringify({ scripts: { test: "vitest run --reporter=json --outputFile=results.json", unit: "vitest run" } }) });
   expect(outputFileOption("npm test", repo, "/r.json")).toBe("");
@@ -176,6 +187,26 @@ test("a deleted test file is no incomplete suite where the gate goes by the exit
   expect(await gate({ provenance: { baseRef: base, capturedAt: "2026-01-01T00:00:00Z" } })).toMatchObject({ pass: true });
   expect(await gate({ provenance: { baseRef: "HEAD", capturedAt: "2026-01-01T00:00:00Z" } })).toMatchObject({ pass: false });
 }, 120_000);
+
+test("what fails outside a test is the work's failure, with its message and the suite it is in", async () => {
+  for (const [body, said] of [
+    ['import "./gone.js";\ntest("x", () => {});\n', /^FAIL test\/c\.test\.js: .*gone\.js/m],
+    ['test("x" => {});\n', /^FAIL test\/c\.test\.js: \S/m],
+    ['beforeAll(() => { throw new Error("no database"); });\ntest("x", () => {});\n', /^FAIL test\/c\.test\.js: no database/m],
+    ['describe("sum", () => { beforeAll(() => { throw new Error("no database"); }); test("x", () => {}); });\n', /^FAIL test\/c\.test\.js > sum: no database/m],
+  ] as const) {
+    const repo = project(VITEST, {}, { "test/c.test.js": body });
+    const red = await evaluateManifestedTest("npm test", repo, {});
+    expect({ body, ...red }).toMatchObject({ body, pass: false, meta: { classification: "regression", failingFiles: ["test/c.test.js"] } });
+    expect(red.details).toMatch(said);
+    expect(red.meta.infra).not.toBe(true);
+  }
+  // Processes that ran out are not the work's fault, and an error that belongs to no file says nothing about one.
+  for (const body of ['throw new Error("spawn EAGAIN");\n', 'test("x", () => { setTimeout(() => { throw new Error("late"); }, 0); return new Promise((r) => setTimeout(r, 50)); });\n']) {
+    const red = await evaluateManifestedTest("npm test", project(VITEST, {}, { "test/c.test.js": body }), {});
+    expect({ body, ...red }).toMatchObject({ body, pass: false, meta: { infra: true } });
+  }
+}, 240_000);
 
 test("a file that two projects run passes under the title that passed in one of them, whichever ends last", async () => {
   for (const slow of ["0", "1"]) {

@@ -26,7 +26,7 @@ import type { Slot } from "../drivers/types.js";
 import { isIndependentJudge, type JudgeStage, resolveSeats, unresolvedAuthorKeys } from "../route/seat-resolver.js";
 import { carriedAuthorVendors, gateReviewerFloor, pickReviewer, type PriorReviewer, type ReviewClosure, reviewGate } from "./review.js";
 import { scopeGate } from "./scope.js";
-import { candidateChangedPaths, discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv, npmForwarded } from "./test-manifest.js";
+import { candidateChangedPaths, discoverTestManifest, evaluateManifestedTest, isVitestTestCommand, manifestChildEnv, npmForwarded, type ManifestForgivenessBaseline, type ManifestGateOutcome } from "./test-manifest.js";
 import { meanLoadReached, RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "./timeout-shaped.js";
 import { buildTestCostRow, persistTestCost } from "./test-cost.js";
 import type { GateResult } from "./types.js";
@@ -200,6 +200,8 @@ export interface FullTestSubject {
 export type GateCandidateControl = FullTestSubject & { kind: "full-test-deferred" };
 
 export interface GateContext {
+  /** For a round without a recorded base of its Vitest suite: what these files do at the base. Asked only once tests have failed here. */
+  baseTests?: (files: readonly string[]) => Promise<ManifestForgivenessBaseline | undefined>;
   /** Supply the candidate identity to defer an eligible full test. Undefined keeps the full job in this round. */
   deferFullTest?: () => FullTestSubject | undefined;
   evidence?: GateEvidenceOptions;
@@ -628,7 +630,7 @@ async function runVitestManifestGate(
   baseline: Baseline,
   selected: readonly string[] | undefined,
   artifactDir?: string,
-  retry: RetryOptions & { evidence?: GateEvidenceOptions; changedPaths?: ReadonlySet<string>; retryBaseCommand?: string; onGate?: GateContext["onGate"]; compareRecordedTests?: boolean } = {},
+  retry: RetryOptions & { evidence?: GateEvidenceOptions; changedPaths?: ReadonlySet<string>; retryBaseCommand?: string; onGate?: GateContext["onGate"]; compareRecordedTests?: boolean; baseTests?: GateContext["baseTests"] } = {},
   retried = false,
 ): Promise<GateResult> {
   const entry = baseline.commands.test;
@@ -651,8 +653,9 @@ async function runVitestManifestGate(
   const capacity = combinePhaseCapacities(outcome.phaseCapacities, outcome.meta.nonce, outcome.meta.recovery);
   const evidence = { evidenceReceipt: outcome.evidenceReceipt, evidenceReceipts: outcome.evidenceReceipts,
     capacityStamp: { phases: outcome.phaseCapacities ?? [], eligible: capacity !== undefined }, ...(capacity ? { capacity } : {}) };
-  const result = stampStructuredInfra({ ...evidence, gate: "test", pass: outcome.pass, details: outcome.details,
-    meta: { ...outcome.meta, reportPath, ...(retry.compareRecordedTests ? { recordedTestComparison: true } : {}) } });
+  const rowOf = (measured: Pick<ManifestGateOutcome, "pass" | "details" | "meta">) => stampStructuredInfra({ ...evidence, gate: "test", pass: measured.pass, details: measured.details,
+    meta: { ...measured.meta, reportPath, ...(retry.compareRecordedTests ? { recordedTestComparison: true } : {}) } });
+  let result = rowOf(outcome);
   const disposition = failureDisposition(outcome);
   const shaped = disposition === "behavioral" && timeoutShaped(outcome.details) && RUNNER_INFRA_DIAGNOSTIC_RE.test(outcome.details);
   if (!retried && outcome.meta?.retryable !== false && retry.retryBaseCommand !== REOBSERVATION_RETRY_BASE
@@ -682,6 +685,17 @@ async function runVitestManifestGate(
       meta: { ...retriedResult.meta, ...(shaped
         ? { remeasured: { ...rerun, first: { pass: outcome.pass, details: outcome.details, meta: outcome.meta } } }
         : { runnerInfraRerun: rerun }) } };
+  }
+  // Without a failed file only a limit on coverage was missed.
+  const failingFiles = Array.isArray(outcome.meta.failingFiles) ? outcome.meta.failingFiles as string[] : [];
+  if (retry.baseTests && outcome.against && outcome.meta.disposition !== "interrupted") {
+    const base = await retry.baseTests(failingFiles);
+    if (base) {
+      const compared = outcome.against(base);
+      // The job that measured it adds its own record to the row; the comparison keeps that.
+      const { verificationJob, verificationJobPath } = outcome.meta;
+      result = rowOf({ ...compared, meta: { ...compared.meta, verificationJob, verificationJobPath, comparedAtBase: true } });
+    }
   }
   return selected ? { ...result, meta: { ...result.meta, selectedTests: [...selected] } } : result;
 }
@@ -1572,7 +1586,7 @@ export async function runGates(
       if (commands.test !== undefined && isVitestTestCommand(commands.test, ctx.worktree)) {
         const changedPaths = selected === undefined ? await candidateChangedPaths(ctx.worktree, ctx.baseRef) : undefined;
         return runVitestManifestGate(ctx.worktree, commands.test, ctx.baseline, selected, ctx.artifactDir,
-          { ...opts, changedPaths, onGate: ctx.onGate, compareRecordedTests: ctx.verificationScope !== "standalone", ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
+          { ...opts, changedPaths, onGate: ctx.onGate, baseTests: ctx.baseTests, compareRecordedTests: ctx.verificationScope !== "standalone", ...(selected ? { retryBaseCommand: ctx.commands.test } : {}) });
       }
       return (await compareToBaseline(ctx.worktree, commands, ctx.baseline, ["test"], { ...opts, selected, baseRef: ctx.baseRef, onReceipt: receipt => { onReceipt(receipt); checkRuntimeReceipt(receipt); } }))[0]!;
     }, onSample));
@@ -1678,7 +1692,7 @@ export async function runGates(
       checkNodeRuntimes();
       const refused = !cached && r ? storeRefusal(r, ownSamples) : undefined;
       if (refused) { r = notReusable(r!, refused); forget(identity, lookedUp); }
-      else if (!cached && identity && r && !isInfraResult(r)) {
+      else if (!cached && identity && r && !isInfraResult(r) && r.meta?.comparedAtBase !== true) { // the identity holds no base to compare with
         verdictStore.set(identity, stored(r));
       }
       const intermediate = g === "test" && (rerunFull || (selected !== undefined && r!.pass));
@@ -2512,7 +2526,7 @@ export async function runGates(
     checkNodeRuntimes();
     const refused = !cached ? storeRefusal(full!, ownSamples) : undefined;
     if (refused) { full = notReusable(full!, refused); forget(identity, lookedUp); }
-    else if (!cached && identity && full && !dirt && !stale && !isInfraResult(full)) {
+    else if (!cached && identity && full && !dirt && !stale && !isInfraResult(full) && full.meta?.comparedAtBase !== true) {
       verdictStore.set(identity, stored(full));
     }
     const spoke = stale ? staleProof(full!, spare > 0) : full!;

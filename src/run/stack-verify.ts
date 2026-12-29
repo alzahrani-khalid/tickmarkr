@@ -8,9 +8,11 @@ import type { Baseline, GateEvidenceOptions } from "../gates/baseline.js";
 import { fileCountDeficit } from "../gates/baseline.js";
 import { canonicalJson, isInfraResult } from "../gates/cache.js";
 import {
+  errorsAccounted,
   compareManifestFailures, isVitestTestCommand, manifestChildEnv, readTestReport, toManifestPath, verifyContinuedManifestReport,
   verifyManifestReport, type TestReport,
 } from "../gates/test-manifest.js";
+import { missedLimits, onlyMissedLimits } from "../gates/coverage-limit.js";
 import { RUNNER_INFRA_DIAGNOSTIC_RE, timeoutShaped } from "../gates/timeout-shaped.js";
 import { buildTestCostRow, type TestCostRow } from "../gates/test-cost.js";
 import type { VerificationJobReport } from "./verification-job.js";
@@ -89,6 +91,7 @@ type Completed = Execution & { close: NonNullable<Execution["close"]> };
 type ManifestPlan = {
   manifest: Extract<StackProofDecision["manifest"], { kind: "complete" }>;
   verdict: ReturnType<typeof verifyManifestReport>;
+  missed: readonly string[];
   reportPhases: Parameters<typeof compareManifestFailures>[1]["phases"];
   listings: Parameters<typeof compareManifestFailures>[1]["listings"];
   retain(): void;
@@ -138,7 +141,9 @@ function captureManifestInput(entry: Execution, measured: GateInvocationClose, r
   new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   const hash = sha256(bytes);
   const contents = readTestReport(path);
-  if (contents?.nonce !== nonce || contents.certificate?.exitCode !== measured.result.code) return {};
+  const { code, stdout, stderr } = measured.result, reported = contents?.certificate?.exitCode;
+  // Vitest checks a limit on coverage after its report is written.
+  if (!contents || contents.nonce !== nonce || (reported !== code && !(invocation.role === "first-pass" && onlyMissedLimits(reported, code, stdout + "\n" + stderr)))) return {};
   return { report: { contents, sha256: hash, path } };
 }
 
@@ -156,10 +161,11 @@ function planManifest(phases: Completed[], final: Completed, runDir: string): Ma
   if (!listing || !initial || !hasFiles(initial.contents.requested, listing.files)
     || Object.keys(initial.contents.started).some(file => !listing.files.includes(file))) return undefined;
   const manifest = listing.files;
-  const firstInput = { manifest, report: initial.contents, nonce: first.invocation.nonce, exitCode: first.close.measured.result.code };
+  const missed = final === first ? missedLimits(output(first)) : [];
+  const firstInput = { manifest, report: initial.contents, nonce: first.invocation.nonce, exitCode: first.close.measured.result.code, missed };
   const firstVerdict = verifyManifestReport(firstInput);
   const reports = [{ invocationId: first.invocation.invocationId, sha256: initial.sha256 }];
-  const reportPhases = [{ ...firstInput, process: first.close.measured.result, verdict: firstVerdict }];
+  const reportPhases: ManifestPlan["reportPhases"][number][] = [{ ...firstInput, process: first.close.measured.result, verdict: firstVerdict }];
   const listings = [discovery.close.measured.result];
   let continuation: typeof reports[number] | undefined;
   let verdict = firstVerdict;
@@ -167,7 +173,7 @@ function planManifest(phases: Completed[], final: Completed, runDir: string): Ma
     { path: initial.path, sha256: initial.sha256 }];
   if (phases.length === 2 && final === first) {
     if (!hasFiles(Object.keys(initial.contents.completed), manifest)
-      || initial.contents.certificate?.errors !== 0 || initial.contents.certificate.diagnostics?.length !== 0) return undefined;
+      || !errorsAccounted(initial.contents)) return undefined;
   } else {
     if (phases.length !== 4 || !rediscovery || !retry || final !== retry
       || rediscovery.invocation.role !== "continuation-discovery" || retry.invocation.role !== "continuation"
@@ -192,7 +198,7 @@ function planManifest(phases: Completed[], final: Completed, runDir: string): Ma
     manifest: { kind: "complete", expectedFiles: manifest.length, completedFiles: manifest.length,
       listing: { invocationId: discovery.invocation.invocationId, sha256: sha256(listing.bytes) },
       ...(continuation ? { continuationListing: continuation } : {}), reports },
-    verdict, reportPhases, listings,
+    verdict, missed, reportPhases, listings,
     retain() {
       for (const item of required) retainBytes(item.path, item.sha256, item.contents);
       const fd = openSync(runDir, constants.O_RDONLY | constants.O_DIRECTORY);
@@ -235,6 +241,7 @@ function assessGate(row: TipVerifyResult, invocations: Map<string, Execution>, m
       const verdict = compareManifestFailures(plan.verdict, {
         baseline: { entry, provenance: baseline?.provenance }, command: row.cmd, checkout: checkoutRoot, env: process.env,
         phases: plan.reportPhases, listings: plan.listings, candidate: true, interrupted: row.meta?.interruptions !== undefined,
+        missed: plan.missed,
       });
       if (verdict.pass && Array.isArray(verdict.meta.forgivenFingerprints)) fingerprints = verdict.meta.forgivenFingerprints;
     }
@@ -307,7 +314,8 @@ function retainCandidateMeasurements(row: TipVerifyResult, phases: Execution[], 
     return Object.entries(report.completed).flatMap(([file, completion]) =>
       completion.status === "failed" && Object.hasOwn(report.started, file) ? [{ file, from: report.started[file], to: completion.at }] : []);
   });
-  Object.assign(row.meta, plan?.verdict.meta ?? initialVerdict?.meta, {
+  // A comparison with the base has already told new failures from old ones.
+  Object.assign(row.meta, { ...(plan?.verdict.meta ?? initialVerdict?.meta), ...(row.meta.killTextRead === true ? row.meta : {}) }, {
     ...(failureWindows.length ? { failureWindows } : {}),
     manifest, manifestPath: join(runDir, `test-manifest-expected-${firstNonce}.json`),
     capacityStamp, ...(recovery ? { recovery, retryable: false } : {}),
@@ -523,7 +531,7 @@ export async function verifyCandidate(options: VerifyCandidateOptions): Promise<
 
   const test = gates.find(row => row.gate === "test");
   const continued = [...invocations.values()].some(entry => entry.invocation.role.startsWith("continuation"));
-  const retryable = !continued && !provenanceRefusal && test?.cause === "infra" && test.evidenceReceipt !== undefined && test.evidenceAbsence === undefined
+  const retryable = !continued && !provenanceRefusal && test?.cause === "infra" && test.meta?.kind !== "stopped-early" && test.evidenceReceipt !== undefined && test.evidenceAbsence === undefined
     && !/invocation (?:authorization|opening|closing)|quiescen|orphan|process group|dependency link/i.test(test.details)
     && [...invocations.values()].some(entry => entry.invocation.gate === "test" && !listingRole(entry.invocation.role)
       && entry.measured?.receipt.confirmedStart);

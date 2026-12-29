@@ -2,6 +2,27 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.52.0 — what did not run is no longer passed over
+
+This release also brings everything listed below under v2.51.0, which was not published on its own.
+
+- **Fixed:** in a Python project installed with `pip install -e .`, the tests of a worker and of every check could import the code of your main checkout instead of the worktree. A broken change passed, because it was never tested. Tests now use the code of the worktree they run in, with pytest, unittest or any other runner. You do not have to change anything. The first check after the update measures again.
+- **Behavior change:** a test, build or lint command that stopped at an old failure no longer passes. Before, a new failure in the part that never ran passed with it. Cargo, `pnpm -r`, Lerna and Turborepo stop at the first failure by themselves, pytest stops when a file does not load, and many runners stop with `--bail`. The check names the option that lets the command run to its end, such as `--no-fail-fast`. A run says it as soon as it has measured its base. Nobody's work is sent back for it.
+- **Fixed:** a task that only adds or changes binary files, such as an icon, could never pass the acceptance check. The judge now gets the file's type, its size and the dimensions of a picture.
+- **Fixed:** when the board in Claude Code could not start, nothing told you. The status line now says why, and that `/tickmarkr-board` opens it.
+
+## v2.51.0 — a red test run says what broke, in every Vitest
+
+- **Fixed:** with Vitest, a test file that did not load, for example because of a wrong import, counted as a fault of the machine. The run then waited for you, and the worker never heard of it. Now it is a failed file with its message, and the worker repairs it. A failed `beforeAll` or another hook is named in the same way.
+- **Behavior change:** `tickmarkr verify` tells old failures from new ones with Vitest too. When tests fail, it runs their files at the merge-base. What failed there as well is forgiven and counted in the answer. Before, one old failure made every `verify` red. A green suite costs no extra time.
+- **Fixed:** with Vitest, a missed limit on test coverage counted as a fault of the machine as well, and passed unseen beside an old failure. It is a failure now, with Vitest's line about it, and the worker gets it as a repair. With Jest and nyc it passed unseen beside an old failure too. A limit that was missed before the run began is an old failure. Repairs that run only some files no longer measure coverage.
+- When a red Vitest run cannot be compared with the base, the check says why. This happens with `--bail` and with a `--baseline` that was measured with another number of workers.
+- **Fixed:** when a branch updated a package and that broke the build or a test, `tickmarkr verify` could pass it as an old failure, because the merge-base ran with the updated package too. On a branch that replaces or removes packages, every failure counts as new now, and the check says why. A branch that only adds packages is compared as before.
+- **Fixed:** with Vitest, an old failed test hid a global teardown that failed after the tests. The run is red now and names the error.
+- **Fixed:** the test check did not work at all with Vitest 1 and 2. They stopped because tickmarkr's limit on workers was below their own minimum. They work now, judged by their exit and the failures that they print.
+- **Fixed:** Vitest 4 and 5 ignored that limit, so several workers of a run could each use every core. The limit reaches them now. An exported `VITEST_MAX_WORKERS` still lowers it.
+- **Fixed:** with Vitest 4 and 5, a run in a project with failing tests did not know them as old failures, because its second look at them did not start.
+
 ## v2.50.0 — your tests by name, in the runner you use
 
 This release also brings everything listed below under v2.42.0 to v2.49.0. Those versions were not published on their own.

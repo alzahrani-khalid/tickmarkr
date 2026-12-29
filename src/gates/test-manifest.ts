@@ -6,14 +6,17 @@ import { verificationPhase, withVerificationJob } from "../run/verification-job.
 import { type FailureWindow, interruptedReason, LISTING_INVOCATION_SUFFIX } from "../run/recovery.js";
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
 import { hostFaultMajority, type FailureHead } from "./host-fault.js";
+import { errorAfterLimits, failedTeardown, limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
+import { packageFolders } from "./package-folders.js";
+import { stoppedBaseDetails, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
 import { shq } from "../adapters/types.js";
 import { throwIfStopped } from "../run/execution-budget.js";
 import {
-  beginGateEvidence, captureCanRecordTests, classifyRunnerOutput, commandIdentity, normalizeRecordedTests, redactGateOutput,
+  beginGateEvidence, captureCanRecordTests, classifyRunnerOutput, commandIdentity, normalizeRecordedTests, ranWithReplacedPackages, redactGateOutput,
   type BaselineCommand, type BaselineProvenance, type GateEvidenceOptions, type BaselineFileDuration,
 } from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
-import { FORK_CAP_ENV, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, verificationProtocol, withoutGitReplacements, sameCapacity, type ShResult, type PhaseCapacityStamp } from "../run/git.js";
+import { GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, workerLimits, verificationProtocol, withoutGitReplacements, sameCapacity, type ShResult, type PhaseCapacityStamp } from "../run/git.js";
 
 import type { HostClock, HostInterruption, TimeoutObservation } from "../run/host-interruption.js";
 import { describeTimeout } from "../run/host-interruption.js";
@@ -60,7 +63,7 @@ function takesOptions([manager = "", ...rest]: string[]): boolean {
   return managers.includes(manager) && rest.slice(0, end < 0 ? undefined : end).some((word) => word.startsWith("-") && !["-s", "--silent", "-y", "--yes", "--no", "--no-install"].includes(word));
 }
 /** `rest` as the script gets it, and `post`: the manager runs another script when this one is done. */
-function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean } | undefined {
+function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean; before?: string; after?: string } | undefined {
   const argv = words(cmd);
   const raw = shellTokens(cmd);
   let manager = 0;
@@ -82,7 +85,8 @@ function scriptInvocation(cmd: string, cwd: string): { body: string; rest: strin
     const body = scripts?.[name];
     const own = argv[manager] === "npm" ? argv.indexOf("--", offset + 1) : -1; // npm keeps the first one for itself
     const rest = raw.filter((_word, i) => i > offset && i !== own);
-    return typeof body === "string" ? { body, rest, environment: raw.slice(0, manager), post: typeof scripts[`post${name}`] === "string" } : undefined;
+    return typeof body === "string" ? { body, rest, environment: raw.slice(0, manager), post: typeof scripts[`post${name}`] === "string",
+      before: scripts[`pre${name}`], after: scripts[`post${name}`] } : undefined;
   } catch { return undefined; }
 }
 const OPERATOR = /^[&|;<>]+$/;
@@ -189,22 +193,39 @@ export function testProgram(command: string, cwd: string, here = false, depth = 
     shape: SHAPES[Math.max(SHAPES.indexOf(shape), SHAPES.indexOf(inner.shape))]!,
     npms: inner.npms + (managed[0] === "npm" && !managed.includes("--") ? 1 : 0) };
 }
-/** Every command that `cmd` runs in the end, read through the scripts too. `lost`: its exit does not decide the exit of `cmd`, as in
- * `a | b`, `a; b` and `a || b`, or the shell computes something in it. */
-export function commandsOf(command: string, cwd: string, lost = false, scripts: readonly string[] = []): Array<{ words: string[]; lost: boolean }> {
-  const cmd = command.replace(JOINED, "");
+export type Filed = "output" | "all" | undefined;
+/** The commands of one line, as they stand there. `lost`: its exit does not decide the exit of the line, as in `a | b`, `a; b` and
+ * `a || b`, or the shell computes something in it. `filed`: its output goes to a file, or
+ * all that it prints, with the errors. */
+export function directCommands(line: string, lost = false): Array<{ words: string[]; raw: string[]; lost: boolean; filed: Filed }> {
+  const cmd = line.replace(JOINED, ""), joined = cmd !== line;
   const tokens = shellTokens(cmd);
   const computed = lost || /[`\n]|\$\(/.test(cmd);
   const ends = [...tokens.flatMap((token, i) => OPERATOR.test(token) ? [i] : []), tokens.length];
   return ends.flatMap((end, n) => {
     const raw = tokens.slice(n ? ends[n - 1]! + 1 : 0, end);
     if (!raw.length) return [];
-    const own = computed || ends.slice(n, -1).some((i) => tokens[i] !== "&&");
-    const argv = words(raw.join(" "));
-    const script = scriptInvocation(raw.slice(Math.max(0, managerIn(argv))).join(" "), cwd);
+    return [{ words: words(raw.join(" ")), raw, lost: computed || ends.slice(n, -1).some((i) => tokens[i] !== "&&"), filed: !/^&?>>?$/.test(tokens[end] ?? "") || raw.at(-1) === "2" ? undefined : joined || tokens[end]!.startsWith("&") ? "all" : "output" }];
+  });
+}
+/** Every command that `command` runs in the end, read through the scripts too. `around`: with the scripts that npm runs before and
+ * after one, and with those of the package that an option chooses. */
+export function commandsOf(command: string, cwd: string, lost = false, scripts: readonly string[] = [], around = false): Array<{ words: string[]; lost: boolean; filed: Filed }> {
+  return directCommands(command, lost).flatMap(({ words: argv, raw, lost: own, filed }) => {
+    const inner = (line: string, folder: string, seen: string) => commandsOf(line, folder, own, [...scripts, seen], around).map((one) => ({ ...one, filed: filed || one.filed }));
+    const manager = Math.max(0, managerIn(argv));
+    const elsewhere = around && managers.includes(argv[manager] ?? "") ? packageFolders(argv.slice(manager), cwd) : undefined;
+    const there = elsewhere?.flatMap(({ folder, command: other }) => {
+      const known = `${folder}\0${other}`;
+      return scripts.includes(known) ? [] : inner(other, folder, known);
+    });
+    if (there?.length) return there;
+    const script = scriptInvocation(raw.slice(manager).join(" "), cwd);
     const shell = script ? undefined : handedOn(argv, cwd);
     const { body, rest } = script ?? { body: shell?.body, rest: raw.slice(shell?.from) };
-    return body !== undefined && !scripts.includes(body) ? commandsOf([body, ...rest].join(" "), cwd, own, [...scripts, body]) : [{ words: argv, lost: own }];
+    if (body === undefined || scripts.includes(body)) return [{ words: argv, lost: own, filed }];
+    const others = around ? [script?.before, script?.after].map((other) => typeof other === "string" ? inner(other, cwd, body) : []) : [];
+    return [...(others[0] ?? []), ...inner([body, ...rest].join(" "), cwd, body), ...(others[1] ?? [])];
   });
 }
 /** `cmd` as a file or an option can be appended to it. Each npm on the way takes a `--` of its own. */
@@ -235,21 +256,51 @@ function vitestInvocation(cmd: string, cwd: string): { runner: string; node: boo
   return { runner: argv[at]!, node: starter === "node", environment, args: raw.slice(at + 1), npms };
 }
 
+/** The installed Vitest. One that cannot be read counts as a current one. */
+export function vitestMajor(cwd: string): number {
+  try { return Number.parseInt(JSON.parse(readFileSync(join(cwd, "node_modules/vitest/package.json"), "utf8")).version, 10) || Infinity; } catch { return Infinity; }
+}
+
 /** The test gate takes such a command's word per file (see above). v2.50.0: `tsc && vitest run`, or Vitest under a program that
  * tickmarkr does not know, is judged as every other runner is, by its exit and by the failures it prints. Where the exit of Vitest
  * can get lost (`vitest run; echo done`), the gate still refuses the command and says so. */
 export function isVitestTestCommand(cmd: string, cwd: string): boolean {
-  if (typeof vitestInvocation(cmd, cwd) !== "string") return true;
-  return commandsOf(cmd, cwd).some(({ words: argv, lost }) => lost && argv.some((word) => ANY_VITEST.test(word)));
+  if (commandsOf(cmd, cwd).some(({ words: argv, lost }) => lost && argv.some((word) => ANY_VITEST.test(word)))) return true;
+  // Before version 3 it knows neither the gate's file list nor its reporter's calls.
+  return vitestMajor(cwd) >= 3 && typeof vitestInvocation(cmd, cwd) !== "string";
 }
 
 /** A project's script can have an `--outputFile` of its own, and Vitest refuses a second one. The reporter knows its file without it. */
 export const outputFileOption = (cmd: string, cwd: string, path: string): string =>
   testProgram(cmd, cwd)?.words.some((word) => /^--outputFile\b/.test(word)) ? "" : ` --outputFile=${shq(path)}`;
 
+/** The kind of worker that the project's own script asks for. */
+export function ownPool(cmd: string, cwd: string): string | undefined {
+  const own = testProgram(cmd, cwd)?.words ?? [];
+  const at = own.findIndex((word) => word.split("=")[0] === "--pool");
+  return at < 0 ? undefined : own[at]!.split("=")[1] ?? own[at + 1];
+}
+
+/** One worker for a second look at failed files. Vitest takes no option twice, and from version 4 on it refuses the pool options: there
+ * --no-file-parallelism alone means one worker. */
+export function oneWorker(cmd: string, cwd: string): string {
+  const own = testProgram(cmd, cwd)?.words ?? [], major = vitestMajor(cwd);
+  const wanted = ["--pool=forks", ...(major === 3 || major === Infinity ? ["--poolOptions.forks.singleFork"] : []), "--no-file-parallelism"];
+  return wanted.filter((option) => !own.some((word) => word.split("=")[0] === option.split("=")[0])).map((option) => ` ${option}`).join("");
+}
+
 /** A limit on coverage is one on the whole suite, and one test alone never reaches it. Vitest refuses the option twice. */
 export const withoutCoverage = (cmd: string, cwd: string): string =>
   testProgram(cmd, cwd)?.words.some((word) => /^--coverage\.enabled\b/.test(word)) ? "" : " --coverage.enabled=false";
+
+/** Queue row 639: every test, also where the project's settings stop at a failure. Vitest refuses the option twice. */
+export const withoutBail = (cmd: string, cwd: string): string => {
+  const program = testProgram(cmd, cwd);
+  return !program || program.words.some((word) => /^--bail\b/.test(word)) ? "" : " --bail=0";
+};
+/** Whether Vitest stopped and left a test out. The last test can be the one that fails. */
+export const leftTestsOut = (report: TestReport): boolean => report.certificate?.interrupted === true
+  && (report.requested.some((file) => !Object.hasOwn(report.completed, file)) || Object.values(report.completed).some(({ tests }) => !tests || tests.skipped > 0));
 
 /** Whether a package manager may start this command in more than one package. npm and npx can wherever package.json has
  * workspaces: an option, a variable or any of several settings files turns it on, and nothing says so reliably. pnpm and
@@ -320,6 +371,8 @@ export interface RecordedTestFailure {
   file: string;
   title: string;
   messages: string[];
+  /** Not a test: the file did not load, or a hook failed. */
+  outside?: true;
 }
 
 export interface TestReportCompletion {
@@ -338,6 +391,10 @@ export interface TestReportCompletion {
   failureHeads?: Array<FailureHead | null>;
   /** One occurrence per failed body with all of its runner messages. */
   recordedTests?: RecordedTestFailure[];
+  /** v2.51.0: what failed outside a test. The file did not load or its own hook failed (no title), or a hook of the named suite did. */
+  outside?: RecordedTestFailure[];
+  /** The first line of what the machine did to a file in which nothing else failed. */
+  machine?: string;
   /** Each passing body's enclosing suites and own name, only where a launch of named tests asked for them. */
   passedTitles?: string[][];
 }
@@ -387,6 +444,7 @@ function isTestReportShape(v: unknown): v is TestReport {
     if (typeof c !== "object" || c === null) return false;
     const cc = c as Record<string, unknown>;
     if (typeof cc.at !== "number" || (cc.status !== "passed" && cc.status !== "failed" && cc.status !== "skipped")) return false;
+    if (cc.outside !== undefined && (!Array.isArray(cc.outside) || !cc.outside.every((failure) => isRecordedFailure(failure, String(failure?.file))))) return false;
     if (cc.tests !== undefined) {
       if (typeof cc.tests !== "object" || cc.tests === null) return false;
       const t = cc.tests as Record<string, unknown>;
@@ -415,14 +473,28 @@ export function readTestReport(path: string): TestReport | undefined {
   }
 }
 
+/** v2.51.0: every error that the runner counted outside a test belongs to a file which the report calls failed for it. An older
+ * report names no such file, so any error leaves it open. */
+export function errorsAccounted(report: TestReport): boolean {
+  const end = report.certificate;
+  const outside = Object.values(report.completed).flatMap((completion) => completion.status === "failed" ? completion.outside ?? [] : []);
+  const count = (own: boolean) => outside.reduce((sum, { title, messages }) => (title === "") === own ? sum + messages.length : sum, 0);
+  return end !== undefined && end.errors === count(true) && Array.isArray(end.diagnostics) && end.diagnostics.length === count(true)
+    && (end.suiteErrors ?? 0) === count(false);
+}
+
+const isRecordedFailure = (failure: RecordedTestFailure | undefined, file: string): failure is RecordedTestFailure =>
+  !!failure && failure.file === file && typeof failure.project === "string" && typeof failure.title === "string"
+  && Array.isArray(failure.messages) && failure.messages.every(message => typeof message === "string");
+
 /** Extract test identities only from a clean, invocation-bound lifecycle. A first pass
  * awaiting recovery can leave files stranded; every observed completion still has to agree. */
 export function reportedTestFailures(report: TestReport | undefined, nonce: string | undefined, exitCode: number,
   { allowStranded = false }: { allowStranded?: boolean } = {}): RecordedTestFailure[] | undefined {
   const certificate = report?.certificate;
   if (!report || nonce === undefined || report.nonce !== nonce || certificate?.exitCode !== exitCode
-    || (exitCode !== 0 && exitCode !== 1) || certificate.errors !== 0 || certificate.suiteErrors !== 0
-    || !Array.isArray(certificate.diagnostics) || certificate.diagnostics.length || report.duplicateCompletions?.length) return;
+    || (exitCode !== 0 && exitCode !== 1) || certificate.suiteErrors === undefined || !errorsAccounted(report)
+    || report.duplicateCompletions?.length) return;
 
   const requested = new Set(report.requested);
   const stranded = report.requested.some(file => !Object.hasOwn(report.completed, file));
@@ -431,14 +503,13 @@ export function reportedTestFailures(report: TestReport | undefined, nonce: stri
 
   const failures: RecordedTestFailure[] = [];
   for (const file of Object.keys(report.completed).sort()) {
-    const { tests, status, recordedTests } = report.completed[file]!;
+    const { tests, status, recordedTests, outside = [] } = report.completed[file]!;
     if (!requested.has(file) || !Object.hasOwn(report.started, file) || !tests
       || !Number.isSafeInteger(tests.failed) || tests.failed < 0
-      || (status === "failed") !== (tests.failed > 0)
+      || (status === "failed") !== (tests.failed + outside.length > 0)
       || !Array.isArray(recordedTests) || recordedTests.length !== tests.failed) return;
-    for (const failure of recordedTests) {
-      if (!failure || failure.file !== file || typeof failure.project !== "string" || typeof failure.title !== "string"
-        || !Array.isArray(failure.messages) || failure.messages.some(message => typeof message !== "string")) return;
+    for (const failure of [...recordedTests, ...outside.map((failure) => ({ ...failure, outside: true as const }))]) {
+      if (!isRecordedFailure(failure, file)) return;
       failures.push(failure);
     }
   }
@@ -460,11 +531,24 @@ export interface ManifestForgivenessBaseline {
 }
 
 function testFailureKey(failure: RecordedTestFailure): string {
-  return JSON.stringify([failure.project, failure.file, failure.title, failure.messages]);
+  return JSON.stringify([failure.project, failure.file, failure.title, failure.messages, ...(failure.outside ? ["outside"] : [])]);
 }
 
-/** R414/R419. Match occurrences only after the discovery and report phases establish eligibility. */
-export function compareManifestFailures(verdict: ManifestVerdict, input: {
+/** Queue row 639: a run that stopped, as with `--bail`, says nothing of the rest. Where it names old failures alone, that is nobody's new one. */
+export function compareManifestFailures(verdict: ManifestVerdict, input: ManifestComparison): ManifestVerdict {
+  const compared = compareRecorded(verdict, input);
+  const nobodys = (details: string): ManifestVerdict => ({ kind: "infra", pass: false, details,
+    meta: { ...compared.meta, classification: "infra", infra: true, retryable: false, kind: "stopped-early", freshFingerprints: [], failingTests: [], failingFiles: [] } });
+  if (!compared.pass && verdict.kind === "work" && !verdict.meta.infra && input.baseline?.entry.stoppedEarly)
+    return nobodys(`${verdict.details}\n${stoppedBaseDetails(input.setting ?? "test", VITEST_STOP)}`);
+  if (!stoppedPhase(input.phases)) return compared;
+  if (compared.pass) return nobodys(stoppedEarlyDetails(input.setting ?? "test", 1, VITEST_STOP));
+  return compared !== verdict || !input.baseline?.entry.exitCode ? compared
+    : { ...verdict, details: `${verdict.details}\nThe run stopped before its end, as with --bail, and cannot be compared with the base, so every failure counts as new.` };
+}
+const stoppedPhase = (phases: readonly ReportedFailurePhase[]): boolean => phases.some(({ report }) => report?.certificate?.interrupted === true);
+
+interface ManifestComparison {
   baseline: ManifestForgivenessBaseline | undefined;
   command: string;
   checkout: string;
@@ -473,15 +557,32 @@ export function compareManifestFailures(verdict: ManifestVerdict, input: {
   listings: readonly ShResult[];
   interrupted: boolean;
   candidate?: boolean;
-}): ManifestVerdict {
+  /** The limits on coverage that the whole suite missed. */
+  missed?: readonly string[];
+  /** The name of the command in the settings, where it is not `test`. */
+  setting?: "tipTest";
+}
+
+/** R414/R419. Match occurrences only after the discovery and report phases establish eligibility. */
+function compareRecorded(verdict: ManifestVerdict, input: ManifestComparison): ManifestVerdict {
   const entry = input.baseline?.entry;
+  const allNew = (why: string): ManifestVerdict => ({ ...verdict, details: `${verdict.details}\n${why}, so every failure counts as new.` });
+  if (verdict.kind === "work" && !verdict.meta.infra && entry?.replacedPackages !== undefined) return allNew(ranWithReplacedPackages(entry.replacedPackages));
   if (verdict.kind !== "work" || verdict.meta.infra || !entry?.exitCode || entry.infra || entry.invalidCause
     || entry.missingCommand || entry.partial || entry.signalExit) return verdict;
   if (!Array.isArray(entry.recordedTests)) return { ...verdict,
     details: verdict.details + "\nThe red baseline has no recorded tests. Capture a new baseline with a new run." };
-  if (input.interrupted || entry.commandIdentity !== commandIdentity(input.command) || !entry.capacity) return verdict;
+  if (input.interrupted || !entry.capacity) return verdict;
+  if (entry.commandIdentity !== commandIdentity(input.command)) return allNew("The base was measured with another test command");
 
   const { phases, listings } = input;
+  if (phases[0]?.process.capacity && !sameCapacity(entry.capacity, phases[0].process.capacity))
+    return allNew("The base was measured with another number of test workers or processor cores");
+  const teardown = phases.map(({ process }) => failedTeardown(`${process.stdout}\n${process.stderr}`)).find((error) => error !== undefined);
+  if (teardown !== undefined) return allNew(`Vitest's global teardown failed after the tests (${redactGateOutput(teardown, input.env, input.command)})`);
+  const missed = phases.length === 1 ? input.missed ?? [] : [];
+  const after = phases.map(({ process }) => errorAfterLimits(`${process.stdout}\n${process.stderr}`)).find((error) => error !== undefined);
+  if (after !== undefined) return allNew(`Another error followed the missed limit on coverage (${redactGateOutput(after, input.env, input.command)})`);
   const completeProcess = (process: ShResult) => {
     const output = process.stdout + "\n" + process.stderr;
     return sameCapacity(entry.capacity, process.capacity) && captureCanRecordTests(process, output)
@@ -509,8 +610,9 @@ export function compareManifestFailures(verdict: ManifestVerdict, input: {
     const { report, process, manifest } = phase;
     if (!completeProcess(process) || !report || report.requested.length !== manifest.length
       || !manifest.every(file => report.requested.includes(file))) return verdict;
-    const reported = reportedTestFailures(report, phase.nonce, process.code,
-      { allowStranded: phase === first && continuation !== undefined });
+    // Where only a limit on coverage was missed, Vitest's own report is a green one.
+    const reported = reportedTestFailures(report, phase.nonce, missed.length && report.certificate?.exitCode === 0 ? 0 : process.code,
+      { allowStranded: (phase === first && continuation !== undefined) || stoppedPhase([phase]) });
     if (!reported) return verdict;
     failures.push(...reported);
     for (const [file, completion] of Object.entries(report.completed).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
@@ -518,9 +620,10 @@ export function compareManifestFailures(verdict: ManifestVerdict, input: {
         const item = Array.isArray(completion.evidence) ? completion.evidence[index] : undefined;
         evidence.push(isFailureEvidence(item) && item.test === `${file} > ${title}` ? item : undefined);
       });
+      completion.outside?.forEach(() => evidence.push(undefined)); // in the order of `failures`
     }
   }
-  if (!failures.length) return verdict;
+  if (!failures.length && !missed.length) return verdict;
 
   const remaining = new Map<string, number>();
   for (const recorded of entry.recordedTests) {
@@ -537,7 +640,7 @@ export function compareManifestFailures(verdict: ManifestVerdict, input: {
   const failureEvidence: FailureEvidence[] = [];
   normalizeRecordedTests(failures, input.checkout, input.env).forEach((failure, index) => {
     const { file, title, project, messages } = failure;
-    const name = `FAIL ${file} > ${title}${project ? ` [${project}]` : ""}${messages.length ? ": " + messages.join("\n") : ""}`
+    const name = `FAIL ${file}${title && ` > ${title}`}${project ? ` [${project}]` : ""}${messages.length ? ": " + messages.join("\n") : ""}`
       .trimEnd().replaceAll("\0", "\\0");
     const key = testFailureKey(failure);
     const count = remaining.get(key) ?? 0;
@@ -552,23 +655,26 @@ export function compareManifestFailures(verdict: ManifestVerdict, input: {
     }
   });
 
+  const below: string[] = [];
+  for (const line of missed) (entry.missedLimits?.includes(limitOf(line)!) ? forgiven : below).push(line);
+
   const provenance = input.baseline?.provenance;
   const meta = { classification: "regression", killTextRead: true, forgivenFingerprints: forgiven,
     ...(provenance ? { baselineProvenance: provenance } : {}) };
   const count = `${forgiven.length} baseline-recorded failure occurrence(s)`;
-  if (!fresh.length) return { kind: "pass", pass: true, details: `only ${count} (forgiven)`, meta };
+  if (!fresh.length && !below.length) return { kind: "pass", pass: true, details: `only ${count} (forgiven)`, meta };
   return { kind: "work", pass: false,
-    details: `new failing tests vs baseline:\n${fresh.join("\n")}\n\n${count}`,
-    meta: { ...meta, freshFingerprints: fresh, failingTests: fresh, failingFiles: [...failingFiles].sort(), failureEvidence } };
+    details: [...(fresh.length ? [`new failing tests vs baseline:\n${fresh.join("\n")}`] : []), ...(below.length ? [belowLimit(below)] : []), count].join("\n\n"),
+    meta: { ...meta, freshFingerprints: [...fresh, ...below], failingTests: [...fresh, ...below], failingFiles: [...failingFiles].sort(), failureEvidence } };
 }
 
 /** A baseline replacement requires complete execution even when the invocation was red. */
-export function provesBaselineRerun(report: TestReport | undefined, nonce: string | undefined, files: readonly string[], exitCode: number): report is TestReport {
+export function provesBaselineRerun(report: TestReport | undefined, nonce: string | undefined, files: readonly string[], exitCode: number, pool = "forks"): report is TestReport {
   const certificate = report?.certificate;
   if (!report || report.nonce !== nonce || !certificate || certificate.exitCode !== exitCode
     || (exitCode !== 0 && exitCode !== 1)
-    || (certificate.errors !== undefined && certificate.errors !== 0)
-    || (certificate.diagnostics !== undefined && (!Array.isArray(certificate.diagnostics) || certificate.diagnostics.length > 0))
+    || (certificate.errors !== undefined && certificate.errors !== 0 && !errorsAccounted(report))
+    || (certificate.diagnostics !== undefined && (!Array.isArray(certificate.diagnostics) || (certificate.diagnostics.length > 0 && !errorsAccounted(report))))
     || report.duplicateCompletions?.length) return false;
 
   const expected = new Set(files);
@@ -578,11 +684,11 @@ export function provesBaselineRerun(report: TestReport | undefined, nonce: strin
 
   let failed = false;
   for (const file of files) {
-    const { status, tests } = report.completed[file]!;
+    const { status, tests, outside } = report.completed[file]!;
     const scheduling = report.scheduling?.[file];
-    if (scheduling && scheduling.pool !== "forks") return false;
+    if (scheduling && scheduling.pool !== pool) return false;
     if (status === "skipped" || !tests || ![tests.passed, tests.failed, tests.skipped].every(n => Number.isSafeInteger(n) && n >= 0)
-      || tests.passed + tests.failed === 0 || (status === "passed" && tests.failed !== 0)) return false;
+      || (tests.passed + tests.failed === 0 && !outside?.length) || (status === "passed" && tests.failed !== 0)) return false;
     failed ||= status === "failed";
   }
   return failed === (exitCode !== 0);
@@ -596,6 +702,8 @@ export interface ManifestVerdict {
   details: string;
   meta: Record<string, unknown>;
 }
+
+const belowLimit = (missed: readonly string[]): string => `the suite misses a limit on coverage that the project sets:\n${missed.join("\n")}`;
 
 function failedTestVerdict(completions: TestReportCompletion[], details: string, meta: Record<string, unknown>): ManifestVerdict {
   const fault = hostFaultMajority(completions);
@@ -614,6 +722,8 @@ interface ManifestReportInput {
   /** Active elapsed time (detected suspend subtracted) versus raw wall service at the kill. */
   hangActiveMs?: number;
   hangWallMs?: number;
+  /** The limits on coverage that the whole suite missed. */
+  missed?: readonly string[];
 }
 
 /**
@@ -699,14 +809,18 @@ export function verifyManifestReport(opts: ManifestReportInput): ManifestVerdict
     };
   }
 
-  const failedCompletions = Object.entries(report.completed).filter(([, c]) => c.status === "failed");
+  const failedCompletions = Object.entries(report.completed).filter(([, c]) => c.status === "failed" && !c.machine);
   const failingFiles = failedCompletions.map(([file]) => file).sort();
   const failures = failedCompletions.flatMap(([, c]) => c.failures?.length ? c.failures : ["<unnamed failure>"]);
   // Parsed defensively: a malformed entry is dropped, never a verdict change — evidence is diagnostics only.
   const failureEvidence = failedCompletions.flatMap(([, c]) => Array.isArray(c.evidence) ? c.evidence.filter(isFailureEvidence) : []);
   if (failures.length) return failedTestVerdict(failedCompletions.map(([, c]) => c),
-    `test report names failing fingerprint(s):\n${failures.join("\n")}`,
-    { failingTests: failures, failingFiles, processExit: exitCode, failureEvidence });
+    `test report names failing fingerprint(s):\n${failures.join("\n")}${opts.missed?.length ? `\n\n${belowLimit(opts.missed)}` : ""}`,
+    { failingTests: [...failures, ...opts.missed ?? []], failingFiles, processExit: exitCode, failureEvidence });
+  const stopped = Object.entries(report.completed).filter(([, c]) => c.machine).map(([file, c]) => `${file}: ${c.machine}`);
+  if (stopped.length) return { kind: "infra", pass: false,
+    details: `the machine stopped ${stopped.length === 1 ? "a test file" : `${stopped.length} test files`}, which says nothing about the work:\n${stopped.join("\n")}`,
+    meta: { classification: "infra", infra: true, kind: "host-fault", processExit: exitCode } };
 
   if (exitCode === undefined) {
     return {
@@ -717,7 +831,9 @@ export function verifyManifestReport(opts: ManifestReportInput): ManifestVerdict
     };
   }
 
-  if (report.certificate.exitCode !== exitCode) {
+  // Vitest checks a limit on coverage after its report is written, so there the report is green and the exit is 1.
+  const missed = report.certificate.exitCode === 0 && exitCode === 1 ? opts.missed ?? [] : [];
+  if (!missed.length && report.certificate.exitCode !== exitCode) {
     return {
       kind: "fail-closed",
       pass: false,
@@ -726,7 +842,7 @@ export function verifyManifestReport(opts: ManifestReportInput): ManifestVerdict
     };
   }
 
-  if (exitCode !== 0) return {
+  if (!missed.length && exitCode !== 0) return {
     kind: "fail-closed", pass: false,
     details: `report has no failed tests but the process exited ${exitCode}; failing closed naming the successful report and nonzero exit`,
     meta: { classification: "infra", infra: true, processExit: exitCode },
@@ -776,6 +892,8 @@ export function verifyManifestReport(opts: ManifestReportInput): ManifestVerdict
       meta: { classification: "infra", infra: true, noExecutedModules: true, manifestFiles: manifest.length, executedModules, skippedModules },
     };
   }
+  if (missed.length) return { kind: "work", pass: false, details: `no test failed, but ${belowLimit(missed)}`,
+    meta: { classification: "regression", processExit: exitCode, failingTests: [...missed], manifestFiles: manifest.length, executedModules, skippedModules } };
   return {
     kind: "pass",
     pass: true,
@@ -966,6 +1084,8 @@ export interface ManifestGateOutcome {
   meta: Record<string, unknown>;
   exitCode: number;
   reportPath: string;
+  /** The same outcome against a base that was measured after the red was known. Present when failed tests decided it. */
+  against?: (baseline: ManifestForgivenessBaseline) => Pick<ManifestGateOutcome, "pass" | "kind" | "details" | "classification" | "meta">;
 }
 
 /** The child environment every manifest invocation (listing and run) receives, and the lifecycle
@@ -980,7 +1100,7 @@ function manifestEnvironment(cwd: string): { env: NodeJS.ProcessEnv; verificatio
 function manifestBaseEnv(cwd: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return { ...base, PATH: `${join(cwd, "node_modules/.bin")}:${base.PATH ?? ""}`,
     [VITEST_CACHE_ENV]: worktreeVitestCache(cwd),
-    [FORK_CAP_ENV]: String(resolvedCapacity().forkCap), [SUITE_PARENT_ENV]: String(process.pid) };
+    ...workerLimits(String(resolvedCapacity().forkCap), base), [SUITE_PARENT_ENV]: String(process.pid) };
 }
 
 // A gate can itself be tested under Vitest. Do not give the child the outer worker identity.
@@ -1135,6 +1255,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
    * execution and never stacks the stranded single-fork recovery on top of the retry it already is. */
   allowStrandedRecovery?: boolean;
   forgivenessBaseline?: ManifestForgivenessBaseline;
+  setting?: "tipTest";
   candidate?: boolean;
 }): Promise<ManifestGateOutcome> {
   const dir = opts.artifactDir ?? mkdtempSync(join(tmpdir(), "tickmarkr-test-report-"));
@@ -1171,7 +1292,9 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           discoveredAt: Date.now(), files,
         }, null, 2) + "\n");
         writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
-        spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)}${outputFileOption(configuredCommand, cwd, reportPath)}`;
+        // A selected part of the suite never reaches a limit on the coverage of all of it, so it measures none.
+        const selected = opts.retryBaseCommand !== undefined;
+        spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)}${outputFileOption(configuredCommand, cwd, reportPath)}${selected ? withoutCoverage(cmd, cwd) : ""}`;
         const hangBudget = {
           changedPaths: opts.changedPaths,
           baselineDurations: opts.baselineDurations?.map(d => ({ ...d, file: toManifestPath(d.file, cwd) })),
@@ -1185,7 +1308,12 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           ...hangBudget,
         }));
         if (invoked.capacityStamp) phaseCapacities.push(invoked.capacityStamp);
-        let verdict = verifyManifestReport({ manifest: files, nonce, exitCode: invoked.exitCode,
+        const printed = `${invoked.stdout}\n${invoked.stderr}`;
+        const reported = invoked.report?.certificate?.exitCode, only = onlyMissedLimits(reported, invoked.exitCode, printed);
+        const missed = !selected && (only || reported !== 0) ? missedLimits(printed) : [];
+        // The project's own script can insist on measuring.
+        const exitCode = selected && only ? 0 : invoked.exitCode;
+        let verdict = verifyManifestReport({ manifest: files, nonce, exitCode, missed,
           report: invoked.report, killedFile: invoked.killedFile, hangBudgetMs: invoked.hangBudgetMs,
           hangActiveMs: invoked.hangActiveMs, hangWallMs: invoked.hangWallMs });
         evidenceReceipts.push(...invoked.evidenceReceipts);
@@ -1232,18 +1360,15 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
           const cause = first.certificate?.diagnostics?.length ? "worker RPC timeout in" : "stranded first pass";
           verdict.details = `single fork retry ${nonce} after ${cause} ${recovery.firstNonce}: ${verdict.details}`;
         }
-        if (opts.forgivenessBaseline) verdict = compareManifestFailures(verdict, {
-          baseline: opts.forgivenessBaseline, command: configuredCommand, checkout: realpathSync(cwd), env,
-          phases, listings, interrupted: listingInterrupted || interruptions.length > 0, candidate: opts.candidate,
+        const measured = verdict;
+        const compare = (baseline: ManifestForgivenessBaseline) => compareManifestFailures(measured, {
+          baseline, command: configuredCommand, checkout: realpathSync(cwd), env,
+          phases, listings, interrupted: listingInterrupted || interruptions.length > 0, candidate: opts.candidate, missed, setting: opts.setting,
         });
-        // A matched report already names the fresh failures and their evidence. Raw output carries
-        // both halves and belongs in the invocation artifacts.
-        const compared = verdict.meta.killTextRead === true;
         const ended = invoked.report?.certificate;
         // Row 620: every file ran to its end, and the failures it names are all there were. With `--bail` vitest stops in a file.
         const completeReport = !recovery && invoked.report?.nonce === nonce && files.every((file) => file in invoked.report!.completed)
-          && ended?.errors === 0 && ended.interrupted !== true && ended.suiteErrors === 0 && !ended.diagnostics?.length;
-        if (compared && recovery) verdict.details = `single fork retry ${nonce} after ${recovery.firstNonce}: ${verdict.details}`;
+          && ended !== undefined && ended.interrupted !== true && ended.suiteErrors !== undefined && errorsAccounted(invoked.report);
         // Preserve the validator's verdict and classification when the report could not be compared.
         const evidenceReceipt = invoked.evidenceReceipt;
         const evidenceRoot = opts.evidence?.artifactDir ?? dir;
@@ -1257,24 +1382,33 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         const reporterErrors = typeof errors === "number" && Number.isInteger(errors) && errors >= 0 ? errors : "unknown";
         const reportedDiagnostics = report?.certificate?.diagnostics;
         const runnerErrors = Array.isArray(reportedDiagnostics) ? reportedDiagnostics.filter(error => typeof error === "string") : [];
-        const diagnostics = !verdict.pass && !compared
-          ? `\nclassification: ${verdict.meta.classification ?? "unknown"}; runner-level diagnostic: never-started ${neverStarted}; reporter errors ${reporterErrors}; runner vitest`
-            + [...runnerErrors,
-              stdoutTail.toString(), stderrTail.toString()].filter(Boolean).map(text => `\n${text}`).join("")
-          : "";
         // The interruption is reported beside the verdict, never folded into it or into raw wall service.
         const interrupted = interruptions.length
           ? `\nhost interruptions: ${interruptions.map(i => `${i.kind} ${Math.round(i.wallMs)}ms wall / ${Math.round(i.monoMs)}ms monotonic, ${Math.round(i.subtractedMs)}ms subtracted`).join("; ")}`
           : "";
-        return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts, pass: verdict.pass, kind: verdict.kind,
-          details: verdict.details + (invoked.timeout ? `\ntimeout: ${describeTimeout(invoked.timeout)}` : "") + interrupted + diagnostics,
-          classification: verdict.meta.classification as "infra" | "regression" | undefined,
-          meta: { ...verdict.meta, ...(completeReport && !verdict.pass ? { completeReport } : {}), nonce, manifest: files, manifestPath, listingCommand: invocation.listing, verification,
-            ...(recovery ? { recovery, retryable: false } : {}), ...(interruptions.length ? { interruptions } : {}),
-            ...(!verdict.pass && failureWindows.length ? { failureWindows: compared
-              ? failureWindows.filter(window => (verdict.meta.failingFiles as string[]).includes(window.file)) : failureWindows } : {}),
-            ...(invoked.timeout ? { timeout: invoked.timeout } : {}),
-            spawnedCommand, processExit: invoked.exitCode, pid: invoked.pid, stdoutPath, stderrPath },
+        const answer = (verdict: ManifestVerdict) => {
+          // A matched report already names the fresh failures and their evidence. Raw output carries
+          // both halves and belongs in the invocation artifacts.
+          const compared = verdict.meta.killTextRead === true;
+          const diagnostics = !verdict.pass && !compared
+            ? `\nclassification: ${verdict.meta.classification ?? "unknown"}; runner-level diagnostic: never-started ${neverStarted}; reporter errors ${reporterErrors}; runner vitest`
+              + [...runnerErrors,
+                stdoutTail.toString(), stderrTail.toString()].filter(Boolean).map(text => `\n${text}`).join("")
+            : "";
+          return { pass: verdict.pass, kind: verdict.kind,
+            details: (compared && recovery ? `single fork retry ${nonce} after ${recovery.firstNonce}: ` : "") + verdict.details
+              + (invoked.timeout ? `\ntimeout: ${describeTimeout(invoked.timeout)}` : "") + interrupted + diagnostics,
+            classification: verdict.meta.classification as "infra" | "regression" | undefined,
+            meta: { ...verdict.meta, ...(completeReport && !verdict.pass ? { completeReport } : {}), nonce, manifest: files, manifestPath, listingCommand: invocation.listing, verification,
+              ...(recovery ? { recovery, retryable: false } : {}), ...(interruptions.length ? { interruptions } : {}),
+              ...(!verdict.pass && failureWindows.length ? { failureWindows: compared
+                ? failureWindows.filter(window => (verdict.meta.failingFiles as string[]).includes(window.file)) : failureWindows } : {}),
+              ...(invoked.timeout ? { timeout: invoked.timeout } : {}),
+              spawnedCommand, processExit: invoked.exitCode, pid: invoked.pid, stdoutPath, stderrPath } };
+        };
+        return withInterruptionVerdict({ phaseCapacities, evidenceReceipt, evidenceReceipts,
+          ...answer(opts.forgivenessBaseline ? compare(opts.forgivenessBaseline) : measured),
+          ...(measured.kind === "work" && !opts.forgivenessBaseline ? { against: (baseline: ManifestForgivenessBaseline) => answer(compare(baseline)) } : {}),
           exitCode: invoked.exitCode ?? -1, reportPath });
       } catch (error) {
         const invocationRefused = error instanceof GateInvocationRefusal;

@@ -55,8 +55,10 @@ export function hostFaultMajority(failedModules: ReadonlyArray<{
   for (const { tests, failureHeads } of failedModules) {
     if (!tests || !Number.isSafeInteger(tests.failed) || tests.failed < 0) return;
     if (tests.failed === 0) {
-      // A load or hook error with no failed bodies contributes one headless failure.
+      // A load or hook error with no failed bodies contributes one failure, with the head of its first error if there is one.
       totalFailingTests++;
+      const signature = failureHeads?.length === 1 ? hostFaultSignature(failureHeads[0]) : undefined;
+      if (signature) counts.set(signature, (counts.get(signature) ?? 0) + 1);
       continue;
     }
     totalFailingTests += tests.failed;

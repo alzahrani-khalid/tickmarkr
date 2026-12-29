@@ -672,7 +672,8 @@ tickmarkr run --set concurrency=1
 Tasks already running go on; the run only starts no new one until the number allows it. A resume keeps the number the run was
 last given. `tickmarkr resume <run-id> --concurrency <N|auto>` replaces it. The number divides your machine between the
 workers: each may use its share of test forks. An exported `VITEST_MAX_FORKS` can lower that share and never raises it. The
-checks still use your export, because only one full test run goes at a time.
+checks still use your export, because only one full test run goes at a time. For Vitest 4 and later tickmarkr hands the same
+limit on as `VITEST_MAX_WORKERS`; a lower one that you export stays.
 
 ### Test the exact merged result before it lands
 

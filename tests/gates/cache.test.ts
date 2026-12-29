@@ -95,6 +95,19 @@ test("a stored pass whose command a signal ended is measured again (row 607)", (
   expect([stored("build", 0), stored("build", 1), stored("build", 143, false)]).toEqual([true, true, false]);
 });
 
+test("what an earlier version kept of a failed command is measured again, for nobody asked whether it ran to its end (row 639)", () => {
+  const dir = makeTestTempDir("tickmarkr-stopped-verdict-"), store = new VerdictStore(dir);
+  const kept = (exitCode: number, pass: boolean) => {
+    const id = { gate: "test", tree: `${exitCode}-${pass}`, command: "cargo test", baseline: "red", environment: "env" };
+    store.set(id, { gate: "test", pass, details: "x", evidenceReceipt: { termination: { kind: "exit", exitCode } } as unknown as NonNullable<Parameters<typeof store.set>[1]["evidenceReceipt"]> });
+    const path = join(dir, `verdict-${verificationIdentityKey(id)}.json`);
+    const now = store.get(id)?.pass;
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), stopRead: undefined }));
+    return [now, store.get(id)?.pass];
+  };
+  expect([kept(1, true), kept(0, true), kept(1, false)]).toEqual([[true, undefined], [true, true], [false, undefined]]);
+});
+
 test("test: a verdict write whose final replacement fails after its temp file was written leaves the previous record readable at the final path, so a store that unlinks the final file before copying fails", () => {
   const dir = makeTestTempDir("tickmarkr-atomic-verdict-");
   const id = { gate: "test", tree: "tree", command: "npm test", baseline: "none", environment: "env" };

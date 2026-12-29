@@ -282,8 +282,10 @@ test("after a complete run without a failed test, another reason to fail is trea
   const repo = replayRepo();
   stage(repo, RUNNERS.jest!.old);
   const baseline = await captureBaseline(repo, COMMANDS);
-  const green = "PASS test/a.test.js\n\nTest Suites: 1 passed, 1 total\nJest: \"global\" coverage threshold for lines (80%) not met: 70%";
-  expect((await gate(repo, baseline, green)).details).toContain("no failure shape recognized in this output");
+  const green = "PASS test/a.test.js\n\nTest Suites: 1 passed, 1 total\n";
+  expect((await gate(repo, baseline, `${green}The size report is missing`)).details).toContain("no failure shape recognized in this output");
+  // v2.51.0: a missed limit on coverage has a name, so it is a new failure.
+  expect(await gate(repo, baseline, `${green}Jest: "global" coverage threshold for lines (80%) not met: 70%`)).toMatchObject({ pass: false, details: expect.stringContaining('Jest: "global" coverage threshold for lines (80%) not met') });
 });
 
 test("a baseline of an earlier version compares as it did, and a cached one of verify is taken again", async () => {

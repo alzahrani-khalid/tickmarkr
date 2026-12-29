@@ -18,7 +18,9 @@ import type { GateResult } from "./types.js";
 import { stampStructuredInfra } from "./cache.js";
 import { shq } from "../adapters/types.js";
 import { testReporterSource } from "./test-reporter.js";
-import { captureTestManifest, isVitestTestCommand, manifestChildEnv, manifestFileCount, ownFileCount, provesBaselineRerun, readTestReport, reportedTestFailures, singleForkRetryCommand, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
+import { captureTestManifest, commandsOf, isVitestTestCommand, leftTestsOut, manifestChildEnv, manifestFileCount, ownFileCount, oneWorker, ownPool, provesBaselineRerun, reachesVitest, readTestReport, reportedTestFailures, singleForkRetryCommand, verifyManifestReport, vitestMajor, withoutBail, withoutCoverage, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
+import { limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
+import { runToTheEnd, type StoppedEarly, stoppedEarly, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
 
 /**
  * T7: the capacity a gate's own command ran under rides the RESULT, beside the verdict it explains,
@@ -270,6 +272,12 @@ export interface BaselineCommand {
   fingerprints: string[];
   /** Vitest failures from the deciding pass. Absent when test identities could not be certified. */
   recordedTests?: RecordedTestFailure[];
+  /** v2.51.0: the limits on coverage that the whole suite missed (coverage-limit.ts). */
+  missedLimits?: string[];
+  /** Queue row 639: Vitest stopped at a failure here, and what it names is not known to be all. */
+  stoppedEarly?: true;
+  /** v2.51.0: the file in which the branch replaces packages of the base. The base failed here, but it ran with the packages of the branch. */
+  replacedPackages?: string;
   /**
    * S22: `2` when captureBaseline wrote one table-T / layout-L fingerprint per occurrence. Absent on every
    * earlier and every hand-built entry (LEGACY, compared exactly as 2.7.8 did); any other value is unreadable.
@@ -367,10 +375,19 @@ export interface Baseline {
   evidenceReceipts?: Record<string, GateEvidenceReceipt>;
   recoveryEvidenceReceipts?: Record<string, GateEvidenceReceipt>;
   commands: Record<string, BaselineCommand>;
+  /** v2.51.0: `verify` compared the packages of the branch with those of the base before it kept this. */
+  packagesCompared?: true;
   warnings?: BaselineWarning[];
 }
 
-export type BaselineWarning = WrongEnvironmentWarning | DegradedCaptureWarning;
+export type BaselineWarning = WrongEnvironmentWarning | DegradedCaptureWarning | StoppedCaptureWarning;
+
+/** Queue row 639: the base's command stopped at a failure. While that failure is there, no later run of the command says anything of the rest. */
+export interface StoppedCaptureWarning {
+  kind: "stopped-early";
+  commands: [string];
+  reason: string;
+}
 
 export interface WrongEnvironmentWarning {
   kind: "wrong-environment";
@@ -536,7 +553,7 @@ export const failureHeadline = (raw: string): string | undefined => {
 };
 const isFailureShaped = (l: string) =>
   namesFailure(l) || SUMMARY_FAIL_RE.test(l) || ERROR_ANCHOR_RE.test(l)
-  || TSC_ERROR_RE.test(l) || LINTER_ERROR_RE.test(l) || PATH_FIRST_LINTER_ERROR_RE.test(l) || X_GLYPH_FAIL_RE.test(l);
+  || TSC_ERROR_RE.test(l) || LINTER_ERROR_RE.test(l) || PATH_FIRST_LINTER_ERROR_RE.test(l) || X_GLYPH_FAIL_RE.test(l) || limitOf(l) !== undefined;
 const VOCAB_RE = /\b(?:error|fail(?:ed|ure|ing)?)\b/i;
 
 // T9 — the infra/regression discriminator. A runner that died because the MACHINE ran out of
@@ -652,7 +669,7 @@ const withoutJestWatchmanBlocks = (output: string): string[] => {
 };
 
 /** Queue row 211 (D-2118): omit the recovered Jest warning alongside Vitest's test-owned echo blocks. */
-const withoutVitestEchoBlocks = (output: string): string[] => {
+export const withoutVitestEchoBlocks = (output: string): string[] => {
   const outside: string[] = [];
   let inVitestEchoBlock = false;
   for (const line of withoutJestWatchmanBlocks(output)) {
@@ -836,6 +853,20 @@ function listingOf(output: string): Listing {
   return { failures, lines: own };
 }
 const listedIn = (output: string): ListedFailure[] => listingOf(output).failures;
+/** Whether the command stopped at a failure and left the rest out. */
+export function stoppedCommand(command: string, output: string, cwd: string): StoppedEarly | undefined {
+  const read = (cmd: string) => commandsOf(cmd, cwd, false, [], true);
+  const packages = new Map<string, string[]>();
+  for (const { label, content } of labelledLines(output)) {
+    const lines = packages.get(label);
+    if (lines) lines.push(content); else packages.set(label, [content]);
+  }
+  for (const lines of packages.values()) {
+    const stop = stoppedEarly(command, lines, read);
+    if (stop) return { ...stop, line: redactGateOutput(stop.line, process.env, command) };
+  }
+  return undefined;
+}
 /** What a capture keeps of them. */
 function listedEntry(output: string, red: boolean): Pick<BaselineCommand, "listedFailures" | "unlistedFingerprints"> {
   const { failures, lines } = red ? listingOf(output) : { failures: [], lines: undefined };
@@ -860,6 +891,8 @@ function fingerprintOccurrences(output: string, omit?: ReadonlySet<number>): Occ
   const occurrences: Occurrence[] = [];
   let printed = false;
   all.forEach((l, index) => {
+    const limit = limitOf(l.trimEnd()); // no word about a test, and the same limit whatever was measured
+    if (limit !== undefined) { occurrences.push({ id: limit, line: l }); return; }
     if (omit?.has(index) || PASS_LINE_RE.test(l) || OPERATOR_LINE_RE.test(l)) return;
     printed ||= l.trim() !== "";
     const stripped = stripTurboPrefix(l);
@@ -942,6 +975,13 @@ const entryState = (entry: BaselineCommand | undefined): { state: BaselineEntryS
   if (entry.infra === true || killedCapture(entry)) return { state: "no-verdict" };
   return { state: version === 2 ? "v2" : "legacy" };
 };
+
+/** A red base that ran with the packages of the branch can be red because of them. It forgives nothing, and keeps what it measured. */
+export const withReplacedPackages = (entry: BaselineCommand, file: string): BaselineCommand => !entry.exitCode || entry.infra ? entry
+  : { ...entry, exitCode: 0, fingerprints: [], unlistedFingerprints: undefined, ...(entry.listedFailures ? { listedFailures: [] } : {}),
+    recordedTests: undefined, missedLimits: undefined, replacedPackages: file };
+export const ranWithReplacedPackages = (file: string): string => file ? `This branch replaces packages (${file}), and the base can only run with the new ones here`
+  : "The packages of this branch and of the base could not be compared, and the base can only run with the packages of the branch here";
 
 /** The red reason a missing or unreadable entry owes in BOTH readers; undefined for every other state. */
 export function baselineEntryRefusal(gate: string, verdict: Pick<FreshFailureVerdict, "state" | "why">): string | undefined {
@@ -1334,15 +1374,23 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
   const recovery = { rerunFiles: 0, droppedFiles: failed.size, firstPassStrandedFiles: stranded?.length ?? null };
   const count = manifest ? { fileCount: ownFileCount(manifest), fileCountSource: "manifest" as const } : { fileCount: null };
   const invalid = (cause: BaselineCommand["invalidCause"] = "infra", lines?: string[]) =>
-    ({ ...invalidCaptureEntry(durationMs, cause, lines), ...count, recovery });
+    ({ ...invalidCaptureEntry(durationMs, cause, lines), ...count, recovery, ...(first.certificate?.interrupted ? { stoppedEarly: true as const } : {}) });
   if (!manifest || !stranded || [...failed].some(file => !manifest.includes(file))) return { entry: invalid() };
+  const firstOutput = firstResult.stdout + "\n" + firstResult.stderr;
+  const limits = missedLimits(firstOutput), missed = limits.map((line) => limitOf(line)!);
+  // Only a limit on coverage was missed: there is no failed file to look at again.
+  if (onlyMissedLimits(first.certificate?.exitCode, firstResult.code, firstOutput) && captureCanRecordTests(firstResult, firstOutput) && first.certificate?.interrupted !== true
+    && verifyManifestReport({ manifest, nonce: firstNonce ?? "", exitCode: firstResult.code, report: first, missed: limits }).kind === "work") {
+    return { entry: { ...count, exitCode: 1, fingerprintVersion: 2, fingerprints: fingerprintOccurrences(firstOutput.split(cwd).join("")).map(o => o.id).sort(),
+      recordedTests: [], missedLimits: missed } };
+  }
   const selected = [...new Set([...failed, ...stranded])].sort();
   if (!selected.length) return { entry: invalid() };
   let invocation: Awaited<ReturnType<typeof runCapture>>;
   try {
     const targets = new Set(selected);
-    // CLI pool options force one live fork even where the projects set their own fork limits.
-    const retry = `${singleForkRetryCommand(cmd, cwd, selected, manifest.filter(file => !targets.has(file))).trimEnd()} --pool=forks --poolOptions.forks.singleFork --no-file-parallelism`;
+    // One live fork, even where the projects set their own fork limits. A limit on coverage is one on the whole suite.
+    const retry = `${singleForkRetryCommand(cmd, cwd, selected, manifest.filter(file => !targets.has(file))).trimEnd()}${oneWorker(cmd, cwd)}${withoutCoverage(cmd, cwd)}${withoutBail(cmd, cwd)}`;
     const timeout = remainingMs();
     if (timeout <= 0) return { entry: invalid() };
     recovery.rerunFiles = selected.length;
@@ -1358,33 +1406,49 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
   const exhaustion = captureInvalidatingLines(output + "\n\n" + reportDiagnostics(report));
   if (exhaustion.length) return { entry: invalid("resource-exhaustion", exhaustion), receipt };
   const infrastructure = captureInfraLines(output);
+  // A part of the suite says nothing about a limit on the coverage of all of it.
+  const code = onlyMissedLimits(report?.certificate?.exitCode, result.code, output) ? 0 : result.code;
   if (result.signalExit || result.code === 137 || result.code === 143 || result.reapedGroup || result.reapError
     || firstKillLine(output) || infrastructure.length || remainingMs() <= 0
-    || !provesBaselineRerun(report, receipt.nonce, selected, result.code)) {
+    || !provesBaselineRerun(report, receipt.nonce, selected, code, ownPool(cmd, cwd))) {
     return { entry: invalid("infra", infrastructure), receipt };
   }
 
   recovery.droppedFiles = [...failed].filter(file => report.completed[file]!.status === "passed").length;
   const raw = output.split(cwd).join("");
-  const firstOutput = firstResult.stdout + "\n" + firstResult.stderr;
   const recordedTests = sameCapacity(firstResult.capacity, result.capacity) && sameCapacity(result.capacity, firstResult.capacity)
     && captureCanRecordTests(firstResult, firstOutput)
     && reportedTestFailures(first, firstNonce, firstResult.code, { allowStranded: true })
-    && !result.cancelled ? reportedTestFailures(report, receipt.nonce, result.code) : undefined;
+    && !result.cancelled ? reportedTestFailures(report, receipt.nonce, code) : undefined;
   return {
     entry: {
-      ...count, recovery, exitCode: result.code, fingerprintVersion: 2,
-      fingerprints: result.code === 0 ? [] : fingerprintOccurrences(raw).map(o => o.id).sort(),
-      ...listedEntry(raw, result.code !== 0),
+      // A test that passes the second time leaves a limit that the whole suite missed.
+      ...count, recovery, exitCode: code || (missed.length ? 1 : 0), fingerprintVersion: 2,
+      fingerprints: code === 0 ? missed : fingerprintOccurrences(raw).map(o => o.id).sort(),
+      ...listedEntry(raw, code !== 0),
       ...recordedCaptureTests(recordedTests, cwd, env),
+      ...(missed.length ? { missedLimits: missed } : {}),
+      ...(leftTestsOut(report) ? { stoppedEarly: true as const } : {}),
     },
     receipt,
   };
 }
 
+/** Vitest before 3 is judged by its exit. Its bare name still means the one in the project, as it does for later versions. */
+export const ownRunnerEnv = (name: string, cmd: string, cwd: string, env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv | undefined =>
+  (name === "test" || name === "tipTest") && vitestMajor(cwd) < 3 && reachesVitest(cmd, cwd) ? manifestChildEnv(cwd, env) : env;
+
+/** Queue row 639: said before any work starts, and kept with the baseline. */
+function stoppedCapture(name: string, stop: StoppedEarly): StoppedCaptureWarning {
+  const reason = `the base's "${name}" command stopped at a failure and left the rest out (${stop.line}), so no work can pass this gate while that failure is there. ${runToTheEnd(name, stop)}`;
+  console.error(`tickmarkr: ${reason}`);
+  return { kind: "stopped-early", commands: [name], reason };
+}
+
 export async function captureBaseline(cwd: string, commands: Record<string, string>, opts: BaselineReceiptOptions & { priors?: Record<string, unknown> } = {}): Promise<Baseline> {
   const base: Baseline = { commands: {}, nodeVersions: nodeVersions(readNodeRuntimes(cwd, opts.evidence?.env)) };
   const measured: Record<string, { durationMs: number; capacity?: RunCapacity; signalExit?: boolean }> = {};
+  const stopped: StoppedCaptureWarning[] = [];
   const refusal = dependencyLinkRefusal(cwd);
   if (refusal) {
     base.refusal = refusal;
@@ -1401,7 +1465,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     // (node_modules/.bin first), so a bare repo-local runner resolves here exactly as it does in the gate — built on the
     // caller's own evidence environment when it supplies one (D-1659), never in place of it.
     const vitest = (name === "test" || name === "tipTest") && isVitestTestCommand(cmd, cwd);
-    const env = vitest ? manifestChildEnv(cwd, opts.evidence?.env) : opts.evidence?.env;
+    const env = vitest ? manifestChildEnv(cwd, opts.evidence?.env) : ownRunnerEnv(name, cmd, cwd, opts.evidence?.env);
     let ceilingMs = captureCeilingMs(opts.priors?.[name]);
     const reporterBase = vitest ? vitestArgumentBase(cmd, cwd) : undefined;
     let startedAt = performance.now();
@@ -1476,6 +1540,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       const deadline = Math.min(startedAt + ceilingMs, firstFinishedAt + ceilingMs - durationMs);
       const recovered = await recoverRedCapture(name, cmd, cwd, report, r, receipt.nonce, durationMs, () => Math.floor(deadline - performance.now()), opts, env);
       if (recovered.receipt) (base.recoveryEvidenceReceipts ??= {})[name] = recovered.receipt;
+      if (report.certificate?.interrupted) stopped.push(stoppedCapture(name, VITEST_STOP));
       base.commands[name] = {
         ...recovered.entry, durationMs, ...fileTiming(files, durationMs), ceilingMs: effectiveCeilingMs({ durationMs }),
         ...(r.capacity ? { capacity: r.capacity } : {}),
@@ -1492,6 +1557,8 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       base.commands[name] = { ...invalidCaptureEntry(durationMs, "infra", withoutVitestEchoBlocks(combinedOutput).filter((line) => isInfraLine(line.replace(ANSI_RE, "")))), ...await captureFileCount(cwd, name, cmd, raw, opts.evidence) };
       continue;
     }
+    const stop = r.code === 0 || runnerVerdict === "green-teardown" ? undefined : stoppedCommand(cmd, raw, cwd);
+    if (stop !== undefined) stopped.push(stoppedCapture(name, stop));
     base.commands[name] = {
       exitCode: runnerVerdict === "green-teardown" ? 0 : r.code,
       ...(runnerVerdict === "green-teardown" ? { teardownFingerprint: true as const } : {}),
@@ -1515,7 +1582,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
   }
   const names = Object.keys(commands).filter((name) => !(name === "tipTest" && commands.test !== undefined && commands[name] === commands.test));
   const missing = names.filter((name) => base.commands[name]?.missingCommand === true);
-  const degraded: DegradedCaptureWarning[] = [];
+  const degraded: BaselineWarning[] = [...stopped];
   for (const [name, { durationMs, capacity, signalExit }] of Object.entries(measured)) {
     const entry = base.commands[name]!;
     entry.commandIdentity = commandIdentity(commands[name]!);
@@ -1603,10 +1670,12 @@ function headlineDetails(raw: string, fresh: string[], freshLines: string[]): { 
   const lines = [...new Set(freshLines)].join("\n");
   const keys = `new failure fingerprints vs baseline (secondary):\n${fresh.join("\n")}`;
   const same = lines === fresh.join("\n");
-  if (!headlines.length) return { details: same ? `new failures vs baseline:\n${lines}` : `new failures vs baseline:\n${lines}\n\n${keys}` };
+  const limits = missedLimits(freshLines.join("\n"));
+  if (!headlines.length) return { details: same ? `new failures vs baseline:\n${lines}` : `new failures vs baseline:\n${lines}\n\n${keys}`,
+    ...(limits.length ? { meta: { failingTests: limits } } : {}) };
   return {
     details: `failing tests:\n${headlines.join("\n")}\n\n${same ? "" : `new failure lines vs baseline:\n${lines}\n\n`}${keys}`,
-    ...(namedHeadlines.length ? { meta: { failingTests: namedHeadlines.filter(namesFailureEitherForm) } } : {}),
+    ...(namedHeadlines.length ? { meta: { failingTests: [...namedHeadlines.filter(namesFailureEitherForm), ...limits] } } : {}),
   };
 }
 
@@ -1651,7 +1720,7 @@ async function compareToBaselineFresh(
     let r: ShResult;
     try {
       r = await sh(cmd, cwd, ceilingMs, {
-        env: opts.evidence?.env,
+        env: ownRunnerEnv(name, cmd, cwd, opts.evidence?.env),
         gateInvocation: evidence.invocation("scripted"),
         onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
         ...(name === "build" ? { receiptAttribution: opts.taskBuildAttribution } : {}),
@@ -1832,6 +1901,8 @@ async function compareToBaselineFresh(
         ? `the command was killed while it ran on the baseline and recorded no verdict, so nothing here is forgivable — it now exits ${r.code} with no recognizable failure lines — failing closed`
         : entry?.infra === true
         ? `the baseline capture for this command ${recordedCause} and recorded no verdict, so nothing here is forgivable — it now exits ${r.code} with no recognizable failure lines — failing closed`
+        : entry?.replacedPackages !== undefined
+        ? `${ranWithReplacedPackages(entry.replacedPackages)}, so nothing here is forgivable — it exits ${r.code} with no recognizable failure lines — failing closed`
         : `command was green at baseline but now exits ${r.code} with no recognizable failure lines — failing closed`;
       const evidence = unrecognizedEvidence(raw);
       record({
@@ -1847,7 +1918,9 @@ async function compareToBaselineFresh(
       // A fresh red beside baseline-recorded ones names both halves, so no reader shows the new one as forgiven.
       const meta = { ...headlined.meta, ...(classification ? { classification } : {}),
         ...(forgiven.length ? { freshFingerprints: failing, forgivenFingerprints: forgiven, ...provenance } : {}) };
-      record({ gate: name, pass: false, details: headlined.details, ...(Object.keys(meta).length ? { meta } : {}) });
+      const details = entry?.replacedPackages === undefined ? headlined.details
+        : `${headlined.details}\n\n${ranWithReplacedPackages(entry.replacedPackages)}, so every failure counts as new.`;
+      record({ gate: name, pass: false, details, ...(Object.keys(meta).length ? { meta } : {}) });
       continue;
     }
     // T7: everything below this line is forgiveness, and forgiveness is the one verdict that reads a
@@ -1874,6 +1947,14 @@ async function compareToBaselineFresh(
         details: `infra; exit ${r.code}; every failure is recorded in the baseline, but the runner printed kill text — `
           + `it never completed a suite, so nothing is forgiven: ${killLine}`,
         meta: { classification: "infra", infra: true, retryable: false, kind: "signal-exit", forgivenFingerprints: forgiven, ...provenance },
+      });
+      continue;
+    }
+    const stop = stoppedCommand(cmd, raw, cwd);
+    if (stop !== undefined) {
+      record({
+        gate: name, pass: false, details: stoppedEarlyDetails(name, r.code, stop),
+        meta: { classification: "infra", infra: true, retryable: false, kind: "stopped-early", forgivenFingerprints: forgiven, ...provenance },
       });
       continue;
     }

@@ -1,4 +1,8 @@
+import { MODEL_PROBE_ERRORS } from "../adapters/types.js";
 import { FAILURE_HEAD_BYTES } from "./host-fault.js";
+
+/** A file that did not load for one of these says nothing about the work. The names of system errors stand apart from a path that holds one. */
+const MACHINE_ERROR = new RegExp(String.raw`\[vitest-(?:worker|pool|pool-runner|api)\]|\[birpc\]|Worker exited unexpectedly|out of memory|(?:^|\s)(?:${MODEL_PROBE_ERRORS.join("|")})(?=:|\s|$)`, "i");
 
 /** Loaded by the configured Vitest process. Atomic snapshots expose live lifecycle records to
  * the supervisor; only onTestRunEnd emits the terminal record. This is a completeness protocol,
@@ -60,7 +64,16 @@ ${capture?.only === undefined ? "" : String.raw`  // This launch may run one fil
   onInit(vitest) { if (!(Number.parseInt(vitest?.version, 10) >= 3)) process.exit(1); }
   bound(modules) { if (modules.length !== 1 || modules[0].moduleId !== ${JSON.stringify(capture.only)}) process.exit(1); }
   onTestModuleQueued(module) { this.bound([module]); }
-`}  onTestRunStart(specifications) {
+`}  // What failed outside a test: the file did not load, or a hook of it or of one of its suites failed.
+  // Each error is a failure of its own: a suite can fail before its tests and once more after them.
+  outside(module, project, file) {
+    const failed = (title, errors) => errors.filter(e => !this.machine(e)).map(e => ({ project, file, title, messages: [String(e?.message)] }));
+    const suites = [...(module.children.allSuites?.() ?? [])];
+    return [...failed('', this.errorsOf(module)), ...suites.flatMap(suite => failed(suite.fullName, this.errorsOf(suite)))];
+  }
+  errorsOf(node) { return node.errors?.() ?? []; }
+  machine(error) { return ${MACHINE_ERROR}.test(String(error?.message)); }
+  onTestRunStart(specifications) {
     this.report.requested = specifications.map(s => this.file(s));
     ${capture?.only === undefined ? "" : "this.bound(specifications);"}
     // The files-only CLI listing has no scheduling information. These are the resolved
@@ -131,7 +144,13 @@ ${capture?.titles ? String.raw`  // Vitest before 3 calls this one and none of t
       } else if (state === 'passed') { tests.passed++; passedTitles?.push(this.titlePath(test)); }
       else tests.skipped++;
     }
-    if (failed && !failures.length) failures.push('FAIL ' + file);
+    const outside = failed ? this.outside(module, project, file) : [];
+    for (const { title, messages } of outside) failures.push(...messages.map(message => 'FAIL ' + file + (title && ' > ' + title) + ': ' + message));
+    if (outside.length && !tests.failed) failureHeads.push(this.failureHead(this.errorsOf(module)[0]));
+    // Nothing failed but what the machine did to the file.
+    const machine = failed && !failures.length
+      ? [module, ...(module.children.allSuites?.() ?? [])].flatMap(node => this.errorsOf(node)).find(e => this.machine(e)) : undefined;
+    if (failed && !failures.length && !machine) failures.push('FAIL ' + file);
     const status = failed ? 'failed' : tests.passed + tests.failed === 0 ? 'skipped' : 'passed';
     const durationMs = module.diagnostic?.()?.duration;
     if (Number.isFinite(durationMs) && durationMs >= 0) {
@@ -141,17 +160,23 @@ ${capture?.titles ? String.raw`  // Vitest before 3 calls this one and none of t
     if (before) this.report.duplicateCompletions.push(file);
     // A file that several projects run completes once for each. A title that passed in one of them stays.
     passedTitles?.unshift(...(before?.passedTitles ?? []));
-    this.report.completed[file] = { at: Date.now(), status, failures, tests, recordedTests, ...(passedTitles ? { passedTitles } : {}), ...(evidence.length ? { evidence, failureHeads } : {}) };
+    this.report.completed[file] = { at: Date.now(), status, failures, tests, recordedTests, ...(passedTitles ? { passedTitles } : {}), ...(evidence.length ? { evidence, failureHeads } : outside.length ? { failureHeads } : {}), ...(outside.length ? { outside } : {}), ...(machine ? { machine: String(machine.message).split('\n', 1)[0] } : {}) };
     this.save();
   }
   onTestRunEnd(modules, errors, reason) {
+    // Vitest 3 says neither that a file it could not load started nor that it ended; later versions say both.
+    for (const module of modules) {
+      const file = this.file(module);
+      if (file in this.report.started || file in this.report.completed || module.state() !== 'failed' || !this.errorsOf(module).length) continue;
+      this.onTestModuleStart(module);
+      this.onTestModuleEnd(module);
+    }
     // A run somebody stopped ends with its own reason, and the files it never reached are missing, not failed.
     const failed = (reason !== undefined && reason !== 'passed') || errors.length > 0 || Object.values(this.report.completed).some(c => c.status === 'failed');
-    // Collection failures can reach run end without a module start/end event. Keep their
-    // identity as diagnostics, without inventing lifecycle records or changing the verdict.
-    const loadErrors = modules.flatMap(module => module.errors().map(e => this.file(module) + ': ' + e.message));
+    // The same errors once more as diagnostics, with those of files that have no record of their own.
+    const loadErrors = modules.flatMap(module => this.errorsOf(module).map(e => this.file(module) + ': ' + e.message));
     const suiteErrors = modules.reduce((count, module) => {
-      for (const suite of module.children.allSuites?.() ?? []) count += suite.errors().length;
+      for (const suite of module.children.allSuites?.() ?? []) count += this.errorsOf(suite).length;
       return count;
     }, 0);
     this.report.certificate = { at: Date.now(), exitCode: failed ? 1 : 0,

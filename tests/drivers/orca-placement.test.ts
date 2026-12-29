@@ -6,11 +6,11 @@ import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { canonicalWorktreePath, casBoard, checkoutPrefix, checkoutProofLine, inCheckout, OrcaDriver, OrcaError, OrcaUnavailableError, PENDING_PROJECT_GRACE_MS, type OrcaExec } from "../../src/drivers/orca.js";
 import { stateDirName } from "../../src/graph/graph.js";
-import { herdrSealShellPrefix, SubprocessDriver } from "../../src/drivers/subprocess.js";
+import { SubprocessDriver } from "../../src/drivers/subprocess.js";
 import { HOST_SESSION_VARS } from "../../src/drivers/host-env.js";
 import { formatOwnedName, panesToClose, parseOwnedName, type ExecutorDriver, type Slot } from "../../src/drivers/types.js";
 import { runDaemon } from "../../src/run/daemon.js";
-import { createWorktree, worktreePath } from "../../src/run/git.js";
+import { createWorktree, workerForkCap, workerLimitExport, worktreePath } from "../../src/run/git.js";
 import { Journal } from "../../src/run/journal.js";
 import { readWatchBoard, observeNamedRun, supervisionBeatPath, SUPERVISION_STALE_MS, watchBoardAcknowledged, type WatchBoardOwner } from "../../src/run/supervision.js";
 import { FakeOrca, steppedTime, type FakeTerminalSpec } from "../helpers/fake-orca.js";
@@ -219,7 +219,7 @@ describe("OrcaDriver placement, laziness and owned-title reconcile", () => {
     // The terminal is created ON the tracked clone with the command cd'ed into the checkout, and the
     // receipt binds it to the clone; identity is the handle plus the owned tab title.
     expect(fake.calls.find((call) => call[1] === "create")).toEqual([
-      "terminal", "create", "--worktree", `path:${clone}`, "--title", slot.name, "--command", inCheckout(checkout, `${herdrSealShellPrefix().split(";")[0]}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; pwd`), "--json",
+      "terminal", "create", "--worktree", `path:${clone}`, "--title", slot.name, "--command", inCheckout(checkout, `${workerLimitExport(workerForkCap())}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; pwd`), "--json",
     ]);
     expect(fake.last()).toMatchObject({ worktree: clone, title: slot.name });
     // …and the command really ran INSIDE the checkout: the wrapper shell printed the checkout path.
@@ -529,8 +529,8 @@ describe("OrcaDriver placement, laziness and owned-title reconcile", () => {
     // Each create NAMES its own checkout outright — `path:<abs>`, never an ambient selector.
     const creates = fake.calls.filter((c) => c[1] === "create");
     expect(creates).toEqual([
-      ["terminal", "create", "--worktree", `path:${WT_A}`, "--title", TITLE_A, "--command", inCheckout(WT_A, `${herdrSealShellPrefix().split(";")[0]}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; run-a`), "--json"],
-      ["terminal", "create", "--worktree", `path:${WT_B}`, "--title", TITLE_B, "--command", inCheckout(WT_B, `${herdrSealShellPrefix().split(";")[0]}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; run-b`), "--json"],
+      ["terminal", "create", "--worktree", `path:${WT_A}`, "--title", TITLE_A, "--command", inCheckout(WT_A, `${workerLimitExport(workerForkCap())}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; run-a`), "--json"],
+      ["terminal", "create", "--worktree", `path:${WT_B}`, "--title", TITLE_B, "--command", inCheckout(WT_B, `${workerLimitExport(workerForkCap())}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; run-b`), "--json"],
     ]);
     // …and asking is not getting: the RECEIPTS bind to those same two distinct checkouts, which is
     // what the driver checked before it kept either handle.
@@ -587,7 +587,7 @@ describe("OrcaDriver placement, laziness and owned-title reconcile", () => {
     await driver.run(slot, "bash -lc 'first'");
     expect(fake.countOf("create")).toBe(1);
     expect(fake.calls.find((c) => c[1] === "create")).toEqual(
-      ["terminal", "create", "--worktree", `path:${WT_A}`, "--title", TITLE_A, "--command", inCheckout(WT_A, `${herdrSealShellPrefix().split(";")[0]}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; bash -lc 'first'`), "--json"],
+      ["terminal", "create", "--worktree", `path:${WT_A}`, "--title", TITLE_A, "--command", inCheckout(WT_A, `${workerLimitExport(workerForkCap())}; unset ${HOST_SESSION_VARS.join(" ")} TICKMARKR_SEAT; bash -lc 'first'`), "--json"],
     );
     expect(fake.countOf("send")).toBe(0);
     const handle = fake.last()!.handle;

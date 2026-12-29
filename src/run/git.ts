@@ -19,6 +19,7 @@ import { tickmarkrDir } from "../graph/graph.js";
 import { ROUTING_ENV_SEAMS } from "../route/router.js";
 import { HERDR_CONTROL_VARS, HOST_SESSION_VARS, SEAT_MARKER_ENV } from "../drivers/host-env.js";
 import { agentEnv, agentShellCommand, isAgentEnv } from "../drivers/agent-env.js";
+import { hasPython, pythonCheckoutEnv, pythonCheckoutExport } from "./python-checkout.js";
 import { titleEnvironment } from "./title-environment.js";
 import { isRegisteredWorktree, pathPresent, withBranchSafety, WorktreePathExistsError } from "./worktree-quarantine.js";
 import { npmLockKeeps } from "./npm-range.js";
@@ -31,6 +32,21 @@ export { ROUTING_ENV_SEAMS };
 // Default to a modest cap through the environment so vitest honors it natively; never pass it
 // as argv (OBS-55) so child test oracles stay intact. The operator's own export wins.
 export const FORK_CAP_ENV = "VITEST_MAX_FORKS";
+/** What a worker's own shell needs so that Python takes the code of its worktree. */
+export const pythonWorktreeExport = (worktree: string): string => pythonCheckoutExport(pythonCheckoutEnv(worktree, gitSync));
+export const pythonProject = (checkout: string): boolean => { try { return hasPython(checkout, gitSync); } catch { return false; } };
+/**
+ * The same limit as every Vitest reads it. Vitest 1 and 2 keep one fork for each core as their minimum and refuse to start
+ * with a maximum below it, so the minimum goes down to one. Vitest 4 and later read VITEST_MAX_WORKERS alone; an
+ * exported one can lower the limit, never raise it.
+ */
+export const workerLimits = (cap: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> => {
+  const own = env.VITEST_MAX_WORKERS ?? "";
+  return { [FORK_CAP_ENV]: cap, VITEST_MIN_FORKS: "1", VITEST_MAX_WORKERS: /^[1-9]\d*$/.test(own) && Number(own) < Number(cap) ? own : cap };
+};
+/** The same for a shell that builds an environment of its own. */
+export const workerLimitExport = (cap: string, env: NodeJS.ProcessEnv = process.env): string =>
+  Object.entries(workerLimits(cap, env)).map(([name, value]) => `export ${name}=${shq(value)}`).join("; ");
 export const SUITE_PARENT_ENV = "TICKMARKR_SUITE_PARENT";
 
 /** A pid is an address, not an identity. Keep this evidence out of ShellReceipt. */
@@ -728,6 +744,8 @@ async function checkInvocation<T>(step: "authorization" | "closing", check: () =
 }
 
 export interface ShellOptions {
+  /** tickmarkr's own look at the machine, such as `ps`. It runs no code of the project, so Git is not asked for Python files (queue row 113). */
+  looksOnly?: true;
   gateInvocation?: {
     hook: GateInvocationHook;
     nonce: string;
@@ -901,6 +919,8 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
   env[FORK_CAP_ENV] = verificationBudget.getStore()
     ? String(resolvedCapacity().forkCap)
     : env[FORK_CAP_ENV] ?? resolvedForkCap();
+  Object.assign(env, workerLimits(env[FORK_CAP_ENV], env));
+  if (!ownGit && !options.looksOnly) Object.assign(env, pythonCheckoutEnv(cwd, gitSync, env));
   // OBS-854: descendants can leave the checkout (nested fixture suites do), so cwd alone cannot
   // attribute them. Every daemon shell exports the daemon pid as their durable parentage marker.
   env[SUITE_PARENT_ENV] = String(process.pid);

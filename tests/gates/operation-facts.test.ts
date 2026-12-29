@@ -222,8 +222,8 @@ describe("typed operation facts (queue row 142)", () => {
 
     // stable HEAD: the read yields its fact, the recheck keeps it, and the gate accepts line 0
     const stable = await readOperationFacts(repo, base);
-    expect(stable).toEqual({ ok: true, commit: head(repo), facts: want });
-    expect(await operationFactsAtHead(repo, stable)).toEqual(want);
+    expect(stable).toEqual({ ok: true, commit: head(repo), facts: want, blobs: [] });
+    expect(await operationFactsAtHead(repo, stable)).toEqual({ facts: want, blobs: [] });
     await expectCitable(repo, base, line0("new.txt"));
 
     // a real nonzero read (an unresolvable base) is a result, never a throw
@@ -244,7 +244,7 @@ describe("typed operation facts (queue row 142)", () => {
     // HEAD moves to another commit after the judged diff is read: the facts no longer bind it
     const moved = await readOperationFacts(repo, base);
     git(repo, "commit", "-q", "--allow-empty", "-m", "moved", "--no-gpg-sign");
-    expect(await operationFactsAtHead(repo, moved)).toEqual([]);
+    expect(await operationFactsAtHead(repo, moved)).toEqual({ facts: [], blobs: [] });
     git(repo, "reset", "-q", "--hard", "HEAD~1");
 
     const realFetch = review.fetchTaskDiff;

@@ -75,7 +75,7 @@ import { repairSelectionDecision, repairSelectionEnabled } from "./repair-select
 import { candidateReservations, executedFullTest, keyedTest, readCandidateHistory, witnessedCandidateTest, type CandidateTestEvidence, failureDisposition, INTERRUPTED_RECHECK_EVENT, INTERRUPTED_RETRY_EVENT, interruptedLedger, isInterruptedResult, LISTING_INVOCATION_SUFFIX, readAccountingJournal, refusedLedger, reserveInfrastructureRetry, type InterruptedLedger } from "./recovery.js";
 import { runEnvironment } from "./environment.js";
 import { isRegisteredWorktree, ownSafetyRefs, withKeptSafetyRefs, quarantineAndRetry, WorktreeInfraError, WorktreePathExistsError } from "./worktree-quarantine.js";
-import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, workerForkCap, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, verificationProtocol, withPlainShell, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
+import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBaseContainment, dependencyLinkRefusal, deriveForkCap, FORK_CAP_ENV, pythonWorktreeExport, workerForkCap, workerLimitExport, gitHead, linkNodeModules, npmDependencyInstallCommand, npmDependencyManifestChanged, PRESERVE_COMMIT_SUBJECT, PRESERVE_PRODUCER_TRAILER, preserveWorktree as preserveInRepository, type PreserveProducer, producerFields, readCapacity, readGateCapacity, removeWorktree, resolvedCapacity, runWithForkBudget, runWithVerificationBudget, type RunCapacity, sameCapacity, sameGateCapacity, sameVerification, sh, shell, shGit, verificationProtocol, withPlainShell, WorktreeAdminRaceError, WORKTREE_LAYOUT_CONTRACT, WORKTREES_DIR, worktreePath } from "./git.js";
 import { MASK } from "./redact.js";
 import { committedWork, gateFailure } from "./repair-brief.js";
 import { shGitOk } from "./git.js";
@@ -2476,7 +2476,7 @@ type WorkerProcessTree = "empty" | "running" | "unmeasurable";
 // dispatch-script marker in its own argv.
 export async function observeWorkerProcessTree(marker: string, cwd: string): Promise<WorkerProcessTree> {
   // queue row 113: `ps` is not git, so the payload entry — the own-git entry's pin probes are two SYNC git spawns per call
-  const snapshot = await shell("ps -Awwo pid=,ppid=,command=", cwd, 15_000);
+  const snapshot = await shell("ps -Awwo pid=,ppid=,command=", cwd, 15_000, false, { looksOnly: true });
   if (snapshot.code !== 0) return "unmeasurable";
   const rows: { pid: string; ppid: string; command: string }[] = [];
   for (const line of snapshot.stdout.split("\n")) {
@@ -2570,7 +2570,7 @@ export const resetLiveSuiteCountForTests = (): void => { liveSuiteCountForTests 
 export async function liveSuiteCount(repoRoot: string): Promise<number> {
   if (liveSuiteCountForTests) return liveSuiteCountForTests(repoRoot);
   // queue row 113: `ps` is not git, so the payload entry — the own-git entry's pin probes are two SYNC git spawns per call
-  const snapshot = await shell("ps -Aww -o pid=,ppid=,state=,command=", repoRoot, 15_000);
+  const snapshot = await shell("ps -Aww -o pid=,ppid=,state=,command=", repoRoot, 15_000, false, { looksOnly: true });
   if (snapshot.code !== 0) return 0;
   // row 103: one batched async probe per snapshot — a synchronous lsof/ps per pid held this loop 44–46 s
   const probes = await batchedProcessProbes(runnerPids(snapshot.stdout));
@@ -8684,7 +8684,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         // Only an attempt holding an exchange root carries its capability; any inherited one is dropped.
         `export ${VITEST_CACHE_ENV}=${shq(worktreeVitestCache(wt))}; ${seatExchangeEnvironment("worker", launchContext.focusedVerify)}`,
         // This shell reads $BASH_ENV, which may export a cap of its own: the worker's share is said here, whatever host runs it.
-        `export ${FORK_CAP_ENV}=${shq(workerForkCap())}`,
+        workerLimitExport(workerForkCap()),
+        ...[pythonWorktreeExport(wt)].filter(Boolean),
         // D-2174: a pane shell's host may carry an inherited seat marker; a worker is never a seat.
         `unset ${SEAT_MARKER_ENV}`,
         // A driver may launch inside the daemon's group. That group is never worker-owned.

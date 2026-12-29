@@ -94,7 +94,7 @@ export async function reapOwnedProcessGroup(group: number | undefined, cwd: stri
   if (ownership) return reapWorkerProcesses(group, cwd, ownership);
   if (group === undefined) return null;
   // queue row 113: `ps` is not git, so the payload entry — the own-git entry's pin probes are two SYNC git spawns per call
-  const own = await shell(`ps -o pgid= -p ${process.pid}`, cwd, 5_000);
+  const own = await shell(`ps -o pgid= -p ${process.pid}`, cwd, 5_000, false, { looksOnly: true });
   // An in-process driver fixture (or a non-isolating host) can share the daemon's
   // group. It is not an owned worker group: let the driver's close retire that slot.
   if (own.code !== 0 || !/^\d+$/.test(own.stdout.trim()) || Number(own.stdout.trim()) === group) return null;
@@ -104,7 +104,7 @@ export async function reapOwnedProcessGroup(group: number | undefined, cwd: stri
   // SIGKILL delivery and process retirement are asynchronous. Bound the confirmation
   // grace, retaining names if a process is still present after it.
   for (let probe = 0; probe < 5; probe++) {
-    const snapshot = await shell("ps -Awwo pid=,pgid=,stat=", cwd, 5_000);
+    const snapshot = await shell("ps -Awwo pid=,pgid=,stat=", cwd, 5_000, false, { looksOnly: true });
     if (snapshot.code !== 0) return null;
     survivors = snapshot.stdout.split("\n").flatMap((line) => {
       const row = /^\s*(\d+)\s+(\d+)\s+(\S+)/.exec(line);
@@ -525,7 +525,7 @@ function linuxProcessCpuMs(pid: string, cwd: string): Promise<{ ms: number; reso
   if (!existsSync("/proc/self/stat")) return Promise.resolve(undefined);
   // shell (login false), not sh: the accountant samples at 100ms cadence and must not run the operator's login
   // profile (nvm/pyenv/direnv side effects included). Not shGit either: getconf is not git (queue row 113).
-  linuxClockTickMs ??= shell("getconf CLK_TCK", cwd, 15_000).then((r) => {
+  linuxClockTickMs ??= shell("getconf CLK_TCK", cwd, 15_000, false, { looksOnly: true }).then((r) => {
     const ticks = r.code === 0 ? Number(r.stdout.trim()) : Number.NaN;
     return Number.isFinite(ticks) && ticks > 0 ? 1_000 / ticks : undefined;
   });
@@ -550,7 +550,7 @@ function linuxProcessCpuMs(pid: string, cwd: string): Promise<{ ms: number; reso
 async function workerTreeCpuSnapshot(marker: string, cwd: string, group?: number, identities?: Map<number, string>): Promise<WorkerTreeCpuSnapshot | undefined> {
   // queue row 113: `ps` is not git, so the payload entry — the own-git entry's pin probes are two SYNC git spawns per call
   // ONE snapshot carries the group column too (it was a second `ps -Awwo pid=,pgid=` per sample).
-  const snapshot = await shell("ps -Awwo pid=,ppid=,pgid=,time=,command=", cwd, 15_000);
+  const snapshot = await shell("ps -Awwo pid=,ppid=,pgid=,time=,command=", cwd, 15_000, false, { looksOnly: true });
   if (snapshot.code !== 0) return undefined;
   const rows: { pid: string; ppid: string; cpuMs: number; frac: boolean; cmd: string }[] = [];
   const grouped: string[] = [];

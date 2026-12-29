@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "tickmarkr.runs",
-	"version": "2.50.0",
+	"version": "2.52.0",
 	"title": "tickmarkr",
 	"description": "Watch tickmarkr runs from a session, read their report, and answer the tasks that wait for you.",
 	"icon": "task_alt",

@@ -8,11 +8,12 @@ import { parseArgs } from "node:util";
 import { allAdapters, discoverChannelIdentities, discoverChannels, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
 import { globalConfigDir, loadConfigWithMode, parseVerifyOverlay, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig, type VerifyOverlay, type VerifyOverlayRecord } from "../../config/config.js";
-import { captureBaseline, staleFileCountCommands, unlistedCommands, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
+import { captureBaseline, commandIdentity, staleFileCountCommands, unlistedCommands, withReplacedPackages, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
 import { getVerdictStore, lockfileKeyBytes, runnerInputsHash } from "../../gates/cache.js";
 import { gateReviewerFloor, modelProvider } from "../../gates/review.js";
-import { runGates } from "../../gates/run-gates.js";
-import { isVitestTestCommand } from "../../gates/test-manifest.js";
+import { runGates, testCommandForFiles } from "../../gates/run-gates.js";
+import { captureTestManifest, isVitestTestCommand, singleForkRetryCommand, withoutBail, withoutCoverage, type ManifestForgivenessBaseline } from "../../gates/test-manifest.js";
+import { replacedPackages } from "../../gates/base-dependencies.js";
 import type { GateResult } from "../../gates/types.js";
 import { getTask, loadGraph } from "../../graph/graph.js";
 import { GATE_NAMES, validateGraph, type AcceptanceItem, type GateName, type RunGraph, type Task } from "../../graph/schema.js";
@@ -20,7 +21,7 @@ import { exclusionCollector } from "../../route/preference.js";
 import { effectiveReviewPool } from "../../route/seat-resolver.js";
 import { executionSignal, pastStopping, throwIfStopped, withoutExecutionBudget } from "../../run/execution-budget.js";
 import { assertCheckoutRefStore } from "../../run/git-trust.js";
-import { addDetachedWorktree, gitSync, linkNodeModules, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
+import { addDetachedWorktree, gitSync, linkNodeModules, pythonProject, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
 import {
   decidedOn, effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
   supersedeContainment, type JournalEvent, type OwedCheck, type OwedFold, type OwedSupersede,
@@ -44,7 +45,7 @@ import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeilin
  * Runs the existing seven-gate pipeline against `merge-base(--base, HEAD)..HEAD` of the CURRENT
  * checkout in two phases: build/lint against a captured base baseline, evidence, scope, then
  * acceptance ‖ review, all unleased; then, under the repository lease, the test suite against its
- * own base baseline (a detected manifested Vitest suite captures none — queue row 300, D-2182). No daemon, no worktree lifecycle, no retries, no approvals, no resumable state: one
+ * own base baseline (a detected manifested Vitest suite captures none, queue row 300, D-2182: after a red only its failed files run at the base). No daemon, no worktree lifecycle, no retries, no approvals, no resumable state: one
  * invocation, one immutable candidate, one machine-readable verdict. A verifier failure costs one
  * rerun. Same fail-closed guarantees — this is a thin caller of runGates, not a second pipeline.
  */
@@ -195,9 +196,11 @@ const hashParts = (parts: Array<string | Buffer>): string => {
   return hash.digest("hex").slice(0, 12);
 };
 
-/** Repository content plus the effective runner inputs the daemon hashes; never a checkout path. */
-export function baselineCachePath(cwd: string, baseSha: string, commands: Record<string, string>): string {
-  const lockParts: Array<string | Buffer> = [];
+/** Repository content plus the effective runner inputs the daemon hashes; never a checkout path. `replaced` is the key of the packages
+ * that the branch replaces (replacedPackages): the root lockfiles alone miss a package.json without one, and those of a part. */
+export function baselineCachePath(cwd: string, baseSha: string, commands: Record<string, string>, replaced?: string): string {
+  // Queue row 646: a base measured before 2.52.0 could have run the Python code of the branch.
+  const lockParts: Array<string | Buffer> = [...(replaced === undefined ? [] : ["replaced", replaced]), ...(pythonProject(cwd) ? ["python-worktree"] : [])];
   for (const file of LOCKFILES) {
     const path = join(cwd, file);
     lockParts.push(file, existsSync(path) ? lockfileKeyBytes(file, readFileSync(path)) : "<absent>");
@@ -912,22 +915,27 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // new. So build belongs to the suite subset's capture — and to its cache identity.
   const suiteCommands = leased.length ? subsetOf(["build", "test"]) : {};
   // Queue row 300 / D-2182 (contract V): a detected manifested Vitest suite with no supplied baseline
-  // captures no base suite; its gate reads only timing, sourced under contract C inside the lease.
+  // captures no base suite; its gate reads only timing, sourced under contract C inside the lease. See failedAtBase for a red one.
   const manifested = !values.baseline && leased.length > 0 && isVitestTestCommand(commands.test!, cwd);
+  const replaced = values.baseline ? undefined : replacedPackages(cwd, mergeBase, noLazy);
   // A prior verdictless capture is announced before any gate runs, whichever phase will recapture it.
   if (!values.baseline) {
     for (const subset of manifested ? [cheapCommands] : [cheapCommands, suiteCommands]) {
-      if (Object.keys(subset).length && existsSync(`${baselineCachePath(cwd, mergeBase, subset)}.verdictless`)) {
+      if (Object.keys(subset).length && existsSync(`${baselineCachePath(cwd, mergeBase, subset, replaced?.key)}.verdictless`)) {
         console.error(`verify: prior baseline recorded no verdict and was not cached; recapturing merge-base ${mergeBase.slice(0, 12)} for ${Object.keys(subset).join(", ")}`);
       }
     }
   }
 
+  /** v2.51.0: the base runs with the packages that are installed for the branch. */
+  const withOwnPackages = (baseline: Baseline): Baseline => replaced === undefined ? baseline
+    : { ...baseline, commands: Object.fromEntries(Object.entries(baseline.commands).map(([name, entry]) => [name, withReplacedPackages(entry, replaced.file)])) };
+
   async function baselineFor(subset: Record<string, string>): Promise<Baseline> {
     if (values.baseline) return JSON.parse(readFileSync(values.baseline, "utf8")) as Baseline;
     const names = Object.keys(subset);
     if (!names.length) return { commands: {} };
-    const cachePath = baselineCachePath(cwd, mergeBase, subset);
+    const cachePath = baselineCachePath(cwd, mergeBase, subset, replaced?.key);
     const verdictlessMarker = `${cachePath}.verdictless`;
     mkdirSync(dirname(cachePath), { recursive: true });
     const priors = capturePriors(cachePath, names);
@@ -955,13 +963,39 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
         console.error(`verify: cached baseline for ${unlisted.join(", ")} was taken before tickmarkr read the failed tests by name; it will be recaptured`);
         cached = undefined;
       }
+      const uncompared = cached && !cached.packagesCompared ? names.filter((name) => cached!.commands[name]?.exitCode) : [];
+      if (uncompared.length) {
+        console.error(`verify: cached baseline for ${uncompared.join(", ")} was taken before tickmarkr compared the packages of the branch and the base; it will be recaptured`);
+        cached = undefined;
+      }
       if (!cached) rmSync(cachePath, { force: true });
     }
     if (cached) {
       if (!routed) console.error(`verify: reusing cached baseline for ${mergeBase.slice(0, 12)} (${names.join(", ")}${diagnostics ? `: ${cachePath}` : ""})`);
-      return cached;
+      return withOwnPackages(cached);
     }
     if (!routed) console.error(`verify: capturing baseline at merge-base ${mergeBase.slice(0, 12)} for ${names.join(", ")}${diagnostics ? ` (cached by base, lockfile, command and effective runner hashes at ${cachePath})` : ""}`);
+    return atBase(async (baseDir) => {
+      const baseline = await captureBaseline(baseDir, subset, { priors });
+      if (baseline.refusal) return baseline;
+      throwIfStopped();
+      const missing = verdictlessCommands(baseline, subset);
+      if (missing.length) {
+        const measurements = Object.fromEntries(missing.map(name => [name, {
+          durationMs: baseline.commands[name]?.durationMs, ceilingMs: baseline.commands[name]?.ceilingMs,
+        }]));
+        writeFileSync(verdictlessMarker, JSON.stringify({ base: mergeBase, commands: missing, measurements }) + "\n");
+        rmSync(cachePath, { force: true });
+      } else {
+        writeFileSync(cachePath, JSON.stringify({ ...baseline, packagesCompared: true } satisfies Baseline, null, 2));
+        rmSync(verdictlessMarker, { force: true });
+      }
+      return withOwnPackages(baseline);
+    });
+  }
+
+  /** Runs something in a checkout of the merge-base and removes that checkout. */
+  async function atBase<T>(run: (baseDir: string) => Promise<T>): Promise<T> {
     // Unleased captures of the SAME checkout overlap, so each owns a unique base worktree and removes
     // only its own. A later sweep requires the matching local Git registration and a clean checkout.
     for (const entry of readdirSync(stateDir)) {
@@ -978,24 +1012,41 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       if (added.code !== 0) throw new Error(`command failed (${added.code}): git worktree add --detach '${baseDir}' '${mergeBase}'\n${added.stderr || added.stdout}`);
       markScratch(cwd, baseDir, "verify-base", mergeBase);
       linkNodeModules(cwd, baseDir, { force: true });
-      const baseline = await captureBaseline(baseDir, subset, { priors });
-      if (baseline.refusal) return baseline;
-      throwIfStopped();
-      const missing = verdictlessCommands(baseline, subset);
-      if (missing.length) {
-        const measurements = Object.fromEntries(missing.map(name => [name, {
-          durationMs: baseline.commands[name]?.durationMs, ceilingMs: baseline.commands[name]?.ceilingMs,
-        }]));
-        writeFileSync(verdictlessMarker, JSON.stringify({ base: mergeBase, commands: missing, measurements }) + "\n");
-        rmSync(cachePath, { force: true });
-      } else {
-        writeFileSync(cachePath, JSON.stringify(baseline, null, 2));
-        rmSync(verdictlessMarker, { force: true });
-      }
-      return baseline;
+      return await run(baseDir);
     } finally {
       await withoutExecutionBudget(() => removeWorktree(cwd, baseDir));
     }
+  }
+
+  /** v2.51.0: which of these tests failed before. A Vitest suite has no recorded base here, so the files with a failed test, and
+   * only they, run at the merge-base. Nothing is kept of it: another commit fails in other files. */
+  async function failedAtBase(files: readonly string[]): Promise<ManifestForgivenessBaseline | undefined> {
+    const command = commands.test!;
+    if (values.baseline) {
+      const { commands: { test: entry }, provenance } = JSON.parse(readFileSync(values.baseline, "utf8")) as Baseline;
+      if (entry?.recordedTests || entry?.stoppedEarly) return { entry, provenance };
+      console.error("verify: the given baseline names no failed tests of this suite, so every failed test counts as new");
+      return undefined;
+    }
+    if (!files.length) return undefined;
+    if (replaced !== undefined) return { entry: { fingerprints: [], replacedPackages: replaced.file } };
+    return atBase(async (baseDir) => {
+      const there = files.filter((file) => existsSync(join(baseDir, file)));
+      if (!there.length) return undefined;
+      console.error(`verify: a test failed in ${files.length === 1 ? files[0] : `${files.length} files`}; running ${files.length === 1 ? "it" : there.length === files.length ? "them" : `the ${there.length} that exist there`} at merge-base ${mergeBase.slice(0, 12)} to see what failed before`);
+      // The project's own script can name files or a folder too, and Vitest runs those as well unless they are left out.
+      const named = testCommandForFiles(command, there, baseDir);
+      const others = (await captureTestManifest(named, baseDir) ?? []).filter((file) => !there.includes(file));
+      const { commands: { test: entry }, refusal } = await captureBaseline(baseDir, { ...suiteCommands,
+        test: (others.length ? singleForkRetryCommand(command, baseDir, there, others) : named) + withoutCoverage(command, baseDir) + withoutBail(command, baseDir) });
+      throwIfStopped();
+      if (refusal || !entry || (!entry.stoppedEarly && (entry.exitCode === undefined || (entry.exitCode !== 0 && !entry.recordedTests)))) {
+        console.error("verify: the merge-base gave no clear result for that, so every failed test counts as new");
+        return undefined;
+      }
+      // The entry answers for these files of the suite's own command.
+      return { entry: { ...entry, commandIdentity: commandIdentity(command), fileCount: undefined, missedLimits: undefined } };
+    });
   }
 
   let explicitReviewMissed = false;
@@ -1015,7 +1066,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     result: { ok: true, summary: "standalone verify — no worker claims to trust", deviations: [], raw: "" },
     author, authorChannels: recordedAuthorChannels, ...(carriedAuthors.length ? { carriedAuthors } : {}), commands, baseline, channels, modelAuthExclusions: reviewModelAuthExclusions, ...(judgeChannels ? { judgeChannels } : {}), adapters, cfg,
     evidence: options.evidence,
-    verificationScope: "standalone", testProof, artifactDir, stateDir: stage.stateDir,
+    verificationScope: "standalone", ...(manifested || values.baseline ? { baseTests: failedAtBase } : {}), testProof, artifactDir, stateDir: stage.stateDir,
     ...(reviewerKey !== undefined ? { reviewHead: head } : {}),
     onGate: async (e) => {
       throwIfStopped(); // before a stopped gate is announced as red

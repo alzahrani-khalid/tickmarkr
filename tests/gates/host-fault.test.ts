@@ -115,7 +115,7 @@ test("a load failure and an afterAll failure keep a run with one host-fault test
   ]);
   expect(verify(report, report.requested)).toMatchObject({ kind: "work", pass: false, meta: {
     classification: "regression", failingTests: [
-      `FAIL ${file} > case 0: spawn node EAGAIN`, "FAIL load.test.ts", "FAIL hook.test.ts",
+      `FAIL ${file} > case 0: spawn node EAGAIN`, "FAIL load.test.ts: Unexpected token", "FAIL hook.test.ts: afterAll failed",
     ],
   } });
 });
@@ -142,17 +142,17 @@ test("a failed module with no failed bodies adds one headless failure in either 
   }
 });
 
-test("a hook-failed module with five skipped bodies adds one headless failure to the host-fault majority", async () => {
+test("a hook-failed module with five skipped bodies adds one failure, with the hook's own error, to the host-fault majority", async () => {
   const hookFile = "hook.test.ts";
   const report = await reportForModules([
     { file, bodies: [[system], [system], [system], [system], [system], [system], [assertion]] },
     { file: hookFile, moduleError: system, bodies: ["skipped", "skipped", "skipped", "skipped", "skipped"] },
   ]);
   expect(report.completed[hookFile]).toMatchObject({ status: "failed", tests: { passed: 0, failed: 0, skipped: 5 } });
-  expect(report.completed[hookFile]!.failureHeads).toBeUndefined();
+  expect(report.completed[hookFile]!.failureHeads).toEqual([system]);
   expect(verify(report, report.requested)).toMatchObject({ kind: "infra", pass: false, meta: {
     classification: "infra", infra: true, kind: "host-fault", signature: "system:uv_os_get_passwd:ENOENT",
-    matchingTests: 6, totalFailingTests: 8,
+    matchingTests: 7, totalFailingTests: 8,
   } });
 });
 
@@ -173,8 +173,14 @@ test("a red made only of zero-body failed modules stays a regression even with s
   ]);
   expect(verify(report, report.requested)).toMatchObject({ kind: "work", pass: false, meta: { classification: "regression" } });
 
-  for (const completion of Object.values(report.completed)) completion.failureHeads = [system];
+  // More heads than failures prove nothing.
+  for (const completion of Object.values(report.completed)) completion.failureHeads = [system, system];
   expect(verify(report, report.requested)).toMatchObject({ kind: "work", pass: false, meta: { classification: "regression" } });
+
+  // v2.51.0: when the machine broke what every one of them needed, it is not the work.
+  const starved = await reportForModules([{ file: "a.test.ts", moduleError: spawn }, { file: "b.test.ts", moduleError: spawn, bodies: ["skipped"] }]);
+  expect(verify(starved, starved.requested)).toMatchObject({ kind: "infra", pass: false, meta: { infra: true, kind: "host-fault" },
+    details: "the machine stopped 2 test files, which says nothing about the work:\na.test.ts: spawn node EAGAIN\nb.test.ts: spawn node EAGAIN" });
 });
 
 test("an absent or invalid failed-body count prevents host-fault classification", async () => {

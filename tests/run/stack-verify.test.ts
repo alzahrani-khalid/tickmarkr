@@ -41,7 +41,7 @@ if (list) {
 } else {
   const stranded = continuation && !retry;
   const finished = stranded ? expected.slice(0, 1) : expected;
-  const red = scenario === "red";
+  const red = scenario.startsWith("red");
   const diagnostics = stranded ? ['Error: [vitest-worker]: Timeout calling "onTaskUpdate"'] : [];
   const certificate = scenario === "partial" ? {} : {
     certificate: { at: 3, exitCode: expectedExit(), errors: diagnostics.length, suiteErrors: 0, diagnostics },
@@ -60,7 +60,10 @@ if (list) {
     ...certificate,
   }));
   if (red) console.log("FAIL recorded-baseline");
-  process.exitCode = expectedExit();
+  const uncovered = scenario.endsWith("uncovered");
+  if (uncovered) console.error("ERROR: Coverage for lines (50%) does not meet global threshold (90%)");
+  if (mode === "teardown") console.error("error during close Error: teardown failed");
+  process.exitCode = uncovered ? 1 : expectedExit();
 }
 `;
 
@@ -155,6 +158,39 @@ require("node:module").syncBuiltinESMExports();
   const testCommand = "echo 'FAIL recorded-baseline'; exit 1";
   const result = await foreign.run({ test: testCommand }, { baseline: baseline("a".repeat(40), testCommand) });
   expect(result.kind).toBe("failed");
+}, 60_000);
+
+/** Another command in a fresh checkout of the same kind. The baseline names the commit that both have. */
+function fixtureAgain(first: ReturnType<typeof fixture>, command: string, base: Baseline): Promise<CandidateVerification> {
+  const again = fixture();
+  return again.run({ test: command.replaceAll(first.trace, again.trace) }, { register: () => {}, baseline: { ...base, provenance: { ...base.provenance!, baseRef: again.rawS },
+    commands: { ...base.commands, test: { ...base.commands.test!, commandIdentity: sha256(command.replaceAll(first.trace, again.trace)) } } } });
+}
+
+test("a missed limit on coverage in the final check is an old failure where the base missed it, and else a new one", async () => {
+  for (const missedLimits of [["Coverage for lines does not meet global threshold (90%)"], undefined]) {
+    const f = fixture();
+    const command = f.manifest("uncovered");
+    const limit = "ERROR: Coverage for lines (50%) does not meet global threshold (90%)";
+    const base = baseline(f.rawS, command);
+    Object.assign(base.commands.test!, { capacity: gitTools.resolvedCapacity(), recordedTests: [], missedLimits });
+    const result = await f.run({ test: command }, { baseline: base, register: () => {} });
+    expect(result.kind).toBe(missedLimits ? "forgiven" : "failed");
+    expect(proved(result).at(-1)!.decision).toMatchObject({ manifest: { kind: "complete" }, verdict: missedLimits ? { kind: "forgiven", fingerprints: [limit] } : { kind: "failed" } });
+
+    // Vitest's global teardown comes after its word on coverage. When it fails too, nothing is settled.
+    const down = f.manifest("uncovered", "teardown");
+    Object.assign(base.commands.test!, { commandIdentity: sha256(down) });
+    expect((await fixtureAgain(f, down, base)).kind).toBe("unproved");
+
+    // Beside an old failure, the repair hears of the limit alone.
+    const beside = f.manifest("red-uncovered");
+    Object.assign(base.commands.test!, { commandIdentity: sha256(beside), recordedTests: [{ project: "", file: "tests/one.test.js", title: "recorded-baseline", messages: [] }] });
+    const both = await fixtureAgain(f, beside, base);
+    expect(both.kind).toBe(missedLimits ? "forgiven" : "failed");
+    if (!missedLimits) expect(both.gates.at(-1)!.meta).toMatchObject({ failingTests: [limit], failingFiles: [] });
+    expect(result.gates.at(-1)!.details).toContain(missedLimits ? "only 1 baseline-recorded failure occurrence(s) (forgiven)" : "the suite misses a limit on coverage that the project sets");
+  }
 }, 60_000);
 
 test("test: both script/held-lease manifest controls admit test only after a clean quiescent build. Exercise discovery/first-pass/continuation drift and the opening check after parent authorization. Persistent dirt stops both test execution and lint that would restore the bytes. A clean battery completes. A real background generator is reaped before the test reads raw S or proof is refused", async () => {

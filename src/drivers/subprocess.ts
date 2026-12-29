@@ -1,6 +1,5 @@
 import { type ChildProcess, spawn, spawnSync, type SpawnSyncOptions, type SpawnSyncReturns } from "node:child_process";
-import { shq } from "../adapters/types.js";
-import { createWorktree, FORK_CAP_ENV, workerForkCap } from "../run/git.js";
+import { createWorktree, FORK_CAP_ENV, workerForkCap, workerLimitExport, workerLimits } from "../run/git.js";
 import { HERDR_CONTROL_VARS, HOST_SESSION_VARS, SEAT_MARKER_ENV, withoutHostSession } from "./host-env.js";
 import { agentEnv, agentEnvShellPrefix, agentShellCommand } from "./agent-env.js";
 import { workerReapHost } from "../run/stall.js";
@@ -28,20 +27,20 @@ export { HERDR_CONTROL_VARS };
  */
 export function sealHerdrEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const out = agentEnv(withoutHostSession(env)); // queue row 193; queue row 367 (D-2187 add.21 (2))
-  out[FORK_CAP_ENV] = workerForkCap(out);
+  Object.assign(out, workerLimits(workerForkCap(out), out));
   for (const k of HERDR_CONTROL_VARS) delete out[k];
   delete out[SEAT_MARKER_ENV];
   return out;
 }
 
 /** The sealed fork cap, said again in the agent's own shell: a login profile that exports another has run by then. */
-export const forkCapShellPrefix = (env: NodeJS.ProcessEnv): string => `export ${FORK_CAP_ENV}=${shq(env[FORK_CAP_ENV] ?? "")}; `;
+export const forkCapShellPrefix = (env: NodeJS.ProcessEnv): string => `${workerLimitExport(env[FORK_CAP_ENV] ?? "", env)}; `;
 
 /** Pane/login-shell form of the same host-neutral worker env seal (herdr seed + daemon setup). A pane shell takes its
  * environment from its host, not the daemon's seal, so the inherited seat marker is unset here too (D-2174). */
 export function herdrSealShellPrefix(env: NodeJS.ProcessEnv = process.env): string {
   // Queue row 367 (D-2187 add.21 (2)): no agent this pane starts receives the Artificial Analysis key.
-  return forkCapShellPrefix({ [FORK_CAP_ENV]: workerForkCap(env) }) + agentEnvShellPrefix() +
+  return forkCapShellPrefix({ ...env, [FORK_CAP_ENV]: workerForkCap(env) }) + agentEnvShellPrefix() +
     HERDR_CONTROL_VARS.map((k) => `unset ${k}`).join("; ") + `; unset ${HOST_SESSION_VARS.join(" ")}; unset ${SEAT_MARKER_ENV}; `;
 }
 

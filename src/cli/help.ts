@@ -314,7 +314,7 @@ export const COMMAND_HELP = {
   },
   verify: {
     usage: "verify [--base <ref>] [--criteria <file> | --task <id>] [options]",
-    description: "Verify the committed merge-base(base, HEAD)..HEAD diff without a daemon or retries. Start from a clean, trusted checkout: commands are not sandboxed. Review is on by default; name the real author. The verdict and JSON result are written to stdout; progress and diagnostics are written to stderr. Do not merge stdout and stderr (2>&1 corrupts the verdict stream).",
+    description: "Verify the committed merge-base(base, HEAD)..HEAD diff without a daemon or retries. Start from a clean, trusted checkout: commands are not sandboxed. A test that failed at the merge-base with the same message counts as an old failure. Review is on by default; name the real author. The verdict and JSON result are written to stdout; progress and diagnostics are written to stderr. Do not merge stdout and stderr (2>&1 corrupts the verdict stream).",
     options: {
       "--base <ref>": "Compare against merge-base(ref, HEAD); default main, or master, or the remote's default branch, whichever exists first.",
       "--criteria <file>": "One per line: command: <shell>, test: <name>, or judge: <text>. Plain text also requests a model. Use this or --task.",

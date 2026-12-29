@@ -3,7 +3,7 @@ import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSyn
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { shq } from "../adapters/types.js";
-import { createWorktree, FORK_CAP_ENV, sh, type ShResult, workerForkCap } from "../run/git.js";
+import { createWorktree, sh, type ShResult, workerForkCap, workerLimitExport } from "../run/git.js";
 import { Journal, type JournalEvent, parseRunId } from "../run/journal.js";
 import { stateDirName } from "../graph/graph.js";
 import { readWatchBoard, requestWatchBoardStop, stopWatchBoard, supervisionPresencePath, WATCH_OWNER_ENV, type WatchBoardOwner } from "../run/supervision.js";
@@ -1078,7 +1078,7 @@ export class OrcaDriver implements ExecutorDriver {
     // track (OBS-1004). Shell startup can swallow that prefix; prove it from scrollback below.
     // Queue rows 193/293 (D-2174 add.8): the fork cap stays first, then clear the host session and inherited seat marker.
     // Seed adapters keep their launch line verbatim; a seat's own script exports its role after this seal.
-    const payload = `export ${FORK_CAP_ENV}=${shq(workerForkCap())}; unset ${HOST_SESSION_VARS.join(" ")} ${SEAT_MARKER_ENV}; ${cmd}`;
+    const payload = `${workerLimitExport(workerForkCap())}; unset ${HOST_SESSION_VARS.join(" ")} ${SEAT_MARKER_ENV}; ${cmd}`;
     launchGuards.getStore()?.(); // v2.6.8 T1: eligibility is re-read here, after every awaited lookup above
     const env = await this.call("create", [
       "terminal", "create", "--worktree", `path:${tracked}`, "--title", st.title, "--command", inCheckout(st.cwd, payload),

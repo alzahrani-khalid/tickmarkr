@@ -67,7 +67,7 @@ if (listed) {
       errors: () => fault === "load-error" && file === files[0] ? [{ message: "collection failed" }] : [],
       diagnostic: () => ({ duration: file === all[2] ? 200 : 1 }),
       children: {
-        allSuites: () => [{ errors: () => fault === "suite-error" ? [new Error("suite failed")] : [] }],
+        allSuites: () => [{ fullName: "a suite", errors: () => fault === "suite-error" && file === files[0] ? [new Error("suite failed")] : [] }],
         allTests: () => failed.length ? failed.map(({ title, messages }, index) => ({
           fullName: title, result: () => ({ state: "failed", errors: messages.map(message => ({
             name: "Error", message, diff: title + " evidence occurrence " + (index + 1),
@@ -266,6 +266,8 @@ test("a new red beside a recorded one fails the gate and a repair is given the n
   const repair = await f.battery({ selectTests: true, requiredRepairTests: red.meta!.failingFiles as string[],
     selectionReason: "known-failing-files" });
   expect(repair).toMatchObject({ pass: false, meta: { selectedTests: [b], failingTests: [newName] } });
+  // v2.51.0: a limit on the coverage of the whole suite cannot be met by a part of it.
+  expect([red, repair].map((row) => String(row.meta!.spawnedCommand).includes(" --coverage.enabled=false"))).toEqual([false, true]);
   expect(f.trace().at(-1)).toMatchObject({ files: [b] });
 
   const [tip] = await verifyIntegrationTip(f.repo, f.commands, f.journal(), f.baseline);
@@ -301,8 +303,8 @@ test("the same title with another message or project or one more occurrence is a
 
 test("each missing eligibility fact forgives nothing beside the same run with that fact that is forgiven", async () => {
   const f = await fixture([recorded, covering]);
-  for (const fault of ["no-report", "unbound", "certificate", "certificate-exit", "missing-result", "load-error",
-    "load-without-body", "suite-error", "runner-error", "kill-line", "infra-output", "infra-verdict"]) {
+  for (const fault of ["no-report", "unbound", "certificate", "certificate-exit", "missing-result",
+    "load-without-body", "runner-error", "kill-line", "infra-output", "infra-verdict"]) {
     f.configure({ failures: fault === "infra-verdict" ? [recorded] : [recorded, covering], phase: "first", fault });
     const row = await f.run();
     expect(row.pass, fault).toBe(false);
@@ -310,6 +312,15 @@ test("each missing eligibility fact forgives nothing beside the same run with th
     f.configure({ failures: fault === "infra-verdict" ? [recorded] : [recorded, covering] });
     expect((await f.run()).pass, fault + " control").toBe(true);
   }
+
+  // v2.51.0: an error outside a test is a failure of its own, new here, beside the old ones.
+  for (const [fault, named] of [["load-error", "FAIL tests/a.test.ts [unit]: collection failed"], ["suite-error", "suite failed"]]) {
+    f.configure({ failures: [recorded, covering], phase: "first", fault });
+    const row = await f.run();
+    expect(row, fault).toMatchObject({ pass: false, meta: { forgivenFingerprints: [oldName, coveringName] } });
+    expect((row.meta.freshFingerprints as string[]).every((line) => line.includes(named!)), fault).toBe(true);
+  }
+  f.configure({ failures: [recorded, covering] });
 
   const entry = f.baseline.commands.test!;
   for (const changed of [{ ...entry, capacity: undefined }, { ...entry, capacity: { ...entry.capacity!, cores: entry.capacity!.cores + 1 } },
@@ -341,8 +352,7 @@ test("each missing eligibility fact forgives nothing beside the same run with th
 
   for (const [phase, fault] of [
     ["discovery", "kill-line"], ["first", "runner-error"], ["rediscovery", "infra-output"],
-    ["continuation", "missing-result"], ["continuation", "certificate-exit"], ["continuation", "load-error"],
-    ["continuation", "kill-line"],
+    ["continuation", "missing-result"], ["continuation", "certificate-exit"], ["continuation", "kill-line"],
   ] as const) {
     f.configure({ failures: [recorded, covering], continuation: true, phase, fault });
     const row = await f.run();

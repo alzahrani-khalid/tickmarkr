@@ -8,6 +8,7 @@ import type { TickmarkrConfig } from "../config/config.js";
 import {
   type Baseline,
   baselineEntryRefusal,
+  stoppedCommand,
   type BaselineProvenance,
   beginGateEvidence,
   type GateEvidenceOptions,
@@ -22,7 +23,9 @@ import {
   type FailureClassification,
   fingerprint,
   freshFailures,
+  ownRunnerEnv,
 } from "../gates/baseline.js";
+import { stoppedEarlyDetails } from "../gates/stopped-early.js";
 import { candidateChangedPaths, evaluateManifestedTest, isVitestTestCommand } from "../gates/test-manifest.js";
 import {
   computeVerificationIdentity,
@@ -336,7 +339,7 @@ export function candidateForgiveness(
     || exitCode <= 0 || exitCode === 127 || exitCode >= 128
     || fileCountDeficit(entry, raw, { cwd, base: provenance.baseRef }) || classifyFreshRunnerOutput(entry, raw, exitCode) === "infra") return undefined;
   const { baselineRed, failing, unreadable, forgiven, killLine } = freshFailures(entry, raw, true);
-  return baselineRed && !failing.length && !unreadable && !killLine && forgiven.length ? forgiven : undefined;
+  return baselineRed && !failing.length && !unreadable && !killLine && forgiven.length && !stoppedCommand(command, raw, cwd) ? forgiven : undefined;
 }
 
 export async function verifyIntegrationTip(
@@ -514,6 +517,7 @@ export async function verifyIntegrationTip(
         evidence: manifestedEvidence,
         forgivenessBaseline: entry && !baseline?.refusal ? { entry, provenance: baseline?.provenance } : undefined,
         candidate,
+        ...(commands.tipTest ? { setting: "tipTest" as const } : {}),
       });
       await checkRuntime(gateChildCouldNotStart(outcome));
       const artifact = logPath(gate);
@@ -527,6 +531,7 @@ export async function verifyIntegrationTip(
         // A measured interruption retains its raw regression classification beside its infra disposition.
         ...(outcome.meta.infra === true || outcome.meta.interruptions || compared ? { meta: {
           ...(outcome.meta.infra === true ? { infra: true, disposition: outcome.meta.disposition } : {}),
+          ...(outcome.meta.kind === "stopped-early" ? { kind: "stopped-early", retryable: false } : {}),
           ...(outcome.meta.interruptions ? { interruptions: outcome.meta.interruptions } : {}),
           ...(compared ? { killTextRead: true, forgivenFingerprints: outcome.meta.forgivenFingerprints,
             freshFingerprints: outcome.meta.freshFingerprints, failingTests: outcome.meta.failingTests,
@@ -562,7 +567,7 @@ export async function verifyIntegrationTip(
       await checkRuntime();
       const result = await (async () => {
         try {
-          const result = await sh(cmd, intWt, ceilingMs, { env: evidenceOptions.env,
+          const result = await sh(cmd, intWt, ceilingMs, { env: ownRunnerEnv(gate, cmd, intWt, evidenceOptions.env),
             gateInvocation: evidence.invocation("scripted"), onReceipt: receipt => evidence.observe(receipt) });
           evidenceReceipts.push(...evidence.history, evidence.finish(result.stdout, result.stderr));
           return result;
@@ -667,8 +672,10 @@ export async function verifyIntegrationTip(
       : r.code !== 0 && baselineRed && failing.length === 0 && !unreadable && cause !== "infra" && comparable;
     // S19m4 (battery parity): kill text beside forgivable failures means the suite never completed — red, infra.
     const killLine = forgivable && !greenTeardown && !deficit ? verdict.killLine : undefined;
-    const forgiven = forgivable && killLine === undefined;
-    const rowCause = killLine !== undefined ? "infra" : cause;
+    // Battery parity (queue row 639): a command that stopped at an old failure says nothing of what it left out.
+    const stop = r.code !== 0 && !greenTeardown && !deficit && baselineRed && !failing.length && killLine === undefined ? stoppedCommand(cmd, stripped, intWt) : undefined;
+    const forgiven = forgivable && killLine === undefined && stop === undefined;
+    const rowCause = killLine !== undefined || stop !== undefined ? "infra" : cause;
     const pass = !deficit && (r.code === 0 || greenTeardown || forgiven);
     if (!pass) writeTipLog(artifact, raw);
     const tipResult: TipVerifyResult = {
@@ -682,6 +689,7 @@ export async function verifyIntegrationTip(
       details: `${rowCause === "infra" ? "infra; " : ""}${rerun ? `${rerun}: ` : ""}` + (deficit?.replace(/^infra; /, "") ?? (r.code === 0 ? "exit 0"
         : greenTeardown ? `exit ${r.code} after a green suite summary; only the runner's teardown fingerprint followed it`
         : forgiven ? `exit ${r.code} but only baseline-recorded failures (forgiven vs baseline)`
+        : stop !== undefined ? stoppedEarlyDetails(gate === "test" && commands.tipTest ? "tipTest" : gate, r.code, stop)
         : killLine !== undefined ? `exit ${r.code}; every failure is baseline-recorded, but the runner printed kill text — `
           + `it never completed a suite, so nothing is forgiven: ${killLine}`
         : !comparable && baselineRed && failing.length === 0
@@ -693,6 +701,7 @@ export async function verifyIntegrationTip(
         + (!pass && refusal ? `; ${refusal}` : ""),
       ...(forgiven && !deficit ? { forgiven: true, ...(baseline?.provenance ? { baselineProvenance: baseline.provenance } : {}) } : {}),
       ...(rowCause ? { cause: rowCause } : {}),
+      ...(stop !== undefined ? { meta: { classification: "infra", infra: true, retryable: false, kind: "stopped-early" } } : {}),
       ...(pass ? {} : { artifact }),
     };
     await record(tipResult);

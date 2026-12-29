@@ -556,7 +556,7 @@ test("through runGates a vitest suite holding a module whose whole body is skipp
   expect(readTestReport(badCounts)).toBeUndefined();
 }, 120_000);
 
-test("through runGates a scratch checkout whose package declares pretest npm run build and whose only test imports the ignored dist that build writes passes its test gate under an explicit process-scoped npm_config_ignore_scripts=false with dist provisioned by the hook and the row recording lifecycle hooks, the same checkout with dist removed under npm_config_ignore_scripts=true fails closed as infra on a report whose lifecycle started no module beside exit one with dist still absent and the row recording lifecycle ignore-scripts, and with no explicit policy the row records the policy measured from npm's resolved config with the outcome agreeing with it, so a runner child that does not receive the process policy, a verdict that hides which lifecycle it ran under, or a provisioning claimed by anything but the hook fails", async () => {
+test("through runGates a scratch checkout whose package declares pretest npm run build and whose only test imports the ignored dist that build writes passes its test gate under an explicit process-scoped npm_config_ignore_scripts=false with dist provisioned by the hook and the row recording lifecycle hooks, the same checkout with dist removed under npm_config_ignore_scripts=true is red for the test file that does not load with dist still absent and the row recording lifecycle ignore-scripts, and with no explicit policy the row records the policy measured from npm's resolved config with the outcome agreeing with it, so a runner child that does not receive the process policy, a verdict that hides which lifecycle it ran under, or a provisioning claimed by anything but the hook fails", async () => {
   const repo = makeRepo({
     ".gitignore": "node_modules/\ndist/\n",
     "build.mjs": 'import { mkdirSync, writeFileSync } from "node:fs"; mkdirSync("dist", { recursive: true }); writeFileSync("dist/a.js", "export const a = 1;\\n");\n',
@@ -579,16 +579,15 @@ test("through runGates a scratch checkout whose package declares pretest npm run
   rmSync(join(repo, "dist"), { recursive: true, force: true });
   writeFileSync(join(repo, "tests/a.test.ts"), 'import { a } from "../dist/a.js"; test("built identity", () => expect(a).toBe(1)); // again\n'); commit(repo);
   const ignored = await underLifecycle("true", () => round(f, "npm test"));
-  // Without the hook there is no dist, so the module cannot even load: vitest starts no module and
-  // exits 1, and the gate fails CLOSED on a certificate that names no failed test beside a nonzero
-  // exit — never a regression verdict, never a pass. The report itself shows the empty lifecycle.
+  // Without the hook there is no dist, so the module cannot even load. v2.51.0: the gate names the file and the reason, as for
+  // any other failure of the work; before, it was a report with no failed test beside a nonzero exit.
   expect(ignored.pass).toBe(false);
-  expect(ignored.meta?.classification).toBe("infra");
+  expect(ignored.meta).toMatchObject({ classification: "regression", failingFiles: ["tests/a.test.ts"] });
   expect(ignored.meta?.processExit).toBe(1);
-  expect(ignored.details).toMatch(/report has no failed tests but the process exited 1/);
+  expect(ignored.details).toMatch(/FAIL tests\/a\.test\.ts: .*dist\/a\.js/);
   const unloaded = readTestReport(String(ignored.meta?.reportPath))!;
-  expect({ requested: unloaded.requested, started: unloaded.started, completed: unloaded.completed, exit: unloaded.certificate?.exitCode })
-    .toEqual({ requested: ["tests/a.test.ts"], started: {}, completed: {}, exit: 1 });
+  expect({ requested: unloaded.requested, tests: unloaded.completed["tests/a.test.ts"]?.tests, exit: unloaded.certificate?.exitCode })
+    .toEqual({ requested: ["tests/a.test.ts"], tests: { passed: 0, failed: 0, skipped: 0 }, exit: 1 });
   expect(existsSync(dist)).toBe(false);
   expect(ignored.meta?.verification).toEqual({ protocol: VERIFICATION_PROTOCOL, lifecycle: "ignore-scripts", source: "explicit" });
 
@@ -599,7 +598,7 @@ test("through runGates a scratch checkout whose package declares pretest npm run
   const policy = measured.meta?.verification as { protocol: string; lifecycle: string; source: string };
   expect(policy).toEqual({ protocol: VERIFICATION_PROTOCOL, lifecycle: expect.stringMatching(/^(hooks|ignore-scripts)$/), source: "npm-config" });
   expect({ pass: measured.pass, dist: existsSync(dist), classification: measured.meta?.classification })
-    .toEqual(policy.lifecycle === "hooks" ? { pass: true, dist: true, classification: undefined } : { pass: false, dist: false, classification: "infra" });
+    .toEqual(policy.lifecycle === "hooks" ? { pass: true, dist: true, classification: undefined } : { pass: false, dist: false, classification: "regression" });
 }, 180_000);
 
 const SCRATCH_PRETEST_FILES = {
@@ -725,7 +724,8 @@ test("test: a manifested run with one module that fails to load yields a certifi
   expect(row.pass).toBe(verdict.pass);
   expect(row.meta?.classification).toBe(verdict.meta.classification);
   expect(row.pass).toBe(false);
-  expect(row.meta?.classification).toBe("infra");
+  // v2.51.0: the file's own failure, no longer the machine's.
+  expect(row.meta?.classification).toBe("regression");
 }, 60_000);
 
 test("test: through the test gate a vitest run holding one failing assertion yields a failed row whose meta carries that failure's evidence beside an unchanged regression classification, so a verdict that drops the evidence fails", async () => {
