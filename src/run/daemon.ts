@@ -128,6 +128,7 @@ import {
   stallSnapshotBannerRows,
   WorkerTreeCpuAccountant,
   reapOwnedProcessGroup,
+  type WorkerReapOwnership,
   readGroupLeader,
   readOwnedProcessGroup,
 } from "./stall.js";
@@ -3625,7 +3626,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   // A driver handle identifies the physical slot even if a retry returns a new Slot object.
   const trustAnsweredSlots = new Set<string>();
   const workerOwners = new Map<Slot, { taskId: string; attempt: number; groupFile: string; marker: string;
-    identities: Map<number, string>; descendants: Map<number, string> }>();
+    descendants: Map<number, string> }>();
   const reapReports = new Map<Slot, { processGroup: number | null; strays: number[]; survivors: number[] | null }>();
   const reapWorker = async (slot: Slot): Promise<void> => {
     const owner = workerOwners.get(slot);
@@ -3633,6 +3634,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       const processGroup = readOwnedProcessGroup(owner.groupFile);
       let survivors: number[] | null;
       const strays: number[] = [];
+      let looks = 1;
       let session: string | undefined;
       try {
         const shared = processGroup !== undefined && [...workerOwners].some(([other, otherOwner]) =>
@@ -3645,14 +3647,16 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           if (row) parent = { pid: Number(row[1]), startedAt: row[2]!.trim().replace(/\s+/g, " ") };
         } catch { /* a live dispatch root can still prove its parent */ }
         const others = [...workerOwners].filter(([other]) => other !== slot && liveSlots.has(other));
-        survivors = await reapOwnedProcessGroup(processGroup, slot.cwd, {
-          marker: owner.marker, leader: readGroupLeader(owner.groupFile), session, parent, identities: owner.identities, descendants: owner.descendants, strays,
+        const ownership: WorkerReapOwnership = {
+          marker: owner.marker, signal: AbortSignal.any([hostStop.signal, fatalStop.signal]), leader: readGroupLeader(owner.groupFile), session, parent, descendants: owner.descendants, strays,
           excludedGroups: others.flatMap(([, other]) => {
             const group = readOwnedProcessGroup(other.groupFile);
             return group === undefined ? [] : [group];
           }),
           excludedWorktrees: others.map(([other]) => other.cwd).filter((cwd) => cwd !== slot.cwd),
-        });
+        };
+        survivors = await reapOwnedProcessGroup(processGroup, slot.cwd, ownership);
+        looks = ownership.looks ?? 1;
       } catch (error) {
         journal.append("worker-process-reaped", owner.taskId, { slot: slot.name, attempt: owner.attempt,
           processGroup: processGroup ?? null, strays, survivors: null, error: String(error) });
@@ -3661,14 +3665,14 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       }
       reapReports.set(slot, { processGroup: processGroup ?? null, strays, survivors });
       journal.append("worker-process-reaped", owner.taskId, {
-        slot: slot.name, attempt: owner.attempt, processGroup: processGroup ?? null, strays, survivors,
+        slot: slot.name, attempt: owner.attempt, processGroup: processGroup ?? null, strays, survivors, ...(looks > 1 ? { looks } : {}),
       });
       // Every outcome retires the claim: one reap row per attempt, whatever the verdict.
       workerOwners.delete(slot);
       // Pre-launch and in-process drivers have no OS dispatch claim; their close owns retirement.
       // Once any dispatch ownership exists, an unreadable sweep must block the next gate.
       if (survivors === null && (processGroup !== undefined || session !== undefined || owner.descendants.size > 0)) {
-        throw new Error(`worker group ${processGroup} cleanup unknown`);
+        throw new Error(`worker group ${processGroup} cleanup unknown${looks > 1 ? ` (looked ${looks} times; the computer may be too busy)` : ""}`);
       }
       if (survivors && survivors.length > 0) throw new Error(`worker group ${processGroup} survivors: ${survivors.join(", ")}`);
     }
@@ -7229,7 +7233,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // dispatch marker, reaped through the same reapWorker a live harvest uses. Uncertain is declined.
       const reapOwned = async (key: Slot, launch: NonNullable<typeof found.launch>): Promise<string | undefined> => {
         workerOwners.set(key, { taskId: t.id, attempt, groupFile: `${launch.dispatchScript}.${launch.nonce}.pgid`,
-          marker: launch.dispatchScript, identities: new Map(), descendants: new Map() });
+          marker: launch.dispatchScript, descendants: new Map() });
         try {
           await reapWorker(key);
           return undefined;
@@ -7335,7 +7339,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           const key: Slot = { ...owned };
           workerOwners.set(key, { taskId: t.id, attempt: Number(launch.data.attempt ?? 0),
             groupFile: `${launch.data.dispatchScript}.${launch.data.nonce}.pgid`, marker: launch.data.dispatchScript,
-            identities: new Map(), descendants: new Map() });
+            descendants: new Map() });
           try {
             await reapWorker(key);
             // reapWorker returns normally for a null census when no ownership file was readable (a
@@ -8773,7 +8777,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       };
       Object.defineProperty(workerSlotOpts, "agent", { value: assignment.adapter });
       const owner = { taskId: t.id, attempt, groupFile, marker: dispatchScript,
-        identities: new Map<number, string>(), descendants: new Map<number, string>() };
+        descendants: new Map<number, string>() };
       if (scopeGrant && (recheck || !await admitGrant(true))) {
         await park(t, staleGrantReason, "infra", assignment, attempt, startMs, gateFails, consults, tokens, metered, retryMode);
         return;

@@ -25,7 +25,7 @@ import {
 } from "./catalog.js";
 import {
   type AuthHealth, type BillingChannel, channelKey, channelsFromConfig, failedVerdictLabel, type ModelAuth, type ModelListing,
-  INVENTORY_BLOCKS, modelAuthed, MODEL_ID_RE, MODEL_PROBE_ERRORS, type ModelProbeError, QUOTA_PHRASE_RE, shq, STATUS_LABEL, type WorkerAdapter,
+  INVENTORY_BLOCKS, modelAuthed, MODEL_ID_RE, MODEL_PROBE_ERRORS, type ModelProbeError, promptArgument, QUOTA_PHRASE_RE, shq, STATUS_LABEL, type WorkerAdapter,
 } from "./types.js";
 
 export type ProbeScopeOpts = { adapter?: string[]; model?: string[]; all?: boolean };
@@ -314,7 +314,9 @@ export function flagDriftWarnings(
 
 function renderDriveTemplate(template: string, promptFile: string, model: string,
   activityLog?: { flag: string; path: string }): string {
-  const rendered = template.replaceAll("{promptFile}", shq(promptFile)).replaceAll("{model}", shq(model));
+  // In one pass: a folder can have such a word in its name.
+  const rendered = template.replace(/"\$\(\s*(?:cat\s+(?:--\s+)?|(?:cat\s*(?:--\s*)?)?<\s*)\{promptFile\}\s*\)"|\{promptFile\}|\{model\}/g,
+    (place) => place === "{model}" ? shq(model) : place === "{promptFile}" ? shq(promptFile) : promptArgument(promptFile));
   // The template starts with its validated binary; the owned log goes directly after it.
   return activityLog
     ? rendered.replace(/^[a-z0-9-]+ /, (binary) => `${binary}${activityLog.flag} ${shq(activityLog.path)} `)

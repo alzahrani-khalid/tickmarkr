@@ -2,6 +2,11 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v2.58.0 — long prompts
+
+- **Fixed:** on Linux, a task or a review with a prompt of more than about 120 KB ended with "Argument list too long", before the agent started. This was so with cursor-agent, grok, kimi, opencode, pi, agy, prime-agent and with CLIs that you declared yourself, and when a Claude session was resumed. Now the agent is told which file to read, and opencode gets the prompt through its input. A shorter prompt is given as before.
+- **Fixed:** on a very busy computer, finished work could wait for you with "worker group … cleanup unknown", because the computer did not answer in time. tickmarkr now looks up to three times before it asks you.
+
 ## v2.57.0 — old packages
 
 2.55.0 and 2.56.0 were not published on their own. This version has their changes too; they are described below.

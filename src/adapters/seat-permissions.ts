@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { copyFileSync, mkdtempSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Effort } from "../graph/schema.js";
 import { CODEX_NO_DAEMON, codexProfileOptions } from "./codex.js";
 import { z } from "zod";
-import { seatCommandContext, shq, type FocusedVerifyLaunch, type WorkerLaunchContext } from "./types.js";
+import { promptArgument, promptFitsArgv, promptPointer, seatCommandContext, shq, type FocusedVerifyLaunch, type WorkerLaunchContext } from "./types.js";
 export { applySeatPermission } from "./types.js";
 
 // Environment contract shared with the focused verification broker.
@@ -642,6 +643,9 @@ export function renderSeatPermission<T>(profile: SeatPermission, released: () =>
   const activityLog = argv.includes("@AGYLOG@")
     ? join(dirname(promptFile), `agy-${randomUUID()}.log`)
     : undefined;
+  // v2.58.0: a confined agy reads only the folders that it is given, so a prompt that is too long for a command line gets one of its own. Nothing else of the run lies there.
+  const pointed = binary === "agy" && argv.includes("@PROMPT@") && !promptFitsArgv(promptFile) ? mkdtempSync(join(dirname(promptFile), "prompt-")) : undefined;
+  if (pointed) copyFileSync(promptFile, join(pointed, "prompt.md"));
   const isCodexEffort = (value: string | undefined) =>
     binary === "codex" && value?.startsWith("model_reasoning_effort=");
   const args = argv.flatMap((arg, index) => {
@@ -653,7 +657,7 @@ export function renderSeatPermission<T>(profile: SeatPermission, released: () =>
     }
     if (previous === "-c" && isCodexEffort(arg)) return [];
     if (binary === "claude" && previous === "--effort" && effort) return [shq(effort)];
-    if (arg === "@PROMPT@") return [`"$(cat ${shq(promptFile)})"`];
+    if (arg === "@PROMPT@") return [pointed ? shq(promptPointer(join(pointed, "prompt.md"))) : promptArgument(promptFile)];
     if (arg === "@AGYLOG@" && activityLog) return [shq(activityLog)];
     if (arg === "@SESSION@") {
       if (!sessionId) throw new SeatPermissionLaunchError("permission profile requires a resume session ID");
@@ -683,6 +687,7 @@ export function renderSeatPermission<T>(profile: SeatPermission, released: () =>
     if (!argv.includes("--strict-mcp-config") || supplyMcpConfig ||
       (profile.requirement === "W" && invocation.focusedVerify)) command.push("--strict-mcp-config");
   }
+  if (pointed) command.push("--add-dir", shq(pointed));
   command.push(...args);
   const readsStdin = (binary === "codex" && argv.at(-1) === "-") ||
     (binary === "claude" && (argv.includes("-p") || argv.includes("--print"))) ||

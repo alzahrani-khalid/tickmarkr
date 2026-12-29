@@ -657,6 +657,14 @@ export function promptFitsArgv(promptFile: string, platform: string = process.pl
   return bytes <= promptArgvCeiling(platform);
 }
 
+/** v2.58.0: what an agent gets in place of a prompt that is too long for a command line. Each of them can read a file, and none of the ways past the command line is known by all of them. */
+export const promptPointer = (path: string): string =>
+  `Your task is in the file ${path}. It is too long for a command line. Read all of it first, from its first line to its last, in as many steps as that takes. Then do what it says, as if its text stood here.`;
+
+/** The prompt as one argument of a shell command. */
+export const promptArgument = (promptFile: string, platform?: string): string =>
+  promptFitsArgv(promptFile, platform) ? `"$(cat ${shq(promptFile)})"` : shq(promptPointer(promptFile));
+
 // Quota exhaustion is detected from CLI errors, never predicted (spec §4).
 // ZAI coding-plan exhaustion text: "Insufficient balance or no resource package. Please recharge."
 // Anchor the distinctive full phrase, not the two-word "insufficient balance" fragment — that fires

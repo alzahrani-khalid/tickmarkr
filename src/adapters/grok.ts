@@ -8,7 +8,7 @@ import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
 import { probeVersion } from "./claude-code.js";
 import { parseWorkerResult } from "./prompt.js";
-import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, shq, type WorkerAdapter } from "./types.js";
+import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, promptArgument, shq, type WorkerAdapter } from "./types.js";
 
 // GROK-03: collectUsage is DELIBERATELY ABSENT — documented won't-implement, consistent with the
 // metering-honesty invariant (adapters/types.ts:65-67: "harness-emitted structured usage ONLY, read
@@ -111,7 +111,7 @@ export const grok: WorkerAdapter = {
   // is scope-gate chaos (src/run/git.ts owns worktrees).
   headlessCommand: (promptFile: string, model: string) =>
     applySeatPermission("grok", promptFile, model, undefined, () =>
-      `grok -p "$(cat ${shq(promptFile)})" --model ${shq(model)} --permission-mode bypassPermissions --output-format plain`),
+      `grok -p ${promptArgument(promptFile)} --model ${shq(model)} --permission-mode bypassPermissions --output-format plain`),
   // Plain print mode writes nothing while it reasons: a real 2.20.0 review brief stayed silent past 60 s in a Herdr app
   // terminal before its first line, so the pane review's 30 s first-liveness beat retired a working seat (queue row 294; D-2180).
   paneReviewBuffersOutput: true,
@@ -119,7 +119,7 @@ export const grok: WorkerAdapter = {
   // NEVER the -w/--worktree flag (see headless comment above — tickmarkr owns worktrees).
   interactiveCommand: (promptFile: string, model: string) =>
     applySeatPermission("grok", promptFile, model, undefined, () =>
-      `grok --model ${shq(model)} --permission-mode bypassPermissions "$(cat ${shq(promptFile)})"`),
+      `grok --model ${shq(model)} --permission-mode bypassPermissions ${promptArgument(promptFile)}`),
   invoke(task: Task, _cwd: string, a: Assignment, ctx: { promptFile: string }): Invocation {
     return { command: this.headlessCommand(ctx.promptFile, a.model) };
   },

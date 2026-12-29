@@ -1566,7 +1566,7 @@ describe("reap: a candidate exiting after its cwd probe is spared, never unknown
       pid === child ? recheck : rows.get(pid)?.identity);
     vi.spyOn(stall.workerReapHost, "kill").mockImplementation((pid) => { rows.delete(Math.abs(pid)); });
     try {
-      return await stall.reapOwnedProcessGroup(group, root, { marker, excludedGroups: [], excludedWorktrees: [], strays: [] });
+      return await stall.reapOwnedProcessGroup(group, root, { marker, excludedGroups: [], excludedWorktrees: [], strays: [], signal: AbortSignal.abort() }); // one look
     } finally { vi.restoreAllMocks(); }
   };
 
@@ -1610,6 +1610,7 @@ describe("reap after a clean exit: an unreadable census parks the task, never fa
     }, cfg);
     vi.restoreAllMocks(); // the sweeps above leave reap-host spies installed
     const snapshot = vi.spyOn(stall.workerReapHost, "snapshot").mockResolvedValue(undefined);
+    vi.spyOn(stall.workerReapHost, "pause").mockResolvedValue(undefined);
     try {
       const inner = new SubprocessDriver();
       const closes: string[] = [];
@@ -1626,10 +1627,10 @@ describe("reap after a clean exit: an unreadable census parks the task, never fa
       expect(s.failed, label).toEqual([]);
       expect(s.human, label).toEqual(["T1"]);
       expect(evs.find((e) => e.event === "task-human" && e.taskId === "T1")?.data, label)
-        .toMatchObject({ kind: "stall", reapFailure: expect.stringMatching(/^worker group \d+ cleanup unknown$/) });
+        .toMatchObject({ kind: "stall", reapFailure: expect.stringMatching(/^worker group \d+ cleanup unknown \(looked 3 times; the computer may be too busy\)$/) });
       expect(evs.some((e) => e.event === "phase-start" && e.data.phase === "gates"), label).toBe(false);
       if (label === "kept panes") expect(closes.filter((name) => name.includes("T1-worker-")), label).toHaveLength(1);
-    } finally { snapshot.mockRestore(); }
+    } finally { snapshot.mockRestore(); vi.mocked(stall.workerReapHost.pause).mockRestore(); }
   }, 60_000);
 });
 

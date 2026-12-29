@@ -12,7 +12,7 @@ import { probeVersion } from "./claude-code.js";
 import { gatewayFamily, type GatewayRecord, servesFamily } from "./cliproxy.js";
 import { CLIPROXY_BASE_URL_ENV, CLIPROXY_MODEL_ENV, CLIPROXY_PROVIDER } from "./pi-cliproxy-extension.js";
 import { parseWorkerResult } from "./prompt.js";
-import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type ContextUsage, type Invocation, MODEL_ID_RE, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
+import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type ContextUsage, type Invocation, MODEL_ID_RE, promptArgument, type SessionRef, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter, type WorkerLaunchContext } from "./types.js";
 
 // SPEND-10: pi writes per-session JSONL to ~/.pi/agent/sessions/<slug>/ where slug is EMPIRICAL
 // (reverse-engineered: "-" + realpath'd cwd with every "/" replaced by "-" + "--", 29-RESEARCH.md Pitfall 7).
@@ -191,7 +191,7 @@ function cliproxyLaunch(model: string, repoRoot?: string): { prefix: string; ext
 
 function piCommand(promptFile: string, model: string, modeFlags: string, repoRoot?: string): string {
   const { prefix, extension } = cliproxyLaunch(model, repoRoot);
-  const released = `pi${modeFlags} --approve${extension} --model ${shq(model)} "$(cat ${shq(promptFile)})"`;
+  const released = `pi${modeFlags} --approve${extension} --model ${shq(model)} ${promptArgument(promptFile)}`;
   const command = applySeatPermission("pi", promptFile, model, undefined, () => released);
   // Confined rendering starts with the validated pi binary and replaces the released argv.
   // Insert the routing extension before the recorded arguments, preserving their order.

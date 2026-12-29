@@ -336,6 +336,7 @@ function ownedReapHarness(mode: "clean" | "exited" | "exclusions" | "snapshot" |
         if (mode === "snapshot" && postKill) return undefined;
         return [...rows.values()].map((row) => ({ ...row }));
       });
+      vi.spyOn(stall.workerReapHost, "pause").mockResolvedValue(undefined);
       vi.spyOn(stall.workerReapHost, "inspect").mockImplementation((pid) => {
         if (mode === "ownership" && pid === stray?.pid) return undefined;
         return details.get(pid);
@@ -462,6 +463,10 @@ test("test: the production daemon refuses to advance after an incomplete sweep w
     const reap = result.events.find((event) => event.event === "worker-process-reaped")!;
     expect(reap.data.survivors, mode).toEqual(mode === "survivor" ? [host.strayPid] : null);
     if (mode === "reuse") expect(host.signalled).not.toContain(host.strayPid);
+    // Row 651: what did not answer, or did not end yet, is looked at again. Another process with that number is not.
+    expect(reap.data.looks, mode).toBe(mode === "reuse" ? undefined : 3);
+    const { reason } = result.events.find((event) => event.event === "task-human")!.data;
+    if (mode === "snapshot" || mode === "ownership") expect(reason, mode).toContain("cleanup unknown (looked 3 times; the computer may be too busy)");
     for (const cleanup of childCleanup.splice(0)) await cleanup();
   }
 }, 60_000);

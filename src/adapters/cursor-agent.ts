@@ -5,7 +5,7 @@ import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
 import { probeVersion } from "./claude-code.js";
 import { parseWorkerResult } from "./prompt.js";
-import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, shq, type TrustDialog, type WorkerAdapter } from "./types.js";
+import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, promptArgument, shq, type TrustDialog, type WorkerAdapter } from "./types.js";
 
 // v1.22 T5 / OBS-19: cursor's interactive TUI parks on this exact dialog for every fresh worktree
 // (--trust is print-only). No durable trusted-folders store is seedable from doctor; the daemon
@@ -47,13 +47,13 @@ export const cursorAgent: WorkerAdapter = {
   hardcodedFlags: { binary: "cursor-agent", flags: ["-p", "--model", "--force", "--output-format"] },
   headlessCommand: (promptFile: string, model: string) =>
     applySeatPermission("cursor-agent", promptFile, model, undefined, () =>
-      `cursor-agent -p "$(cat ${shq(promptFile)})" --model ${shq(model)} --force --output-format text`),
+      `cursor-agent -p ${promptArgument(promptFile)} --model ${shq(model)} --force --output-format text`),
   // NO --trust here: cursor rejects it outside --print ("--trust can only be used with --print/headless
   // mode", exit 1 — v1.4 phase-1 incident). Fresh worktrees therefore show the trust dialog; v1.22 T5
   // auto-answers it once per slot via trustDialog (OBS-19 burned 4×35m attempts without this).
   interactiveCommand: (promptFile: string, model: string) =>
     applySeatPermission("cursor-agent", promptFile, model, undefined, () =>
-      `cursor-agent --model ${shq(model)} --force "$(cat ${shq(promptFile)})"`),
+      `cursor-agent --model ${shq(model)} --force ${promptArgument(promptFile)}`),
   invoke(task: Task, _cwd: string, a: Assignment, ctx: { promptFile: string }): Invocation {
     return { command: this.headlessCommand(ctx.promptFile, a.model) };
   },

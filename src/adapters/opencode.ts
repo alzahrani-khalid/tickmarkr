@@ -8,7 +8,7 @@ import { withoutHostSession } from "../drivers/host-env.js";
 import { agentEnv } from "../drivers/agent-env.js";
 import { probeVersion } from "./claude-code.js";
 import { parseWorkerResult } from "./prompt.js";
-import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, OPENCODE_BUSY_FRAME_MARKERS, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter } from "./types.js";
+import { applySeatPermission, type Assignment, type BillingChannel, channelsFromConfig, type Invocation, MODEL_ID_RE, OPENCODE_BUSY_FRAME_MARKERS, promptFitsArgv, shq, type TokenUsage, TokenUsageSchema, type WorkerAdapter } from "./types.js";
 
 // v1.5 MODEL-01: pure parser for `opencode models` (one provider/model id per line, no header).
 // Live-verified 2026-07-10, opencode 1.17.15. Lines are already the seed id format; drop blanks.
@@ -34,10 +34,12 @@ export const opencode: WorkerAdapter = {
   hardcodedFlags: { binary: "opencode", flags: ["-m", "--prompt"] },
   headlessCommand: (promptFile: string, model: string) =>
     applySeatPermission("opencode", promptFile, model, undefined, () =>
-      `opencode run -m ${shq(model)} "$(cat ${shq(promptFile)})"`),
-  interactiveCommand: (promptFile: string, model: string) =>
-    applySeatPermission("opencode", promptFile, model, undefined, () =>
-      `opencode -m ${shq(model)} --prompt "$(cat ${shq(promptFile)})"`),
+      // v2.58.0: a long prompt comes through stdin, which versions 1.0, 1.17 and 2.7 read in full. A pointer to the file would not do: `run` rejects a read outside of the worktree.
+      `opencode run -m ${shq(model)} ${promptFitsArgv(promptFile) ? `"$(cat ${shq(promptFile)})"` : `< ${shq(promptFile)}`}`),
+  interactiveCommand: (promptFile: string, model: string, _effort?: string, ctx?: { promptBytes?: number }) => promptFitsArgv(promptFile, undefined, ctx?.promptBytes)
+    ? applySeatPermission("opencode", promptFile, model, undefined, () =>
+      `opencode -m ${shq(model)} --prompt "$(cat ${shq(promptFile)})"`)
+    : null, // the headless form in the pane, as with claude and codex
   invoke(task: Task, _cwd: string, a: Assignment, ctx: { promptFile: string }): Invocation {
     return { command: this.headlessCommand(ctx.promptFile, a.model) };
   },

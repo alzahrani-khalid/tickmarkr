@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { isAbsolute, relative, sep } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { activeShellIdentities, processIdentity, resolveActiveShellIdentities, shell, SUITE_PARENT_ENV } from "./git.js";
 
 import { HOST_DEADLINE_CHECK_MS, HostClock, pollHostDeadline, type HostInterruption, type TimeoutObservation } from "./host-interruption.js";
@@ -91,7 +92,7 @@ const sameBirth = (a: string, b: string): boolean => a === b || Math.abs(Date.pa
 
 /** Never infer ownership from a task name or scan another attempt's marker when reaping. */
 export async function reapOwnedProcessGroup(group: number | undefined, cwd: string, ownership?: WorkerReapOwnership): Promise<number[] | null> {
-  if (ownership) return reapWorkerProcesses(group, cwd, ownership);
+  if (ownership) return lookUntilRead(group, cwd, ownership);
   if (group === undefined) return null;
   // queue row 113: `ps` is not git, so the payload entry — the own-git entry's pin probes are two SYNC git spawns per call
   const own = await shell(`ps -o pgid= -p ${process.pid}`, cwd, 5_000, false, { looksOnly: true });
@@ -128,13 +129,47 @@ export interface WorkerReapOwnership {
   /** Session recorded by the dispatch shell before its children can detach. */
   session?: string;
   parent?: { pid: number; startedAt: string };
-  identities?: Map<number, string>;
   /** Descendants observed while the dispatch root was still alive. */
   descendants?: Map<number, string>;
   excludedGroups: number[];
   excludedWorktrees: string[];
   /** Discovery evidence is distinct from the final survivor census. */
   strays: number[];
+  /** Ends the pause before another look. */
+  signal?: AbortSignal;
+  /** How many looks it took; written here. */
+  looks?: number;
+}
+
+/** What is known to be the worker's, from the first look to the last. The number of a group that has ended is not: another one can get it. */
+interface Known { group?: number; owned: Map<number, string>; protectedIds: Map<number, string>; unknown?: boolean }
+/** One look at what a worker left. `again`: a later one can say more. `notice` takes in what the computer lists until then. */
+interface Look { survivors: number[] | null; again: boolean; notice?: (rows: ReapProcess[]) => Promise<unknown> }
+const LOOK_PAUSES_MS = [2_000, 10_000];
+const NOTICE_MS = 500;
+
+/** v2.58.0, row 651: a computer that is too busy to answer in time gets asked again before the task waits for a person. */
+async function lookUntilRead(group: number | undefined, cwd: string, ownership: WorkerReapOwnership): Promise<number[] | null> {
+  // A look that ended a parent and could not read its child is the last one that sees whose child it is.
+  const known: Known = { group, owned: new Map(ownership.descendants), protectedIds: new Map() };
+  let listed: ReapProcess[] | undefined; // what a look had waited for
+  for (let looks = 1; ; looks++) {
+    const look = await reapWorkerProcesses(known, cwd, ownership, listed ?? await workerReapHost.snapshot());
+    listed = undefined;
+    ownership.looks = looks;
+    const pause = LOOK_PAUSES_MS[looks - 1];
+    if (!look.again || pause === undefined) return look.survivors;
+    // What could not be read goes on running, so it can start a process and end. Watch it.
+    const began = Date.now();
+    for (let waited = 0; !listed && !ownership.signal?.aborted && waited < pause && Date.now() - began < pause; waited += NOTICE_MS) {
+      await workerReapHost.pause(NOTICE_MS, ownership.signal);
+      const rows = ownership.signal?.aborted ? undefined : await workerReapHost.snapshot();
+      if (rows && look.notice) await look.notice(rows);
+      else listed = rows;
+      if (known.unknown) return null;
+    }
+    if (ownership.signal?.aborted) return look.survivors;
+  }
 }
 
 const below = (root: string, path: string): boolean => {
@@ -206,6 +241,7 @@ export const workerReapHost = {
     try { return await processIdentity(pid); } catch { return null; }
   },
   kill(pid: number): void { process.kill(pid, "SIGKILL"); },
+  async pause(ms: number, signal?: AbortSignal): Promise<void> { await wait(ms, undefined, { signal }).catch(() => undefined); }, // stopped: no pause
 };
 
 export interface SeatReapOwnership {
@@ -360,19 +396,23 @@ export function seatShellCeiling(timeoutMs: number, options: {
   return ceiling;
 }
 
-async function reapWorkerProcesses(group: number | undefined, cwd: string, ownership: WorkerReapOwnership): Promise<number[] | null> {
+async function reapWorkerProcesses(known: Known, cwd: string, ownership: WorkerReapOwnership, listed: ReapProcess[] | undefined): Promise<Look> {
   let root: string;
   let excludedPaths: string[];
   try {
     root = realpathSync(cwd);
     excludedPaths = ownership.excludedWorktrees.map((path) => realpathSync(path));
-  } catch { return null; }
-  let rows = await workerReapHost.snapshot();
-  if (!rows) return null;
+  } catch { return { survivors: null, again: false }; }
+  let rows = listed;
+  if (!rows) return { survivors: null, again: true };
   // Row 638: the number of a group that has ended can be given to another one, which has another leader. Nothing in that one is the
   // worker's. A group whose leader is gone keeps its number while it has a member, so that one is still ours.
-  const leader = rows.find((row) => row.pid === group)?.startedAt;
-  if (ownership.leader !== undefined && leader !== undefined && !sameBirth(leader, ownership.leader)) group = undefined;
+  const checkGroup = (snapshot: ReapProcess[]): void => {
+    const leader = snapshot.find((row) => row.pid === known.group)?.startedAt;
+    if (!snapshot.some((row) => row.group === known.group)
+      || (ownership.leader !== undefined && leader !== undefined && !sameBirth(leader, ownership.leader))) known.group = undefined;
+  };
+  checkGroup(rows);
   const roots = rows.filter((row) => row.command === `bash ${ownership.marker}` || row.command === `/bin/bash ${ownership.marker}`);
   // Ownership evidence: the recorded group, a live dispatch root, or descendants observed while it
   // lived. cwd alone is never authority, and neither is the session id (OBS-1170): on Linux a
@@ -380,10 +420,9 @@ async function reapWorkerProcesses(group: number | undefined, cwd: string, owner
   // whose cwd is the worktree — is not ours to signal. `ownership.session` stays recorded as
   // evidence only. With none of these in a readable snapshot nothing owned is observable: the
   // dispatch has retired, so the census is empty rather than unknown (a finished root leaves no row).
-  const groupRows = group === undefined ? [] : rows.filter((row) => row.group === group && row.pid !== process.pid);
-  if (roots.length === 0 && !ownership.descendants?.size && groupRows.length === 0) return [];
-  const owned = new Map(ownership.descendants);
-  const protectedIds = new Map<number, string>();
+  const { owned, protectedIds } = known;
+  const groupRows = known.group === undefined ? [] : rows.filter((row) => row.group === known.group && row.pid !== process.pid);
+  if (roots.length === 0 && !owned.size && groupRows.length === 0) return { survivors: [], again: false };
   const recordedParent = rows.find((row) => row.pid === ownership.parent?.pid && row.startedAt === ownership.parent.startedAt);
   // Never reap a pane's shell (an ancestor of the dispatch root), or the daemon.
   for (const start of [...roots.map((row) => row.ppid), ...(recordedParent ? [recordedParent.pid] : []), process.pid]) {
@@ -397,15 +436,16 @@ async function reapWorkerProcesses(group: number | undefined, cwd: string, owner
     }
   }
   const targets = new Map<number, string>();
-  const observed = ownership.identities ?? new Map<number, string>();
-  for (const [pid, identity] of owned) if (!observed.has(pid)) observed.set(pid, identity);
-  for (const row of rows) if (!observed.has(row.pid)) observed.set(row.pid, row.identity);
-  let unknown = false;
+  let unread = false; // for now: a probe did not answer. `known.unknown` is for good: another process has the number, or this one may not be ended.
+  const said = (survivors: number[], read = !unread): Look => known.unknown || !read
+    ? { survivors: null, again: !known.unknown, notice: belonging } : { survivors, again: survivors.length > 0, notice: belonging };
   // Bounds the whole sweep; each probe is bounded on its own (15 s) and never blocks the loop.
   const deadline = Date.now() + 60_000;
   // One cwd verdict per identity: a later round never re-probes a process it already classified.
   const inspected = new Set<string>();
-  const discover = async (snapshot: ReapProcess[]) => {
+  /** The worker's processes among these. */
+  const belonging = async (snapshot: ReapProcess[]): Promise<ReapProcess[]> => {
+    checkGroup(snapshot);
     const children = new Map<number, number[]>();
     for (const row of snapshot) {
       const siblings = children.get(row.ppid) ?? [];
@@ -422,35 +462,39 @@ async function reapWorkerProcesses(group: number | undefined, cwd: string, owner
     };
     const tree = new Set(snapshot.filter((row) =>
       owned.get(row.pid) === row.identity || roots.some((r) => r.pid === row.pid && r.identity === row.identity)
-      || (group !== undefined && row.group === group)).map((row) => row.pid));
+      || (known.group !== undefined && row.group === known.group)).map((row) => row.pid));
     descendants(tree);
     await resolveActiveShellIdentities();
     const receipts = activeShellIdentities();
-    for (const [pid, identity] of receipts) if (identity === undefined && tree.has(pid)) unknown = true;
+    for (const [pid, identity] of receipts) if (identity === undefined && tree.has(pid)) unread = true;
     const excluded = new Set(snapshot.filter((row) => row.pid === process.pid
       || ownership.excludedGroups.includes(row.group)
       || (receipts.has(row.pid) && (receipts.get(row.pid) === undefined || receipts.get(row.pid) === row.identity))).map((row) => row.pid));
     // A daemon ancestor is protected, but the explicitly owned dispatch branch is not.
     descendants(excluded, new Set(snapshot.filter((row) => roots.some((r) => r.pid === row.pid && r.identity === row.identity)).map((row) => row.pid)));
     for (const row of snapshot) if (protectedIds.get(row.pid) === row.identity) excluded.add(row.pid);
-    const candidates: ReapProcess[] = [];
+    const found: ReapProcess[] = [];
     for (const row of snapshot) {
       if (!tree.has(row.pid) || excluded.has(row.pid)) continue;
-      if (observed.has(row.pid) && observed.get(row.pid) !== row.identity) { unknown = true; continue; }
-      observed.set(row.pid, row.identity);
+      if (owned.has(row.pid) && owned.get(row.pid) !== row.identity) { known.unknown = true; continue; }
       owned.set(row.pid, row.identity);
-      if (!inspected.has(row.identity)) { inspected.add(row.identity); candidates.push(row); }
+      found.push(row);
     }
-    if (candidates.length && Date.now() > deadline) { unknown = true; return; }
+    return found;
+  };
+  const discover = async (snapshot: ReapProcess[]) => {
+    const candidates = (await belonging(snapshot)).filter((row) => !inspected.has(row.identity));
+    for (const row of candidates) inspected.add(row.identity);
+    if (candidates.length && Date.now() > deadline) { unread = true; return; }
     // Probe concurrently, then record verdicts in snapshot order.
-    const verdicts = await Promise.all(candidates.map(async (row): Promise<"target" | "spared" | "unknown"> => {
+    const verdicts = await Promise.all(candidates.map(async (row): Promise<"target" | "spared" | "unknown" | "unread"> => {
       const details = await workerReapHost.inspect(row.pid);
       // A child that exited between the snapshot and this probe is a normal race, not
       // unreadable ownership; only a still-live identity with no readable cwd is unknown.
       // OBS-1173 add.2: a FAILED recheck (null) is unknown too — it never reads as gone.
       if (!details) {
         const recheck = await workerReapHost.identity(row.pid);
-        if (recheck === null) return "unknown";
+        if (recheck === null) return "unread";
         if (recheck !== row.identity) return "spared";
         // An exiting child loses its cwd before it is reaped yet keeps its birth identity (a zombie, or
         // on its way to one). The snapshot drops Z rows, so a fresh snapshot that no longer lists this
@@ -461,10 +505,12 @@ async function reapWorkerProcesses(group: number | undefined, cwd: string, owner
         for (let read = 0; read < 3; read++) {
           if (read) await new Promise((resolve) => setTimeout(resolve, 100));
           const fresh = await workerReapHost.snapshot();
-          if (!fresh) return "unknown";
+          if (!fresh) return "unread";
+          // It can have started a process since, and this look will not read that one.
+          if ((await belonging(fresh)).some((r) => !inspected.has(r.identity))) unread = true;
           if (!fresh.some((r) => r.pid === row.pid && r.identity === row.identity)) return "spared";
         }
-        return "unknown";
+        return "unread";
       }
       if (details.suiteParent === process.pid || excludedPaths.some((path) => below(path, details.cwd))) return "spared";
       if (!below(root, details.cwd)) return "spared";
@@ -473,46 +519,50 @@ async function reapWorkerProcesses(group: number | undefined, cwd: string, owner
       // failed probe (null, OBS-1173 add.2), which is never gone — is unknown.
       const current = await workerReapHost.identity(row.pid);
       if (current === row.identity) return "target";
-      return current === undefined ? "spared" : "unknown";
+      return current === undefined ? "spared" : current === null ? "unread" : "unknown";
     }));
     candidates.forEach((row, index) => {
-      if (verdicts[index] === "unknown") unknown = true;
+      if (verdicts[index] === "unknown") known.unknown = true;
+      if (verdicts[index] === "unread") unread = true;
       if (verdicts[index] !== "target") return;
       targets.set(row.pid, row.identity);
-      if (row.group !== group && !ownership.strays.includes(row.pid)) ownership.strays.push(row.pid);
+      if (row.group !== known.group && !ownership.strays.includes(row.pid)) ownership.strays.push(row.pid);
     });
   };
   await discover(rows); // capture detached ancestry before killing its parents
   // A protected/foreign group member rules out a group signal. Signal only proven identities.
+  const { group } = known;
   const members = group === undefined ? [] : rows.filter((row) => row.group === group);
   if (group !== undefined && members.length && members.every((row) => targets.get(row.pid) === row.identity)
       && (await Promise.all(members.map((row) => workerReapHost.identity(row.pid)))).every((identity, index) => identity === members[index]!.identity)) {
     try { workerReapHost.kill(-group); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") unknown = true;
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") known.unknown = true;
     }
   }
   let survivors: number[] = [];
-  if (targets.size === 0) return unknown ? null : [];
+  if (targets.size === 0) return said([]);
   for (let probe = 0; probe < 5; probe++) {
     // Revalidate immediately before each signal, including after any slow cwd probe.
     await Promise.all([...targets].map(async ([pid, identity]) => {
       const current = await workerReapHost.identity(pid);
       if (current !== identity) {
-        if (current !== undefined) unknown = true;
+        if (current === null) unread = true;
+        else if (current !== undefined) known.unknown = true;
         return;
       }
       try { workerReapHost.kill(pid); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") unknown = true;
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") known.unknown = true;
       }
     }));
     await new Promise((resolve) => setTimeout(resolve, probe === 0 ? 10 : 50));
     rows = await workerReapHost.snapshot();
-    if (!rows || Date.now() > deadline) return null;
-    await discover(rows);
+    if (!rows) return said([], false);
+    await discover(rows); // past the deadline it only takes them in
+    if (Date.now() > deadline) return said([], false);
     survivors = rows.filter((row) => targets.get(row.pid) === row.identity).map((row) => row.pid);
-    if (!survivors.length) return unknown ? null : [];
+    if (!survivors.length) return said([]);
   }
-  return unknown ? null : survivors;
+  return said(survivors);
 }
 
 interface WorkerTreeCpuSnapshot {
