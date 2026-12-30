@@ -51,6 +51,14 @@ test("what becomes of a failure is what a real Bash does, in every line of three
   expect(wrong).toEqual([]);
 }, 240_000);
 
+test("every line is read to its end, also one that no shell would run", () => {
+  const words = ["jest", "&&", "||", "|", ";", "&", ";;", ";&", ";;&", "|||", "&;", "|&", ">", "2>&1", "<<", "<<<", "&>", "(", ")", "{", "}", "((", "))", "'x y'", '"', "\\", "case $1 in", "a)", "esac", "${DIR}", "exit", "set -e"];
+  let seed = 7919;
+  const pick = <T>(from: readonly T[]): T => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return from[(seed >>> 0) % from.length]!; };
+  for (let n = 0; n < 20_000; n++) fates(Array.from({ length: 1 + (n % 24) }, () => pick(words)).join(pick(["", " "])));
+  expect(fates('case "$1" in unit) jest;; *) mocha;; esac')).toHaveLength(3); // without an end until 3.1.2 was tried on the whole suite
+}, 60_000);
+
 test("groups in groups take no more time than groups in a row", () => {
   const nested = (open: string, close: string, operator: string): string => `${open} jest ${operator} `.repeat(60) + "jest" + close.repeat(60);
   const lines = [nested("(", " )", ";"), nested("(", " )", "|"), nested("{", "; }", "||"), Array(80).fill("(jest a || jest b) && { mocha | tee log; }").join("; ")];

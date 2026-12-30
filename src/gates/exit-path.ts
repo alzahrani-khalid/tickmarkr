@@ -33,10 +33,16 @@ function sameAgain(a: readonly string[], b: readonly string[]): boolean {
 
 /** A command (its number), some that are piped into each other, or a group. `process`: round brackets, so its settings and its `exit` end with it. */
 type Node = number | { stages: Node[] } | { list: Chain[]; process: boolean };
+const OPERATORS = ["&&", "||", "|", ";", "&"] as const;
+type Token = (typeof OPERATORS)[number] | "(" | ")" | "{" | "}";
+/** The `;;` of a `case` ends a command as `;` does. */
+const operator = (after: string): Token => after === "|&" ? "|" : OPERATORS.find((one) => one === after) ?? ";";
+const brackets = (text: string): Token[] => [...text].flatMap((one) => one === "(" || one === ")" || one === "{" || one === "}" ? [one] : []);
 /** `a && b || c`. `beside`: with a `&` behind it, so nobody waits for it. */
 interface Chain { links: { node: Node; before: string | undefined }[]; beside: boolean }
-/** Brackets that do not fit are passed over: a line that no shell would run has no wrong answer. */
-function read(tokens: readonly (string | number)[]): Chain[] {
+/** Brackets that do not fit are passed over: a line that no shell would run has no wrong answer. `tokens`: numbers, brackets and the five operators, no other
+ * word, since each turn of the loops takes one of them away. */
+function read(tokens: readonly (number | Token)[]): Chain[] {
   let i = 0;
   const closes = (): boolean => tokens[i] === ")" || tokens[i] === "}";
   const one = (): Node[] => {
@@ -121,9 +127,9 @@ const NEAR = 12;
  * one here, and the name of the file as a part. */
 export function fatesOf(line: readonly { words: readonly string[]; raw: readonly string[]; after: string | undefined }[]): Fate[] {
   const isFile = (i: number): boolean => /[<>]/.test(line[i - 1]?.after ?? ""), commands = line.map(({ words }) => bare(words));
-  const whole = read(line.flatMap(({ raw, after = "" }, i): (string | number)[] => {
+  const whole = read(line.flatMap(({ raw, after = "" }, i): (number | Token)[] => {
     const [from, to] = between(raw), first = /^\(+/.exec(raw[from] ?? "")?.[0] ?? "", last = to > from ? /\)+$/.exec(raw[to - 1]!)?.[0] ?? "" : "";
-    return [...raw.slice(0, from).join("") + first, ...(isFile(i) || !commands[i]!.length ? [] : [i]), ...last + raw.slice(to).join(""), ...(/[<>]/.test(after) || !after ? [] : [after === "|&" ? "|" : after])];
+    return [...brackets(raw.slice(0, from).join("") + first), ...(isFile(i) || !commands[i]!.length ? [] : [i]), ...brackets(last + raw.slice(to).join("")), ...(/[<>]/.test(after) || !after ? [] : [operator(after)])];
   }));
   return commands.map((words, i): Fate => {
     if (isFile(i)) return "file";
