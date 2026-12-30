@@ -11,7 +11,7 @@ import { validateGraph } from "../../src/graph/schema.js";
 import { foldOwedChecks, Journal, owedSubject } from "../../src/run/journal.js";
 import { authedModels, makeRepo, makeTestTempDir, T } from "../helpers/tmprepo.js";
 
-const ASSUMPTION = "verify: no --author given — review treats this diff as human-written and may seat a reviewer of the vendor that wrote it; pass --author <adapter:model> naming the agent that wrote it";
+const ASSUMPTION = "verify: no commit names an agent as its writer, so the reviewer can be of the same maker. Name the writer: --author <adapter:model>, or --author human";
 const git = (repo: string, ...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: "pipe" }).trim();
 
 afterEach(() => {
@@ -49,7 +49,7 @@ test("test: standalone verify whose review runs with no author and no binding re
     git(repo, "add", "src.txt");
     git(repo, "commit", "--no-gpg-sign", "-m", "feature");
     saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks: [T("T1", { files: ["src.txt"] })] }));
-    writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "gates:\n  build: 'true'\n");
+    writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "gates:\n  build: 'true'\n  noTests: true\n");
     writeDoctor(repo, { fake: { installed: true, authed: true, models: [], modelAuth: authedModels(["fake-1", "fake-2"]) } });
 
     if (entry.name.startsWith("record-")) {
@@ -76,7 +76,7 @@ test("test: standalone verify whose review runs with no author and no binding re
     expect(result.code, `${entry.name}: ${result.out}`).toBe(0);
     expect(result.out, entry.name).not.toContain(ASSUMPTION);
     const lines = errors.mock.calls.map((call) => call.map(String).join(" "));
-    expect(lines.filter((line) => line.includes("no --author given")), entry.name).toEqual(entry.advisory ? [ASSUMPTION] : []);
+    expect(lines.filter((line) => line.includes("Name the writer")), entry.name).toEqual(entry.advisory ? [ASSUMPTION] : []);
     const captureAt = lines.findIndex((line) => line.startsWith("verify: capturing baseline at merge-base"));
     expect(captureAt, `${entry.name}: baseline capture ran`).toBeGreaterThan(-1);
     if (entry.advisory) expect(lines.indexOf(ASSUMPTION), entry.name).toBeLessThan(captureAt);

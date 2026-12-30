@@ -10,6 +10,7 @@ import { channel } from "node:diagnostics_channel";
 import { createHash, randomUUID } from "node:crypto";
 import type { CommandReceiptAttribution, GateEvidenceReceipt, ShellReceipt } from "../run/protocol.js";
 import { MASK } from "../run/redact.js";
+import { secretsOf, withoutSecretsOf } from "../run/local-secrets.js";
 import { lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join, posix } from "node:path";
@@ -33,7 +34,8 @@ import type { GateResult } from "./types.js";
 import { executionSignal } from "../run/execution-budget.js";
 import { failureDisposition, LISTING_INVOCATION_SUFFIX, type VerificationRetryCause } from "../run/recovery.js";
 import type { VerificationJobReport } from "../run/verification-job.js";
-import { combinePhaseCapacities, dependencyLinkRefusal, type ManifestCapacityStamp, preserveWorktree, type PreserveProducer, producerFields, readCapacity, reflogWitness, shGit, resolvedCapacity, sameCapacity, verificationProtocol } from "../run/git.js";
+import { missingNote } from "../run/local-files.js";
+import { combinePhaseCapacities, dependencyLinkRefusal, gitSync, type ManifestCapacityStamp, preserveWorktree, type PreserveProducer, producerFields, readCapacity, reflogWitness, shGit, resolvedCapacity, sameCapacity, verificationProtocol } from "../run/git.js";
 import { type GateRerunReason, type StructuredFinding, type JudgeInvocationEvidence, withJudgeInvocationEvidence } from "../run/journal.js";
 import {
   computeVerificationIdentity,
@@ -1159,6 +1161,8 @@ export async function runGates(
   // zero. The daemon lifts these off `meta` onto the gate-result row (src/run/daemon.ts).
   const withTelemetry = async (result: GateResult, tree?: string): Promise<GateResult> => {
     result = stampStructuredInfra(await withTestTree(result, tree));
+    const missing = !result.pass && ["build", "test", "lint"].includes(result.gate) && !isInfraResult(result) ? missingNote(ctx.worktree, result.details, gitSync) : undefined;
+    if (missing && !result.details.includes(missing)) result = { ...result, details: `${result.details}\n\n${missing}` };
     // OBS-1106: retry provenance must not change a behavioral red's fingerprint. A slow
     // timeout can buy an in-round rerun while its next fresh observation runs at normal speed.
     // Keep the retry's timing and both receipts, but publish the same failure details for each.
@@ -1878,7 +1882,7 @@ export async function runGates(
           outcome: unparseable ? "failed" : "done",
           judgeOutcome: unparseable ? "unparseable" : "parseable",
           durationMs: span.durationMs,
-          ...(unparseable ? { transcript: output } : {}),
+          ...(unparseable ? { transcript: withoutSecretsOf(output, secretsOf(ctx.worktree, gitSync)) } : {}),
         });
       }
       const result = captured.value;

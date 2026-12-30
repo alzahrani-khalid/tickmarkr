@@ -7,12 +7,15 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { allAdapters, discoverChannelIdentities, discoverChannels, modelAuthExclusions, probeAll, readDoctor, rolePools, writeDoctor } from "../../adapters/registry.js";
 import { channelKey, shq, type Assignment, type AuthHealth, type BillingChannel, type WorkerAdapter } from "../../adapters/types.js";
+import { marginalCostRank } from "../../route/router.js";
 import { globalConfigDir, loadConfigWithMode, parseVerifyOverlay, readOverlayFile, TickmarkrConfigSchema, TIER_RANK, type TickmarkrConfig, type VerifyOverlay, type VerifyOverlayRecord } from "../../config/config.js";
-import { captureBaseline, commandIdentity, OUTDATED, staleFileCountCommands, unlistedCommands, withReplacedPackages, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
+import { captureBaseline, commandIdentity, OUTDATED, redactGateOutput, staleFileCountCommands, unlistedCommands, withReplacedPackages, type Baseline, type GateEvidenceOptions } from "../../gates/baseline.js";
 import { getVerdictStore, lockfileKeyBytes, runnerInputsHash } from "../../gates/cache.js";
 import { gateReviewerFloor, modelProvider } from "../../gates/review.js";
 import { runGates, testCommandForFiles } from "../../gates/run-gates.js";
-import { captureTestManifest, isVitestTestCommand, singleForkRetryCommand, withoutBail, withoutCoverage, type ManifestForgivenessBaseline } from "../../gates/test-manifest.js";
+import { allowedFiles } from "../allowed-files.js";
+import { type OldTests, runOldTests, testsTakenOut, type TakenOut } from "../../gates/old-tests.js";
+import { captureTestManifest, isVitestTestCommand, manifestChildEnv, reachesVitest, singleForkRetryCommand, withoutBail, withoutCoverage, type ManifestForgivenessBaseline } from "../../gates/test-manifest.js";
 import { replacedPackages } from "../../gates/base-dependencies.js";
 import type { GateResult } from "../../gates/types.js";
 import { getTask, loadGraph } from "../../graph/graph.js";
@@ -21,12 +24,13 @@ import { exclusionCollector } from "../../route/preference.js";
 import { effectiveReviewPool } from "../../route/seat-resolver.js";
 import { executionSignal, pastStopping, throwIfStopped, withoutExecutionBudget } from "../../run/execution-budget.js";
 import { assertCheckoutRefStore } from "../../run/git-trust.js";
-import { addDetachedWorktree, dependencyLinkRefusal, gitSync, linkNodeModules, pythonProject, reflogWitness, removeWorktree, shGit, shGitOk } from "../../run/git.js";
+import { addDetachedWorktree, DEFAULT_SHELL_TIMEOUT_MS, dependencyLinkRefusal, gitSync, linkNodeModules, pythonProject, reflogWitness, removeWorktree, sh, shell, shGit, shGitOk } from "../../run/git.js";
 import {
   decidedOn, effectiveEvents, foldOwedChecks, integrationMapped, owedAuthors, owedCriteria, Journal, OWED_DISCHARGE_EVENT, OWED_SUPERSEDE_EVENT, parseRunId, replayScopeAmendments,
   supersedeContainment, type JournalEvent, type OwedCheck, type OwedFold, type OwedSupersede,
 } from "../../run/journal.js";
 import { installerOf, outdatedIn, provide, type Provided, removeInstallations } from "../../run/installation.js";
+import { localFilesKey, missingHere, missingIn, onlyIn } from "../../run/local-files.js";
 import { INSTALLS } from "../../run/dependency-paths.js";
 import { describeLeaseWait, LeaseOrphanTimeout, REPOSITORY_LEASE_ORPHAN_BOUND_MS, REPOSITORY_LEASE_WAIT_REPEAT_MS, withRepositoryLease } from "../../run/lease.js";
 import { withApprovalRecoveryLock } from "../../run/lock.js";
@@ -36,9 +40,11 @@ import { hasUnconfiguredTestProof, isUnconfiguredProof, UNCONFIGURED_PROOF } fro
 import { recordedTestIntent, resolveTestIntent } from "../../run/test-intent.js";
 import { withRulings } from "../../run/rulings.js";
 import { leaseOrphanFailure } from "../../run/verification-job.js";
-import { enabledByShape, phaseSatisfied } from "../../gates/satisfaction.js";
+import { enabledByShape, gateVerdict, phaseSatisfied } from "../../gates/satisfaction.js";
 import { watchSubject, refusedSubject, stageVerdicts } from "../verify-subject.js";
 import { verifySummary } from "../verify-summary.js";
+import { writersOf, type Writer } from "../written-by.js";
+import { answerOf, declaredByThisChange, EXIT_CODES, noTestRan, OLD_TESTS, oldTestsNotRun, requiredButNotRun, requiredGates, unseated, type NotRun } from "../verify-answer.js";
 import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeiling, verdictlessCommands } from "../verify-speed.js";
 
 /**
@@ -386,9 +392,13 @@ const supersedeRecipe = (o: OwedCheck, author: string): string[] => [
   `recover: git switch -c <branch> ${shq(o.head)}; commit the in-scope fix there; run tickmarkr verify --record ${shq(o.runId)} --task ${shq(o.taskId)} --base ${shq(o.base)} --supersede ${shq(o.id)} --author ${shq(author)} on that branch; then merge that branch into the integration branch`,
 ];
 
-export const VERIFY_HELP = `usage: tickmarkr verify [--base <ref>] [--criteria <file> | --task <id>] [--config-overlay <file>] [--verbose] [--json]
+export const VERIFY_HELP = `usage: tickmarkr verify [--base <ref>] [--criteria <file> | --task <id>] [--local] [--test <command>] [--require <checks>] [--config-overlay <file>] [--verbose] [--json]
        tickmarkr verify --record <runId> --task <taskId> --base <ref> --supersede <checkId> --author <adapter:model|human> [--reviewer <adapter:model>]
        tickmarkr verify --record <runId> --task <taskId> --base <owed-base> --reviewer <adapter:model>
+The answer is GREEN (exit 0: every check that was asked for ran and passed), RED (exit 2: one failed) or INCOMPLETE (exit 3: none failed, but one did not run).
+--local asks no model: it checks with commands alone, and refuses criteria that need one.
+--test names the command that runs the tests, for this time. --require names checks that have to run and pass by themselves, such as evidence,scope,acceptance,test.
+Tests that the commit changed or removed run once more as they were before, on the new code. Those that passed before and fail there are named under "Old tests:". With --require old-tests they make the answer INCOMPLETE, and so do old tests that could not run.
 --verbose shows progress, receipt diagnostics and full gate details.
 --reviewer selects an independent seat for one exact owed review or a supersede. For a supersede it must also be independent of --author.
 --supersede closes one owed check of the run with a verified fix on a range containing it; --author names who wrote the fix.
@@ -471,6 +481,9 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       verbose: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       "no-review": { type: "boolean", default: false },
+      local: { type: "boolean", default: false },
+      test: { type: "string" },
+      require: { type: "string", multiple: true },
       "no-acceptance": { type: "boolean", default: false },
     },
     allowPositionals: false,
@@ -478,6 +491,14 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // Preserve the machine and journal workflows' diagnostic streams.
   const routed = options.routed;
   const diagnostics = !routed && (values.verbose || values.json || !!values.record);
+  const asks = requiredGates(values.require?.join(",")), required = asks.filter((gate): gate is GateName => gate !== OLD_TESTS);
+  if (required.length && values.record) throw new Error("--require is for a check of its own; what a --record check needs, its run says");
+  if (asks.includes(OLD_TESTS) && (values.record || values.baseline)) throw new Error("--require old-tests is for a check of its own; leave out --record and --baseline");
+  if (values.test !== undefined && (!values.test.trim() || values.record)) throw new Error(values.record ? "--test cannot replace the test command that a run recorded" : "--test needs a command");
+  if (values.local && (values.record || values.reviewer !== undefined || (values.author !== undefined && values.author !== "human"))) throw new Error("--local asks no model, so it takes no --record, --reviewer or --author");
+  if (required.includes("review") && (values.local || values["no-review"])) throw new Error("--require review needs a review; leave out --local and --no-review");
+  // A CI variable that is not set would else count as a person who wrote it.
+  if (values.author !== undefined && !values.author.trim()) throw new Error("--author needs a value: <adapter:model>, or human");
   const reviewerKey = values.reviewer;
   if (reviewerKey !== undefined && (!/^[^:\s]+:[^\s]+$/.test(reviewerKey) || !values.record || !values.task
     || values["no-review"])) {
@@ -538,10 +559,11 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     ].join("; ");
     console.error(`verify: linked worktree — state files resolve from ${join(stateRoot, ".tickmarkr")} (reads: ${reads}; writes: ${writes})`);
   }
-  const { cfg, configOverlay } = loadConfigWithMode(exactReviewNomination ? cwd : fileRoot("config.yaml"), {
+  const { cfg: configured, configOverlay } = loadConfigWithMode(exactReviewNomination ? cwd : fileRoot("config.yaml"), {
     ...(exactReviewNomination ? { repoOverlayText: existsSync(configPath) ? readFileSync(configPath, "utf8") : "" } : {}),
     verifyOverlay,
   });
+  let cfg = values.test === undefined ? configured : { ...configured, gates: { ...configured.gates, test: values.test } };
   const overlayEvidence = configOverlay ? { configOverlay } : {};
   const debtLine = (fold: OwedFold) => `owed checks for ${values.record}: debt ${fold.debt}`
     + (fold.outstanding.length ? ` — outstanding ${fold.outstanding.map((o) => `${o.taskId}/${o.gate} ${o.id}`).join(", ")}` : "")
@@ -625,7 +647,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
 
   // Criteria: an explicit compiled task, a criteria file, or none (deterministic gates + review only).
   let acceptance: AcceptanceItem[] = [];
-  let files = values.files ?? [];
+  let files = values.record ? values.files ?? [] : allowedFiles(values.files ?? [], cwd, [head, mergeBase]);
   let goal = routed?.goal ?? `independent verification of the ${values.base}..HEAD diff`;
   let compiledTask: Task | undefined;
   let outOfScope: string[] | undefined; // row 419 (D-2187 add.89): every verify of a task carries its spec's outOfScope
@@ -646,7 +668,11 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   if (values.task) await warnWideTaskRange(cwd, stateRoot, values.task, mergeBase, noLazy);
 
   const wantAcceptance = acceptance.length > 0 && !values["no-acceptance"];
-  const wantReview = !values["no-review"];
+  const asked = acceptance.filter((item) => typeof item === "string" || (item.oracle !== "command" && item.oracle !== "test"));
+  if (values.local && wantAcceptance && asked.length) {
+    throw new Error(`--local asks no model, and ${asked.length} of the criteria need one. Write each as a line that starts with command: or test:, or leave out --local`);
+  }
+  const wantReview = !values["no-review"] && !values.local;
   // A gate that enforced nothing must not print a green row. `files` has exactly three sources —
   // explicit --files, a compiled task's own files[], or nothing — and only the third leaves the
   // allowlist empty, where scopeGate passes as "no file scope declared — unrestricted"
@@ -655,7 +681,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // acceptance and review do below — the report omits the gate rather than crediting one that
   // gated no allowlist. (Narrowing the empty allowlist to the changed set is the same green row by
   // another mechanism, and hides the same fact.)
-  const gates = GATE_NAMES.filter((g): g is GateName =>
+  let gates = GATE_NAMES.filter((g): g is GateName =>
     (g !== "acceptance" || wantAcceptance) && (g !== "review" || wantReview) && (g !== "scope" || files.length > 0));
 
   const task: Task = {
@@ -796,6 +822,14 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     : { kind: resolvedTest.intent ?? "absent" };
   const testProof = testIntent.kind === "declared-no-tests" ? UNCONFIGURED_PROOF : undefined;
 
+  const notRun: NotRun[] = resolvedTest.intent === undefined ? [noTestRan(cwd)]
+    : commands.test === undefined && testIntent.kind === "park" && testIntent.reason !== "subject" && testIntent.reason !== "legacy" ? [{ gate: "test", why: `${values.record} ran with another test setting than this project has now, and no test ran here` }]
+    // A run of a version that kept no test setting has only what the project says now.
+    : resolvedTest.intent === "declared-no-tests" && (!historicalIntent || (testIntent.kind === "park" && testIntent.reason === "legacy")) ? declaredByThisChange(cwd, mergeBase, gitSync) : [];
+  const switchedOff = gates.filter((gate) => !enabledByShape(cfg, ruled.shape, gate));
+  const leftOut = switchedOff.length ? { switchedOff } : {};
+  // Whoever names criteria, or a task that has some, asks for an answer to them. The rest is as with --no-review: said, and no gap.
+  if ((values.criteria || (values.task && !values.record)) && switchedOff.includes("acceptance")) notRun.push({ gate: "acceptance", why: `the settings switch it off (gates.byShape.${ruled.shape}), so nobody looked at the criteria. To leave them out: --no-acceptance` });
   // LLM seats only when a semantic gate will run.
   let channels: BillingChannel[] = [];
   let judgeChannels: BillingChannel[] | undefined;
@@ -804,6 +838,8 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   let carriedAuthors: string[] = [];
   let recordedAuthorChannels: BillingChannel[] | undefined;
   let fixer: BillingChannel | undefined;
+  // v3.0.1: without --author the commits say which agents wrote them, and no model of those makers reviews or judges its own work.
+  let writers: Writer[] = [], judgedByMaker = new Set<string>(); // the makers that the commits name, where a judge can be of one
   const adapters = routed?.adapters ?? allAdapters();
   // runGates still resolves a configured adapter even for local oracles, but those
   // oracles never dispatch it. Keep identity checks for explicit agent claims and
@@ -812,7 +848,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     && !values.record && (!values.author || values.author === "human");
   if ((wantAcceptance && !localOnly) || wantReview || sup) {
     const cachedHealth = readDoctor(fileRoot("doctor.json"));
-    if (reviewerKey !== undefined && !cachedHealth) return refuseDischarge("doctor health is unavailable; run tickmarkr doctor");
+    if (reviewerKey !== undefined && !cachedHealth) return refuseDischarge("doctor health is unavailable; run tickmarkr doctor --probe");
     if (routed && !cachedHealth) throw new Error("Confirmed doctor evidence missing; no probes authorized.");
     const health = cachedHealth ?? (await probeAll(adapters));
     if (reviewerKey === undefined) {
@@ -878,7 +914,21 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       author = { adapter: claimed.adapter, model: claimed.model, channel: claimed.channel, tier: claimed.tier };
       channels = excludeAuthorProvider(channels, claimed);
     } else {
-      channels = [...channels, HUMAN_CHANNEL];
+      if (values.author === undefined && !routed) writers = writersOf(cwd, mergeBase, head, gitSync);
+      const makers = new Set(writers.flatMap(({ maker }) => maker ?? [])), other = (one: BillingChannel) => !makers.has(modelProvider(one.model, one.vendor));
+      channels = [...channels.filter(other), HUMAN_CHANNEL];
+      if (makers.size && judgeChannels?.length) {
+        judgedByMaker = makers;
+        const independent = judgeChannels.filter(other), named = judgeChannels.find((one) => channelKey(one) === channelKey(cfg.judge));
+        if (independent.length) {
+          judgeChannels = independent;
+          // The judge of the settings is taken whatever the pool holds, so another takes its place. One that the settings also forbid stays refused.
+          if (named && !other(named)) {
+            const [best] = [...independent].sort((a, b) => TIER_RANK[b.tier] - TIER_RANK[a.tier] || marginalCostRank(a) - marginalCostRank(b));
+            cfg = { ...cfg, judge: { adapter: best!.adapter, model: best!.model } };
+          }
+        }
+      }
     }
     if (routed) {
       // The author is identity evidence, not a second reviewer. Preserve it
@@ -890,13 +940,20 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       }
     }
     if (wantReview && !channels.some((c) => c.vendor !== "human")) {
-      throw new Error("review gate needs at least one authed LLM channel (run `tickmarkr doctor`) — or pass --no-review");
+      if (routed || owed.length || values.supersede !== undefined) throw new Error("review gate needs at least one authed LLM channel (run `tickmarkr doctor --probe`) — or pass --no-review");
+      // The checks that need no model run all the same. What did not run is said, and the answer is not green.
+      if (!switchedOff.includes("review")) notRun.push({ gate: "review", why: writers.some(({ maker }) => maker)
+        ? `the commits say that ${writers.map(({ name }) => name).join(" and ")} wrote this, and no model of another maker is logged in. Log in to one and run \`tickmarkr doctor --probe\`, name the writer with --author, or pass --local to check without a model`
+        : "no model is logged in that may review this. Log in to one and run `tickmarkr doctor --probe`, or pass --local to check without a model" });
+      gates = gates.filter((gate) => gate !== "review");
     }
   }
 
-  if (wantReview && values.author === undefined && owed.length === 0) {
-    console.error("verify: no --author given — review treats this diff as human-written and may seat a reviewer of the vendor that wrote it; pass --author <adapter:model> naming the agent that wrote it");
-  }
+  // Whose model wrote this is known for all of it, or the reviewer can be of the same maker without anybody noticing.
+  const unknownWriter = gates.includes("review") && values.author === undefined && owed.length === 0 && !routed && (!writers.length || writers.some(({ maker }) => !maker))
+    ? `${writers.length ? `the commits name ${writers.filter(({ maker }) => !maker).map(({ name }) => name).join(" and ")}, but not whose model it used` : "no commit names an agent as its writer"}, so the reviewer can be of the same maker. Name the writer: --author <adapter:model>, or --author human`
+    : undefined;
+  if (unknownWriter) console.error(`verify: ${unknownWriter}`);
 
   // Baseline: --baseline file > cached capture for this merge-base > fresh capture on a detached
   // temp worktree of the merge-base (so pre-existing failures on base are forgiven, exactly as a run).
@@ -949,7 +1006,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     const cachePath = baselineCachePath(cwd, mergeBase, subset, replaced?.key);
     const verdictlessMarker = `${cachePath}.verdictless`;
     mkdirSync(dirname(cachePath), { recursive: true });
-    const priors = capturePriors(cachePath, names);
+    const priors = capturePriors(cachePath, names), filesKey = localFilesKey(cwd, gitSync); // v2.60.0: read each time, as a build of the branch can write these files
     let cached: Baseline | undefined;
     if (existsSync(cachePath)) {
       try {
@@ -971,7 +1028,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       }
       const unlisted = cached ? unlistedCommands(cached, subset, cwd) : [];
       if (unlisted.length) {
-        console.error(`verify: cached baseline for ${unlisted.join(", ")} was taken before tickmarkr read the failed tests by name; it will be recaptured`);
+        console.error(`verify: cached baseline for ${unlisted.join(", ")} was taken by an earlier version, which kept less of what failed; it will be recaptured`);
         cached = undefined;
       }
       // What it forgives, it forgives with the packages that are named.
@@ -979,6 +1036,15 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       const uncompared = cached && cached.packagesCompared !== 3 ? names : [];
       if (uncompared.length) {
         console.error(`verify: cached baseline for ${uncompared.join(", ")} was taken before tickmarkr compared the packages of the branch and the base; it will be recaptured`);
+        cached = undefined;
+      }
+      if (cached && cached.localFiles !== filesKey) {
+        console.error(`verify: cached baseline for ${names.join(", ")} was taken with other files that Git does not have, such as .env; it will be recaptured`);
+        cached = undefined;
+      }
+      const made = cached?.missing && names.some((name) => cached!.commands[name]?.exitCode) ? onlyIn(cwd, undefined, cached.missing, gitSync) : undefined;
+      if (made) {
+        console.error(`verify: cached baseline for ${names.join(", ")} was taken when ${made} was not here; it will be recaptured`);
         cached = undefined;
       }
       if (!cached) rmSync(cachePath, { force: true });
@@ -989,7 +1055,12 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     }
     if (!routed) console.error(`verify: capturing baseline at merge-base ${mergeBase.slice(0, 12)} for ${names.join(", ")}${diagnostics ? ` (cached by base, lockfile, command and effective runner hashes at ${cachePath})` : ""}`);
     return atBase(async (baseDir, { replacedIn, incomplete }) => {
-      const baseline = await captureBaseline(baseDir, subset, { priors });
+      const unfound = new Set<string>();
+      const baseline = await captureBaseline(baseDir, subset, { priors, lacks: (output) => {
+        const names = missingIn(baseDir, output);
+        for (const name of names) if (onlyIn(cwd, undefined, [name], gitSync) === undefined) unfound.add(name);
+        return onlyIn(cwd, baseDir, names, gitSync);
+      } });
       if (baseline.refusal) return baseline;
       throwIfStopped();
       const missing = verdictlessCommands(baseline, subset);
@@ -1001,7 +1072,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
         rmSync(cachePath, { force: true });
       } else {
         // Once the packages of the base can be installed again, a base that failed without them says more. What old packages say holds for no others.
-        if (!old?.old && (!incomplete || Object.values(baseline.commands).every((entry) => !entry.exitCode))) writeFileSync(cachePath, JSON.stringify({ ...baseline, packagesCompared: 3, ...(replacedIn === undefined ? {} : { replacedIn }) } satisfies Baseline, null, 2));
+        if (!old?.old && (!incomplete || Object.values(baseline.commands).every((entry) => !entry.exitCode))) writeFileSync(cachePath, JSON.stringify({ ...baseline, packagesCompared: 3, ...(filesKey === undefined ? {} : { localFiles: filesKey }), ...(unfound.size ? { missing: [...unfound].slice(0, 200) } : {}), ...(replacedIn === undefined ? {} : { replacedIn }) } satisfies Baseline, null, 2));
         rmSync(verdictlessMarker, { force: true });
       }
       return withOwnPackages(baseline, replacedIn);
@@ -1010,7 +1081,8 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
 
   /** Runs something in a checkout of the merge-base and removes that checkout. `replacedIn`: the file in which the branch replaces a package that this
    * checkout has only as the branch does. `incomplete`: its own packages could not be installed now. */
-  async function atBase<T>(run: (baseDir: string, packages: { replacedIn?: string; incomplete: boolean }) => Promise<T>): Promise<T> {
+  const atBase = <T>(run: (baseDir: string, packages: { replacedIn?: string; incomplete: boolean }) => Promise<T>): Promise<T> => atCommit(mergeBase, run);
+  async function atCommit<T>(commit: string, run: (baseDir: string, packages: { replacedIn?: string; incomplete: boolean }) => Promise<T>): Promise<T> {
     // Unleased captures of the SAME checkout overlap, so each owns a unique base worktree and removes
     // only its own. A later sweep requires the matching local Git registration and a clean checkout.
     for (const entry of readdirSync(stateDir)) {
@@ -1021,14 +1093,14 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       }
     }
     requireDiskSpace(stateDir, "baseline");
-    const baseDir = mkdtempSync(join(stateDir, `base-${mergeBase.slice(0, 12)}-${process.pid}-`));
+    const baseDir = mkdtempSync(join(stateDir, `base-${commit.slice(0, 12)}-${process.pid}-`));
     try {
-      const added = await addDetachedWorktree(cwd, baseDir, mergeBase);
-      if (added.code !== 0) throw new Error(`command failed (${added.code}): git worktree add --detach '${baseDir}' '${mergeBase}'\n${added.stderr || added.stdout}`);
-      markScratch(cwd, baseDir, "verify-base", mergeBase);
+      const added = await addDetachedWorktree(cwd, baseDir, commit);
+      if (added.code !== 0) throw new Error(`command failed (${added.code}): git worktree add --detach '${baseDir}' '${commit}'\n${added.stderr || added.stdout}`);
+      markScratch(cwd, baseDir, "verify-base", commit);
       // With old packages here nothing of the base is forgiven, so it needs no others.
       const outdated = old?.old && `${OUTDATED}${old.old.lockfile}`, installs = join(stateDir, INSTALLS);
-      const provided: Provided = outdated ? { ok: false, cause: "links", error: "" } : await provide(cwd, baseDir, installerOf(cwd, installs));
+      const provided: Provided = outdated || commit !== mergeBase ? { ok: false, cause: "links", error: "" } : await provide(cwd, baseDir, installerOf(cwd, installs));
       if (!provided.ok && provided.cause !== "links") console.error(`verify: the packages that merge-base ${mergeBase.slice(0, 7)} names cannot be installed, so its tests run with those of this checkout. ${provided.error}`);
       if (!provided.ok && !linkNodeModules(cwd, baseDir, { force: true })) throw new NoPackages(`the checkout of the merge-base has no installed packages: ${(dependencyLinkRefusal(baseDir) ?? "no link can be made").replace(/^.*?(?=tickmarkr could not give)/s, "")}`);
       const own = provided.ok ? provided.installation?.folders ?? [] : [];
@@ -1059,7 +1131,8 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       const named = testCommandForFiles(command, there, baseDir);
       const others = (await captureTestManifest(named, baseDir) ?? []).filter((file) => !there.includes(file));
       const { commands: { test: entry }, refusal } = await captureBaseline(baseDir, { ...suiteCommands,
-        test: (others.length ? singleForkRetryCommand(command, baseDir, there, others) : named) + withoutCoverage(command, baseDir) + withoutBail(command, baseDir) });
+        test: (others.length ? singleForkRetryCommand(command, baseDir, there, others) : named) + withoutCoverage(command, baseDir) + withoutBail(command, baseDir) },
+      { lacks: (output) => missingHere(cwd, baseDir, output, gitSync) });
       throwIfStopped();
       if (refusal || !entry || (!entry.stoppedEarly && (entry.exitCode === undefined || (entry.exitCode !== 0 && !entry.recordedTests)))) {
         console.error("verify: the merge-base gave no clear result for that, so every failed test counts as new");
@@ -1068,6 +1141,30 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
       // The entry answers for these files of the suite's own command.
       return { entry: { ...entry, commandIdentity: commandIdentity(command), fileCount: undefined, missedLimits: undefined } };
     });
+  }
+
+  /** v3.1.0: what the commit did to the tests that were there before. Nothing here fails a check, and a fault of its own is only told. */
+  let oldTests: OldTests | undefined, takenOut: Omit<TakenOut, "before" | "named"> | undefined, looked = false;
+  async function lookAtOldTests(command: string): Promise<void> {
+    let before: string | undefined, named: TakenOut["named"];
+    const run = (cmd: string, dir: string) => reachesVitest(command, dir) || (before !== undefined && reachesVitest(before, dir)) ? shell(cmd, dir, DEFAULT_SHELL_TIMEOUT_MS, false, { env: manifestChildEnv(dir) }) : sh(cmd, dir);
+    try {
+      const out = values.test === undefined ? await testsTakenOut({ repo: cwd, mergeBase, head, command, at: atCommit,
+        before: (dir) => resolveTestIntent(dir, loadConfigWithMode(dir).cfg).commands.test }) : undefined;
+      if (out && (out.replaced !== undefined || out.unlisted || out.files.length)) { const { before: _command, named: _pattern, ...what } = out; takenOut = what; }
+      [before, named] = [out?.before, out?.named];
+    } catch (error) {
+      throwIfStopped();
+      console.error(`verify: cannot compare which tests run with those before this change: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`);
+    }
+    try {
+      oldTests = takenOut?.nothing ? undefined : await runOldTests({ repo: cwd, mergeBase, head, command, before, named, build: commands.build, run, at: atCommit, say: (line) => { if (!routed) console.error(`verify: ${line}`); } });
+    } catch (error) {
+      throwIfStopped();
+      oldTests = { ran: 0, failed: [], unread: [], none: redactGateOutput((error instanceof Error ? error.message : String(error)).split("\n")[0]!, process.env, command) };
+    }
+    throwIfStopped();
+    looked = true;
   }
 
   let explicitReviewMissed = false;
@@ -1131,7 +1228,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     // Latch a change before the leased phase. The final boundary withdraws all affected rows.
     const changedBetween = await subjectChange();
 
-    if (leased.length && !changedBetween && complete(results, cheapGates)) {
+    if (leased.length && !changedBetween && (complete(results, cheapGates) || (results.some(unseated) && complete(results.filter((row) => !unseated(row)), cheapGates.filter((gate) => !results.some((row) => row.gate === gate && unseated(row))))))) {
       // ...and the suite must measure those same bytes: its green may only join the AND verdict if they still hold.
       const refused = (why: string) => `refusing the suite verdict: the candidate changed between semantic completion and suite completion, so no one subject carries every gate — ${why}`;
       // OBS-1042: one runner root per repository across every linked worktree — the suite baseline and
@@ -1153,6 +1250,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
           if (baseline.refusal) return [{ gate: "test", pass: false, details: baseline.refusal, meta: { infra: true, classification: "infra", retryable: false, kind: "workspace-dependency" } }];
           rows = await gateRun(leased, baseline);
         }
+        if (commands.test !== undefined && !values.record && !routed && !values.baseline && rows.every((row) => gateVerdict(row) === "PASS")) await lookAtOldTests(commands.test);
         const after = await subjectChange();
         return after ? rows.map((r) => ({ ...r, pass: false, details: `${refused(after)}\n${r.details}`, meta: { ...r.meta, subjectChanged: after } })) : rows;
       }, {
@@ -1182,7 +1280,13 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   // fresh verdicts are published, stamped with the subject they were validated against.
   const final = await stage.finish(results);
   results = final.rows;
-  const green = !final.changed && complete(results, gates);
+  notRun.push(...results.filter(unseated).map((row): NotRun => ({ gate: row.gate as GateName, why: row.details.trimEnd().split("\n").at(-1)! })));
+  notRun.push(...requiredButNotRun(required, results, switchedOff).filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
+  if (!final.changed) notRun.push(...oldTestsNotRun(asks.includes(OLD_TESTS), looked || results.some((row) => gateVerdict(row) === "FAIL"), oldTests, takenOut).filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
+  const aboutOldTests = { ...(oldTests ? { oldTests } : {}), ...(takenOut ? { takenOut } : {}) };
+  const ofMaker = (judge: unknown) => { const seat = [...judgeChannels ?? [], ...adapters.flatMap((adapter) => adapter.channels(cfg))].find((one) => channelKey(one) === judge); return seat !== undefined && judgedByMaker.has(modelProvider(seat.model, seat.vendor)); };
+  if (judgedByMaker.size) results = results.map((row) => row.gate === "acceptance" && row.meta?.judge !== undefined && ofMaker(row.meta.judge) ? { ...row, meta: { ...row.meta, judgeIndependent: false } } : row);
+  const answer = answerOf(results, complete(results, gates), !!final.changed, notRun), green = answer === "GREEN";
   const reviewRows = results.filter((result) => result.gate === "review");
   const reviewFindings = reviewRows.flatMap((result) => result.details.split("\n").flatMap((line) => {
     const match = /^- \[([^\]]+)\] (.*)$/.exec(line);
@@ -1198,7 +1302,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     ...(recordJournal ? { runId: recordJournal.runId } : {}),
     ...(gateRows.some(r => isUnconfiguredProof(r.meta?.testProof)) ? { testProof } : {}),
   };
-  const artifactBytes = Buffer.from(JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, green, files, criteria: owedCriteria(acceptance), gateRows, reviewFindings,
+  const artifactBytes = Buffer.from(JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, verdict: answer, green, notRun, ...aboutOldTests, ...leftOut, ...(writers.length ? { writers } : {}), files, criteria: owedCriteria(acceptance), gateRows, reviewFindings,
     ...(fixAuthors ? { fixAuthors } : {}), ...overlayEvidence }, null, 2) + "\n");
   let artifactSha256: string | null = null;
   let artifactAvailability: "available" | "capture-failed" = "capture-failed";
@@ -1321,7 +1425,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     const original = owedAfter.superseded?.find((c) => c.id === id);
     return closed(owedAfter, id, finalEvents!, `verify --record: check ${id} was closed by an earlier invocation — ${original ? "superseded" : "discharged"}; nothing appended`, original);
   }
-  const code = green && !dischargeRefusal ? 0 : 2;
+  const code = dischargeRefusal ? 2 : EXIT_CODES[answer];
   // Row 339 (D-2181 D5): a scope-red supersede names the owed endpoints and the owed-head-branch recipe.
   const scopeRed = results.some((r) => r.gate === "scope" && !r.pass);
   const closure = sup && !dischargeRefusal ? owedAfter?.superseded?.find((c) => c.id === sup.o.id) : undefined;
@@ -1371,17 +1475,17 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   }
   if (launchServices?.line) console.error(`verify: ${launchServices.line}`);
   if (values.json) {
-    return { out: JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, green, artifactPath, artifactSha256, artifactAvailability, results: gateRows, ...overlayEvidence,
+    return { out: JSON.stringify({ ...testDisposition, base: baseTip, head, mergeBase, verdict: answer, green, notRun, ...aboutOldTests, ...leftOut, ...(writers.length ? { writers } : {}), artifactPath, artifactSha256, artifactAvailability, results: gateRows, ...overlayEvidence,
       ...(owedAfter && owedLines.length ? { owed: sup
         ? { debt: owedAfter.debt, discharged: priorClosure && !closure ? [sup.o.id] : [], superseded: closure ? [closure] : [], ...(dischargeRefusal ? { refused: dischargeRefusal } : {}), ...(supLines.length && dischargeRefusal ? { recover: supLines } : {}) }
         : { debt: owedAfter.debt, discharged: dischargeRefusal ? [] : owed.map((o) => o.id), ...(dischargeRefusal ? { refused: dischargeRefusal } : {}) } } : {}),
     }, null, 2), code };
   }
   const lines = verifySummary(results, {
-    green, range: `${mergeBase.slice(0, 12)}..${head.slice(0, 12)}`,
+    answer, notRun, range: `${mergeBase.slice(0, 12)}..${head.slice(0, 12)}`,
     artifact: artifactAvailability === "available" ? artifactPath : undefined,
     verbose: values.verbose, gates, recordRefused: !!dischargeRefusal,
-    disabledAcceptance: values["no-acceptance"], first,
+    disabledAcceptance: values["no-acceptance"], first, reviewAsked: wantReview, switchedOff, writers, unknownWriter, oldTests, takenOut,
   });
   if (configOverlay) lines.push(overlayLine(configOverlay));
   // A passing battery does not mean the requested proof was recorded. Lead with

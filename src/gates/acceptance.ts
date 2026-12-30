@@ -8,7 +8,8 @@ import { compileNative } from "../compile/native.js";
 import { DEFAULT_DIFF_CAP } from "../config/config.js";
 import { HcReadUnavailableError } from "../drivers/hc-client.js";
 import { type Effort, renderAcceptanceItem, type AcceptanceItem, type Task } from "../graph/schema.js";
-import { DEFAULT_SHELL_TIMEOUT_MS, sh, signalExitName, type ShResult, shell } from "../run/git.js";
+import { hidden, hideIn, secretsOf, withoutSecretsOf } from "../run/local-secrets.js";
+import { DEFAULT_SHELL_TIMEOUT_MS, gitSync, sh, signalExitName, type ShResult, shell } from "../run/git.js";
 import { formatLeaseBlockers, type LeaseBlocker } from "../run/lease.js";
 import { checkTaskDiffCaps, fetchTaskDiff, isProtectedEvidence, pinTaskDiffSubject, readReviewedDiffCommit, setAsideReceiptPath } from "./review.js";
 import { appendAnchoredReview, COMPLETION_FAKING_CHECKLIST, extractVerdictJson, generateVerdictNonce, type LlmRunResult, type LlmVia, runLlmDetailed, SeatLaunchError, verdictNonceLine } from "./llm.js";
@@ -320,7 +321,7 @@ function testsRan(output: string): number | null {
 function oracleShell(command: string, cwd: string, opts: AcceptanceGateOpts, login = true, env?: NodeJS.ProcessEnv): Promise<ShResult> {
   return shell(command, cwd, opts.oracleTimeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS, login, {
     env, signal: opts.signal, oracleToken: randomBytes(16).toString("hex"),
-  });
+  }).then((result) => hidden(result, cwd, gitSync));
 }
 
 const oracleInterrupted = (r: ShResult) => !!(r.timedOut || r.cancelled || r.signalExit || signalExitName(r.code));
@@ -479,6 +480,7 @@ async function vitestOwnWord(testCmd: string, title: string, landing: string | u
     // The reporter knows its file: an --outputFile here would clash with one of the script's own.
     const r = await oracleShell(`${cmd}${landing === undefined ? " --reporter=default" : ""} --reporter=${shq(reporterPath)}`, worktree, opts, false,
       manifestChildEnv(worktree));
+    hideIn(reportPath, worktree, gitSync);
     const raw = readTestReport(reportPath);
     const report = raw?.nonce === nonce ? raw : undefined;
     const output = [r.stderr, r.stdout].filter(Boolean).join("\n");
@@ -815,7 +817,8 @@ The top-level comments array is optional. Use it only for actionable line-anchor
     return { gate: "acceptance", pass: false, details: `${warn}${detBlock}judge dispatch failed — ${error.message} — failing closed`,
       meta: noVerdict("seat-launch-failed") };
   }
-  const raw = seat.output;
+  // v2.60.0: a judge can read the copied `.env`, and quote it.
+  const raw = withoutSecretsOf(seat.output, secretsOf(worktree, gitSync));
   const extracted = extractVerdictJson<Record<string, unknown>>(raw, nonce);
   if (!extracted) {
     const cause = classifyVerdictCause(raw, nonce, "pass", seat);

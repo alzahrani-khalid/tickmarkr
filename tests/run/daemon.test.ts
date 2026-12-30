@@ -1508,7 +1508,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
     // environmental failure. The harness restores the link BEFORE gates, never on worker say-so.
     const { repo, fake } = setupRepo(
       [T("T1")],
-      { tasks: { T1: [{ shell: `rm -f node_modules && echo ok > ok.txt && ${COMMIT} ok`, result: { ok: true, summary: "removed the provisioned link" } }] } },
+      { tasks: { T1: [{ shell: `rm -rf node_modules && echo ok > ok.txt && ${COMMIT} ok`, result: { ok: true, summary: "removed the provisioned links" } }] } },
       "gates:\n  test: test -f node_modules/marker.txt\n",
     );
     mkdirSync(join(repo, "node_modules"), { recursive: true });
@@ -1636,7 +1636,7 @@ describe("daemon integration (fake adapter, zero tokens)", () => {
     await runDaemon(repo, { adapters: [fake], runId });
     const prompt = readFileSync(join(tickmarkrDir(repo), "runs", runId, "prompts", "T1-a0.md"), "utf8");
     expect(prompt).toContain("Worktree layout contract");
-    expect(prompt).toMatch(/node_modules.*symlink/i);
+    expect(prompt).toMatch(/node_modules is a folder of links into the main repo's node_modules/);
     expect(prompt).toMatch(/never commit, delete, or replace/i);
   });
 }, 120000);

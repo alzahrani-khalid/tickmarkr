@@ -116,6 +116,7 @@ test("the contextual fleet pick and the fleet order screen show the lawful revie
 async function discharge(runId: string, claim?: string) {
   const repo = repoWithTask();
   writeFileSync(join(tickmarkrDir(repo), "config.yaml"), `judge: { adapter: fake, model: fake-1 }
+gates: { noTests: true }
 routing:
   deny:
     review:

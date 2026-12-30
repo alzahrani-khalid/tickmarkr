@@ -221,6 +221,7 @@ const SKILL_SIZE_CAPS: Record<string, number> = {
   "tickmarkr-overseer/references/security-briefing.md": 4096, // 1218 bytes
   "tickmarkr-overseer/references/specialist-pipeline.md": 8192, // 6942 bytes
   "tickmarkr-overseer/references/watchers.md": 24576, // 20817 bytes
+  "tickmarkr-verify/SKILL.md": 6144, // 3131 bytes: each agent reads it whole, so it stays short
 };
 
 function shippedMarkdown(root: string): string[] {

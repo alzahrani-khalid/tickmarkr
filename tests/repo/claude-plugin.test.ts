@@ -8,7 +8,7 @@ const ROOT = resolve(import.meta.dirname, "../..");
 const WAIT_COMMAND = "tickmarkr wait --timeout 23h 2>&1; c=$?; case $c in 0|3|4|5) exit 2;; esac; exit 0";
 const PLUGIN_FILES = [".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", "hooks/hooks.json",
   ...["register.tsx", "board.tsx", "model.ts", "state.d.ts", "register.test.tsx"].map(name => `hooks/board/${name}`)];
-const SKILL_FILES = ["tickmarkr-auto", "tickmarkr-loop", "tickmarkr-overseer"].map((name) => `skills/${name}/SKILL.md`);
+const SKILL_FILES = ["tickmarkr-auto", "tickmarkr-loop", "tickmarkr-overseer", "tickmarkr-verify"].map((name) => `skills/${name}/SKILL.md`);
 const readJson = (path: string) => JSON.parse(readFileSync(join(ROOT, path), "utf8"));
 const command = (): string => readJson("hooks/hooks.json").hooks.SessionStart[0].hooks[0].command;
 

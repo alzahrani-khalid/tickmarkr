@@ -370,7 +370,7 @@ describe("baseline forgiveness", () => {
 
     expect(baseline.commands.build.missingCommand).toBe(true);
     expect(baseline.commands.test.missingCommand).toBe(false);
-    expect(baseline.warnings ?? []).toEqual([]);
+    expect(baseline.warnings?.map(({ kind }) => kind)).toEqual(["unread-failure"]);
   });
 
   test("the wrong-environment warning distinguishes missing commands from commands that ran and failed", async () => {
@@ -382,7 +382,7 @@ describe("baseline forgiveness", () => {
 
     expect(baseline.commands.build).toMatchObject({ exitCode: 127, missingCommand: true });
     expect(baseline.commands.test).toMatchObject({ exitCode: 127, missingCommand: false });
-    expect(baseline.warnings ?? []).toEqual([]);
+    expect(baseline.warnings?.map(({ kind }) => kind)).toEqual(["unread-failure"]);
   });
 
   test("identical failure line differing only by absolute cwd prefix is forgiven (worktree regression)", async () => {
@@ -443,13 +443,16 @@ describe("baseline forgiveness", () => {
     expect((await compareToBaseline(repo, { test: "bash run.sh" }, legacyBaseline, ["test"]))[0].pass).toBe(true);
   });
 
-  test("test: a fresh fingerprint set containing zero failure-shaped lines passes the gate", async () => {
-    // an unrecognized runner: nothing it prints is failure-shaped, so nothing it prints is a verdict
+  test("test: a fresh fingerprint set containing zero failure-shaped lines passes the gate while it says nothing new of a failure", async () => {
+    // an unrecognized runner: nothing it prints is failure-shaped, so it is laid beside what it printed at the base (v2.59.0)
     const repo = makeRepo({ "out.txt": "checker error in module a\n", "run.sh": "cat out.txt; exit 1\n" });
     const commands = { test: "bash run.sh" };
     const baseline = await captureBaseline(repo, commands);
     expect(baseline.commands.test.fingerprints).toEqual([UNRECOGNIZED_FAILURE]);
-    writeFileSync(join(repo, "out.txt"), "checker error in module a\nrun attempt 2 failed to reach the zone\n");
+    writeFileSync(join(repo, "out.txt"), "checker error in module a\nrun attempt 2 reached the zone\n\nrun attempt 3 reached it too\n");
+    const failing = (await compareToBaseline(repo, commands, baseline, ["test"]))[0];
+    expect(failing).toMatchObject({ gate: "test", pass: false }); // beside a line about a failure many runners name the test
+    writeFileSync(join(repo, "out.txt"), "run attempt 2 reached the zone\n\nchecker error in module a\n");
 
     const result = (await compareToBaseline(repo, commands, baseline, ["test"]))[0];
     expect(result).toMatchObject({ gate: "test", pass: true });
@@ -457,8 +460,7 @@ describe("baseline forgiveness", () => {
     // …but the pass says what it rests on: forgiveness here is unread output, not a verified green
     expect(result.details).toMatch(/no failure shape recognized/i);
 
-    // and where the fresh set is genuinely non-empty yet holds no failure shape — an already-red
-    // baseline of recognized failures whose command now fails unrecognizably — the same holds: the
+    // where the baseline is an entry of an earlier version, which kept nothing to lay it beside, the
     // marker is fresh, and being no shape it decides nothing
     const shapedBaseline = { commands: { test: { exitCode: 1, fingerprints: ["FAIL tests/a.test.ts > old failure"] } } };
     const marked = (await compareToBaseline(repo, commands, shapedBaseline, ["test"]))[0];
@@ -840,6 +842,26 @@ describe("HYG-08: failing details name the failing test, not stdout noise", () =
     expect(headline).not.toContain("fail-closed");
     // the fingerprint diff is demoted, still present as a labeled secondary section
     expect(details).toContain("new failure fingerprints vs baseline (secondary):");
+  });
+
+  test("v3.1.0: a failed test of `node --test` is named with what it said, also as TAP", async () => {
+    const repo = makeRepo({ "a.test.cjs": `const { test } = require("node:test"), a = require("node:assert");
+test("reads", () => { require("node:fs").readFileSync("gen/one.json"); });
+test("adds", () => { a.strictEqual(1, 2); });
+test("holds others", async (t) => { await t.test("inside", () => { throw new Error("inside went wrong"); }); });
+test("logs", () => { console.log("ENOENT: no such file or directory, open 'optional.json'"); });
+test("later", { todo: true }, () => { throw new Error("not written yet"); });
+` });
+    const [red] = await compareToBaseline(repo, { test: "node --test --test-reporter=tap a.test.cjs" }, { commands: { test: { exitCode: 0, fingerprints: [] } } }, ["test"]);
+    const headline = red!.details.split("\n\n")[0]!;
+    expect(headline).toMatch(/not ok \d+ - reads\n +["']ENOENT: no such file or directory, open 'gen\/one\.json'["']\n/);
+    expect(headline).toMatch(/not ok \d+ - adds\n +['"]?Expected values to be strictly equal:/);
+    expect(headline).toMatch(/not ok \d+ - inside\n +['"]inside went wrong['"]\n/);
+    expect(headline).not.toMatch(/optional|subtest failed|not written yet/);
+    // Behind the prefix of a tool that runs several packages.
+    const prefixed = makeRepo({ "out.txt": red!.details ? "api:test: not ok 1 - config\napi:test:   ---\napi:test:   error: \"ENOENT: no such file or directory, open 'gen/one.json'\"\napi:test:   ...\n" : "" });
+    const [other] = await compareToBaseline(prefixed, { test: "cat out.txt; exit 1" }, { commands: { test: { exitCode: 0, fingerprints: [] } } }, ["test"]);
+    expect(other!.details).toContain("open 'gen/one.json'");
   });
 
   test("meta.failingTests carries the raw FAIL lines", async () => {

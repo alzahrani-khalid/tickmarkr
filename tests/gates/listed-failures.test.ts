@@ -278,12 +278,12 @@ test("the time that Jest gives a slow file does not make its old failure a new o
   expect(freshFailures({ exitCode: 1, fingerprintVersion: 2, fingerprints: ["FAIL test/a.test.js (# s)"] }, quick).failing).toEqual([]);
 });
 
-test("after a complete run without a failed test, another reason to fail is treated as before", async () => {
+test("after a complete run without a failed test, another reason to fail is none that the base had", async () => {
   const repo = replayRepo();
   stage(repo, RUNNERS.jest!.old);
   const baseline = await captureBaseline(repo, COMMANDS);
   const green = "PASS test/a.test.js\n\nTest Suites: 1 passed, 1 total\n";
-  expect((await gate(repo, baseline, `${green}The size report is missing`)).details).toContain("no failure shape recognized in this output");
+  expect(await gate(repo, baseline, `${green}The size report is missing`)).toMatchObject({ pass: false, details: expect.stringMatching(/names neither a failure that it had at the base[^]*The size report is missing/) });
   // v2.51.0: a missed limit on coverage has a name, so it is a new failure.
   expect(await gate(repo, baseline, `${green}Jest: "global" coverage threshold for lines (80%) not met: 70%`)).toMatchObject({ pass: false, details: expect.stringContaining('Jest: "global" coverage threshold for lines (80%) not met') });
 });
@@ -293,10 +293,16 @@ test("a baseline of an earlier version compares as it did, and a cached one of v
   const { old, both } = RUNNERS.jest!;
   stage(repo, old);
   const baseline = await captureBaseline(repo, COMMANDS);
-  const { listedFailures: _listed, unlistedFingerprints: _apart, ...entry } = baseline.commands.test!;
+  const { listedFailures: _listed, unlistedFingerprints: _apart, listedBy: _by, unread: _unread, ...entry } = baseline.commands.test!;
   expect(freshFailures(entry, both).failing).toEqual([]);
   expect(unlistedCommands({ commands: { test: entry } }, COMMANDS, repo)).toEqual(["test"]);
   expect(unlistedCommands(baseline, COMMANDS, repo)).toEqual([]);
+  // v2.59.0 reads more runners. An entry from before is compared with the readers of its time, and taken again where that is possible.
+  const { listedBy: _readers, ...older } = baseline.commands.test!;
+  expect(unlistedCommands({ commands: { test: older } }, COMMANDS, repo)).toEqual(["test"]);
+  expect(freshFailures(older, both).failing).toEqual([RUNNERS.jest!.ids[1]]);
+  const rspec = "1 example, 1 failure\n\nFailed examples:\n\nrspec ./spec/a_spec.rb:3 # A is old\n";
+  expect(freshFailures({ exitCode: 1, fingerprintVersion: 2, fingerprints: ["<unrecognized failure output>"], listedFailures: [] }, rspec).failing).toEqual([]);
   expect(unlistedCommands({ commands: { test: { ...entry, exitCode: 0 } } }, COMMANDS, repo)).toEqual([]);
 });
 

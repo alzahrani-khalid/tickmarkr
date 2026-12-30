@@ -44,15 +44,18 @@ function terminal() {
   input.unref = () => input;
   const directWrite = input.write.bind(input);
   const pending: string[] = [];
-  let pumping = false;
+  let pumping = false, shown = 0;
   const pump = () => {
     const token = pending.shift();
     if (token === undefined) {
       pumping = false;
       return;
     }
+    const before = shown, until = performance.now() + 100;
     directWrite(token);
-    setImmediate(pump);
+    // The next key comes after the frame of this one: on a busy machine two keys could share a frame, and the one between was never seen.
+    const next = (): void => { if (shown > before || performance.now() > until) setImmediate(pump); else setTimeout(next, 1); };
+    setImmediate(next);
   };
   input.write = ((chunk: string | Uint8Array) => {
     const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
@@ -69,6 +72,7 @@ function terminal() {
     columns: 140,
     rows: 60,
     write(chunk: string) {
+      shown++;
       if (chunk && writes.at(-1) !== chunk) writes.push(chunk);
       return true;
     },

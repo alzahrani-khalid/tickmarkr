@@ -53,29 +53,21 @@ test("CLI: passing 49/100 tests miss 50, then scope catches README, then the sam
   const { cwd, git, fix, cli } = shipping();
   const check = (green: boolean) => {
     expect(git("status", "--porcelain")).toBe("");
-    const r = cli("--json");
+    const r = cli("--local", "--require", "evidence,scope,acceptance,test", "--json");
     expect(r.status, r.stderr).toBe(green ? 0 : 2);
     const doc = JSON.parse(r.stdout);
     const recipe = readFileSync(join(ROOT, "README.md"), "utf8").split("# CI: standalone\n")[1]!.split("```")[0];
     const ci = (input: string, code: number) => spawnSync("sh", ["-c", `
       tickmarkr() {
-        [ "$*" = "verify --base main --criteria criteria.txt --files shipping.cjs --no-review --json" ] || return 3
+        [ "$*" = "verify --local --base main --criteria criteria.txt --files shipping.cjs --require evidence,scope,acceptance,test --json" ] || return 9
         echo diagnostic >&2
         cat
         return ${code}
       }
       ${recipe}`], { cwd, input, encoding: "utf8" }).status;
     expect(ci(r.stdout, r.status!)).toBe(green ? 0 : 1);
-    expect(ci(r.stdout, 0)).toBe(green ? 0 : 1);
-    if (green) {
-      expect(ci(r.stdout, 2)).toBe(1);
-      for (const invalid of ["", "{", "{}", r.stdout + r.stdout]) expect(ci(invalid, 0)).toBe(1);
-      for (const patch of [{ evidenceReceipt: undefined }, { meta: { skipped: true } }, { pass: "true" }]) {
-        const corrupt = JSON.parse(r.stdout);
-        Object.assign(corrupt.results.find((row: { gate: string }) => row.gate === "test"), patch);
-        expect(ci(JSON.stringify(corrupt), 0)).toBe(1);
-      }
-    }
+    // v3.0.0: --require decides in the command itself, so the recipe needs its exit code and nothing else: RED, INCOMPLETE and a refusal all stop it.
+    for (const code of [1, 2, 3, 130]) expect(ci(r.stdout, code)).toBe(1);
     expect(doc).toMatchObject({ green, mergeBase: git("rev-parse", "main"), head: git("rev-parse", "HEAD") });
     expect(JSON.parse(readFileSync(doc.artifactPath, "utf8")).gateRows).toEqual(doc.results);
     return doc.results;
@@ -128,8 +120,9 @@ test("a missing test command and absent criteria and scope receive no pass credi
   git("rm", "package.json");
   git("commit", "-qm", "Remove test command");
   const r = await verify(["--no-review"], cwd);
-  expect(r.code).toBe(0);
+  expect(r.code).toBe(3); // v3.0.0: it was 0
   expect(r.out).toContain("SKIP test — no test command detected");
+  expect(r.out).toContain("Did not run: test — this project names no test command, so nothing ran this code.");
   expect(r.out).toContain("scope (no allowlist), acceptance (no criteria), review (disabled)");
   expect(r.out).not.toMatch(/PASS (test|scope|review|acceptance)/);
 });

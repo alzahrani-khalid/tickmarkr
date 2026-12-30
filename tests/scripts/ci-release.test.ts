@@ -161,7 +161,7 @@ test("test: the runbook prints all five release checks at their named stages, su
   const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
   const tag = `v${version}`;
   const perRelease = doc.split("Per release:\n")[1]!.split("\n## Post-publish local sync")[0]!;
-  const post = doc.split("## Post-publish local sync (mandatory)")[1]!.split("\n## Public GitHub export")[0]!;
+  const post = doc.split("## Post-publish local sync (when nothing runs)")[1]!.split("\n## Public GitHub export")[0]!;
   const lines = [...perRelease.matchAll(/^\s*npx --no-install tsx scripts\/ci\/cli\.ts release (.+)$/gm)].map((m) => m[1]!);
   const postLines = [...post.matchAll(/^\s*npx --no-install tsx scripts\/ci\/cli\.ts release (.+)$/gm)].map((m) => m[1]!);
   expect(lines.map((line) => line.split(" ")[0])).toEqual(["subject", "tag-absent", "trees-equal", "prune-safe"]);

@@ -1250,7 +1250,7 @@ test("test: standalone verify plus the integration tip verifier retain a fresh f
   execFileSync("git", ["branch", "-f", "base", "HEAD~1"], { cwd: repo });
   const head = await gitHead(repo);
   mkdirSync(join(repo, ".tickmarkr"), { recursive: true });
-  writeFileSync(join(repo, ".tickmarkr/config.yaml"), `gates:\n  build: ${JSON.stringify(command)}\n`);
+  writeFileSync(join(repo, ".tickmarkr/config.yaml"), `gates:\n  build: ${JSON.stringify(command)}\n  noTests: true\n`);
   const worktree = await createWorktree(repo, "incarnation-verifiers", head);
   const args = ["--base", "base", "--no-review", "--json"];
   const green = JSON.parse((await verify(args, worktree)).out);

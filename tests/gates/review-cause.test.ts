@@ -23,6 +23,10 @@ import { validateGraph } from "../../src/graph/schema.js";
 import { FakeOrca, steppedTime, withheldProofExec } from "../helpers/fake-orca.js";
 import { makeRepo } from "../helpers/tmprepo.js";
 
+/** v3.0.0: the captures were recorded under the tagline of their time. The banner paints today's, so that one row is brought up to date. */
+const RECORDED_COPY = "spec in, verified work out.", COPY = PLAIN_BANNER.split("\n")[3]!.trim().replace(/^\S+\s+/, "");
+const repainted = (raw: string) => raw.replaceAll(RECORDED_COPY, () => COPY);
+
 class VerdictPane implements ExecutorDriver {
   id = "verdict-pane";
   interactive = true; // a pane driver: the first-liveness beat is armed for panes only (OBS-1177)
@@ -294,7 +298,7 @@ test("test: a pane capture holding the dispatch echo, the qwen SAFE MODE banner 
 
 test("test: a pane review whose capture holds only the orca launch preamble and the qwen 0.25.1 banner rows as run 1223 recorded them is re-routed at the first liveness beat with cause launch-never-started, zero seat-authored bytes and a review-pool-demotion note for that seat at its first strike, and the same capture killed at a ceiling under the beat is recorded cause silent with zero bytes, while that capture followed by one seat-authored row of sixty-four bytes runs to its ceiling as truncated, so a seat whose checkout row or yolo warning counts as its output fails", async () => {
   expect(Buffer.byteLength(CHECKOUT_1223)).toBe(135);
-  expect(Buffer.byteLength(RUN_1223_CAPTURE)).toBe(906);
+  expect(Buffer.byteLength(RUN_1223_CAPTURE)).toBe(906 - Buffer.byteLength(RECORDED_COPY) + Buffer.byteLength(COPY));
   expect(reviewSeatOutput(RUN_1223_CAPTURE, "test-nonce", qwen.harnessBannerRows)).toBe("");
   // The named failure: a grammar without the 0.25.1 declaration counts the yolo warning as the seat's.
   expect(reviewSeatOutput(RUN_1223_CAPTURE, "test-nonce", qwen.harnessBannerRows.slice(0, 2))).toBe(YOLO_0_25);
@@ -605,7 +609,7 @@ test("no read position inside the preamble measures a seat-authored byte", () =>
 // pane can return — with and without the dispatch echo and START row, bare and line-terminated —
 // and asserts zero seat bytes inside the preamble and the exact seat byte count once seat text follows.
 test("test: every read position inside the harness preamble — dispatch echo, START row, banner, identity line — measures zero seat-authored bytes, and every position after it measures exactly the seat's own bytes up to the exit trailer, so a capture cut inside the identity line or the START row that counts the preamble fails", () => {
-  const rawFixture = readFileSync(new URL("../fixtures/reviews/review-raw-T5-1788307566802.txt", import.meta.url), "utf8");
+  const rawFixture = repainted(readFileSync(new URL("../fixtures/reviews/review-raw-T5-1788307566802.txt", import.meta.url), "utf8"));
   const [exitRow, promptRow] = rawFixture.split("\n").slice(23, 25) as [string, string]; // lines 24–25 verbatim
   const nonce = /^TICKMARKR_EXIT_([0-9a-f]+):0$/.exec(exitRow)![1]!;
   expect(promptRow).toContain("➜");
@@ -690,9 +694,9 @@ test("test: every read position inside the harness preamble — dispatch echo, S
   const fixtureWrong: string[] = [];
   const fixtureSwept: Record<string, number> = {};
   for (const file of fixtures) {
-    const raw = readFileSync(new URL(file, fixturesDir), "utf8");
+    const raw = repainted(readFileSync(new URL(file, fixturesDir), "utf8"));
     const rows = raw.split("\n");
-    const identityRow = rows.findIndex((r, i) => i > 0 && rows.slice(0, i).some((b) => b.includes("spec in, verified work out."))
+    const identityRow = rows.findIndex((r, i) => i > 0 && rows.slice(0, i).some((b) => b.includes(COPY))
       && /^(?:review\s*·|tickmarkr(?::|$))/.test(r.trim()));
     expect(identityRow, file).toBeGreaterThan(0);
     const preambleEnd = rows.slice(0, identityRow + 1).join("\n").length + 1;
@@ -716,7 +720,7 @@ test("test: every read position inside the harness preamble — dispatch echo, S
   }
   expect(fixtureWrong.slice(0, 20)).toEqual([]);
   // The material's own cuts: the third row (prompt-prefixed identity re-echo) at 1, 5, 20 and 60 chars.
-  const fixture = readFileSync(new URL("../fixtures/reviews/review-raw-T5-1788307566802.txt", import.meta.url), "utf8");
+  const fixture = repainted(readFileSync(new URL("../fixtures/reviews/review-raw-T5-1788307566802.txt", import.meta.url), "utf8"));
   const thirdRowStart = fixture.split("\n").slice(0, 2).join("\n").length + 1;
   expect(fixture.slice(thirdRowStart, thirdRowStart + 2)).toBe("➜ ");
   for (const cut of [1, 5, 20, 60]) {
@@ -782,9 +786,9 @@ test("test: every read position inside the harness preamble — dispatch echo, S
 });
 
 test("terminal output after the exit trailer is not counted as reviewer output", () => {
-  const raw = readFileSync(new URL("../fixtures/reviews/review-raw-T5-1788307566802.txt", import.meta.url), "utf8");
+  const raw = repainted(readFileSync(new URL("../fixtures/reviews/review-raw-T5-1788307566802.txt", import.meta.url), "utf8"));
   const nonce = /TICKMARKR_EXIT_([0-9a-f]+):/.exec(raw)![1]!;
-  const response = raw.indexOf("```json\n", raw.indexOf("spec in, verified work out."));
+  const response = raw.indexOf("```json\n", raw.indexOf(COPY));
   const trailer = raw.indexOf(`TICKMARKR_EXIT_${nonce}:`, response);
   const silentCapture = raw.slice(0, response) + raw.slice(trailer);
 

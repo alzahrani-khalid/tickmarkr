@@ -374,7 +374,7 @@ export function candidateCheckoutWitness(dir: string, rawS: string, opening?: Ca
   if (!gitdir || (opening && gitdir !== opening.gitdir)) throw new Error("candidate checkout has no matching Git directory");
   const index = join(gitdir, "index");
   const log = join(gitdir, "logs", "HEAD");
-  // The one link, or all of them in a monorepo.
+  // One link that a task put there, or all those of the folder.
   const provisioned = (): string | undefined => {
     const links = provisionedLinks(root), one = links.get(join(root, "node_modules"));
     return links.size === 1 && one ? one : links.size ? `${links.size} links ${sha256(Buffer.from(JSON.stringify([...links])))}` : undefined;
@@ -407,6 +407,8 @@ export function candidateCheckoutWitness(dir: string, rawS: string, opening?: Ca
     }
     if (type === "blob" && (mode === "100644" || mode === "100755" || mode === "120000")) {
       leaves.push(Buffer.concat([Buffer.from(`${mode} ${oid} 0\t`), name, Buffer.from([0])]));
+    } else if (type === "commit" && mode === "160000") {
+      leaves.push(Buffer.concat([Buffer.from(`${mode} ${oid} 0\t`), name, Buffer.from([0])])); // a submodule
     } else if (type !== "tree" || mode !== "040000") {
       throw new Error(`candidate tree has an unsupported tracked entry: ${path}`);
     }
@@ -438,6 +440,10 @@ export function candidateCheckoutWitness(dir: string, rawS: string, opening?: Ca
       if (mode === "040000") {
         if (!stat.isDirectory()) throw new Error(`candidate tracked parent is not a real directory: ${path}`);
         readDirectory(path);
+        continue;
+      }
+      if (mode === "160000") {
+        if (!stat.isDirectory()) throw new Error(`candidate submodule is not a real directory: ${path}`);
         continue;
       }
       const typeAndModeMatch = mode === "120000" ? stat.isSymbolicLink()

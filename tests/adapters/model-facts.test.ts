@@ -39,6 +39,7 @@ function fixture(models: Record<string, "cheap" | "mid" | "frontier"> = { config
   const repo = makeRepo({ "src.txt": "base\n" });
   mkdirSync(join(repo, ".tickmarkr"));
   writeFileSync(join(repo, ".tickmarkr/config.yaml"), JSON.stringify({
+    gates: { noTests: true },
     tiers: {
       ...Object.fromEntries(Object.keys(DEFAULT_CONFIG.tiers).map((key) => [key, null])),
       [id]: { vendor: id === "claude-code" ? "anthropic" : "openai", channel: "sub", models: {

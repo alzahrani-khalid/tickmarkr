@@ -13,7 +13,7 @@ import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 const MORE = "more: tickmarkr doctor prints the full capability matrix, model notes and host checks";
 const NEXT = 'next: tickmarkr start "<what you want built>" — or edit tickmarkr.spec.md, then tickmarkr compile tickmarkr.spec.md && tickmarkr plan && tickmarkr run';
-const HINT = "guided setup skipped (no interactive terminal): run `! tkr init` yourself, or in a visible pane";
+const HINT = "guided setup skipped (no interactive terminal): run `! tkr init --runs` yourself, or in a visible pane";
 const USING = "using probe results from 5m ago — run tickmarkr doctor to refresh (or init --fresh)";
 const FAKE_READY = "ready: fake (1 of 1 installed agent CLIs)";
 const TRUST_FAILED = "action: fake trust — check failed: trust store unreadable; run tickmarkr doctor";
@@ -108,7 +108,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 describe("init's non-interactive readiness card", () => {
   test("non-TTY init on the fresh-probe path, with and without --yes and with --agent or --fresh, prints the readiness card, then the next line and the environments footer, and no capability matrix header, attention section or model-classification overlay, so an init that still appends the doctor report fails", async () => {
-    for (const args of [[], ["--yes"], ["--agent"], ["--fresh"]]) {
+    for (const args of [[], ["--yes"], ["--agent", "--runs"], ["--fresh"]]) {
       const { repo } = fixture(["fake"]);
       const probeAll = recordHealth(repo, { fake: healthy() }, args.includes("--fresh") ? "reuse" : "fresh");
       const out = await withoutTTY(() => runInit(repo, ...args));

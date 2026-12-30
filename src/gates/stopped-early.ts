@@ -1,5 +1,5 @@
 /** What a runner prints when it stops at a failure and leaves the rest out, each as the real tool prints it, and what makes it run on. */
-const STOPS: ReadonlyArray<readonly [line: RegExp, remedy: string]> = [
+const STOPS: ReadonlyArray<readonly [line: RegExp, remedy?: string]> = [
   [/^\s*ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL\b(?:[^`]*(?=: `))?/, "--no-bail"], // pnpm -r, by itself. The script stands behind it, with whatever it holds.
   [/^Tasks not run because their dependencies failed or --nx-bail=true:/, "--no-bail"], // Lerna, by itself, and Nx
   [/^!+ (?:\S+ )?Interrupted: \d+ errors? during collection !+$/, "--continue-on-collection-errors"], // pytest, by itself
@@ -7,6 +7,9 @@ const STOPS: ReadonlyArray<readonly [line: RegExp, remedy: string]> = [
   [/^Bailed out after \d+ failures?$/, "no --bail"], // Bun
   [/^\s*`--fail-fast` is on\. .*skipped\.$/, "no --fail-fast"], // AVA
   [/^\s*Testing stopped early after \d+ maximum allowed failures?\.$/, "no --max-failures or -x"], // Playwright
+  // v2.59.0: no option helps these. Nothing runs, or nothing more, until that one failure is gone.
+  [/^0 examples, 0 failures, \d+ errors? occurred outside of examples/], // RSpec, when a file does not load
+  [/^error: .*([Ee]xited with unexpected signal code \d+)/], // Swift, when a test brings the run down
 ];
 interface Silent { name: string; words: readonly RegExp[]; option: RegExp; passed: RegExp; failed: RegExp; prints?: "both" | "many"; errors?: true }
 /** Its name in a command, also with a path before it or a version behind it. */
@@ -106,6 +109,19 @@ function jest(lines: readonly string[]): StoppedEarly | undefined {
   return undefined;
 }
 
+/** v2.59.0: these build everything before the first test, so what does not compile leaves all tests out. */
+const BUILT_FIRST: ReadonlyArray<readonly [words: readonly RegExp[], line: RegExp]> = [
+  [[program("cargo"), /^(?:test|t|nextest)$/], /^error: could not compile `.*/],
+  [[program("swift"), /^test$/], /^error: (?:Build failed|fatalError)$/],
+];
+function notBuilt(commands: readonly Command[], lines: readonly string[]): StoppedEarly | undefined {
+  for (const [words, failed] of BUILT_FIRST) {
+    const line = commandsWith(commands, words).length ? lines.find((one) => failed.test(one)) : undefined;
+    if (line !== undefined) return { line };
+  }
+  return undefined;
+}
+
 /** Cargo stops by itself, at the target it names. Where it runs on, it lists each failed target once more at its end. */
 function cargo(lines: readonly string[]): StoppedEarly | undefined {
   const stops: { target: string; line: string }[] = [];
@@ -142,10 +158,10 @@ export function stoppedEarly(command: string, output: readonly string[], read: R
   for (const line of lines) {
     for (const [stop, remedy] of STOPS) {
       const said = stop.exec(line);
-      if (said) return { line: said[0].trim(), remedy };
+      if (said) return { line: (said[1] ?? said[0]).trim(), ...(remedy === undefined ? {} : { remedy }) };
     }
   }
-  const own = jest(lines) ?? cargo(lines) ?? turborepo(lines);
+  const own = jest(lines) ?? cargo(lines) ?? turborepo(lines) ?? notBuilt([read(command), ...lines.filter((line) => REPEATED.test(line)).map((line) => read(line.replace(REPEATED, "")))].flat(), lines);
   if (own) return own;
   // Where a package manager repeats the scripts, each has the lines behind it: npm runs one for each workspace.
   const each: { commands: Command[]; lines: string[] }[] = [];

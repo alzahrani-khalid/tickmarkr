@@ -13,7 +13,8 @@ import { getAdapter, invalidConfiguredModels, readDoctor } from "../adapters/reg
 import { claudeGatewayHost } from "../adapters/claude-code.js";
 import { confirmedClaudeProxy, proxiedClaudeVendor } from "../adapters/cliproxy.js";
 import { HcReadUnavailableError } from "../drivers/hc-client.js";
-import { shGit, shGitOk } from "../run/git.js";
+import { gitSync, shGit, shGitOk } from "../run/git.js";
+import { secretsOf, withoutSecretsOf } from "../run/local-secrets.js";
 import { trustedCommonDir } from "../run/git-trust.js";
 import { carryReviewFindings, isDeferredFinding, observedReviewFingerprints, reviewFingerprintMatches, structuredFindings, type StructuredFinding, UNIDENTIFIED } from "../run/journal.js";
 import { redactSecrets } from "../run/redact.js";
@@ -776,7 +777,7 @@ type ReviewSubject = RuledTask & {
 };
 
 const resumeAfterConfig = "resume after changing the config: a running daemon reads its config once";
-const noAuthVerdict = "no model auth verdict — run tickmarkr doctor";
+const noAuthVerdict = "no model auth verdict — run tickmarkr doctor --probe";
 
 // Standalone verify reads a linked checkout's local doctor file first, then the common repo's.
 function cachedReviewHealth(worktree: string, artifactDir?: string): Record<string, AuthHealth> | null {
@@ -809,7 +810,7 @@ function reviewSeatBlockers(
   }
   if (health && !cli?.installed) blockers.push(cli
     ? `${seat.adapter} CLI not installed — install it`
-    : `${seat.adapter} CLI has no installation record — run tickmarkr doctor to check it`);
+    : `${seat.adapter} CLI has no installation record — run tickmarkr doctor --probe to check it`);
   else if (cli?.authed === false) blockers.push(`${seat.adapter} CLI not signed in — sign in`);
   if (invalidConfiguredModels(cfg, seat.adapter, cli).includes(seat.model)) {
     blockers.push(cli?.modelsHidden?.includes(seat.model) ? "hidden by its CLI" : "unlisted by its CLI");
@@ -1217,12 +1218,12 @@ ${task.outOfScope.map((item) => `- ${item}`).join("\n")}
     if (observeCeiling) await observeCeiling;
   }
   const seatMeta = measuredSeat();
-  const raw = llm.output;
+  const told = secretsOf(worktree, gitSync), raw = withoutSecretsOf(llm.output, told); // v2.60.0: a reviewer can read the copied `.env`, and quote it
   let saved: string | undefined;
   if (artifactDir) {
     try {
       saved = join(artifactDir, `review-raw-${artifactId}.txt`);
-      writeFileSync(saved, redactSecrets(llm.streamRaw ?? raw));
+      writeFileSync(saved, redactSecrets(withoutSecretsOf(llm.streamRaw ?? raw, told)));
     } catch {
       saved = undefined; // persistence is evidence, not a gate input — never fail the gate on it
     }
@@ -1230,7 +1231,7 @@ ${task.outOfScope.map((item) => `- ${item}`).join("\n")}
   // A pane's own dewrap stops at the first parseable nonce-bound object; once the example's echo is gone
   // a genuinely wrapped verdict behind it is reconstructed here, exactly as llm.ts would have.
   const echoFree = withoutReviewExampleEcho(raw, nonce);
-  const seat = via && llm.streamRaw === undefined ? dewrapPaneVerdict(echoFree, nonce) : echoFree;
+  const seat = via && llm.streamRaw === undefined ? withoutSecretsOf(dewrapPaneVerdict(echoFree, nonce), told) : echoFree;
   const parsed = llm.activityTimeout ? null : extractVerdictJson<ReviewVerdict>(seat, nonce);
   const priorIds = priorMaterials;
   const { verdict: v, closureInvalid, readable } = readReviewVerdict(parsed, priorIds);

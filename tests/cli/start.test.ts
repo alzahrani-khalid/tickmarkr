@@ -164,7 +164,7 @@ describe("tickmarkr start", () => {
     const bare = fixture(ROUTED, null);
     await withIsolatedXdg(bare.repo, async () => {
       const before = snapshot(bare.repo);
-      await expect(start([SENTENCE, "--yes"], bare.repo, [bare.fake])).rejects.toThrow("start: no .tickmarkr/config.yaml here — run tickmarkr init first");
+      await expect(start([SENTENCE, "--yes"], bare.repo, [bare.fake])).rejects.toThrow("start: no .tickmarkr/config.yaml here — run tickmarkr init --runs first");
       expect(snapshot(bare.repo)).toEqual(before);
     });
 

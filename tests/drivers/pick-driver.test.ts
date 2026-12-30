@@ -202,7 +202,7 @@ describe("pickDriver", () => {
   test("the config template driver comment README and INTEGRATIONS state that auto resolves herdr then orca on both Orca markers then subprocess and that orca is named explicitly outside an Orca terminal as the diff shows in the changed lines of those three files", () => {
     // Queue row 340 (D-2180): the Herdr app sits between herdr and Orca in the one auto order.
     const expectedRule = "auto: herdr when HERDR_ENV=1, then herdr-app when HC_TERMINAL_ID + HC_TERMINAL_SOCKET, then orca when TERM_PROGRAM=Orca + ORCA_TERMINAL_HANDLE, then rex inside a Rex pane, else subprocess; elsewhere pass --driver herdr-app or --driver orca (a config driver that names a host is refused off it)";
-    const readme = readFileSync(join(import.meta.dirname, "../../README.md"), "utf8");
+    const readme = readFileSync(join(import.meta.dirname, "../../docs/runs.md"), "utf8");
     const integrations = readFileSync(join(import.meta.dirname, "../../docs/codebase/INTEGRATIONS.md"), "utf8");
 
     expect(configTemplate()).toContain(`# driver: auto            # ${expectedRule}`);

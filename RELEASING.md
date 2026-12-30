@@ -47,6 +47,20 @@ A `v*` tag pushed in the private `tickmarkr-dev` repository therefore **skips th
 entirely** — no billing, no doomed OIDC publish. Tagging the private repository does not release
 anything; publication happens only when the tag is pushed in the public repository.
 
+**Two ways to prove a release.** A small change since the last release takes the short way:
+
+- While building: the tests that the change reaches, and those that the public tree does not have.
+- One outside review of the change, and one of what was repaired after it.
+- `bash scripts/short-proof.sh --onto /path/to/tickmarkr-public-mirror`, in place of `verify:export` and the Linux check in step 3.
+  It exports, installs, builds and lints the candidate, runs the tests about the export in it, packs it, installs that file into an empty folder with
+  npm, and asks it about projects whose answer is known (`scripts/known-answers.mjs`).
+- The [`CI (public)`](.github/workflows/ci.public.yml) run of the mirror commit is the one full run. A red there costs a red commit on the public
+  `main`, not a bad package: `release.yml` publishes only what that run proved.
+
+The script lists what the short way covers: how a commit is checked and what is said about it, texts, skills and tests. It refuses everything
+else, such as the daemon, stopping processes, merging, worktrees, installations, terminals, agent programs, the setup of the test runner, packages,
+the Node version, workflows and release scripts. Those take the long way, step 3 as it stands. So does a release that needs a newer Git.
+
 Per release:
 
 1. Check the pinned LiveBench table for a newer release and bump it if one shipped:
@@ -142,7 +156,7 @@ Per release:
    in-progress run — with the shipped tri-state grader, giving it the mirror clone that holds the commit:
 
    ```bash
-   bash skills/tickmarkr-overseer/scripts/grade-ci.sh <run-id> "$MIRROR_COMMIT" /path/to/tickmarkr-public-mirror v2.58.0
+   bash skills/tickmarkr-overseer/scripts/grade-ci.sh <run-id> "$MIRROR_COMMIT" /path/to/tickmarkr-public-mirror v3.1.0
    ```
 
    The grader is bound to that head: a run of any other commit, or one not yet at run-end, reads
@@ -163,7 +177,7 @@ Per release:
 
    ```bash
    npx --no-install tsx scripts/ci/cli.ts release subject /path/to/tickmarkr-public-mirror "$MIRROR_COMMIT"
-   npx --no-install tsx scripts/ci/cli.ts release tag-absent /path/to/tickmarkr-public-mirror v2.58.0
+   npx --no-install tsx scripts/ci/cli.ts release tag-absent /path/to/tickmarkr-public-mirror v3.1.0
    ```
 
    Only after the grader prints `VERDICT rc=0` (GREEN for every job of the inventory), tag `MIRROR_COMMIT` in the **public**
@@ -172,8 +186,8 @@ Per release:
 
    ```bash
    cd /path/to/tickmarkr-public-mirror
-   git tag -a v2.58.0 "$MIRROR_COMMIT" -m "v2.58.0"
-   git push origin v2.58.0
+   git tag -a v3.1.0 "$MIRROR_COMMIT" -m "v3.1.0"
+   git push origin v3.1.0
    ```
 
 5. The tag push runs `release.yml` in the public repository:
@@ -231,8 +245,8 @@ Per release:
    ```bash
    cd /path/to/tickmarkr-private-main
    PRIVATE_RELEASE_COMMIT=$(git -C /path/to/tickmarkr-private-main rev-parse main)
-   npx --no-install tsx scripts/ci/cli.ts release trees-equal /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" /path/to/tickmarkr-public-mirror v2.58.0
-   git -C /path/to/tickmarkr-private-main tag -a v2.58.0 "$PRIVATE_RELEASE_COMMIT" -m "v2.58.0"
+   npx --no-install tsx scripts/ci/cli.ts release trees-equal /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" /path/to/tickmarkr-public-mirror v3.1.0
+   git -C /path/to/tickmarkr-private-main tag -a v3.1.0 "$PRIVATE_RELEASE_COMMIT" -m "v3.1.0"
    ```
 
 ### 8. Branch deletion after the private tag
@@ -244,17 +258,24 @@ Per release:
    by hand only after `GREEN` (exit 0):
 
    ```bash
-   BRANCHES_TO_DELETE=(spec/v2.58.0 tickmarkr/run-<run-id>)
+   BRANCHES_TO_DELETE=(spec/v3.1.0 tickmarkr/run-<run-id>)
    npx --no-install tsx scripts/ci/cli.ts release prune-safe /path/to/tickmarkr-private-main "$PRIVATE_RELEASE_COMMIT" "${BRANCHES_TO_DELETE[@]}"
    git -C /path/to/tickmarkr-private-main branch -d "${BRANCHES_TO_DELETE[@]}"
    ```
 
 Publish is fail-closed: a failing build, lint, or release gate blocks publication.
 
-## Post-publish local sync (mandatory)
+## Post-publish local sync (when nothing runs)
 
-A successful publish is not done until the operator machine runs it. Immediately after the
-registry shows the new version:
+Immediately after the registry shows the new version, install the packed package in an empty folder and run it there. This
+proves the publish, and touches nothing that somebody uses:
+
+```bash
+cd "$(mktemp -d)" && npm init -y >/dev/null && npm install tickmarkr@3.1.0 && npx --no-install tickmarkr version
+```
+
+The operator machine follows when no run there uses the global binary; a run that is live keeps the version that it started with.
+Look first: `ps -axo command | grep -E "[t]ickmarkr[^ ]* (run|resume)( |$)"` prints nothing.
 
 1. `npm i -g tickmarkr@latest` — registry propagation can lag a minute; if the next step still
    shows the prior release, wait and retry once.
@@ -263,20 +284,15 @@ registry shows the new version:
 
    ```bash
    cd /path/to/tickmarkr-private-main
-   npx --no-install tsx scripts/ci/cli.ts release installed-version tickmarkr 2.58.0
+   npx --no-install tsx scripts/ci/cli.ts release installed-version tickmarkr 3.1.0
    ```
 
    `tickmarkr version` must report exactly the just-published version. A mismatch is a hard
    stop: diagnose the publish or the install — never leave the machine half-updated (a stale
    binary silently skips daemon gates; see the version preflight in the agent docs).
-3. In the active consumer workspaces `SentioQ` and `quranic-insights`, run
-   `tickmarkr init --agent --force --docs` to refresh the scaffolded `.agents`/`.claude`
-   skills and agent-docs blocks to the shipped versions. Keep the deliberately frozen
-   `Intl-Dossier-V2.0` consumer excluded until its owning ruling is lifted. The `--agent` flag
-   is required: plain `init --force` skips the skill install entirely when scaffolds already
-   exist (verified live on the first run of this ritual). Stale scaffolded skills in a consumer
-   repository have carried defective launch guidance before (OBS-99) — the refresh closes that
-   class. Do not run this scaffold-refresh step in the tickmarkr source repository: its tracked
+3. A consumer workspace is updated only when its owner asks for it: `tickmarkr clean --setup` there shows what would change,
+   and `tickmarkr version --check` accepts the skills and texts of earlier releases until then. Do not run
+   `tickmarkr init --agent --runs --force` in the tickmarkr source repository: its tracked
    scaffold sources can be newer than the installed package build, and `--force` here has reverted
    tracked source to that installed build and silently deleted a committed guard harvest (OBS-584).
 
@@ -321,9 +337,12 @@ The export ships these public reference pages from `docs/codebase/`:
 - `CLI-DESIGN.md` — command-line interface design decisions
 - `CONVENTIONS.md` — code style and file-naming conventions
 - `INTEGRATIONS.md` — agent CLI integration points
+- `RECOVERY.md` — what to do after an interrupted run
 - `STACK.md` — runtime dependencies and versions
 - `STRUCTURE.md` — repository structure with relative paths
 - `TESTING.md` — test framework, organization, and patterns
+
+It also ships `docs/runs.md`, the page about runs that the README leads to.
 
 Private documentation pages (`.planning/`, `docs/superpowers/`, `docs/analysis/`, and `CONCERNS.md`) remain in the private repository.
 

@@ -1220,6 +1220,7 @@ const VOLATILE_TOKENS: Array<[RegExp, string]> = [
   // A line[:col] ref counts as one only when it hangs off a file-ish token (a dot or a slash in it):
   // R4 says the line number is evidence, not identity. "exit 1" and "expected 3" are neither.
   [/([\w.@~+%-]*[./][\w.@~+%-]*):\d+(?::\d+)?\b/g, "$1:<line>"],
+  [/:::\d+\b/g, ":::<port>"],                                                 // `listen EADDRINUSE: address already in use :::48231`
   [/\bline \d+\b/gi, "line <line>"],
   [/\b\d+(?:[.,]\d+)?\s?(?:ms|µs|us|ns|s|sec|secs|m|min|mins|h|hrs)\b/g, "<dur>"], // durations
   [/\b[0-9a-f]{12,40}\b/g, "<hex>"],                                            // sha / worktree ids

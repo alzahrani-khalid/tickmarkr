@@ -53,7 +53,7 @@ describe("package bins", () => {
   test("declares only tickmarkr, tkr and the opt-in Pi Roam launcher", () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
     expect(pkg.name).toBe("tickmarkr");
-    expect(pkg.description).toBe("Spec in, verified work out.");
+    expect(pkg.description).toBe("Checks the commit, not the agent's claim.");
     expect(pkg.bin).toEqual({
       ...Object.fromEntries(BINS.map((name) => [name, "dist/cli/index.js"])),
       "tickmarkr-pi-roam": PI_ROAM_LAUNCHER,

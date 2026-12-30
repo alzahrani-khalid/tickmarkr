@@ -17,7 +17,9 @@ test("test: the plugin manifest gains a remote board source setting defaulting e
   const addition = /,\n    "remoteBoard": \{[^}]*\}(?=\n  \}\n\}\n$)/;
   expect(manifest).toMatch(addition);
   // Restore the pre-R239 bytes and account for the version field updated by releases.
-  const earlier = manifest.replace(addition, "").replace(`"version": "${version}"`, '"version": "2.30.0"');
+  const earlier = manifest.replace(addition, "").replace(`"version": "${version}"`, '"version": "2.30.0"')
+    .replace(`"description": "Checks the commit, not the agent's claim."`, '"description": "Spec in, verified work out."') // v3.0.0
+    .replace('"verification",\n    "code-review",\n    "git"', '"orchestration",\n    "automation"'); // v3.0.1
   expect(createHash("sha256").update(earlier).digest("hex"))
     .toBe("7a4c5dff0aa164e1b84b9c15cd315e6738e83b66f2f209157c826c8ab9c2f97c");
   expect(manifest).not.toMatch(/\/(?:Users|home)\//);

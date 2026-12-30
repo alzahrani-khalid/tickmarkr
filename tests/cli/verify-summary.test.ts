@@ -5,7 +5,7 @@ import type { GateResult } from "../../src/gates/types.js";
 for (const verbose of [false, true]) {
   const mode = verbose ? "verbose" : "compact";
   const render = (row: Omit<GateResult, "gate">) => verifySummary([{ gate: "acceptance", ...row }], {
-    green: row.pass, range: "base..head", gates: ["acceptance"], verbose, disabledAcceptance: false,
+    answer: row.pass ? "GREEN" : "RED", range: "base..head", gates: ["acceptance"], verbose, disabledAcceptance: false,
   });
   const notIndependent = "Warning: the acceptance judge was not independent.";
   const unseated = "Warning: no acceptance judge was seated; there is no judge verdict.";

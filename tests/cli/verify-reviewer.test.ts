@@ -23,7 +23,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function oweReview(config = "", carried = false) {
+async function oweReview(config = "gates: { noTests: true }\n", carried = false) {
   const repo = makeRepo({ "src.txt": "base\n" });
   const configPath = join(repo, ".tickmarkr", "config.yaml");
   const xdg = makeTestTempDir("reviewer-xdg-");
@@ -85,7 +85,7 @@ async function fixOwedReview(config = "") {
 }
 
 test("an explicit reviewer the owed checkout's routing excluded is accepted and one the global review deny names is refused", async () => {
-  const local = "routing:\n  allow: { models: ['fake:fake-1'] }\n  deny:\n    review: { models: ['fake:some-other-seat'] }\nreview: { prefer: ['fake:fake-1'] }\n";
+  const local = "routing:\n  allow: { models: ['fake:fake-1'] }\n  deny:\n    review: { models: ['fake:some-other-seat'] }\nreview: { prefer: ['fake:fake-1'] }\ngates: { noTests: true }\n";
   const { journal, repo, launches, configPath, xdg, reseat } = await oweReview(local);
   const global = join(xdg, "tickmarkr", "config.yaml");
   writeFileSync(global, "routing:\n  deny:\n    review: { models: ['fake:fake-2'] }\n");
@@ -105,7 +105,7 @@ test("an explicit reviewer the owed checkout's routing excluded is accepted and 
 }, 60_000);
 
 test("verify records a lawful explicit reviewer against the exact clean owed subject without a routing change", async () => {
-  const config = "review: { prefer: ['fake:fake-1'] }\n";
+  const config = "review: { prefer: ['fake:fake-1'] }\ngates: { noTests: true }\n";
   const { repo, journal, obligation, configPath, reseat, launches, health } = await oweReview(config);
   health(["fake-2"]);
   const status = git(repo, "status", "--porcelain");
@@ -175,7 +175,7 @@ test("unknown unavailable overlapping or nonapproving explicit reviewers leave t
 }, 60_000);
 
 test("supersede records its nominated reviewer outside the repository pool (R362)", async () => {
-  const config = "routing:\n  allow: { models: ['fake:fake-1'] }\n";
+  const config = "routing:\n  allow: { models: ['fake:fake-1'] }\ngates: { noTests: true }\n";
   const { repo, configPath, journal, obligation, fixHead, launches, health, supersedeArgs } = await fixOwedReview(config);
   health(["fake-1", "fake-2"], { models: ["fake-3"] });
   const args = supersedeArgs("fake:fake-3");
@@ -207,7 +207,7 @@ test.each([
   ["unauthenticated model", "fake:fake-2", "human", { modelAuth: authedModels(["fake-1"]) }, false, "model unavailable"],
   ["missing frozen declaration", "fake:later-seat", "human", {}, false, "no matching known vendor in the owed check's declarations"],
 ] as const)("supersede refuses a nomination for %s before capture or launch (R362)", async (_case, reviewer, author, status, denied, reason) => {
-  const { repo, journal, xdg, launches, health, supersedeArgs } = await fixOwedReview("gates:\n  build: 'true'\n");
+  const { repo, journal, xdg, launches, health, supersedeArgs } = await fixOwedReview("gates:\n  build: 'true'\n  noTests: true\n");
   // Introduce a second fake-b model after the waive. It can identify the fixer but is absent from the frozen declarations.
   vi.spyOn(FakeAdapter.prototype, "channels").mockImplementation(function (this: FakeAdapter, cfg) {
     return [...fakeChannels.call(this, cfg), { adapter: "fake", model: "later-seat", vendor: "fake-b", tier: "frontier", channel: "api" }];

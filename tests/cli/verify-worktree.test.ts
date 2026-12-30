@@ -53,7 +53,7 @@ describe("verify worktree truth", () => {
       version: 1, spec: { source: "prd", paths: ["p"], hash: "h" },
       tasks: [T("T1", { files: ["*.txt"] }), T("T2", { files: ["*.txt"] })],
     }));
-    writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "review:\n  required: false\n");
+    writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "review:\n  required: false\ngates: { noTests: true }\n");
     writeFileSync(join(repo, ".tickmarkr", "doctor.json"), "{}\n");
     Journal.create(repo, "run-worktree-warning-own").append("merge", "T1", { commit: ownMerge, branch: "task-one" });
     Journal.create(repo, "run-worktree-warning-other").append("merge", "T2", { commit: otherMerge, branch: "task-two" });
@@ -154,6 +154,7 @@ describe("verify worktree truth", () => {
       version: 1, spec: { source: "prd", paths: ["p"], hash: "h" },
       tasks: [T("T1", { files: ["src.txt"] })],
     }));
+    writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "gates: { noTests: true }\n");
     writeDoctor(repo, { fake: { installed: true, authed: true, models: [], modelAuth: authedModels(["fake-1", "fake-2"]) } });
     const script = join(makeTestTempDir("tickmarkr-review-script-"), "script.json");
     writeFileSync(script, JSON.stringify({ tasks: {}, review: { approve: true, issues: [] } }));
@@ -240,7 +241,7 @@ test("test: verify run in a linked worktree whose state files resolve from the m
   branch(repo);
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" },
     tasks: [T("T1", { files: ["src.txt"] })] }));
-  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\n");
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\ngates: { noTests: true }\n");
   writeDoctor(repo, { fake: { installed: true, authed: true, models: [], modelAuth: authedModels(["fake-1", "fake-2"]) } });
   const script = join(makeTestTempDir("tickmarkr-linked-writes-"), "script.json");
   writeFileSync(script, JSON.stringify({ tasks: {}, review: { approve: true, issues: [] } }));
@@ -365,7 +366,7 @@ test("test: verify semantic red exits 2 before a separate repository-lease holde
   });
   branch(repo);
   writeDoctor(repo, { fake: { installed: true, authed: true, models: [], modelAuth: authedModels(["fake-1", "fake-2"]) } });
-  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\n");
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\ngates: { noTests: true }\n");
   const criteria = join(scratch, "criteria.md");
   writeFileSync(criteria, "- the feature line is appended to src.txt\n");
   const script = join(scratch, "script.json");
@@ -431,7 +432,7 @@ const dispatchRow = (model: string) => ({ attempt: 1, assignment: { adapter: "fa
 function owedRepo(): { repo: string; git: (c: string) => string } {
   const repo = makeRepo({ "a.txt": "a\n" });
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks: [T("T1", { files: ["*.txt"] })] }));
-  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\n");
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\ngates: { noTests: true }\n");
   writeDoctor(repo, FAKE_DOCTOR);
   const script = join(makeTestTempDir("tickmarkr-owed-"), "script.json");
   writeFileSync(script, JSON.stringify({ tasks: {}, judge: { pass: true, criteria: [{ criterion: "c1", met: true, reason: "ok" }] }, review: { approve: true, issues: [] } }));
@@ -521,7 +522,7 @@ test("test: production verify preserves recorded owed-check author exclusions wh
   // codex:gpt-6.1-sol is installed and doctor-listed but unseeded, so it is no review channel (G, D-874).
   writeDoctor(repo, { ...FAKE_DOCTOR, codex: { installed: true, authed: true, models: ["gpt-6.1-sol"], modelsDetectedAt: "2026-10-02T00:00:00.000Z" } });
   const counter = join(makeTestTempDir("tickmarkr-owed-claim-"), "captures");
-  appendFileSync(join(repo, ".tickmarkr", "config.yaml"), `gates:\n  build: "printf x >> '${counter}'"\n`);
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), `judge: { adapter: fake, model: fake-1 }\ngates:\n  noTests: true\n  build: "printf x >> '${counter}'"\n`);
   g("branch -f tickmarkr/run-claim main");
   g("checkout -q -B tickmarkr/run-claim--T1 main");
   const journal = Journal.create(repo, "run-claim");

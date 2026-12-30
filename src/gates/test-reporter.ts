@@ -7,7 +7,7 @@ const MACHINE_ERROR = new RegExp(String.raw`\[vitest-(?:worker|pool|pool-runner|
 /** Loaded by the configured Vitest process. Atomic snapshots expose live lifecycle records to
  * the supervisor; only onTestRunEnd emits the terminal record. This is a completeness protocol,
  * not authentication against the installed runner (which the gate already trusts). */
-export function testReporterSource(capture?: { path: string; nonce: string; titles?: true; only?: string }): string {
+export function testReporterSource(capture?: { path: string; nonce: string; titles?: true; only?: string; /** Each test with its state, for a launch of a few files. */ every?: true }): string {
   // A capture binds its destination in the reporter passed to the parent CLI. No timing sink
   // is exported to the tests or to a nested runner they launch.
   return String.raw`
@@ -18,7 +18,7 @@ export default class TickmarkrReporter {
     this.report = { nonce: ${capture ? JSON.stringify(capture.nonce) : "process.env.TICKMARKR_TEST_NONCE"}, requested: [], started: {}, completed: {}, duplicateCompletions: [], fileDurations: {} };
     this.path = ${capture ? JSON.stringify(capture.path) : "process.env.TICKMARKR_TEST_REPORT"};
     this.cwd = realpathSync(process.cwd());
-  }
+${capture?.every ? "    this.report.cwd = this.cwd; this.report.every = [];\n" : ""}  }
   // Every enclosing suite and the test, kept apart: joined, a title that merely ends in another one looks like it.
   titlePath(test) {
     const names = [];
@@ -89,14 +89,16 @@ ${capture?.titles ? String.raw`  // Vitest before 3 calls this one and none of t
       const file = relative(this.cwd, realpathSync(module.filepath)).split(sep).join('/');
       const tests = { passed: 0, failed: 0, skipped: 0 };
       const passedTitles = [];
+      const recordedTests = [];
       const failures = (module.result?.errors ?? []).map(e => 'FAIL ' + file + ': ' + e?.message);
       const walk = (tasks, path) => {
         for (const task of tasks) {
           const title = [...path, task.name];
           if (task.tasks) { walk(task.tasks, title); continue; }
           const state = task.result?.state;
+          this.report.every?.push({ project: task.projectName ?? '', file, path: title, state: state === 'pass' ? 'passed' : state === 'fail' ? 'failed' : 'skipped', ...(state === 'fail' ? { said: String(task.result.errors?.[0]?.message ?? '') } : {}) });
           if (state === 'pass') { tests.passed++; passedTitles.push(title); }
-          else if (state === 'fail') { tests.failed++; failures.push(...(task.result.errors ?? [{}]).map(e => 'FAIL ' + file + ' > ' + title.join(' ') + ': ' + e?.message)); }
+          else if (state === 'fail') { tests.failed++; recordedTests.push({ project: '', file, title: title.join(' > '), messages: (task.result.errors ?? []).map(e => String(e?.message)) }); failures.push(...(task.result.errors ?? [{}]).map(e => 'FAIL ' + file + ' > ' + title.join(' ') + ': ' + e?.message)); }
           else tests.skipped++;
         }
       };
@@ -105,7 +107,7 @@ ${capture?.titles ? String.raw`  // Vitest before 3 calls this one and none of t
       const before = this.report.completed[file];
       if (before) this.report.duplicateCompletions.push(file);
       this.report.started[file] = Date.now();
-      this.report.completed[file] = { at: Date.now(), status, failures, tests, passedTitles: [...(before?.passedTitles ?? []), ...passedTitles] };
+      this.report.completed[file] = { at: Date.now(), status, failures, tests, recordedTests: [...(before?.recordedTests ?? []), ...recordedTests], passedTitles: [...(before?.passedTitles ?? []), ...passedTitles] };
     }
     const failed = errors.length > 0 || Object.values(this.report.completed).some(c => c.status === 'failed');
     this.report.certificate = { at: Date.now(), exitCode: failed ? 1 : 0, errors: errors.length, diagnostics: errors.map(e => [e?.name, e?.message].filter(Boolean).join(': ')) };
@@ -131,6 +133,7 @@ ${capture?.titles ? String.raw`  // Vitest before 3 calls this one and none of t
     const passedTitles = ${capture?.titles ? "[]" : "undefined"};
     for (const test of module.children.allTests()) {
       const state = test.result().state;
+      this.report.every?.push({ project, file, path: this.titlePath(test), state: state === 'passed' || state === 'failed' ? state : 'skipped', ...(state === 'failed' ? { said: String(test.result().errors?.[0]?.message ?? '') } : {}) });
       if (state === 'failed') {
         tests.failed++;
         if (failed) {

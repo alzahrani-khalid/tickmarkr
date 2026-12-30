@@ -110,3 +110,18 @@ test("test: ordinary short values stay verbatim in the retained artifact versus 
   expect(home.text).not.toContain("$HOME");
   expect(home.redaction.counts.secretEnv).toBe(1);
 });
+
+test("a secret of several lines is not kept in the ways in which a program prints it: as it is, with its line breaks written out, or line by line", async () => {
+  const capture = receiptFixture(), API_KEY = "first-line-of-the-key\nsecond-line-of-the-key";
+  for (const shown of [API_KEY, JSON.stringify(API_KEY), "'first-line-of-the-key\\n' +\n  'second-line-of-the-key'"]) {
+    const { text } = await capture(`actual: ${shown}\n`, { API_KEY });
+    expect(text).toContain("[REDACTED]");
+    expect(text).not.toContain("line-of-the-key");
+  }
+  const account = JSON.stringify({ project_id: "demo-shop", private_key: ["-----BEGIN", "PRIVATE KEY-----\nabcdefghijklmnopqrstuvwxyz\n"].join(" ") }, null, 2);
+  const dump = await capture(`${account.split("\n").slice(1, 3).join("\n")}`, { SHOP_CREDENTIALS: account });
+  expect(dump.text).toContain('"project_id": "demo-shop"');
+  expect(dump.text).not.toContain("abcdefghijklmnopqrstuvwxyz");
+  // Another variable of several lines is no secret by its name, and its single lines are ordinary words.
+  expect((await capture("return the total", { MESSAGE: "return the total\nand nothing else" })).text).toBe("return the total");
+});

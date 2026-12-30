@@ -348,7 +348,7 @@ describe("tickmarkr init", () => {
     const blocked = makeRepo({ "package.json": JSON.stringify({ name: "tickmarkr" }) });
     const blockedGlobal = join(tmpdir(), `tickmarkr-init-global-blocked-${process.pid}-${Date.now()}`);
 
-    await expect(init(["--global-dir", blockedGlobal, "--agent", "--force"], blocked)).rejects.toThrow(/OBS-584/);
+    await expect(init(["--global-dir", blockedGlobal, "--agent", "--runs", "--force"], blocked)).rejects.toThrow(/OBS-584/);
 
     expect(existsSync(blockedGlobal)).toBe(false);
     expect(existsSync(join(blocked, ".tickmarkr"))).toBe(false);
@@ -405,7 +405,7 @@ describe("tickmarkr init --agent", () => {
     const original = "# Consumer instructions\n\nKeep this text exactly.\n";
     const repo = makeRepo({ "CLAUDE.md": original });
 
-    const out = await runInit(repo, "--agent", "--docs");
+    const out = await runInit(repo, "--agent", "--runs", "--docs");
 
     expect(readFileSync(join(repo, ".agents/skills/tickmarkr-loop/SKILL.md"))).toEqual(skill("tickmarkr-loop"));
     expect(readFileSync(join(repo, ".agents/skills/tickmarkr-auto/SKILL.md"))).toEqual(skill("tickmarkr-auto"));
@@ -413,10 +413,9 @@ describe("tickmarkr init --agent", () => {
     expect(docs.startsWith(original)).toBe(true);
     expect(docs).toContain("<!-- tickmarkr:agent-docs begin -->");
     expect(docs).toContain("<!-- tickmarkr:agent-docs end -->");
-    expect(docs).toContain("Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.");
-    expect(docs).toContain("Drive runs through the `tickmarkr-loop` skill");
-    expect(docs).toMatch(/Never run two tickmarkr runs/);
-    expect(docs).toMatch(/never trust a worker's completion claim/i);
+    expect(docs).toContain("Never merge because the answer is GREEN. The user decides.");
+    expect(docs).toContain("drive a run through the `tickmarkr-loop` skill, never two at once");
+    expect(docs).toContain("GREEN (exit 0): every check that was asked for ran and passed.");
     expect(out).toContain("appended tickmarkr agent docs");
   });
 
@@ -426,26 +425,26 @@ describe("tickmarkr init --agent", () => {
   test("a guidance block that no longer matches the installed version is reported stale on a plain init, and --docs silences it by refreshing", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const doc = join(repo, "AGENTS.md");
 
     // negative control: a freshly written block is NOT drift
     expect(await runInit(repo)).not.toContain("does not match this version");
 
     const fresh = readFileSync(doc, "utf8");
-    expect(fresh).toContain("Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.");
-    writeFileSync(doc, fresh.replace("Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.", "Skip the version check."));
+    expect(fresh).toContain("Never merge because the answer is GREEN. The user decides.");
+    writeFileSync(doc, fresh.replace("Never merge because the answer is GREEN. The user decides.", "Skip the version check."));
 
     const stale = await runInit(repo);
     expect(stale).toContain("does not match this version");
     expect(stale).toContain(doc);
-    expect(stale).toContain("tickmarkr init --agent --force");
+    expect(stale).toContain("tickmarkr init --agent --runs --force");
 
     // the refresh path owns the fix and must not also nag about what it is fixing. `--docs` is NOT
     // that path: it governs only the append-a-missing-block case, so it must still report the drift.
     expect(await runInit(repo, "--docs")).toContain("does not match this version");
-    expect(await runInit(repo, "--agent", "--force")).not.toContain("does not match this version");
-    expect(readFileSync(doc, "utf8")).toContain("Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.");
+    expect(await runInit(repo, "--agent", "--runs", "--force")).not.toContain("does not match this version");
+    expect(readFileSync(doc, "utf8")).toContain("Never merge because the answer is GREEN. The user decides.");
   });
 
   test("non-TTY keeps an existing skill and docs, installs the missing skill, and names opt-in flags", async () => {
@@ -457,7 +456,7 @@ describe("tickmarkr init --agent", () => {
 
     let out: string;
     await withoutTTY(async () => {
-      out = await runInit(repo, "--agent");
+      out = await runInit(repo, "--agent", "--runs");
     });
 
     expect(readFileSync(join(repo, ".claude/skills/tickmarkr-loop/SKILL.md"), "utf8")).toBe("consumer-owned skill\n");
@@ -476,7 +475,7 @@ describe("tickmarkr init --agent", () => {
       "AGENTS.md": original,
     });
 
-    await runInit(repo, "--agent", "--force", "--docs");
+    await runInit(repo, "--agent", "--runs", "--force", "--docs");
 
     expect(readFileSync(join(repo, ".claude/skills/tickmarkr-loop/SKILL.md"))).toEqual(skill("tickmarkr-loop"));
     expect(readFileSync(join(repo, ".claude/skills/tickmarkr-auto/SKILL.md"))).toEqual(skill("tickmarkr-auto"));
@@ -528,7 +527,7 @@ describe("tickmarkr init wizard (T4)", () => {
   test("the skills question is not asked when the skills already exist at every applicable location", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo(Object.fromEntries(
-      ["tickmarkr-loop", "tickmarkr-auto", "tickmarkr-overseer"].flatMap((s) => [
+      ["tickmarkr-verify", "tickmarkr-loop", "tickmarkr-auto", "tickmarkr-overseer"].flatMap((s) => [
         [`.agents/skills/${s}/SKILL.md`, "installed\n"],
         [`.claude/skills/${s}/SKILL.md`, "installed\n"],
       ]),
@@ -862,7 +861,7 @@ describe("T4 init closing block", () => {
       "the full cockpit — every worker, judge, and consult is a visible pane you can watch and unblock · https://herdr.dev",
     );
     expect(out).toContain(
-      "tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively",
+      "tickmarkr init --agent --runs installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively",
     );
     expect(out).toContain("no herdr, Herdr app, Orca or Rex terminal? same fail-closed gates, headless subprocess driver");
   });
@@ -875,7 +874,7 @@ describe("T4 init closing block", () => {
 
     const prefix = (label: string) => new RegExp(`^\\s*${label}\\s+— `);
     const row = (text: string, label: string) => text.split("\n").find((l) => prefix(label).test(l))?.replace(prefix(label), "");
-    const existing = "tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively";
+    const existing = "tickmarkr init --agent --runs installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively";
     const unchanged: Record<string, string> = {
       herdr: "the full cockpit — every worker, judge, and consult is a visible pane you can watch and unblock · https://herdr.dev · auto picks it first when HERDR_ENV=1",
       "herdr app": "visible hc terminals in task tabs beside ORCH — auto picks it after herdr when HC_TERMINAL_ID and HC_TERMINAL_SOCKET are set; outside one pass --driver herdr-app (a config driver: herdr-app is refused off its host)",
@@ -921,7 +920,7 @@ describe("init guidance (queue row 243; D-2141; D-2152)", () => {
   test("test: the environments footer an init prints names the tickmarkr loop, auto and overseer skills as what agent init installs and no slash command skill, on the plain and the visual surface alike, so a footer still promising the wrapper slash skills fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    const expected = "tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (no herdr, Orca or Rex) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain";
+    const expected = "tickmarkr init --agent --runs installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (no herdr, Orca or Rex) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain";
 
     for (const render of [withoutTTY, withTTY]) {
       await render(async () => {
@@ -944,7 +943,7 @@ describe("init guidance (queue row 243; D-2141; D-2152)", () => {
   test("test: an init without an interactive terminal and without yes prints the guided-setup hint naming a visible pane after the next-steps line and before the environments footer on the plain and the visual surface, while the same init with yes, an interactive init and a remove print none, so a hint that leads the output, nags a yes run or never appears fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    const hint = "guided setup skipped (no interactive terminal): run `! tkr init` yourself, or in a visible pane";
+    const hint = "guided setup skipped (no interactive terminal): run `! tkr init --runs` yourself, or in a visible pane";
     const cases = [
       { inputTTY: false, outputTTY: false, args: [], showsHint: true },
       { inputTTY: false, outputTTY: true, args: [], showsHint: true },
@@ -995,7 +994,7 @@ describe("init guidance (queue row 243; D-2141; D-2152)", () => {
   test("init in a fresh repo with no spec under specs and no active run prints the start-first next line, with the edit-then-compile alternative on that same line; the environments line follows it directly when no guided-setup hint applies, and otherwise the existing guided-setup hint stays between them on both the plain and visual surfaces, so an edit-first line, a split next line or a displaced hint fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    const hint = "guided setup skipped (no interactive terminal): run `! tkr init` yourself, or in a visible pane";
+    const hint = "guided setup skipped (no interactive terminal): run `! tkr init --runs` yourself, or in a visible pane";
     const start = 'tickmarkr start "<what you want built>"';
     const alternative = "— or edit tickmarkr.spec.md, then tickmarkr compile tickmarkr.spec.md && tickmarkr plan && tickmarkr run";
     const nextValue = `${start} ${alternative}`;
@@ -1080,7 +1079,7 @@ describe("T3 brand banner (TTY gate)", () => {
       writeSpy.mockRestore();
     }
 
-    const bannerIdx = seq.findIndex((w) => w.startsWith("stdout:") && w.includes("spec in, verified work out."));
+    const bannerIdx = seq.findIndex((w) => w.startsWith("stdout:") && w.includes("checks the commit, not the agent's claim."));
     const firstFrameIdx = seq.findIndex((w) => w.startsWith("ink:"));
     expect(bannerIdx).toBeGreaterThanOrEqual(0);
     expect(firstFrameIdx).toBeGreaterThan(bannerIdx);
@@ -1106,7 +1105,7 @@ describe("T3 brand banner (TTY gate)", () => {
       writeSpy.mockRestore();
     }
 
-    expect(writes.some((w) => w.includes("spec in, verified work out."))).toBe(true);
+    expect(writes.some((w) => w.includes("checks the commit, not the agent's claim."))).toBe(true);
     expect(out!.startsWith(BANNER)).toBe(false); // the start write is the single emission — body stays banner-free
     expect(out!).toContain("wrote");
   });

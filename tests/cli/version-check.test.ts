@@ -62,7 +62,7 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
         expect(own.code, own.out).toBe(0);
         expect(own.out).toContain("no installed agent guidance");
         expect(own.out).not.toContain(user);
-        for (const args of [["--agent", "--docs"], ["--agent", "--force"], ["--remove"]]) {
+        for (const args of [["--agent", "--runs", "--docs"], ["--agent", "--runs", "--force"], ["--remove"]]) {
           const out = await runInit(...args);
           expect(out).not.toContain(join(repo, user));
           expect(lstatSync(unreadable).mode & 0o777).toBe(0);
@@ -98,13 +98,13 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
         ".agents/skills/other", ".agents/skills/dangling"];
       for (const path of links) symlinkSync(path.endsWith("/dangling") ? join(target, "absent") : target, join(repo, path));
       const runInit = (...args: string[]) => init(["--yes", "--global-dir", makeTestTempDir("user-skill-global-"), ...args], repo);
-      if (installed) await runInit("--agent", "--docs");
+      if (installed) await runInit("--agent", "--runs", "--docs");
       const current = check(repo);
       expect(current.code).toBe(0);
       expect(current.out).toContain(installed ? "installed guidance matches" : "no installed agent guidance");
       const userNames = [...Object.keys(userSkills), "other", "dangling"];
       for (const name of userNames) expect(current.out).not.toContain(`.agents/skills/${name}`);
-      for (const args of [[], ["--agent"], ["--agent", "--force"], ["--remove"]]) {
+      for (const args of [[], ["--agent", "--runs"], ["--agent", "--runs", "--force"], ["--remove"]]) {
         const out = await runInit(...args);
         for (const name of userNames) expect(out).not.toContain(join(repo, ".agents/skills", name));
         for (const [name, bytes] of Object.entries(userSkills))
@@ -125,7 +125,7 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const userSkill = ".agents/skills/my-own-skill/SKILL.md";
     const repo = makeRepo({ "keep.txt": "consumer\n", [userSkill]: "user guidance\n", "CLAUDE.md": "consumer\n" });
-    await init(["--agent", "--docs", "--yes", "--global-dir", makeTestTempDir("version-proof-")], repo);
+    await init(["--agent", "--runs", "--docs", "--yes", "--global-dir", makeTestTempDir("version-proof-")], repo);
     const clean = check(repo);
     expect(clean.code).toBe(0);
     expect(clean.out).toContain("installed guidance matches");
@@ -160,15 +160,15 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
     const before = snapshot(repo);
     const result = check(repo);
     expect(result.code).toBe(1);
-    expect(result.out).toContain(`leftover ${retired}; remove ${retired} with tickmarkr init --agent`);
+    expect(result.out).toContain(`leftover ${retired}; tickmarkr clean --setup --apply moves ${retired} away`);
     for (const path of [added, extraDirectory, modified, forged, `${forged}/SKILL.md`, empty]) {
       expect(result.out).toContain(`unproven ${path}`);
       expect(result.out.split("\n").find((line) => line.startsWith(`unproven ${path};`)), path).toContain(path);
     }
     expect(result.out).toContain(`move ${added} out of the skill directory`);
     expect(result.out.split("\n").find((line) => line.startsWith(`unproven ${added};`))).not.toContain("--force");
-    expect(result.out).toContain(`modified ${modified}; refresh ${modified} with tickmarkr init --agent --force`);
-    expect(result.out).toContain(`missing ${missing}; refresh ${missing} with tickmarkr init --agent --force`);
+    expect(result.out).toContain(`modified ${modified}; refresh ${modified} with tickmarkr init --agent --runs --force`);
+    expect(result.out).toContain(`missing ${missing}; refresh ${missing} with tickmarkr init --agent --runs --force`);
     expect(result.out).not.toContain("my-own-skill");
     expect(snapshot(repo)).toEqual(before);
 
@@ -177,7 +177,7 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
     const leftoverOnly = check(only);
     expect(leftoverOnly.code).toBe(1);
     expect(leftoverOnly.out).toContain(`leftover ${retired}`);
-    expect(leftoverOnly.out).toContain(`remove ${retired} with tickmarkr init --agent`);
+    expect(leftoverOnly.out).toContain(`tickmarkr clean --setup --apply moves ${retired} away`);
     expect(leftoverOnly.out).not.toContain("no installed agent guidance");
     expect(snapshot(only)).toEqual(onlyBefore);
     const own = makeRepo({ [userSkill]: "user guidance\n" });
@@ -195,7 +195,7 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
     try {
       const retiredRepo = makeRepo({ [`${retiredSkillPath}/SKILL.md`]: skillBytes });
       const before = snapshot(retiredRepo);
-      await expect(version(["--check"], undefined, retiredRepo)).rejects.toThrow(`leftover ${retiredSkillPath}; remove ${retiredSkillPath} with tickmarkr init --agent`);
+      await expect(version(["--check"], undefined, retiredRepo)).rejects.toThrow(`leftover ${retiredSkillPath}; tickmarkr clean --setup --apply moves ${retiredSkillPath} away`);
       expect(snapshot(retiredRepo)).toEqual(before);
     } finally {
       delete (SHIPPED_SNAPSHOTS as Record<string, unknown>)[retiredName];
@@ -203,13 +203,13 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
     }
   });
 
-  test("test: a consumer block whose version check sentence was edited reads as a stale block in version check and in a plain init, naming the file and the agent force refresh, and the refresh restores the rendered block, so a drift check keyed on text the block no longer carries fails", async () => {
+  test("test: a consumer block whose text was edited reads as a stale block in version check and in a plain init, naming the file and the agent force refresh, and the refresh restores the rendered block, so a drift check keyed on text the block no longer carries fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "CLAUDE.md": "Consumer instructions\n", "package.json": '{"name":"consumer-app","version":"99.0.0"}' });
     const runInit = (...args: string[]) => init(["--global-dir", makeTestTempDir("version-diet-"), ...args], repo);
-    await runInit("--agent", "--docs");
+    await runInit("--agent", "--runs", "--docs");
     expect(check(repo).code).toBe(0);
-    const sentence = "Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.";
+    const sentence = "Never merge because the answer is GREEN. The user decides.";
     for (const doc of ["AGENTS.md", "CLAUDE.md"]) {
       const path = join(repo, doc);
       const rendered = readFileSync(path, "utf8");
@@ -220,13 +220,13 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
       const stale = check(repo);
       expect(stale.code).toBe(1);
       expect(stale.out).toContain(`stale agent-docs block in ${doc}`);
-      expect(stale.out).toContain("tickmarkr init --agent --force");
+      expect(stale.out).toContain("tickmarkr init --agent --runs --force");
       const plain = await runInit();
       expect(plain).toContain(path);
       expect(plain).toContain("does not match this version");
-      expect(plain).toContain("tickmarkr init --agent --force");
+      expect(plain).toContain("tickmarkr init --agent --runs --force");
       expect(readFileSync(path, "utf8")).toBe(edited);
-      await runInit("--agent", "--force");
+      await runInit("--agent", "--runs", "--force");
       expect(readFileSync(path, "utf8")).toBe(rendered);
       expect(check(repo).code).toBe(0);
       expect(await runInit()).not.toContain("does not match this version");
@@ -257,7 +257,7 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
   test("test: the version check in a consumer after an agent init exits zero naming the guidance it compared, then non-zero naming the file once one installed skill byte changes and naming the refresh command once the block is edited, and notes no installed guidance in a bare repository, so a check that passes drifted guidance fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "package.json": JSON.stringify({ name: "consumer-app", version: "99.88.77" }), "CLAUDE.md": "App guidance\n" });
-    await init(["--agent", "--docs", "--global-dir", makeTestTempDir("version-global-")], repo);
+    await init(["--agent", "--runs", "--docs", "--global-dir", makeTestTempDir("version-global-")], repo);
     const before = snapshot(repo);
     const current = check(repo);
     expect(current.code).toBe(0);
@@ -288,18 +288,18 @@ describe("version --check (queue rows 210, 221; D-2118)", () => {
     writeFileSync(join(repo, script), freshScript);
     for (const doc of ["AGENTS.md", "CLAUDE.md"]) {
       const path = join(repo, doc);
-      writeFileSync(path, readFileSync(path, "utf8").replace("Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.", "Skip the version check."));
+      writeFileSync(path, readFileSync(path, "utf8").replace("Never merge because the answer is GREEN. The user decides.", "Skip the version check."));
     }
     const staleBlock = check(repo);
     expect(staleBlock.code).toBe(1);
     expect(staleBlock.out).toContain("stale agent-docs block in AGENTS.md");
     expect(staleBlock.out).toContain("stale agent-docs block in CLAUDE.md");
-    expect(staleBlock.out).toContain("tickmarkr init --agent --force");
-    await init(["--agent", "--force", "--global-dir", makeTestTempDir("version-refresh-")], repo);
+    expect(staleBlock.out).toContain("tickmarkr init --agent --runs --force");
+    await init(["--agent", "--runs", "--force", "--global-dir", makeTestTempDir("version-refresh-")], repo);
     expect(check(repo).code).toBe(0);
     rmSync(join(repo, "package.json"));
     expect(check(repo).code).toBe(0);
-    writeFileSync(join(repo, "AGENTS.md"), readFileSync(join(repo, "AGENTS.md"), "utf8").replace("Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.", "Skip the version check."));
+    writeFileSync(join(repo, "AGENTS.md"), readFileSync(join(repo, "AGENTS.md"), "utf8").replace("Never merge because the answer is GREEN. The user decides.", "Skip the version check."));
     expect(check(repo).code).toBe(1);
     const bare = makeRepo({ "keep.txt": "x" });
     const nothing = check(bare);

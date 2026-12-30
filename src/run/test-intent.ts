@@ -17,7 +17,8 @@ export function resolveTestIntent(repo: string, cfg: TickmarkrConfig): ResolvedT
   if (explicit === undefined && commands.test !== undefined) {
     // The detector supplies the package-manager command. Its backing script must also have content.
     const { scripts } = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
-    if (typeof scripts?.test !== "string" || !scripts.test.trim()) delete commands.test;
+    // That of `npm init` fails before and after each change, so it would pass as an old failure.
+    if (typeof scripts?.test !== "string" || !scripts.test.trim() || /^echo .*no test specified/.test(scripts.test)) delete commands.test;
   }
   return {
     commands,

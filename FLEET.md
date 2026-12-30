@@ -1,6 +1,6 @@
 # Fleet advanced reference
 
-Operator workflow lives in the README's [Choosing your fleet](README.md#choosing-your-fleet-tickmarkr-fleet)
+Operator workflow lives in [Choosing your fleet](docs/runs.md#choosing-your-fleet-tickmarkr-fleet)
 section. This document is the deep reference for routing-mode semantics, steering syntax,
 tier provenance, and run-time routing flags. Implementation anchors: `src/config/config.ts`
 (mode compilation), `src/route/router.ts` (production routing), `src/route/complexity.ts` (a line given

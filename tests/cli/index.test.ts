@@ -10,8 +10,9 @@ const retiredBanner = `${["dro", "vr"].join("")} —`;
 // argv reaches the handler, and a handler throw becomes a clean one-line error (no stack leak).
 describe("cli dispatch", () => {
   test("usage advertises the agent install and consent flags", () => {
-    expect(USAGE).toContain("init --agent");
-    expect(USAGE).toContain("--force");
+    // v3.0.1: `init` alone installs the skill that checks commits. The skills for runs come with `--agent --runs`.
+    expect(USAGE).toContain("For your coding agent: tickmarkr init\n");
+    expect(USAGE).toContain("--agent --runs [--force]");
     expect(USAGE).toContain("--docs");
   });
 

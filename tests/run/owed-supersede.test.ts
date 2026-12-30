@@ -23,7 +23,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function supersededReview(gate = "review", gates = "") {
+async function supersededReview(gate = "review", gates = "gates: { noTests: true }\n") {
   const repo = makeRepo({ "src/a.ts": "a\n" });
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks: [T("T1", { files: ["src/a.ts"] })] }));
   writeFileSync(join(repo, ".tickmarkr", "config.yaml"), `judge: { adapter: fake, model: fake-1 }\n${gates}`);

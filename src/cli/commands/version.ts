@@ -37,21 +37,24 @@ export async function version(argv: string[] = [], dir = distDir, cwd = process.
     return out;
   }
 
-  const { agentSkillEvidence, docsDrift, installedAgentGuidance, skillDrift } = await import("./init.js");
+  const { agentSkillEvidence, CHECK_SKILL, docsDrift, installedAgentGuidance, skillDrift } = await import("./init.js");
   const evidence = agentSkillEvidence(cwd);
   const installed = installedAgentGuidance(cwd);
   if (!installed.length) return `tickmarkr binary ${stamp}: no installed agent guidance to compare`;
-  const skillChanges = skillDrift(cwd);
+  // Skills that equal an earlier release work as they did then. An agent that follows one is not sent to replace it in the middle of a run.
+  const released = new Set(evidence.skills.filter(({ current, removable }) => current && removable).map(({ dir: at }) => at));
+  const skillChanges = skillDrift(cwd).filter(({ dir: at }) => !released.has(at));
   const docsChanges = docsDrift(cwd);
   const modifiedPaths = new Set(skillChanges.flatMap(({ dir: skillDir, modified }) => modified.map((file) => join(skillDir, file))));
-  const refresh = (path: string) => `refresh ${relative(cwd, path)} with tickmarkr init --agent --force`;
+  const again = (path: string) => `tickmarkr init --agent${path.includes(`/${CHECK_SKILL}`) ? "" : " --runs"} --force`;
+  const refresh = (path: string) => `refresh ${relative(cwd, path)} with ${again(path)}`;
   const drift = [
     ...evidence.links.map((path) => `kept ${relative(cwd, path)} (symbolic link); move ${relative(cwd, path)} to a regular, unlinked location`),
     ...evidence.skills.flatMap((skill) => [
-      ...(!skill.current && skill.removable ? [skill.dir] : []).concat(skill.leftovers)
+      ...(!skill.current && skill.removable ? [skill.dir] : []).concat(released.has(skill.dir) ? [] : skill.leftovers)
         .map((path) => `leftover ${relative(cwd, path)}; ${skill.current && skill.removable
           ? `${refresh(skill.dir)} to remove ${relative(cwd, path)}`
-          : `remove ${relative(cwd, path)} with tickmarkr init --agent`}`),
+          : `tickmarkr clean --setup --apply moves ${relative(cwd, path)} away`}`),
       ...skill.unproven.map((path) => `unproven ${relative(cwd, path)}; ${modifiedPaths.has(path)
         ? refresh(path) : `move ${relative(cwd, path)} out of the skill directory before refreshing`}`),
     ]),
@@ -64,7 +67,7 @@ export async function version(argv: string[] = [], dir = distDir, cwd = process.
   const out = [
     `tickmarkr binary ${stamp}: compared installed agent guidance with this binary's packaged block and skills:`,
     ...installed.map((file) => `  ${relative(cwd, file)}`),
-    ...(drift.length ? [...drift, ...(skillChanges.length || docsChanges.length ? ["refresh: tickmarkr init --agent --force"] : [])] : ["installed guidance matches"]),
+    ...(drift.length ? [...drift, ...(skillChanges.length || docsChanges.length ? [`refresh: ${[...new Set([...skillChanges.map(({ dir: at }) => again(join(at, ""))), ...docsChanges.map(again)])].join(", ")}`] : [])] : ["installed guidance matches"]),
   ].join("\n");
   if (drift.length) throw new Error(out);
   return out;

@@ -977,7 +977,7 @@ export function modelAuthExclusions(
       const v = h.modelAuth?.[c.model];
       if (modelAuthed(h, c.model, cfg.routing.allowUnverifiedModels)) continue;
       if (v?.authed === false) out.push({ key: channelKey(c), adapter: a.id, reason: v.probeError ? `probe-error (${v.probeError})` : v.reason ?? "probe failed", probedAt: v.probedAt });
-      else out.push({ key: channelKey(c), adapter: a.id, reason: "no model auth verdict — run tickmarkr doctor", probedAt: "not recorded" });
+      else out.push({ key: channelKey(c), adapter: a.id, reason: "no model auth verdict — run tickmarkr doctor --probe", probedAt: "not recorded" });
     }
   }
   return out;

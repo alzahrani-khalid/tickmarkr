@@ -23,7 +23,7 @@ body:
     id: doctor-output
     attributes:
       label: tickmarkr doctor output
-      description: Paste the full output of `tickmarkr doctor` (makes real CLI probes; may take a minute)
+      description: Paste the full output of `tickmarkr doctor`. For a problem with a model or a run, use `tickmarkr doctor --probe` (makes real CLI probes; may take a minute)
     validations:
       required: true
 

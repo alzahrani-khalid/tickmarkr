@@ -102,7 +102,7 @@ test("test: standalone verify refuses a base worktree whose workspace link resol
   expect(inventoryDependencyLinks(f.repo)[0]!.classification).toBe("worktree");
   const command = `node packages/app/check.cjs ${shq(f.marker)}`;
   mkdirSync(join(f.repo, ".tickmarkr"), { recursive: true });
-  writeFileSync(join(f.repo, ".tickmarkr/config.yaml"), `gates:\n  build: ${JSON.stringify(command)}\n`);
+  writeFileSync(join(f.repo, ".tickmarkr/config.yaml"), `gates:\n  build: ${JSON.stringify(command)}\n  noTests: true\n`);
   vi.spyOn(console, "error").mockImplementation(() => {});
   const result = await verify(["--base", "main", "--no-review", "--no-acceptance"], f.repo);
   expect(result.out).not.toContain("OBS-1118");

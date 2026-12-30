@@ -414,7 +414,7 @@ test("two overlapping verifies of one checkout capture their unleased baselines 
 }, 120_000);
 
 test("two verifies of one checkout allocated in the same millisecond each write their own results artifact", async () => {
-  const repo = makeRepo({ "package.json": JSON.stringify({ scripts: { build: "true" } }), "src.txt": "base\n" });
+  const repo = makeRepo({ "package.json": JSON.stringify({ scripts: { build: "true", test: "true" } }), "src.txt": "base\n" });
   git(repo, "checkout", "-q", "-b", "feature");
   writeFileSync(join(repo, "src.txt"), "base\nfeature\n");
   commit(repo);

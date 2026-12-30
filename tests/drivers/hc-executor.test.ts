@@ -424,8 +424,10 @@ test("an in-process hc executor leaves to the binary every call whose answer dep
     fb.rule(rule(binaryDir)); fi.rule(rule(inDir));
     const viaBinary = await settle(new HcClient({ hcBin: fb.hc, env, outputCap: cap }).send("t1", "x"));
     const viaExecutor = await settle(new HcClient({ hcBin: fi.hc, env, outputCap: cap, executor: fi.executor() }).send("t1", "x"));
-    const local = (v: unknown) => JSON.parse(JSON.stringify(v).replaceAll(inDir, binaryDir));
-    expect(local(viaExecutor), label).toEqual(viaBinary);
+    // Two real processes: how much of a stream came before the cut is the kernel's to say, so only that there was an answer past the cap counts.
+    const told = (text: string) => text.replaceAll(inDir, binaryDir).replace(/(?:\\n *(?:stdout|stderr): )?é+(?:…\[\d+ more bytes\])?/g, "");
+    const local = (v: unknown) => JSON.parse(told(JSON.stringify(v)));
+    expect(local(viaExecutor), label).toEqual(local(viaBinary));
     expect(viaBinary, label).toMatchObject({ err: expect.anything() });
     expect({ state: local(fi.read()), calls: fi.calls(), inProcess: fi.inProcessCalls }, label)
       .toEqual({ state: local(fb.read()), calls: fb.calls(), inProcess: 0 });

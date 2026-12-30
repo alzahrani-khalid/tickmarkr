@@ -146,8 +146,10 @@ const git = (repo: string, ...args: string[]) => execFileSync("git", args, { cwd
 const verifyArgs = ["--base", "main", "--no-review", "--no-acceptance"];
 const jsonVerify = async (repo: string, ...args: string[]) => {
   const result = await verify([...verifyArgs, "--json", ...args], repo);
-  expect(result.code, result.out).toBe(0);
-  return JSON.parse(result.out);
+  const doc = JSON.parse(result.out);
+  // v3.0.0: nothing failed in any of these. Where no test ran and nobody said that there are none, it is not green.
+  expect(result.code, result.out).toBe(doc.verdict === "GREEN" ? 0 : 3);
+  return doc;
 };
 
 test("test: plain and recorded verify on one checkout with conflicting historical intent each report their own disposition", async () => {
@@ -161,11 +163,12 @@ test("test: plain and recorded verify on one checkout with conflicting historica
   historical.append("run-start", undefined, { testIntent: "configured", commands: { test: command }, baseRef: git(repo, "rev-parse", "main") });
   historical.append("merge", "T1", { commit: head, from: git(repo, "rev-parse", "main") });
   const plain = await jsonVerify(repo);
-  expect(plain).toMatchObject({ head, testIntent: { kind: "declared-no-tests" }, testProof: { kind: "unconfigured" } });
+  expect(plain).toMatchObject({ head, verdict: "GREEN", testIntent: { kind: "declared-no-tests" }, testProof: { kind: "unconfigured" } });
   expect(await jsonVerify(repo, "--record", runId, "--task", "T1")).toMatchObject({ head, testProof: { kind: "unconfigured" } });
 
   const conflicting = await jsonVerify(repo, "--record", "run-configured-history", "--task", "T1");
   expect(conflicting.testIntent).toEqual({ kind: "park", reason: "drift" });
+  expect(conflicting).toMatchObject({ verdict: "INCOMPLETE", notRun: [{ gate: "test", why: "run-configured-history ran with another test setting than this project has now, and no test ran here" }] });
   expect(conflicting).not.toHaveProperty("testProof");
   expect(conflicting.results.find((row: { gate: string }) => row.gate === "test")).toMatchObject({ meta: { skipped: true } });
 
@@ -175,7 +178,7 @@ test("test: plain and recorded verify on one checkout with conflicting historica
   expect(wrongSubject).not.toHaveProperty("testProof");
   expect((await jsonVerify(repo)).testProof).toEqual({ kind: "unconfigured" });
   writeFileSync(repoOverlayPath(repo), "gates: {}\n");
-  expect((await jsonVerify(repo)).testIntent).toEqual({ kind: "absent" });
+  expect(await jsonVerify(repo)).toMatchObject({ testIntent: { kind: "absent" }, verdict: "INCOMPLETE", green: false, notRun: [{ gate: "test" }] });
 }, 120_000);
 
 test("test: declared no tests reads as unconfigured proof in journal status board verify and report with no passing test evidence", async () => {

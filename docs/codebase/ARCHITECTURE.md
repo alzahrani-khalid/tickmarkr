@@ -118,7 +118,7 @@ spec ── compile ── RunGraph ── plan ── run / resume ── worke
 **Config (`src/config/config.ts`):**
 - Purpose: single seed table + layered override resolution for routing, tiers, gates, judge/review/consult, visibility
 - Location: `src/config/config.ts`
-- Contains: `DEFAULT_CONFIG`, `deepMerge()` (supports `null`-as-tombstone), `loadConfig()`, `configTemplate()` (the commented YAML written by `tickmarkr init`)
+- Contains: `DEFAULT_CONFIG`, `deepMerge()` (supports `null`-as-tombstone), `loadConfig()`, `configTemplate()` (the commented YAML written by `tickmarkr init --runs`)
 - Depends on: `yaml` package, `graph/schema.ts` (`Shape` type)
 - Used by: nearly every other layer (router, adapters/registry, daemon, gates, CLI commands)
 

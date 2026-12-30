@@ -53,7 +53,7 @@ function perReleaseSteps(): string {
 function postPublishScaffoldStep(): string {
   const content = readFile(RELEASING_MD);
   const section = content.match(
-    /## Post-publish local sync \(mandatory\)\n([\s\S]*?)(?=\n## Public GitHub export)/
+    /## Post-publish local sync \(when nothing runs\)\n([\s\S]*?)(?=\n## Public GitHub export)/
   );
   expect(section, "the post-publish local-sync section is missing").toBeTruthy();
   const step = section![1].match(/(?:^|\n)3\. ([\s\S]*)$/);
@@ -103,6 +103,7 @@ describe("release documentation", () => {
         "CLI-DESIGN.md",
         "CONVENTIONS.md",
         "INTEGRATIONS.md",
+        "RECOVERY.md",
         "STACK.md",
         "STRUCTURE.md",
         "TESTING.md",
@@ -198,13 +199,11 @@ describe("release documentation", () => {
       expect(configuredBranches).toContain(mirrorPush![2]);
     });
 
-    test("test: the post-publish scaffold-refresh step names the consumer workspaces it applies to and states this repository's exclusion with its reason; a step whose scope still reads as this repository and each consumer repository fails", () => {
+    test("the post-publish steps leave live runs and other projects alone, and exclude this repository with the reason", () => {
       const step = postPublishScaffoldStep();
-      expect(step).toContain("tickmarkr init --agent --force --docs");
-      expect(step).toContain("`SentioQ`");
-      expect(step).toContain("`quranic-insights`");
-      expect(step).not.toMatch(/this\s+repository\s+and\s+(?:each|every)\s+consumer\s+repository/i);
-      expect(step).toMatch(/Do not run this scaffold-refresh step in the tickmarkr source repository/i);
+      expect(readFile(RELEASING_MD)).toMatch(/The operator machine follows when no run there uses the global binary/);
+      expect(step).toMatch(/updated only when its owner asks for it: `tickmarkr clean --setup`/);
+      expect(step).toMatch(/Do not run\s+`tickmarkr init --agent --runs --force` in the tickmarkr source repository/i);
       expect(step).toMatch(
         /tracked\s+scaffold sources.*installed package build.*reverted\s+tracked source.*installed build.*silently deleted a committed guard harvest/is
       );
@@ -389,7 +388,7 @@ describe("release documentation", () => {
   // local origin+clone pair. Skipped inside the exported public tree (the script never ships).
   describe("scripted mirror publish mode", { skip: !existsSync(EXPORT_SCRIPT) }, () => {
     const PAGES = [
-      "ARCHITECTURE.md", "CLI-DESIGN.md", "CONVENTIONS.md", "INTEGRATIONS.md",
+      "ARCHITECTURE.md", "CLI-DESIGN.md", "CONVENTIONS.md", "INTEGRATIONS.md", "RECOVERY.md",
       "STACK.md", "STRUCTURE.md", "TESTING.md",
     ];
     const git = (cwd: string, ...args: string[]) =>

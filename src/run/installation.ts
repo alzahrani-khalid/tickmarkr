@@ -18,6 +18,7 @@ import { throwIfStopped } from "./execution-budget.js";
 import { outdated, type Outdated, saysOutdated } from "./installed-packages.js";
 import { excludeNodeModules, gitSync as gitIn, linkNodeModules, sh, shGit, type ShResult } from "./git.js";
 import { protectedGitEnv, trustedCommonDir } from "./git-trust.js";
+import { giveLocalFiles } from "./local-files.js";
 import { isPidLive } from "./lock.js";
 import { MASK } from "./redact.js";
 
@@ -313,6 +314,7 @@ export async function provide(repo: string, dir: string, installer: Installer): 
     }
     installer.signal?.throwIfAborted();
     excludeNodeModules(dir);
+    giveLocalFiles(repo, dir, gitIn);
     const folders = new Set(states.flatMap(({ root, members }) => [root, ...members]));
     const linked = links(linkDependencies(repo, dir, true, gitSync, (folder) => folders.has(folder) ? installation.dir : repo));
     return linked.ok ? { ok: true, installation } : linked;

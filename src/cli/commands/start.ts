@@ -36,7 +36,7 @@ export async function start(
   });
   const sentence = positionals.join(" ").trim();
   if (!sentence) throw new Error(`usage: tickmarkr start "<what you want built>" [--yes] [--force]`);
-  if (!existsSync(repoOverlayPath(cwd))) throw new Error("start: no .tickmarkr/config.yaml here — run tickmarkr init first");
+  if (!existsSync(repoOverlayPath(cwd))) throw new Error("start: no .tickmarkr/config.yaml here — run tickmarkr init --runs first");
   const slug = startSlug(sentence);
   const intentRel = `specs/${slug}.intent.md`;
   const specRel = `specs/${slug}.spec.md`;

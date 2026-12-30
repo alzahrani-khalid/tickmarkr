@@ -9,7 +9,7 @@ const NARRATIVE =
   readFileSync(join(REPO, "CONTRIBUTING.md"), "utf8");
 
 const readmeFleetSection = (): string => {
-  const readme = readFileSync(join(REPO, "README.md"), "utf8");
+  const readme = readFileSync(join(REPO, "docs/runs.md"), "utf8"); // v3.0.1: a page of its own
   const start = readme.indexOf("## Choosing your fleet");
   const end = readme.indexOf("\n## ", start + 1);
   expect(start).toBeGreaterThanOrEqual(0);
@@ -113,7 +113,7 @@ describe("T7 routing precedence documentation", () => {
 });
 
 test("route examples distinguish workflow advice, probe cost and verification by the actual writer", () => {
-  const doc = readFileSync(join(REPO, "README.md"), "utf8");
+  const doc = readFileSync(join(REPO, "docs/runs.md"), "utf8");
   const section = doc.slice(doc.indexOf("## Choose a workflow"), doc.indexOf("## Run one feature"));
   expect(section.match(/^tkr route /gm)).toHaveLength(4);
   for (const term of ["--files", "--committed", "actual writer", "not dispatch", "tkr fleet sync", "spend tokens"]) expect(section).toContain(term);

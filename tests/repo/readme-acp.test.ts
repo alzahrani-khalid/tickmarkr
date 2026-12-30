@@ -2,15 +2,15 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { expect, test } from "vitest";
 
-const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+const readme = readFileSync(new URL("../../docs/runs.md", import.meta.url), "utf8");
 
 function acpSection(): string {
   const heading = "## `tickmarkr acp`";
   expect(readme.split(heading)).toHaveLength(2);
   const start = readme.indexOf(heading);
-  const end = readme.indexOf("\n## ", start + heading.length);
-  expect(readme.slice(end)).toMatch(/^\n## Contributing\n/u);
-  return readme.slice(start, end);
+  // The last part of the page.
+  expect(readme.indexOf("\n## ", start + heading.length)).toBe(-1);
+  return readme.slice(start);
 }
 
 type Launch = { command: string; args: string[]; env: Record<string, string>; type?: string };

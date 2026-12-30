@@ -9,8 +9,11 @@ const AA_KEY_RECIPE = "Artificial Analysis key (free key: artificialanalysis.ai)
 // test checks these option names against production source; adding a command requires help here.
 export const COMMAND_HELP = {
   clean: {
-    usage: "clean [options]", description: "Preview abandoned checkouts with proven local ownership. Keep branches, existing recovery refs, journals and reports.",
+    usage: "clean [options]", description: "Preview abandoned checkouts with proven local ownership. Keep branches, existing recovery refs, journals and reports. With --setup: show what replaces the skills and guidance texts that an earlier version put into this project.",
     options: {
+      "--setup": "Show what 3.0.0 would replace in this project, and change nothing. With --apply do it: only what equals a release byte for byte, with the originals in .tickmarkr/old-setup. Edited, linked and unknown files stay, and are named. Takes no other option than --apply, --keep-runs, --remove-runs and --json.",
+      "--keep-runs": "With --setup: keep the skills that drive tickmarkr run.",
+      "--remove-runs": "With --setup: move the skills that drive tickmarkr run away too. Refused while a run is unfinished.",
       "--apply": "Execute eligible actions under the repository run lock. The default is a read-only preview.",
       "--run <id>": "Limit cleanup to one run. Skip shared verification and baseline checkouts.",
       "--archive-staged": "Include staged checkouts and preserve their index separately before removal.",
@@ -18,7 +21,7 @@ export const COMMAND_HELP = {
       "--sessions-older-than <days>": "Delete the session files that Claude Code kept in your home for removed task checkouts of ended runs, when they are older than this many days. Off by default.",
       "--json": "Print the inventory and any action results as JSON.",
     },
-    examples: ["clean", "clean --run run-123 --archive-staged", "clean --logs-older-than 30 --apply", "clean --sessions-older-than 7"],
+    examples: ["clean --setup", "clean --setup --apply --remove-runs", "clean", "clean --run run-123 --archive-staged", "clean --logs-older-than 30 --apply", "clean --sessions-older-than 7"],
   },
   "focused-verify": {
     usage: "focused-verify <test-path>...",
@@ -30,20 +33,23 @@ export const COMMAND_HELP = {
     options: {}, examples: ["acp"],
   },
   init: {
-    usage: "init [options]", description: `Set up repository/global config, a starter spec and adapter health. ${AA_KEY_RECIPE}`,
+    usage: "init [options]", description: `Install the skill that checks commits, and say what the first check would miss. It asks nothing, needs no model and writes no settings. With --runs, --yes or --fresh, and in a project that has runs already: set up repository/global config, a starter spec and adapter health. ${AA_KEY_RECIPE}`,
     options: {
       "--global-dir <path>": "Use this global configuration directory.",
-      "--agent": "Install skills; remove leftovers only with shipped-bytes proof (one complete snapshot for directories, same-path released bytes for retired files); name every removal. Keep complete earlier snapshots intact until a forced or consented refresh is applied. Keep and report unproven content; never follow links, dangling links or linked host ancestors.",
+      "--agent": "Only the skill that checks commits, also in a project that has runs: install the skill that checks commits, tickmarkr-verify, for each coding agent that this project uses, and offer a short text for AGENTS.md or CLAUDE.md. It needs no settings and no model, and changes nothing that is there already.",
+      "--runs": "Set this project up for tickmarkr run, as before 3.0.0: settings, a starter spec, a look at the agent programs and your team. With --agent also install or update the skills that drive runs. Remove leftovers only with shipped-bytes proof (one complete snapshot for directories, same-path released bytes for retired files); name every removal. Keep complete earlier snapshots intact until a forced or consented refresh is applied. Keep and report unproven content; never follow links, dangling links or linked host ancestors.",
       "--force": "Refresh existing reserved skill files/docs with consent; keep added files, report unproven paths and symbolic links, and never write through links.",
       "--docs": "Include agent guidance documents with --agent.",
       "--fresh": "Force fresh adapter probes instead of reusing recent health.",
       "--yes": "Skip the interactive setup wizard and use defaults.",
       "--remove": "Reverse init: delete state, docs block, unedited spec and prune worktrees; sweep proven retired files, then remove skills only with one complete shipped snapshot's path-and-byte proof, marker optional. Name removals; keep and report unproven content and symbolic links without following them.",
-    }, examples: ["init --yes", "init --agent --force --docs", "init --remove"],
+    }, examples: ["init --docs", "init --runs", "init --runs --yes", "init --agent --runs --force --docs", "init --remove"],
   },
   doctor: {
-    usage: "doctor [options]", description: `Probe configured adapters and models and print diagnostics. Default probing may make model calls and refresh a stale catalog. Each configured provider endpoint (the Claude base URL, the codex model_provider base_url) gets one bounded TCP connect probe and a listening or down line. ${AA_KEY_RECIPE}`,
+    usage: "doctor [options]", description: `Say what a check of a commit needs here: a commit, a base, a test command, current packages. No model call, no agent CLI, no write. With --probe or another option, and in a project that has runs already: probe configured adapters and models and print diagnostics. Probing may make model calls and refresh a stale catalog. Each configured provider endpoint (the Claude base URL, the codex model_provider base_url) gets one bounded TCP connect probe and a listening or down line. ${AA_KEY_RECIPE}`,
     options: {
+      "--local": "Only what tickmarkr verify --local needs here, also in a project that has runs. Use it alone.",
+      "--probe": "Ask the agent programs and their models: a review or a run needs them. Writes .tickmarkr/doctor.json.",
       "--models": "Include full per-model diagnostics.",
       "--adapter <id>": "Probe this adapter's configured models; repeatable, unioned with --model, including routing exclusions.",
       "--model <adapter:model>": "Probe exactly this configured model; repeatable, without role-preference expansion. Merge verdicts into the cache.",
@@ -57,7 +63,7 @@ export const COMMAND_HELP = {
       "--refresh-catalog": "Refresh only the model catalog; use as the sole option.",
       "--catalog-only": "Alias for --refresh-catalog; use as the sole option.",
       "--ask-keys": "Ask again for a missing Artificial Analysis key even though this workspace recorded a skip (Enter at the prompt records one in doctor.json, never the key). On macOS a yes saves the entered key to the Keychain through security on stdin, never argv; elsewhere it serves this command only.",
-    }, examples: ["doctor --probe-preflight", "doctor --fix-only", "doctor --models", "doctor --refresh-catalog", "doctor --ask-keys"],
+    }, examples: ["doctor", "doctor --probe", "doctor --probe-preflight", "doctor --fix-only", "doctor --models", "doctor --refresh-catalog", "doctor --ask-keys"],
   },
   fleet: {
     usage: "fleet [options] | fleet scan | fleet sync | fleet policy | fleet qualify | fleet outcomes | fleet recommend [quality|balanced|economy|throughput] [--allow-paid]",
@@ -319,9 +325,12 @@ export const COMMAND_HELP = {
       "--base <ref>": "Compare against merge-base(ref, HEAD); default main, or master, or the remote's default branch, whichever exists first.",
       "--criteria <file>": "One per line: command: <shell>, test: <name>, or judge: <text>. Plain text also requests a model. Use this or --task.",
       "--task <id>": "Read acceptance criteria and default file scope from a compiled task.",
-      "--files <glob>": "Declare file scope; repeat for multiple globs (overrides task scope).",
+      "--files <glob>": "Declare file scope: a path, a folder or a glob; repeat for multiple globs, or put commas between them (overrides task scope).",
       "--author <adapter:model|human>": "Identify the author channel for independent reviewer selection; with --supersede it is required and names who wrote the fix.",
       "--reviewer <adapter:model>": "Nominate an independent reviewer for one exact owed review or a supersede. Requires --record, --task and review enabled. Global review denies apply. On a supersede, the reviewer must also be independent of --author.",
+      "--local": "Ask no model: no reviewer and no judge. What needs one is named as not run.",
+      "--test <command>": "Run this as the test command for this check, instead of the one from package.json or gates.test. It is named in the result.",
+      "--require <checks>": "Say INCOMPLETE unless each of these ran and passed, for example evidence,scope,acceptance,test. For CI, where a missing check must not look like a passed one. With old-tests also when a test that the commit changed or removed passed before and its old version fails on the new code, or could not run there.",
       "--baseline <path>": "Read an existing baseline JSON file instead of capturing one.",
       "--config-overlay <file>": "Override gates.diffCap and review.timeoutMs for this verification using positive whole numbers in an ignored or external YAML file.",
       "--record <run-id>": "Append verification results to the named run journal.",
@@ -330,7 +339,7 @@ export const COMMAND_HELP = {
       "--verbose": "Show gate progress, receipt diagnostics and full gate details.",
       "--no-review": "Disable semantic review; deterministic gates remain mandatory. Use command-only criteria for a local check without agent setup.",
       "--no-acceptance": "Disable all acceptance criteria, including command and test oracles.",
-    }, examples: ["verify --base main --criteria criteria.txt --files shipping.cjs --no-review",
+    }, examples: ["verify --local --base main --criteria criteria.txt --files shipping.cjs", "verify --base main --criteria criteria.txt --files shipping.cjs --require evidence,scope,acceptance,test",
       "verify --base main --task T1 --files 'src/**' --files 'tests/**' --author fake:fake-1 --json", "verify --base main --baseline baseline.json --record run-example --no-review --no-acceptance",
       "verify --record run-example --task T1 --base <owed-base> --supersede <check-id> --author human --reviewer <adapter:model>",
       "verify --record run-example --task T1 --base <owed-base> --reviewer <adapter:model>"],

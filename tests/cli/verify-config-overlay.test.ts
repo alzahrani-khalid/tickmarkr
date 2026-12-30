@@ -261,11 +261,11 @@ test("test: verify without an overlay keeps its present result", async () => {
   const result = await verify([...args, "--no-review"], repo);
   const doc = report(result);
   expect(Object.keys(doc)).toEqual([
-    "testIntent", "testProof", "base", "head", "mergeBase", "green", "artifactPath", "artifactSha256", "artifactAvailability", "results",
+    "testIntent", "testProof", "base", "head", "mergeBase", "verdict", "green", "notRun", "artifactPath", "artifactSha256", "artifactAvailability", "results",
   ]);
   expect(doc).toMatchObject({ base, head, mergeBase: base, green: true, artifactAvailability: "available" });
   const artifact = JSON.parse(readFileSync(doc.artifactPath, "utf8"));
-  expect(Object.keys(artifact)).toEqual(["testIntent", "testProof", "base", "head", "mergeBase", "green", "files", "criteria", "gateRows", "reviewFindings"]);
+  expect(Object.keys(artifact)).toEqual(["testIntent", "testProof", "base", "head", "mergeBase", "verdict", "green", "notRun", "files", "criteria", "gateRows", "reviewFindings"]);
   expect(artifact.gateRows).toEqual(doc.results);
   const plain = await verify(["--no-review"], repo);
   expect(plain.code, plain.out).toBe(0);

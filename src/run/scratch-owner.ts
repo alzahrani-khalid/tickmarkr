@@ -6,6 +6,7 @@ import { qualifiedId } from "../board/host.js";
 import { checkoutIncarnation, gitSync, isGiven, rawGitBytes } from "./git.js";
 import { trustedCommonDir } from "./git-trust.js";
 import { readHostIdentity } from "./host-identity.js";
+import { isGivenCopy, isGivenModule } from "./local-files.js";
 import { isPidLive, localReader } from "./lock.js";
 
 export type ScratchKind = "baseline-recapture" | "focused-checkout" | "tip-verify" | "candidate-verify" | "verify-base";
@@ -58,8 +59,9 @@ export function readOnlyGit(dir: string, ...args: string[]): string {
 /** The installed packages that the harness gave this folder of the checkout, and nothing else. */
 const given = (repo: string, dir: string, folder: string): boolean => { try { return isGiven(repo, dir, folder); } catch { return false; } };
 
-/** Git status includes ignored files. Only the harness's dependency links
- * are disposable. A link target is never traversed or counted. */
+/** Git status includes ignored files. Only the harness's dependency links and
+ * its copies of the main checkout's ignored files are disposable. A link target
+ * is never traversed or counted. */
 export function checkoutChanges(repo: string, dir: string): string[] {
   const status = readOnlyGit(dir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching");
   const rows: string[] = [];
@@ -69,6 +71,7 @@ export function checkoutChanges(repo: string, dir: string): string[] {
     if (!row) continue;
     const [, modules] = /^(?:!!|\?\?) ((?:.+\/)?node_modules)\/?$/.exec(row) ?? [];
     if (modules !== undefined && given(repo, dir, modules.slice(0, -"/node_modules".length))) continue;
+    if (row.startsWith("!! ") && isGivenCopy(dir, row.slice(3))) continue;
     rows.push(row);
     if (/[RC]/.test(row.slice(0, 2))) ++i;
   }
@@ -120,7 +123,7 @@ export function assertStoredFiles(repo: string, dir: string, working: string, in
     if (!Buffer.from(text).equals(bytes)) throw changed();
     const map = new Map<string, string>();
     for (const row of text.split("\0").filter(Boolean)) {
-      const match = /^(100644|100755|120000) blob ([a-f0-9]{40}|[a-f0-9]{64})\t(.+)$/s.exec(row);
+      const match = /^(?:(?:100644|100755|120000) blob|160000 commit) (?:[a-f0-9]{40}|[a-f0-9]{64})\t.+$/s.test(row) ? /^(\d+) \w+ (\w+)\t(.+)$/s.exec(row) : null;
       if (!match) throw changed();
       map.set(match[3]!, match[1] + " " + match[2]);
     }
@@ -141,6 +144,9 @@ export function assertStoredFiles(repo: string, dir: string, working: string, in
       if (ignored.has(stat.isDirectory() ? path + "/" : path)) continue;
       const blob = tree.get(path);
       if (name === "node_modules" && !blob && given(repo, dir, parent)) continue;
+      // Git says nothing of the files in the folder of a submodule.
+      if (blob?.startsWith("160000 ") && stat.isDirectory() && isGivenModule(repo, dir, path, gitSync)) { tree.delete(path); continue; }
+      if (!blob && isGivenCopy(dir, path)) continue;
       if (stat.isDirectory()) { scan(path); continue; }
       if (!blob) throw changed();
       const [mode, oid] = blob.split(" ");

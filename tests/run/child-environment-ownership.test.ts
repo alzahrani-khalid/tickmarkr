@@ -537,10 +537,10 @@ describe("v2.6.8 T2 closed environment and own-git tables", () => {
       writeFileSync(placeholder, readFileSync(nestedVerify(f.repo, "nested", out), "utf8"));
       exportOperator(op);
       if (censusFails) {
-        // the full process census fails exactly once after the outer runner armed it; every other ps is the real one
+        // the full process census fails twice after the outer runner armed it, for one failure is asked again (v3.1.0); every other ps is the real one
         const bin = join(scriptDir, "bin");
         mkdirSync(bin);
-        writeFileSync(join(bin, "ps"), `#!/bin/sh\nif [ "$1" = eww ] && [ "$2" = -A ] && mv '${arm}' '${arm}.used' 2>/dev/null; then echo 'injected census failure' >&2; exit 1; fi\nexec '${realPs}' "$@"\n`, { mode: 0o755 });
+        writeFileSync(join(bin, "ps"), `#!/bin/sh\nif [ "$1" = eww ] && [ "$2" = -A ] && { mv '${arm}' '${arm}.again' || mv '${arm}.again' '${arm}.used'; } 2>/dev/null; then echo 'injected census failure' >&2; exit 1; fi\nexec '${realPs}' "$@"\n`, { mode: 0o755 });
         vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
       }
 

@@ -60,7 +60,8 @@ function repoWithCommit(head = ""): { repo: string; base: string } {
 }
 
 // Headless: the CLI echoes the brief, prints its harness lines, then each stream line `gap` seconds apart.
-const emit = (lines: readonly string[]) => lines.map((line) => `printf '%s\\n' ${shq(line)} >&2`).join("; ");
+// One printf is one write. One for each line let a check read the first three of them alone (public CI of 2.57.0).
+const emit = (lines: readonly string[]) => `printf '%s\\n' ${lines.map((line) => shq(line)).join(" ")} >&2`;
 const drip = (lines: readonly string[], gap: number) => lines.map((line) => `${emit([line])}; sleep ${gap}`).join("; ");
 // An echoing seat is the LIVE codex stream: the header block and `user` row, the whole brief, the harness lines, the tail.
 class ShellSeat extends FakeAdapter {
@@ -161,7 +162,7 @@ describe("row 417: transport death detection", () => {
   }, 60_000);
 
   test("a reconnect that succeeds in one check and a pane stream whose earlier model lines left the snapshot are never failed fast", async () => {
-    // Three transport lines then model lines, all in the one write a single check reads: never killed, base timeout.
+    // Four transport lines then model lines, all in the one write a single check reads: never killed, base timeout.
     const succeeds = await review(new ShellSeat(`${emit([...times(4, WAITING), ...MODEL])}; sleep 30`), 1_500);
     expect(succeeds.row.meta).toMatchObject({ cause: "timeout" });
     expect(succeeds.ms).toBeGreaterThanOrEqual(1_500);

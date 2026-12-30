@@ -48,7 +48,7 @@ test("a verify bound to the run by record carries its rulings under supersede or
   const graph = validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" },
     tasks: [T("T1", { files: FILES, outOfScope: [OOS] }), T("T2", { files: FILES })] });
   saveGraph(repo, graph);
-  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\n");
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\ngates: { noTests: true }\n");
   writeDoctor(repo, { fake: { installed: true, authed: true, models: ["fake-3"], modelAuth: authedModels(["fake-1", "fake-2"]) } });
   const script = join(makeTestTempDir("rulings-verify-script-"), "script.json");
   writeFileSync(script, JSON.stringify({ tasks: {}, review: { approve: true, issues: [] } }));

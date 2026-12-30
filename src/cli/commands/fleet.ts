@@ -392,7 +392,7 @@ function pickSeat(values: PickValues, cwd: string, adapters: WorkerAdapter[], gl
   const inspection = raw && inspectFleet(cwd, cfg, adapters, raw);
   const health = inspection?.health;
   const excludeVendors = new Set(values["exclude-vendor"] ?? []);
-  const missing = "probe data missing — run tickmarkr doctor first";
+  const missing = "probe data missing — run tickmarkr doctor --probe first";
   const sayAll = (skips: SeatSkip[]) => {
     for (const s of skips) say(`skipped ${s.entry}${s.channel ? ` (${s.channel})` : ""} — ${s.reason}${s.detail ? `: ${s.detail}` : ""}`);
     return skips;
@@ -618,7 +618,7 @@ export async function assembleFleetEditor(
   const cached = reusedHealth ?? (opts.allowStaleCache ? readDoctor(cwd) : null);
   if ((!reuse && !opts.allowStaleCache) || !cached) {
     return {
-      unavailable: "tickmarkr fleet: probe data missing or stale — run `tickmarkr doctor` first, or `tickmarkr fleet` interactively (it asks before a stale-cache probe; --fresh forces one)",
+      unavailable: "tickmarkr fleet: probe data missing or stale — run `tickmarkr doctor --probe` first, or `tickmarkr fleet` interactively (it asks before a stale-cache probe; --fresh forces one)",
     };
   }
 

@@ -137,14 +137,18 @@ describe("tickmarkr verify — standalone gate battery", () => {
     expect(captured(repo)).toBe(false);
   }, 30_000);
 
-  test("verify with no routable review channel refuses without capturing a baseline unless review is disabled, so a refusal that follows a capture fails", async () => {
+  test("verify with no routable review channel runs the tests and says INCOMPLETE, never GREEN, and is GREEN when review is switched off", async () => {
     const repo = repoWithBranch();
     writeDoctor(repo, NO_CHANNEL_DOCTOR);
 
-    await expect(verify([], repo)).rejects.toThrow(/review gate needs at least one authed LLM channel/);
-    expect(captured(repo)).toBe(false);
+    // v3.0.0: what needs no model still says something about the commit. Nobody reviewed it, so it is not GREEN.
+    const nobody = await verify([], repo);
+    expect(nobody.code, nobody.out).toBe(3);
+    expect(nobody.out).toContain("verify INCOMPLETE");
+    expect(nobody.out).toContain("PASS test");
+    expect(nobody.out).toContain("Did not run: review — no model is logged in that may review this.");
 
-    const r = await verify(["--no-review"], repo);  // the same tree, review disabled: nothing to refuse
+    const r = await verify(["--no-review"], repo);  // the same tree, review disabled: nothing is missing
     expect(r.code).toBe(0);
     expect(captured(repo)).toBe(true);
   }, 60_000);
@@ -189,6 +193,7 @@ describe("tickmarkr verify — standalone gate battery", () => {
       removeWorktree: vi.fn(),
       // verify.ts imports test-manifest.ts directly (queue row 300), whose module scope reads this seam list.
       ROUTING_ENV_SEAMS: [],
+      gitSync: vi.fn(() => ({ status: 0, stdout: "", stderr: "" })),
     }));
     vi.doMock("../../src/gates/baseline.js", () => ({
       detectGateCommands: vi.fn(() => ({})),
@@ -323,7 +328,7 @@ describe("tickmarkr verify --record — owed-check discharge (C1)", () => {
       tasks: [T("T1", { files, acceptance }), T("T2", { files: ["*.txt"] })] }));
     graph(["done"]);
     writeDoctor(repo, FAKE_ONLY_DOCTOR);
-    writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\n"); // zero-token seats only
+    writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\ngates: { noTests: true }\n"); // zero-token seats only
     const script = join(makeTestTempDir("tickmarkr-owed-review-"), "script.json");
     writeFileSync(script, JSON.stringify({ tasks: {}, review: { approve: true, issues: [] } }));
     process.env.TICKMARKR_FAKE_SCRIPT = script;
@@ -410,8 +415,8 @@ describe("tickmarkr verify --record — owed-check discharge (C1)", () => {
     // A gate command that commits (a build step landing a "fix") moved the subject: the rows measured
     // another commit than the one the artifact and a discharge would name, so nothing is discharged.
     const config = join(repo, ".tickmarkr", "config.yaml");
-    const zeroTokenConfig = readFileSync(config, "utf8");
-    writeFileSync(config, `${zeroTokenConfig}gates:\n  build: ${JSON.stringify("printf 'fixed\\n' >> b.txt && git commit -qam fix --no-gpg-sign")}\n`);
+    const zeroTokenConfig = readFileSync(config, "utf8").replace("gates: { noTests: true }\n", "");
+    writeFileSync(config, `${zeroTokenConfig}gates:\n  noTests: true\n  build: ${JSON.stringify("printf 'fixed\\n' >> b.txt && git commit -qam fix --no-gpg-sign")}\n`);
     await refused(b.head, ["--task", "T1", "--no-acceptance", "--record", "run-owed-b"], /HEAD moved from/);
     expect(git("rev-parse HEAD")).not.toBe(b.head);
     // ...and that refused build green is not cached under the unfixed tree: repeating verify on the
@@ -423,7 +428,7 @@ describe("tickmarkr verify --record — owed-check discharge (C1)", () => {
     // reuses for b.head — the build runs (and commits) again and the discharge is refused.
     const pidFile = join(makeTestTempDir("tickmarkr-owed-kill-"), "pid");
     const lint = `if [ "$(git rev-parse HEAD~1)" = ${b.head} ] && [ -f ${pidFile} ]; then pid=$(cat ${pidFile}); rm -f ${pidFile}; kill -9 "$pid"; fi`;
-    writeFileSync(config, `${zeroTokenConfig}gates:\n  build: ${JSON.stringify("printf 'fixed\\n' >> b.txt && git commit -qam fix --no-gpg-sign")}\n  lint: ${JSON.stringify(lint)}\n`);
+    writeFileSync(config, `${zeroTokenConfig}gates:\n  noTests: true\n  build: ${JSON.stringify("printf 'fixed\\n' >> b.txt && git commit -qam fix --no-gpg-sign")}\n  lint: ${JSON.stringify(lint)}\n`);
     git(`checkout -q --detach ${b.head}`);
     const killed = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
       (await import("node:fs")).writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
@@ -443,20 +448,20 @@ describe("tickmarkr verify --record — owed-check discharge (C1)", () => {
     const buildsAtHead = () => readFileSync(builds, "utf8").split("\n").filter((l) => l === b.head).length;
     const fix = `git rev-parse HEAD >> ${builds} && printf 'fixed\\n' >> b.txt && git commit -qam fix --no-gpg-sign`;
     const restore = `if [ "$(git rev-parse HEAD~1)" = ${b.head} ]; then git reset -q --hard ${b.head}; fi`;
-    writeFileSync(config, `${zeroTokenConfig}gates:\n  build: ${JSON.stringify(fix)}\n  lint: ${JSON.stringify(restore)}\n`);
+    writeFileSync(config, `${zeroTokenConfig}gates:\n  noTests: true\n  build: ${JSON.stringify(fix)}\n  lint: ${JSON.stringify(restore)}\n`);
     for (const run of [1, 2]) {
       await refused(b.head, ["--task", "T1", "--no-acceptance", "--record", "run-owed-b"], /HEAD moved from/);
       expect(git("rev-parse HEAD")).toBe(b.head); // lint restored the original commit
       expect(git("status --porcelain")).toBe("");
       expect(buildsAtHead()).toBe(run);
     }
-    writeFileSync(config, `${zeroTokenConfig}gates:\n  build: ${JSON.stringify(`${fix} && git reset -q --hard HEAD~1`)}\n`);
+    writeFileSync(config, `${zeroTokenConfig}gates:\n  noTests: true\n  build: ${JSON.stringify(`${fix} && git reset -q --hard HEAD~1`)}\n`);
     for (const run of [3, 4]) {
       await refused(b.head, ["--task", "T1", "--no-acceptance", "--record", "run-owed-b"], /HEAD moved and was restored .*its reflog recorded the move/);
       expect(git("rev-parse HEAD")).toBe(b.head);
       expect(buildsAtHead()).toBe(run);
     }
-    writeFileSync(config, zeroTokenConfig);
+    writeFileSync(config, `${zeroTokenConfig}gates: { noTests: true }\n`);
 
     // The validated integration mapping: the task's own recorded --no-ff merge of the waived series.
     git("checkout -q -B tickmarkr/run-owed-a main");

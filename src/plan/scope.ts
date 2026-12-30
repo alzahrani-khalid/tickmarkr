@@ -192,7 +192,7 @@ export function previewScope(intentFile: string, repoRoot: string, options: { cf
 export function formatScopePreview(preview: ScopePreview): string {
   const candidateLine = preview.candidate
     ? `cached candidate: ${preview.candidate.adapter}:${preview.candidate.model} (installed/authed at last doctor run)`
-    : `cached candidate: unknown (${preview.cached ? "no eligible channel in the doctor cache" : "no doctor cache — run tickmarkr doctor"})`;
+    : `cached candidate: unknown (${preview.cached ? "no eligible channel in the doctor cache" : "no doctor cache — run tickmarkr doctor --probe"})`;
   return [
     `tickmarkr scope --preview ${preview.intentFile}:`,
     candidateLine,

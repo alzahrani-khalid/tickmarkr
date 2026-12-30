@@ -144,7 +144,7 @@ tickmarkr/
 
 **`src/config/`:**
 - Purpose: single seed table + layered override resolution
-- Contains: the `TickmarkrConfig` type, `DEFAULT_CONFIG`, `deepMerge()` (null = tombstone), `loadConfig()`, and the commented YAML template written by `tickmarkr init`
+- Contains: the `TickmarkrConfig` type, `DEFAULT_CONFIG`, `deepMerge()` (null = tombstone), `loadConfig()`, and the commented YAML template written by `tickmarkr init --runs`
 - Key files: `src/config/config.ts`
 
 **`src/drivers/`:**
@@ -224,7 +224,7 @@ tickmarkr/
 
 **Configuration:**
 - `src/config/config.ts`: `DEFAULT_CONFIG` (routing map/floors, adapter tier tables, gate/judge/review/consult/visibility settings) + `loadConfig()` (defaults < `~/.config/tickmarkr/config.yaml` < `.tickmarkr/config.yaml`)
-- `.tickmarkr/config.yaml` / `~/.config/tickmarkr/config.yaml`: the actual files a user edits, seeded by `tickmarkr init` from `configTemplate()`
+- `.tickmarkr/config.yaml` / `~/.config/tickmarkr/config.yaml`: the actual files a user edits, seeded by `tickmarkr init --runs` from `configTemplate()`
 - `tsconfig.json`, `vitest.config.ts`, `package.json`: build/test/package config
 
 **Core Logic:**

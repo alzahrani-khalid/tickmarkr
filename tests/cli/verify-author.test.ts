@@ -24,6 +24,7 @@ function authorRepo(): string {
   writeFileSync(join(repo, "src.txt"), "base\nfeature\n");
   execSync(`${COMMIT} feature`, { cwd: repo });
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks: [T("T1", { files: ["src.txt"] })] }));
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "gates: { noTests: true }\n");
   writeDoctor(repo, {
     fake: { installed: true, authed: true, models: ["fake-1", "fake-2", "fake-3"], modelAuth: authedModels(["fake-1", "fake-2"]) },
     codex: { installed: true, authed: true, models: ["gpt-6.1-sol"], modelsDetectedAt: "2026-10-02T00:00:00.000Z" },
@@ -65,10 +66,11 @@ test("test: production verify resolves an installed unseeded author outside the 
   }
 
   // Configured policy denies fake-2; the outside-pool author excludes fake-1. Nothing remains, and the
-  // author identity neither seats itself nor resurrects the denied seat: review stays unreadable.
-  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "routing:\n  deny:\n    models: [fake:fake-2]\n");
+  // author identity neither seats itself nor resurrects the denied seat: review stays unreadable. v3.0.0: nobody was
+  // there to review, which says nothing about the commit, so the answer is INCOMPLETE and not RED.
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "gates: { noTests: true }\nrouting:\n  deny:\n    models: [fake:fake-2]\n");
   const exhausted = await run("fake:fake-3");
-  expect(exhausted.code, exhausted.out).toBe(2);
+  expect(exhausted.code, exhausted.out).toBe(3);
   const row = reviewRow(exhausted.out);
   expect(row).toMatchObject({ pass: false, meta: { noEligibleReviewer: true, unreadable: true, reviewerFloor: "frontier" } });
   expect(row.details).toContain("no cross-vendor reviewer available");

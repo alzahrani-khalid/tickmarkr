@@ -99,17 +99,17 @@ test("links preserve their targets while unlinked modified and missing shipped f
     registry.writeDoctor(repo, {});
     const relativeSkill = ".agents/skills/tickmarkr-overseer";
     const check = await version(["--check"], undefined, repo).catch((error: Error) => error.message);
-    expect(check).toContain(`unproven ${relativeSkill}/${modifiedRel}; refresh ${relativeSkill}/${modifiedRel} with tickmarkr init --agent --force`);
-    expect(check).toContain(`modified ${relativeSkill}/${modifiedRel}; refresh ${relativeSkill}/${modifiedRel} with tickmarkr init --agent --force`);
-    if (shape !== "scripts") expect(check).toContain(`missing ${relativeSkill}/scripts/watch-panes.sh; refresh ${relativeSkill}/scripts/watch-panes.sh with tickmarkr init --agent --force`);
+    expect(check).toContain(`unproven ${relativeSkill}/${modifiedRel}; refresh ${relativeSkill}/${modifiedRel} with tickmarkr init --agent --runs --force`);
+    expect(check).toContain(`modified ${relativeSkill}/${modifiedRel}; refresh ${relativeSkill}/${modifiedRel} with tickmarkr init --agent --runs --force`);
+    if (shape !== "scripts") expect(check).toContain(`missing ${relativeSkill}/scripts/watch-panes.sh; refresh ${relativeSkill}/scripts/watch-panes.sh with tickmarkr init --agent --runs --force`);
     else expect(check).not.toContain(`missing ${relativeSkill}/scripts/`);
     expect(check).not.toContain(`move ${relativeSkill}/${modifiedRel} out of the skill directory`);
-    const skipped = await runInit(repo, "--agent");
+    const skipped = await runInit(repo, "--agent", "--runs");
     expect(skipped).toContain(`skipped existing ${join(dir, "SKILL.md")}`);
     expect(skipped).toContain(`kept ${linkPath} (symbolic link)`);
     expect(readFileSync(modified, "utf8")).toBe(edited);
     if (shape !== "scripts") expect(existsSync(missing)).toBe(false);
-    const refreshed = await runInit(repo, "--agent", "--force");
+    const refreshed = await runInit(repo, "--agent", "--runs", "--force");
     expect(refreshed).toContain(`overwrote ${modified}`);
     expect(refreshed).toContain(`kept ${linkPath} (symbolic link)`);
     expect(refreshed).not.toContain(`overwrote ${linkPath}`);
@@ -148,7 +148,7 @@ test.skipIf(!tagged("v2.8.1"))("pristine earlier installs keep their complete ow
       for (const dir of dirs) for (const [path, bytes] of Object.entries(files)) put(dir, path, bytes);
       const before = dirs.map(snapshot);
       registry.writeDoctor(repo, {});
-      const out = await runInit(repo, "--agent", "--docs", ...(mode === "forced" ? ["--force"] : []));
+      const out = await runInit(repo, "--agent", "--runs", "--docs", ...(mode === "forced" ? ["--force"] : []));
       expect(question).toHaveBeenCalledTimes(interactive ? dirs.length : 0);
       for (const [i, dir] of dirs.entries()) {
         if (refreshed) {
@@ -159,10 +159,8 @@ test.skipIf(!tagged("v2.8.1"))("pristine earlier installs keep their complete ow
           expect(snapshot(dir), mode).toEqual(before[i]);
           expect(out).not.toContain(`removed leftover ${join(dir, retired)}`);
           expect(out).toContain(`skipped existing ${join(dir, "SKILL.md")}`);
-          const path = `${[".agents", ".claude"][i]}/skills/${name}`;
-          await expect(version(["--check"], undefined, repo)).rejects.toThrow(
-            `leftover ${path}/${retired}; refresh ${path} with tickmarkr init --agent --force to remove ${path}/${retired}`,
-          );
+          // v3.0.0: what a release wrote, whole, is no drift. An old loop skill asks this before each run, and would be sent to rewrite itself.
+          expect(await version(["--check"], undefined, repo)).toContain("installed guidance matches");
         }
       }
       // A skipped refresh must leave the same complete snapshot removable later.
@@ -202,7 +200,7 @@ test.skipIf(!tagged(RETIRED_SCRIPT_TAG, "v2.8.8"))("test: an agent init in a con
     const autoDir = join(repo, ".agents/skills/tickmarkr-auto");
     cpSync(join(ROOT, "skills/tickmarkr-auto"), autoDir, { recursive: true });
     put(autoDir, retired, released);
-    const out = await runInit(repo, "--agent", ...(older ? ["--force"] : []));
+    const out = await runInit(repo, "--agent", "--runs", ...(older ? ["--force"] : []));
     expect(existsSync(join(dir, retired))).toBe(false);
     expect(out).toContain(`removed leftover ${join(dir, retired)}`);
     for (const path of ["user.txt", "scripts/user-copy.sh"]) {
@@ -221,7 +219,7 @@ test.skipIf(!tagged(RETIRED_SCRIPT_TAG, "v2.8.8"))("test: an agent init in a con
     } else expect(out).toContain(`kept ${join(dir, modifiedShipped)} (unproven)`);
     if (older) expect(readFileSync(join(dir, "SKILL.md"))).toEqual(readFileSync(join(ROOT, "skills/tickmarkr-overseer/SKILL.md")));
     put(dir, retired, "modified retired script\n");
-    const modifiedOut = await runInit(repo, "--agent", "--force");
+    const modifiedOut = await runInit(repo, "--agent", "--runs", "--force");
     expect(readFileSync(join(dir, retired), "utf8")).toBe("modified retired script\n");
     expect(modifiedOut).toContain(`kept ${join(dir, retired)} (unproven)`);
     expect(readFileSync(join(dir, modifiedShipped))).toEqual(readFileSync(join(ROOT, "skills/tickmarkr-overseer", modifiedShipped)));
@@ -266,7 +264,7 @@ test("test: an agent init deletes a retired skill directory whose tree equals on
     // Queue row 244 (D-2141; D-2152): fixture-only repair; reuse empty discovery
     // instead of repeating unrelated host probes for every ownership case.
     registry.writeDoctor(repo, {});
-    const out = await runInit(repo, "--agent", "--force");
+    const out = await runInit(repo, "--agent", "--runs", "--force");
     if (item.remove) {
       expect(existsSync(dir), item.label).toBe(false);
       expect(out).toContain(`removed leftover ${dir}`);
@@ -280,7 +278,7 @@ test("test: an agent init deletes a retired skill directory whose tree equals on
 
 test("test: with a linked host-root ancestor, a linked skills root, a linked reserved skill directory, a linked shipped skill file and a linked shipped scripts directory whose targets hold stale copies, a nested link and dangling links, an agent init, a force refresh and an init remove, each run in its own child process, exit normally, write and delete nothing through any link, keep every link and its target and every external tree byte for byte, and note each link, so a copy, sweep or removal that follows, replaces or aborts on a link fails", () => {
   const loader = pathToFileURL(join(ROOT, "node_modules/tsx/dist/loader.mjs")).href;
-  for (const action of [["--agent"], ["--agent", "--force"], ["--remove"]]) {
+  for (const action of [["--agent", "--runs"], ["--agent", "--runs", "--force"], ["--remove"]]) {
     for (const shape of ["ancestor", "skills", "skill", "file", "scripts", "nested", "dangling-root", "dangling-skill", "dangling-file", "dangling-scripts"]) {
       const repo = makeRepo({ "keep.txt": "consumer\n" });
       const external = makeTestTempDir("external-skill-");

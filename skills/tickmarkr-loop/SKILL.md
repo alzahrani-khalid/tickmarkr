@@ -103,7 +103,7 @@ Before starting, on every host including a plain one (herdr, Orca or neither), r
 Before `tickmarkr compile` or `tickmarkr run`:
 
 1. Run `tickmarkr version --check` and **stop immediately on a non-zero exit**. Report the mismatch; never proceed-and-hope.
-2. In a consumer repository, it compares installed agent guidance with this binary's packaged block and skills, never the app's manifest version. Refresh drifted guidance with `tickmarkr init --agent --force`.
+2. In a consumer repository, it compares installed agent guidance with this binary's packaged block and skills, never the app's manifest version. Refresh drifted guidance with `tickmarkr init --agent --runs --force`.
 3. Only in the tickmarkr source repository (`package.json` named `tickmarkr`), the check compares its version with the binary. If the binary and repository do not **agree on the entire version** (including the patch; e.g. binary `2.1.0` vs repo `2.1.1`), **stop immediately** and tell the operator to update the global install (`npm i -g tickmarkr@latest`), or to install this repository's build as a REAL COPY — `npm pack`, then `npm i -g ./<tarball>`. Do not compile, plan, or run on hope.
    > **Never `npm i -g .` or link the checkout.** A later build can replace the binary during a run. Compare the resolved global and repository files, not version strings alone.
 

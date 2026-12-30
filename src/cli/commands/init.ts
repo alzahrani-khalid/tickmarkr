@@ -25,6 +25,7 @@ import { readinessCard } from "./init-card.js";
 import { loadFleetSource } from "../../fleet/load.js";
 import { fleetScreenLoop } from "./fleet-screen.js";
 import { SHIPPED_DIGESTS, SHIPPED_SNAPSHOTS } from "../shipped-skill-files.js";
+import { SHIPPED_BLOCKS } from "../shipped-blocks.js";
 import { askArtificialAnalysisKey, type AskKeyOptions } from "../ask-keys.js";
 import { confirmed } from "../confirm.js";
 
@@ -39,7 +40,7 @@ const ENVIRONMENTS_FOOTER = [
   "  herdr app — visible hc terminals in task tabs beside ORCH — auto picks it after herdr when HC_TERMINAL_ID and HC_TERMINAL_SOCKET are set; outside one pass --driver herdr-app (a config driver: herdr-app is refused off its host)",
   "  orca — visible terminals in the Orca app — auto picks it inside an Orca terminal after herdr and the Herdr app and before subprocess; outside one pass --driver orca (a config driver: orca is refused off its host) · https://onorca.dev",
   "  rex — a tab per worker in your Rex session (per judge and reviewer too with visibility.llm: pane), opened without taking your focus — auto picks it inside a Rex pane after Orca; a Rex that cannot be driven runs headless and says why (a config driver: rex is refused off its host)",
-  "  claude code — tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (no herdr, Orca or Rex) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain",
+  "  claude code — tickmarkr init --agent --runs installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively; in Claude Desktop's Code tab (no herdr, Orca or Rex) one single-tier session runs the loop on the headless subprocess driver, watched with tickmarkr status --watch --plain",
   "  anywhere — no herdr, Herdr app, Orca or Rex terminal? same fail-closed gates, headless subprocess driver",
 ].join("\n");
 
@@ -83,31 +84,28 @@ function nextSteps(cwd: string, scaffoldedSpec: string): string {
 
 const visual = () => process.stdout.isTTY === true && process.env.NO_COLOR === undefined;
 
-const AGENT_SKILLS = ["tickmarkr-loop", "tickmarkr-auto", "tickmarkr-overseer"];
+/** v3.0.0: what a project gets. The others drive runs, and are installed only where someone asks for them (`--runs`). */
+export const CHECK_SKILL = "tickmarkr-verify";
+const AGENT_SKILLS = [CHECK_SKILL, "tickmarkr-loop", "tickmarkr-auto", "tickmarkr-overseer"];
 const DOCS_BEGIN = "<!-- tickmarkr:agent-docs begin -->";
 const DOCS_END = "<!-- tickmarkr:agent-docs end -->";
 const AGENT_DOCS = `${DOCS_BEGIN}
 ## tickmarkr
 
-tickmarkr compiles repository specs into isolated, independently verified agent work.
+tickmarkr checks what was committed, from outside the session that wrote it.
 
-### Invariants
-
-- Never run two tickmarkr runs in the same repository concurrently.
-- Never let tickmarkr merge work to main; new runs consolidate on \`tickmarkr/<runId>\`.
-- Do not edit compiled graphs to force outcomes; fix source specs and recompile.
-- Gates verify commits, diffs, acceptance criteria, and reviews independently — never trust a worker's completion claim.
-- Treat missing or unparseable machine results and verdicts as failures.
-- Before \`tickmarkr compile\` or \`tickmarkr run\`, run \`tickmarkr version --check\` and stop on a non-zero exit.
-- A run is green only when run-end is not fatal, every bucket but done is empty, tip verify did not fail and current \`tickmarkr status\` reads outstanding 0; the loop skill holds the full rule.
-- Drive runs through the \`tickmarkr-loop\` skill (one spec) or the \`tickmarkr-auto\` skill (several specs); they carry the role check, the live-run check, verified handoffs and the green rule. Supervise a run with the \`tickmarkr-overseer\` skill.
+- After you commit, and before you say that work is done, run \`tickmarkr verify --local --base <target branch>\`. The \`tickmarkr-verify\` skill says how to name the allowed files and the criteria.
+- GREEN (exit 0): every check that was asked for ran and passed. RED (2): one failed. INCOMPLETE (3): one did not run, so the commit is not checked. Report the word, the commit and what did not run.
+- Never weaken a test, a criterion, the test command or the settings of tickmarkr to get GREEN.
+- Never merge because the answer is GREEN. The user decides.
+- Only where this project uses \`tickmarkr run\`: drive a run through the \`tickmarkr-loop\` skill, never two at once, and never edit a compiled graph.
 ${DOCS_END}
 `;
 
 // Every applicable host location gets the skills, each paired with its own repository guidance
 // file: codex discovers .agents/skills + AGENTS.md (always applicable); claude discovers
 // .claude/skills + CLAUDE.md (applicable when the repo already shows claude usage).
-const hostTargets = (cwd: string) => {
+export const hostTargets = (cwd: string) => {
   const targets = [{ skillsDir: join(cwd, ".agents", "skills"), docPath: join(cwd, "AGENTS.md") }];
   if (entryStat(join(cwd, ".claude")) || entryStat(join(cwd, "CLAUDE.md")))
     targets.push({ skillsDir: join(cwd, ".claude", "skills"), docPath: join(cwd, "CLAUDE.md") });
@@ -132,17 +130,17 @@ function installHostTargets(cwd: string, env: NodeJS.ProcessEnv) {
     ...(reason ? [{ host: "claude", skillsDir: join(cwd, ".claude", "skills"), docPath: join(cwd, "CLAUDE.md"), reason }] : []),
   ];
 }
-const packagedSkillDir = (skill: string) => fileURLToPath(new URL(`../../../skills/${skill}`, import.meta.url));
+export const packagedSkillDir = (skill: string) => fileURLToPath(new URL(`../../../skills/${skill}`, import.meta.url));
 
 // Queue row 244 (D-2141; D-2152): lstat, including dangling links, at every step from
 // the consumer boundary. Never inspect a descendant through a linked host ancestor.
-const entryStat = (path: string) => {
+export const entryStat = (path: string) => {
   try { return lstatSync(path); } catch (error) {
     if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined;
     throw error;
   }
 };
-function guidanceLink(cwd: string, path: string): string | undefined {
+export function guidanceLink(cwd: string, path: string): string | undefined {
   let at = resolve(cwd);
   if (entryStat(at)?.isSymbolicLink()) return at;
   for (const part of relative(cwd, path).split(sep).filter(Boolean)) {
@@ -151,7 +149,7 @@ function guidanceLink(cwd: string, path: string): string | undefined {
   }
   return undefined;
 }
-const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const parentDirs = (files: string[]) => {
   const dirs = new Set<string>();
   for (const file of files) {
@@ -317,6 +315,14 @@ export function skillDrift(cwd: string): SkillDrift[] {
 // superseded preflight rules (patch-version drift tolerated, a machine-wide process match required)
 // through the very release that fixed the tracked copy, and a consultation was launched under the stale
 // text with nobody able to see it. Same rule as skillDrift: a doc that was never written is not drift.
+// v3.0.0: a block of an earlier release is no drift. It says how to drive runs, which still work, and an agent that follows it must not be
+// sent to rewrite it in the middle of one. `clean --setup` offers to replace it.
+export const BLOCK = new RegExp(
+  `<!-- (?:tickmarkr|${LEGACY_PREFIX}):agent-docs begin -->[\\s\\S]*?`
+  + `<!-- (?:tickmarkr|${LEGACY_PREFIX}):agent-docs end -->`,
+);
+export const currentBlock = AGENT_DOCS.trimEnd();
+export const releasedBlock = (text: string): boolean => SHIPPED_BLOCKS.includes(digest(text));
 export const docsDrift = (cwd: string): string[] =>
   hostTargets(cwd).map(({ docPath }) => docPath).filter((docPath) => {
     if (guidanceLink(cwd, docPath) || !entryStat(docPath)?.isFile()) return false;
@@ -325,7 +331,8 @@ export const docsDrift = (cwd: string): string[] =>
     if (begin < 0) return false; // no block installed here — --docs writes one, that is not drift
     const end = current.indexOf(DOCS_END, begin);
     if (end < 0) return true; // a truncated block is stale by definition
-    return current.slice(begin, end + DOCS_END.length) !== AGENT_DOCS.trimEnd();
+    const block = current.slice(begin, end + DOCS_END.length);
+    return block !== currentBlock && !releasedBlock(block);
   });
 
 export function installedAgentGuidance(cwd: string): string[] {
@@ -374,7 +381,8 @@ function gitTracked(cwd: string, path: string): boolean {
   return gitSync(cwd, ["ls-files", "--error-unmatch", "--", rel]).status === 0;
 }
 
-async function installAgentFiles(cwd: string, force: boolean, docs: boolean, notes: string[], env: NodeJS.ProcessEnv): Promise<void> {
+/** Without `runs`: the checking skill and, where there is none yet, the block. Nothing that is there already is changed or removed. */
+async function installAgentFiles(cwd: string, force: boolean, docs: boolean, notes: string[], env: NodeJS.ProcessEnv, runs: boolean): Promise<void> {
   const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true;
   let prompt: Interface | undefined;
   const confirm = async (question: string) => {
@@ -389,11 +397,11 @@ async function installAgentFiles(cwd: string, force: boolean, docs: boolean, not
   };
 
   try {
-    const deferred = sweepAgentLeftovers(cwd, false, notes);
+    const deferred = runs ? sweepAgentLeftovers(cwd, false, notes) : [];
     const drift = skillDrift(cwd);
     for (const { host, skillsDir, docPath, reason } of installHostTargets(cwd, env)) {
       let receivedSkills = false;
-      for (const skill of AGENT_SKILLS) {
+      for (const skill of runs ? AGENT_SKILLS : [CHECK_SKILL]) {
         const dest = join(skillsDir, skill, "SKILL.md");
         const dir = join(skillsDir, skill);
         // Queue row 244 (D-2141; D-2152): a linked SKILL.md exempts only itself;
@@ -457,16 +465,13 @@ async function installAgentFiles(cwd: string, force: boolean, docs: boolean, not
       // ever said "kept", with no lever — not even --force, which IS honoured for skills above. So
       // the block was write-once and every later improvement reached new repos only. Under --force,
       // replace the marked region in place and leave every human-authored line outside it untouched.
-      const marked = new RegExp(
-        `<!-- (?:tickmarkr|${LEGACY_PREFIX}):agent-docs begin -->[\\s\\S]*?`
-        + `<!-- (?:tickmarkr|${LEGACY_PREFIX}):agent-docs end -->`,
-      );
-      if (marked.test(current)) {
-        if (force) {
-          writeFileSync(docPath, current.replace(marked, AGENT_DOCS.trimEnd()));
+      if (BLOCK.test(current)) {
+        if (current.includes(currentBlock)) notes.push(`kept current tickmarkr agent docs in ${docPath}`);
+        else if (force && runs) {
+          writeFileSync(docPath, current.replace(BLOCK, () => currentBlock));
           notes.push(`refreshed tickmarkr agent docs in ${docPath}`);
         } else {
-          notes.push(`kept existing tickmarkr agent docs in ${docPath}; pass --force to refresh them`);
+          notes.push(`kept existing tickmarkr agent docs in ${docPath}; ${runs ? "pass --force to refresh them" : "tickmarkr clean --setup shows what would replace them"}`);
         }
       } else if (docs || await confirm(`Append tickmarkr agent docs to ${docPath}?`)) {
         appendFileSync(docPath, `${current ? current.endsWith("\n") ? "\n" : "\n\n" : ""}${AGENT_DOCS}`);
@@ -543,7 +548,7 @@ function removeGit(cwd: string, args: string[]): string {
 /** A trust refusal is never one of the --remove path's fail-open answers. */
 const rethrowRefusal = (error: unknown): void => { if (error instanceof GitTrustRefusal) throw error; };
 
-function isLinkedWorktree(cwd: string): boolean {
+export function isLinkedWorktree(cwd: string): boolean {
   try {
     const gitDir = removeGit(cwd, ["rev-parse", "--git-dir"]).trim();
     const gitCommonDir = removeGit(cwd, ["rev-parse", "--git-common-dir"]).trim();
@@ -651,17 +656,13 @@ function handleRemove(cwd: string): string {
   sweepAgentLeftovers(cwd, true, notes);
 
   // 4. Delete marker-bounded guidance block in AGENTS.md and CLAUDE.md leaving every byte outside identical
-  const marked = new RegExp(
-    `<!-- (?:tickmarkr|${LEGACY_PREFIX}):agent-docs begin -->[\\s\\S]*?`
-    + `<!-- (?:tickmarkr|${LEGACY_PREFIX}):agent-docs end -->`,
-  );
   for (const doc of ["AGENTS.md", "CLAUDE.md"]) {
     const docPath = join(cwd, doc);
     const linked = guidanceLink(cwd, docPath);
     if (linked) { notes.push(keptLink(linked)); continue; }
     if (entryStat(docPath)?.isFile()) {
       const current = readFileSync(docPath, "utf8");
-      const m = current.match(marked);
+      const m = current.match(BLOCK);
       if (m && m.index !== undefined) {
         const before = current.slice(0, m.index);
         const after = current.slice(m.index + m[0].length);
@@ -770,6 +771,7 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
     options: {
       "global-dir": { type: "string" },
       agent: { type: "boolean" },
+      runs: { type: "boolean" },
       force: { type: "boolean" },
       docs: { type: "boolean" },
       fresh: { type: "boolean" },
@@ -786,6 +788,21 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
   // Refuse redirected linked-worktree metadata before discovery can launch a child.
   // All later operator git goes through gitSync's guarded, forced-last entry.
   assertGitTrust(cwd);
+  // To check commits a project needs no config, no spec and no model, so nothing asks for them here.
+  if (values.agent && !values.runs) {
+    const notes: string[] = [];
+    await installAgentFiles(cwd, values.force ?? false, values.docs ?? false, notes, env, false);
+    const { oldSetup } = await import("../old-setup.js");
+    if (oldSetup(cwd).some(({ action }) => action !== "add" && action !== "keep")) notes.push("Old setup found. See what 3.0.0 would replace: tickmarkr clean --setup");
+    // What would leave the first check without an answer is worth knowing now. That something is not committed yet is not.
+    const { localChecks } = await import("../local-doctor.js");
+    const { defaultBase } = await import("../repository-gap.js");
+    // A first repository on another branch than main has no base to find: the branch that it is on now is the one that work goes into.
+    const found = await defaultBase(cwd), base = gitSync(cwd, ["rev-parse", "--verify", "--quiet", found]).status === 0 ? found : gitSync(cwd, ["branch", "--show-current"]).stdout.trim() || found;
+    const gaps = (await localChecks(cwd, values["global-dir"])).filter(({ verdict, name }) => verdict === "warn" && !["commit", "base", "old setup", "local-files"].includes(name));
+    return [...notes, ...gaps.map(({ name, detail }) => `look at: ${name} — ${detail}`),
+      `next: commit a change on a branch, then run tickmarkr verify --local --base ${gaps.some(({ name }) => name === "repository") ? "<target branch>" : base}`].join("\n");
+  }
   const gdir = values["global-dir"] ?? globalConfigDir();
   mkdirSync(gdir, { recursive: true });
   const notes: string[] = [];
@@ -850,12 +867,12 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
     const evidence = agentSkillEvidence(cwd);
     notes.push(...evidence.links.map(keptLink));
     for (const skill of evidence.skills) {
-      if (!skill.current && skill.removable) notes.push(`leftover ${skill.dir}; run tickmarkr init --agent to remove it`);
-      notes.push(...skill.leftovers.map((path) => `leftover ${path}; run tickmarkr init --agent${skill.removable ? " --force" : ""} to remove it`));
+      if (!skill.current && skill.removable) notes.push(`leftover ${skill.dir}; run tickmarkr clean --setup to see it, and with --apply to move it away`);
+      notes.push(...skill.leftovers.map((path) => `leftover ${path}; run tickmarkr clean --setup to see it, and with --apply to move it away`));
       notes.push(...skill.unproven.map((path) => `kept ${path} (unproven)`));
     }
     for (const d of skillDrift(cwd)) {
-      notes.push(`stale ${join(d.dir, "SKILL.md")} — ${describeDrift(d)}; run tickmarkr init --agent --force to refresh it`);
+      notes.push(`stale ${join(d.dir, "SKILL.md")} — ${describeDrift(d)}; run tickmarkr init --agent${d.skill === CHECK_SKILL ? "" : " --runs"} --force to refresh it`);
     }
   }
   // Same reasoning, one layer up — and the refresh command is `--agent --force`, the same one the skill
@@ -864,7 +881,7 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
   // would send the reader to a flag that silently does nothing for the case they are in.
   if (!(values.agent && values.force)) {
     for (const docPath of docsDrift(cwd)) {
-      notes.push(`stale ${docPath} — its tickmarkr guidance block does not match this version; run tickmarkr init --agent --force to refresh it`);
+      notes.push(`stale ${docPath} — its tickmarkr guidance block does not match this version, or any earlier one; run tickmarkr init --agent --runs --force to refresh it`);
     }
   }
 
@@ -895,7 +912,7 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
       writeFileSync(repoConfigPath, renderedConfig);
       notes.push(`wrote ${repoConfigPath}`);
       if (wizard.installSkills) {
-        await installAgentFiles(cwd, values.force ?? false, wizard.installDocs || (values.docs ?? false), notes, env);
+        await installAgentFiles(cwd, values.force ?? false, wizard.installDocs || (values.docs ?? false), notes, env, true);
       }
     } else {
       writeFileSync(repoConfigPath, configTemplate());
@@ -947,12 +964,12 @@ export async function init(argv: string[], cwd = process.cwd(), io: InitIO = {})
     }));
   }
 
-  if (values.agent) await installAgentFiles(cwd, values.force ?? false, values.docs ?? false, notes, env);
+  if (values.agent) await installAgentFiles(cwd, values.force ?? false, values.docs ?? false, notes, env, true);
   const gap = await repositoryGap(cwd);
   const next = `${gap ? `next: ${gap}. Then: ` : "next: "}${nextSteps(cwd, SCAFFOLD_SPEC).replace(/^next:\s*/, "")}`;
   // Queue row 243 (D-2141; D-2152): explain skipped guidance after next steps on either surface.
   const guidedSetupHint = !interactive && !values.yes
-    ? "guided setup skipped (no interactive terminal): run `! tkr init` yourself, or in a visible pane"
+    ? "guided setup skipped (no interactive terminal): run `! tkr init --runs` yourself, or in a visible pane"
     : null;
   if (!visual()) return [...notes, ...(doc ? [doc] : []), ...card, next, ...(guidedSetupHint ? [guidedSetupHint] : []), ENVIRONMENTS_FOOTER].join("\n");
 

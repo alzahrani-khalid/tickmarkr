@@ -159,7 +159,7 @@ describe("Herdr app host — contract H and E (queue row 340; D-2180)", () => {
     expect(f.calls()).toEqual([]);
     // The declared host guidance states that same rule: --driver selects a host-specific driver elsewhere, and a config
     // line naming one is refused off its host — never recommended there as a way in.
-    for (const doc of ["README.md", "docs/codebase/INTEGRATIONS.md"]) {
+    for (const doc of ["docs/runs.md", "docs/codebase/INTEGRATIONS.md"]) {
       const text = readFileSync(join(ROOT, doc), "utf8").replace(/\s+/g, " ");
       expect(text, doc).toContain("Outside a Herdr app terminal, select it with `--driver herdr-app`.");
       expect(text, doc).toMatch(/A config `driver: herdr-app` .{0,160}on any other host .{0,60}refuse/);

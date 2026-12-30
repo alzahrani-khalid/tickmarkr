@@ -65,6 +65,8 @@ const EXPECTED_EXCLUDED_PATHS = [
   "scripts/export-public.sh",
   "scripts/verify-export.sh",
   "scripts/verify-export-linux.sh",
+  "scripts/short-proof.sh",
+  "tests/scripts/short-proof.test.ts",
   "tests/scripts/verify-export.test.ts",
   "scripts/check-analysis.mjs",
   "scripts/atlas.mjs",

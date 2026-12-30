@@ -160,7 +160,7 @@ describe("init --remove (OBS-1029)", () => {
     const globalBytes = readFileSync(globalConfigPath);
 
     // Step 1: run init --agent --docs
-    await init(["--global-dir", globalDir, "--agent", "--docs", "--yes"], repo);
+    await init(["--global-dir", globalDir, "--agent", "--runs", "--docs", "--yes"], repo);
 
     // Verify scaffolding happened
     const stateDir = tickmarkrDir(repo);
@@ -260,7 +260,7 @@ describe("init --remove (OBS-1029)", () => {
 
     const globalDir = join(root, "global");
     mkdirSync(globalDir, { recursive: true });
-    await init(["--global-dir", globalDir, "--agent", "--docs", "--yes"], repo);
+    await init(["--global-dir", globalDir, "--agent", "--runs", "--docs", "--yes"], repo);
 
     // Add a registered worktree
     const base = await gitHead(repo);
@@ -423,7 +423,7 @@ describe("init --remove (OBS-1029)", () => {
     const root = makeTestTempDir("tickmarkr-init-remove-unregfail-");
     const repo = makeWorkspaceRepo(root, { "CLAUDE.md": "# Claude\n" });
     const globalDir = join(root, "global");
-    await init(["--global-dir", globalDir, "--agent", "--docs", "--yes"], repo);
+    await init(["--global-dir", globalDir, "--agent", "--runs", "--docs", "--yes"], repo);
     const base = await gitHead(repo);
     const wtPath = await createWorktree(repo, "tickmarkr/run-fail--T1", base);
     const stateDir = tickmarkrDir(repo);

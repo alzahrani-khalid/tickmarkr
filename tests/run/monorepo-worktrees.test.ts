@@ -112,15 +112,14 @@ test("before the gates every link stands as it belongs again, and a package that
   expect(existsSync(join(away, "node_modules"))).toBe(false);
 });
 
-test("a folder with a node_modules of its own has it in a worktree, and a project of one package keeps the one link", () => {
+test("a folder with a node_modules of its own has it in a worktree, and what empties the folder of a worktree empties nothing in the main checkout", () => {
   const repo = realpathSync(makeRepo({ ".gitignore": "node_modules/\n", "package.json": "{}", "frontend/package.json": "{}", "docs/package.json": "{}" })), worktree = join(realpathSync(makeTestTempDir("folders-")), "task");
   put(repo, { "node_modules/.package-lock.json": "{}", "node_modules/tool/index.js": "module.exports = 'root';\n", "frontend/node_modules/tool/index.js": "module.exports = 'frontend';\n" });
   git(repo, "worktree", "add", "-q", "--detach", worktree, "HEAD");
   expect(linkNodeModules(repo, worktree)).toBe(true);
   expect([node(worktree, "require('tool')"), node(join(worktree, "frontend"), "require('tool')"), node(join(worktree, "docs"), "require('tool')")]).toEqual(["root", "frontend", "root"]);
-  expect(lstatSync(join(worktree, "node_modules")).isSymbolicLink()).toBe(true);
+  expect(lstatSync(join(worktree, "node_modules")).isSymbolicLink()).toBe(false);
   expect(worktreeLayoutContract(worktree)).toContain(WORKTREE_LAYOUT_CONTRACT);
-  expect(worktreeLayoutContract(worktree)).not.toContain("folder of such symlinks");
   expect(git(worktree, "status", "--porcelain", "--untracked-files=all")).toBe("");
 });
 
@@ -221,7 +220,7 @@ test.each([["hoisted", hoisted], ["stored", stored]] as const)("what is installe
   linkNodeModules(repo, worktree);
   expect(rows(repo).length).toBeGreaterThan(2);
   expect(rows(worktree)).toEqual(rows(repo));
-  if (install === stored) expect(["plain@1", "@s+other@1", "adapter@1", "user@1"].map((id) => lstatSync(join(worktree, "node_modules/.pnpm", id)).isSymbolicLink())).toEqual([true, true, false, false]);
+  if (install === stored) expect(["plain@1", "@s+other@1", "adapter@1", "user@1"].map((id) => lstatSync(join(worktree, "node_modules/.pnpm", id)).isSymbolicLink())).toEqual([false, false, false, false]);
 });
 
 test("a copy that was replaced by a link, to the main checkout or to another worktree, is refused", () => {
@@ -454,7 +453,7 @@ const CHECK = "const all = [require('core'), require('adapter')].join(); if (all
 
 test("verify measures a monorepo at its base and in the change, and a broken package is red in the one that uses it", async () => {
   const { repo } = monorepo(hoisted), check = "node packages/app/check.cjs";
-  put(repo, { "packages/app/check.cjs": CHECK, ".tickmarkr/config.yaml": `gates:\n  build: ${check}\n` });
+  put(repo, { "packages/app/check.cjs": CHECK, ".tickmarkr/config.yaml": `gates:\n  build: ${check}\n  noTests: true\n` });
   git(repo, "add", "packages");
   git(repo, "commit", "-q", "--no-gpg-sign", "-m", "check");
   git(repo, "checkout", "-q", "-b", "feature");

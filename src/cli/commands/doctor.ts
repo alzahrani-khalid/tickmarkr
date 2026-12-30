@@ -7,7 +7,8 @@ import { spawnSync } from "node:child_process";
 import { Script } from "node:vm";
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { extname, join, normalize, resolve } from "node:path";
-import { detectGateCommands, detectPackageManager, turboContinueFindings } from "../../gates/baseline.js";
+import { detectGateCommands, detectPackageManager, scriptLines, turboContinueFindings } from "../../gates/baseline.js";
+import { linterFinding } from "../../gates/own-files.js";
 import { version } from "./version.js";
 import { allAdapters, binaryShadowWarnings, detectCandidateClis, doctorAgeMs, flagDriftWarnings, formatDoctorProbeTimeoutNote, launchFaultFooters, modelAliasExclusions, modelAliasLine, probeAll, probeModels, probeScope, type ProbeScopeOpts, readDoctor, recordKimiDoctorTurn, resolveShellBinary, servableExclusions, servabilityLine, writeDoctor } from "../../adapters/registry.js";
 import { CLAUDE_ALIAS_IDENTITY_STAMPS, claudeCode, type ClaudeAlias, resolveClaudeAliasIdentity } from "../../adapters/claude-code.js";
@@ -34,7 +35,8 @@ import { denyPreferCollisionLine, denyPreferCollisions, disallowedBy, excludedCh
 import { type DeadPreference, deadPreferences } from "../../route/seat-resolver.js";
 import { CATALOG_REFRESH_TIMEOUT_MS, LIVEBENCH_TABLE_DATE, formatCatalogRefreshLegs, readCachedCatalog, type CatalogFetcher, type CatalogReadResult } from "../../adapters/catalog-remote.js";
 import { stopPoint, throwIfStopped, unattended } from "../../run/execution-budget.js";
-import { sh, type ShResult } from "../../run/git.js";
+import { gitSync, sh, type ShResult } from "../../run/git.js";
+import { localFilesFinding } from "../../run/local-files.js";
 import { slotRow } from "../../run/slots.js";
 import { auditNamedTestOracles, listNamedTests, type VitestListResult } from "../../gates/acceptance.js";
 import { readReviewDurationHistory, readReviewNoVerdictHistory, reviewDurationRows, reviewNoVerdictRows } from "../../run/journal.js";
@@ -1508,13 +1510,28 @@ export function doctorFixOnly(cwd = process.cwd()): string {
   ].join("\n");
 }
 
+/** v3.0.0: what a check of a commit needs here. The rest of doctor is for runs. */
+async function localReport(cwd: string, globalDir?: string): Promise<string> {
+  const { localChecks } = await import("../local-doctor.js");
+  const checks = await localChecks(cwd, globalDir), look = checks.filter(({ verdict }) => verdict === "warn").length;
+  return [visual() ? title("tickmarkr doctor --local") : "tickmarkr doctor --local — what `tickmarkr verify --local` needs here:",
+    ...checks.map(({ verdict, name, detail }) => alignedStatusRow(verdict, name, detail)),
+    look ? `${look} to look at.` : "Ready: tickmarkr verify --local"].join("\n");
+}
+
 export async function doctor(
   _argv: string[],
   cwd = process.cwd(),
   adapters: WorkerAdapter[] = allAdapters(),
   opts: DoctorOpts = {},
 ): Promise<string> {
+  // The CLI looks only at the project where nothing else is said (plain.ts), so this names what the rest of this function does.
+  if (_argv.includes("--probe")) _argv = _argv.filter((arg) => arg !== "--probe");
   const scopeOpts = probeScopeArgs(_argv);
+  if (_argv.includes("--local")) {
+    if (_argv.length > 1) throw new Error("--local is a check of its own, without models; use it alone");
+    return localReport(cwd, opts.globalDir);
+  }
   if (_argv.includes("--fix-only")) return doctorFixOnly(cwd);
   if (_argv.includes("--cached") || _argv.includes("--cached-only")) {
     return cachedDoctorDiagnostics(cwd, adapters);
@@ -1533,6 +1550,8 @@ export async function doctor(
   // Operator directive 2026-08-12 (declutter): long per-model lists render only when asked for.
   const listAllModels = _argv.includes("--models");
   const cfg = loadConfig(cwd, { globalDir: opts.globalDir });
+  // For a person at a terminal. A script reads the rest from its first line on, as before.
+  const sayLocal = !opts.compact && visual(), local = sayLocal ? `${await localReport(cwd, opts.globalDir)}\n\n` : "";
   const priorHealth = readDoctor(cwd);
   const scope = probeScope(cfg, scopeOpts, priorHealth);
   const explicitSelection = !!(scopeOpts.adapter?.length || scopeOpts.model?.length);
@@ -1835,6 +1854,11 @@ export async function doctor(
       rows.push(alignedStatusRow(runnerIgnore.verdict, "test-runner", runnerIgnore.detail));
     }
   }
+  const lint = detectGateCommands(cwd, cfg).lint, linters = linterFinding(cwd, lint ? scriptLines(lint, cwd) : []);
+  if (linters) rows.push(alignedStatusRow("warn", "linters", linters));
+  // The local section above has this row already, where it is printed.
+  const localFiles = sayLocal ? undefined : localFilesFinding(cwd, gitSync);
+  if (localFiles) rows.push(alignedStatusRow(localFiles.verdict, "local-files", localFiles.detail));
   // Q140s(b): the repo's package manager must resolve where gates spawn (D-OBS-10).
   const pmRow = packageManagerFinding(cwd);
   if (pmRow) rows.push(alignedStatusRow(pmRow.verdict, "package-manager", pmRow.detail));
@@ -2065,5 +2089,5 @@ export async function doctor(
   const permissionSection = permissionRows.length
     ? `\n${legend("seat permissions:")}\n${permissionRows.join("\n")}`
     : "";
-  return containLines(`${header}\n${rows.join("\n")}${lintSection}${modelSummary}${drift}${permissionSection}\nwrote ${stateDirName(cwd)}/doctor.json`, credential);
+  return containLines(`${local}${header}\n${rows.join("\n")}${lintSection}${modelSummary}${drift}${permissionSection}\nwrote ${stateDirName(cwd)}/doctor.json`, credential);
 }

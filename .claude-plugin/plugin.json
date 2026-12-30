@@ -1,7 +1,7 @@
 {
   "name": "tickmarkr",
-  "version": "2.58.0",
-  "description": "Spec in, verified work out.",
+  "version": "3.1.0",
+  "description": "Checks the commit, not the agent's claim.",
   "types": "./hooks/board/state.d.ts",
   "author": {
     "name": "Khalid Alzahrani",
@@ -13,8 +13,9 @@
   "keywords": [
     "ai",
     "agents",
-    "orchestration",
-    "automation",
+    "verification",
+    "code-review",
+    "git",
     "cli"
   ],
   "userConfig": {

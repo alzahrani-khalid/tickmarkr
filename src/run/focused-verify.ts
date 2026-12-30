@@ -8,11 +8,13 @@ import {
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { shq } from "../adapters/types.js";
+import { secretsOf, withoutSecretsOf } from "./local-secrets.js";
 import { classifiedFileDurations, effectiveCeilingMs, redactGateOutput, vitestArgumentBase, type BaselineCommand } from "../gates/baseline.js";
 import { fileHangBudgetMs, manifestChildEnv, MIN_FILE_HANG_BUDGET_MS, readTestReport, toManifestPath, type TestReport } from "../gates/test-manifest.js";
 import { testReporterSource } from "../gates/test-reporter.js";
 import {
   addDetachedWorktree, dependencyLinkRefusal, removeWorktree, sh, shGit, shell, withoutGitReplacements, type GateInvocationRole,
+  gitSync,
 } from "./git.js";
 import { installsOf, provide } from "./installation.js";
 import { withFreshCommandLease, withRepositoryLease } from "./lease.js";
@@ -464,7 +466,7 @@ export default class FocusedReporter extends TickmarkrReporter {
         const first = Object.entries(report.completed).sort(([, a], [, b]) => a.at - b.at)
           .find(([, file]) => (file.tests?.failed ?? 0) > 0)?.[1].failures?.[0];
         return typeof first === "string" && first
-          ? { ...observed, verdict: "red", firstFailingAssertion: redactGateOutput(first, env, commands.list).slice(0, 2048) }
+          ? { ...observed, verdict: "red", firstFailingAssertion: withoutSecretsOf(redactGateOutput(first, env, commands.list), secretsOf(dir, gitSync)).slice(0, 2048) }
           : observed;
       }, { isolated: true, protectOrphans: true, signal, pollMs: 20 }));
     } finally {

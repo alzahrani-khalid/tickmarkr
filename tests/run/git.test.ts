@@ -1,12 +1,13 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { compareToBaseline, fingerprint } from "../../src/gates/baseline.js";
 import { DEFAULT_FORK_CAP, DEFAULT_SHELL_TIMEOUT_MS, FORK_CAP_ENV, ROUTING_ENV_SEAMS as SCRUBBED_AT_SPAWN, SPAWN_ATTEMPT_LIMIT, assertRefsWritable, classifyIdentityProbe, createWorktree, gitHead, linkNodeModules, preserveWorktree, probeRefsWritable, removeWorktree, resetSpawnForTests, setSpawnForTests, sh, shell, shOk, shGit, shGitOk, WORKTREES_DIR, worktreePath } from "../../src/run/git.js";
+import { GIVEN } from "../../src/run/dependency-paths.js";
 import { GATE_FINGERPRINT_CAP, identicalGateFailures, normalizeGateFailure, type JournalEvent } from "../../src/run/journal.js";
 import { NO_EXPLORE_ENV, QUALITY_ENV, ROUTING_ENV_SEAMS } from "../../src/route/router.js";
 import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
@@ -613,8 +614,8 @@ describe("worktrees", () => {
     const base = await gitHead(repo);
     const wt = await createWorktree(repo, "tickmarkr/run-2--T1", base);
     const link = join(wt, "node_modules");
-    expect(lstatSync(link).isSymbolicLink()).toBe(true);
-    expect(realpathSync(link)).toBe(realpathSync(join(repo, "node_modules")));
+    // v3.0.0: a folder of its own, so what empties it empties nothing in the main checkout.
+    expect([lstatSync(link).isSymbolicLink(), existsSync(join(link, GIVEN))]).toEqual([false, true]);
     expect(readFileSync(join(link, "marker.txt"), "utf8")).toBe("root\n");
   });
 
@@ -658,11 +659,11 @@ describe("linkNodeModules re-assert (OBS-47)", () => {
     provisioning(repo);
     const wt = mkdtempSync(join(tmpdir(), "wt-reassert-wt-"));
     expect(linkNodeModules(repo, wt)).toBe(true); // provisioned
-    expect(lstatSync(join(wt, "node_modules")).isSymbolicLink()).toBe(true);
-    rmSync(join(wt, "node_modules")); // a worker deleted the link
+    expect(existsSync(join(wt, "node_modules", GIVEN))).toBe(true);
+    rmSync(join(wt, "node_modules"), { recursive: true }); // a worker deleted it
     expect(existsSync(join(wt, "node_modules"))).toBe(false);
     expect(linkNodeModules(repo, wt, { force: true })).toBe(true); // harness re-asserts it
-    expect(lstatSync(join(wt, "node_modules")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(wt, "node_modules", GIVEN))).toBe(true);
     expect(readFileSync(join(wt, "node_modules", "marker.txt"), "utf8")).toBe("root\n");
   });
 
@@ -671,14 +672,14 @@ describe("linkNodeModules re-assert (OBS-47)", () => {
     provisioning(repo);
     const wt = mkdtempSync(join(tmpdir(), "wt-realdir-wt-"));
     linkNodeModules(repo, wt);
-    rmSync(join(wt, "node_modules"));
-    mkdirSync(join(wt, "node_modules")); // worker replaced the link with a real directory
+    rmSync(join(wt, "node_modules"), { recursive: true });
+    mkdirSync(join(wt, "node_modules")); // the worker has a folder of its own there
     writeFileSync(join(wt, "node_modules", "own.txt"), "worker\n");
     // lenient (provisioning) leaves the real dir untouched; force restores the provisioned link
     expect(linkNodeModules(repo, wt)).toBe(false);
     expect(lstatSync(join(wt, "node_modules")).isDirectory()).toBe(true);
     expect(linkNodeModules(repo, wt, { force: true })).toBe(true);
-    expect(lstatSync(join(wt, "node_modules")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(wt, "node_modules", GIVEN))).toBe(true);
     expect(readFileSync(join(wt, "node_modules", "marker.txt"), "utf8")).toBe("root\n");
   });
 
@@ -688,7 +689,7 @@ describe("linkNodeModules re-assert (OBS-47)", () => {
     const wt = mkdtempSync(join(tmpdir(), "wt-idem-wt-"));
     linkNodeModules(repo, wt);
     expect(linkNodeModules(repo, wt, { force: true })).toBe(true); // no-op, still correct
-    expect(lstatSync(join(wt, "node_modules")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(wt, "node_modules", GIVEN))).toBe(true);
   });
 
   test("OBS-47: no provisioned source is benign — nothing to link, never a failure", () => {
@@ -716,7 +717,7 @@ describe("worktree node_modules exclude (OBS-78)", () => {
     await shGitOk("git add -A", wt); // the OBS-78 worker move that committed the link
     const staged = await shGitOk("git diff --cached --name-only", wt);
     expect(staged).not.toMatch(/^node_modules$/m);
-    expect(lstatSync(join(wt, "node_modules")).isSymbolicLink()).toBe(true); // link present, just unstageable
+    expect(existsSync(join(wt, "node_modules", GIVEN))).toBe(true); // link present, just unstageable
   });
 
   test("the provisioned worktree carries a git exclude entry for node_modules", async () => {
@@ -1273,9 +1274,9 @@ describe("v2.6.7 T4 real-only provisioning", () => {
     // authority derivation selects the REAL common directory however often provisioning repeats
     expect(linkNodeModules(repo, linked)).toBe(true);
     expect(linkNodeModules(repo, linked, { force: true })).toBe(true);
-    rmSync(join(linked, "node_modules"));
+    rmSync(join(linked, "node_modules"), { recursive: true });
     expect(linkNodeModules(repo, linked)).toBe(true);
-    expect(lstatSync(join(linked, "node_modules")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(linked, "node_modules", GIVEN))).toBe(true);
     expect(readFileSync(realExclude, "utf8")).toBe("# real line kept\n*.real\nnode_modules\n");
     expect(hostileBytes()).toEqual(before);
     expect(readFileSync(join(linked, ".gitignore"), "utf8")).toBe(gitignore);
@@ -1300,7 +1301,7 @@ describe("v2.6.7 T4 real-only provisioning", () => {
     const clean = join(makeTestTempDir("tkr-w1-"), "clean");
     raw(repo, "worktree", "add", "-q", "-b", "clean", clean, "HEAD");
     expect(linkNodeModules(repo, clean)).toBe(true);
-    expect(readlinkSync(join(clean, "node_modules"))).toBe(join(repo, "node_modules"));
+    expect(existsSync(join(clean, "node_modules", GIVEN))).toBe(true);
     expect(readFileSync(realExclude, "utf8").match(/^node_modules$/gm)).toHaveLength(1);
     expect(raw(clean, "status", "--porcelain")).toBe("");
     const ordinary = makeRepo({ "o.txt": "o\n" });

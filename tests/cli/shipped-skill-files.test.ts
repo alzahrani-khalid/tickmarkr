@@ -82,7 +82,7 @@ test("test: every skill file the package ships carries the tickmarkr ownership m
   const manifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   expect(manifest.files).toContain("skills");
   const skills = readdirSync(join(ROOT, "skills"), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
-  expect(skills).toEqual(["tickmarkr-auto", "tickmarkr-loop", "tickmarkr-overseer"]);
+  expect(skills).toEqual(["tickmarkr-auto", "tickmarkr-loop", "tickmarkr-overseer", "tickmarkr-verify"]);
   for (const skill of skills) {
     const source = readFileSync(join(ROOT, "skills", skill, "SKILL.md"), "utf8");
     const frontmatter = /^---\n([\s\S]+?)\n---\n/.exec(source)![1]!;
@@ -92,7 +92,7 @@ test("test: every skill file the package ships carries the tickmarkr ownership m
     expect(fields.metadata).toEqual({ "installed-by": "tickmarkr" });
     expect(frontmatter).toContain("metadata:\n  installed-by: tickmarkr");
   }
-  const args = ["--global-dir", join(root, ".global"), "--agent", "--docs"];
+  const args = ["--global-dir", join(root, ".global"), "--agent", "--runs", "--docs"];
   await init(args, root);
   for (const skill of skills) {
     for (const file of regularFiles(join(ROOT, "skills", skill))) {

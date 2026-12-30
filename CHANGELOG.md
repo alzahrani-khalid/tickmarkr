@@ -2,6 +2,67 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v3.1.0 — old tests on new code
+
+3.0.0 and 3.0.1 were not published on their own. This version has their changes too; they are described below.
+
+- **`tickmarkr verify` notices when a commit makes a test agree with a mistake.** The tests that the commit changed, skipped or removed run once more as they were before, on the new code. Each one that passed before and fails now is named, with what it said and what the commit did to it. Snapshots count as part of their test. It works with Vitest, Jest, Mocha and `node --test`.
+- That fails nothing by itself, because a change can mean it: in tickmarkr's own history 24 of 60 honest commits that edit tests have such a test. `--require old-tests` makes the answer INCOMPLETE until somebody has looked.
+- **Behavior change: a commit does not empty its own test command.** When `npm test` started a test runner before the change and only prints or does nothing after it, the answer is INCOMPLETE. Name the command with `--test` if the new one is right. If tickmarkr cannot see which tests a new command runs, it says so.
+- With Vitest, `verify` also names test files that are still there and that a changed configuration or script does not run any more.
+- In `--json` all of this is in `oldTests` and `takenOut`.
+- **A run that is stopped leaves no lock of Git behind.** Git got no time to take its `.lock` file away, and after Ctrl-C at the wrong moment `resume` could stop at a branch that it could not move.
+- With Node 22 the details of a red `node --test` now have what the failed test said, not its name alone. So they also say when a file that it misses is only in the main checkout.
+- **`--files src` covers the files in that folder,** and `--files src,tests` names two. Until now both were read as the name of one file, and each change was out of scope.
+- **Fixed:** a secret of several lines, such as a private key, is also taken out of kept output where a program printed it with its line breaks written out, or line by line.
+- **Fixed:** on a busy machine, `verify` could end with an error about `ps` after every check had passed.
+
+## v3.0.1 — the smaller front
+
+- **`tickmarkr init` asks nothing.** It installs the skill that checks commits and names what the first check would miss, such as a test command. No model, no settings, no spec. The guided setup for runs is `tickmarkr init --runs`.
+- **`tickmarkr doctor` asks no model and writes nothing.** It says what a check needs in this project. `--probe` asks the agent programs and models, for a review or a run.
+- In a project that has runs already (their settings, a compiled spec or their skills) both commands do what they did.
+- **A model does not review the work of its own maker unnoticed.** Without `--author`, `verify` reads who wrote the commits from their `Co-Authored-By` lines, and takes no reviewer of that maker. If no other is logged in, the answer is INCOMPLETE. If the commits name nobody, the answer says that the reviewer can be of the same maker.
+- The README is about checking a commit. Everything about runs is in [docs/runs.md](docs/runs.md).
+
+## v3.0.0 — the honest verdict
+
+tickmarkr is now, before anything else, a check from outside on what a coding agent committed. Runs, the fleet and their settings go on working as before.
+2.59.0 and 2.60.0 were not published on their own. This version has their changes too; they are described below.
+
+- **Behavior change: `tickmarkr verify` has a third answer, INCOMPLETE, with exit code 3.** Nothing failed, but a check that was asked for did not run, so the commit is not checked. Before, a project without a known test command was GREEN, also in Python, Go, Rust and every other language where no command was set. `green` in the JSON is true only when everything that was asked for ran and passed; `verdict` has the word, and `notRun` names each check and the reason.
+- `tickmarkr verify --local` asks no model and needs no login. `--test '<command>'` names the test command for this check. `--require evidence,scope,acceptance,test` is for CI: the answer is INCOMPLETE unless each of them ran and passed.
+- When no reviewer is logged in, the other checks still run, and the answer is INCOMPLETE. Before, nothing ran.
+- The empty test script of `npm init` is no test command any more. A commit cannot say for itself that the project has no tests.
+- **New: `tickmarkr doctor --local`** says what a check needs in this project: a base, a test command, current packages. It asks no model and writes nothing.
+- **Behavior change: `tickmarkr init --agent` installs one skill, `tickmarkr-verify`**, which tells a coding agent to check its commits and how to read the answer. It needs no settings, and changes nothing that is there already. The skills that drive runs come with `--runs`.
+- **New: `tickmarkr clean --setup`** shows what would replace the skills and texts that an earlier version put into your project, and changes nothing. With `--apply` it does so: only what equals a release byte for byte, with the originals in `.tickmarkr/old-setup`. What you edited stays.
+- `tickmarkr version --check` accepts the skills and texts of earlier releases, so an agent in the middle of a run is not sent to replace its own instructions.
+- **Fixed:** `npm ci` in the setup of a run emptied the `node_modules` of your main checkout, and `pnpm update` in a worktree changed links in it.
+- **Leaving in 4.0.0:** `tickmarkr acp`, `tickmarkr eval`, the Pi Roam panel, and specs in PRD, Spec Kit or GSD form. All of them still work in 3.x.
+
+## v2.60.0 — your files, and tickmarkr's own
+
+- **Each worktree of a run now gets what your tests need and Git does not have:** the files that `.worktreeinclude` names, such as a `.env`, and the content of submodules. Before, such tests failed for every task. Nothing is copied that this file does not name.
+- **Fixed:** `tickmarkr verify` could say GREEN when a change broke a test that needs such a file. The test failed without it before the change too, so the failure counted as an old one. Now the merge-base gets the same files. Where one is still missing there, no failure is forgiven, and the result names it.
+- A commit that holds the values of your `.env` is refused before a reviewer sees it, and its secrets are taken out of what tickmarkr keeps of a test's output.
+- **Fixed:** a run in a project with submodules could not check its final state, and left its worktrees behind.
+- **Fixed:** on a busy Mac, a command that ran out of time could go on running.
+- **Fixed:** `tickmarkr verify` was red because Prettier, Biome, ESLint, markdownlint-cli2 or Flake8 complained of files in `.tickmarkr/`, which tickmarkr had written itself. Now that is no failure. The result says so, and names the line that keeps the linter out of the folder when you run it yourself.
+- **Fixed:** in a project with Vitest, `tickmarkr verify` also ran the tests in the worktrees of a run.
+- `tickmarkr doctor` names each linter in your project that would read `.tickmarkr/`, and the line to add.
+- A new finding of Biome is shown with its file. Before, you saw only what was wrong.
+
+## v2.59.0 — a new failure is new, whatever prints it
+
+- **Fixed:** in a project that already had one failure, a new one could pass as "only pre-existing failures". This was so for tests with RSpec, Minitest, Swift, PHPUnit, Karma and Jasmine, and for Ruff, Flake8, Black, Prettier, RuboCop, mypy, Clippy and `cargo fmt`. Now a new failure is red, and its name or its line is shown.
+- **Fixed:** repairing one of two old ESLint or Stylelint findings was refused as a new failure.
+- **Fixed:** a run in a project with an old finding of Ruff, Prettier, Black, mypy, RuboCop or Clippy was always red at its end. It is green now where nothing new was found.
+- With a tool that tickmarkr does not know, it compares what the tool says of failures with what it said before your change.
+- **Fixed:** a new test that ends the whole program, such as `os.Exit` in Go or an abort in Rust, passed when another test of the same package had failed before.
+- **Fixed:** when the old failures were gone and the command failed for another reason, that passed too.
+- If your tests already fail in a way that tickmarkr cannot read, or do not run at all, it says so before the first task starts.
+
 ## v2.58.0 — long prompts
 
 - **Fixed:** on Linux, a task or a review with a prompt of more than about 120 KB ended with "Argument list too long", before the agent started. This was so with cursor-agent, grok, kimi, opencode, pi, agy, prime-agent and with CLIs that you declared yourself, and when a Claude session was resumed. Now the agent is told which file to read, and opencode gets the prompt through its input. A shorter prompt is given as before.
@@ -132,14 +193,14 @@ This release also brings everything listed below under v2.42.0 to v2.49.0. Those
 ## v2.44.0 — choose how many tasks run at once
 
 - `tickmarkr plan` compares the number of tasks worked on at once with the graph and with your machine. It says how many waves the graph takes at that number, the fewest it can take, and what the machine carries, and it warns when tasks are left waiting or the machine is asked for too much. A starting run prints the same warnings, and `tickmarkr doctor` has a row for the machine. Look at another number with `tickmarkr plan --concurrency <N>`.
-- Set `concurrency: auto`, or pass `--concurrency auto`, to work on as many tasks as the graph can use and your machine carries. It is decided when a run starts and again when it resumes, over what is left. The default stays 3, and a number you write is never changed. See [the README](README.md#choose-how-many-tasks-run-at-once).
+- Set `concurrency: auto`, or pass `--concurrency auto`, to work on as many tasks as the graph can use and your machine carries. It is decided when a run starts and again when it resumes, over what is left. The default stays 3, and a number you write is never changed. See [the README](docs/runs.md#choose-how-many-tasks-run-at-once).
 - `tickmarkr run --set concurrency=<N|auto>` changes the number of a live run. Tasks that are already running go on. `tickmarkr status` shows the number once it was changed, or was given by hand or by `auto`.
 - **Behavior change:** a resume keeps the number the run was last given, by `--concurrency` or by `run --set`. It used to go back to the configuration. `tickmarkr resume <run-id> --concurrency <N|auto>` replaces it.
 - **Behavior change:** an exported `VITEST_MAX_FORKS` can lower the test forks a worker may use, and no longer raises them above the worker's share of the machine. It used to reach every worker whole, however many ran at once. The checks still use your export.
 
 ## v2.43.0 — watch and answer runs in Pi Roam
 
-- tickmarkr now ships a Pi Roam plugin. It adds a side pane to a session that shows the newest run of the folder the conversation works in: the tasks that wait for you, every task with its seven checks, and the run's report. Install it with `pi-roam plugin install "$(tickmarkr-pi-roam --plugin)"`. It needs Pi Roam 1.12 or later. See [the README](README.md#pi-roam).
+- tickmarkr now ships a Pi Roam plugin. It adds a side pane to a session that shows the newest run of the folder the conversation works in: the tasks that wait for you, every task with its seven checks, and the run's report. Install it with `pi-roam plugin install "$(tickmarkr-pi-roam --plugin)"`. It needs Pi Roam 1.12 or later. See [the README](docs/runs.md#pi-roam).
 - You can approve, waive, send back or re-check a waiting task from the pane. It offers only the decisions tickmarkr itself offers for that task, asks you to confirm, and records your name and reason. If the task moved on meanwhile, nothing is sent.
 - Turn on "Tell me when a task needs me" to get one request in your Pi Roam Inbox for each waiting task, also with no page open. It opens the task as it is now, with the same decisions.
 - When the machine goes away, the last look stays on screen with its time, and the pane goes on by itself once the machine is back.
@@ -150,7 +211,7 @@ This release also brings everything listed below under v2.42.0 to v2.49.0. Those
 
 ## v2.42.0 — runs inside Rex are visible
 
-- Start `tickmarkr run` in a Rex pane and every worker gets its own Rex tab, titled with its task and opened without taking your focus. Set `visibility.llm: pane` and judges, reviews and consults get one too. The run board opens beside the pane that started the run. Until now a run inside Rex was headless. See [the README](README.md#rex-a-tab-for-each-seat).
+- Start `tickmarkr run` in a Rex pane and every worker gets its own Rex tab, titled with its task and opened without taking your focus. Set `visibility.llm: pane` and judges, reviews and consults get one too. The run board opens beside the pane that started the run. Until now a run inside Rex was headless. See [the README](docs/runs.md#rex-a-tab-for-each-seat).
 - A tab goes away when its command ends, and its output stays in the run folder. If you close a worker's tab yourself, its task stops with its work kept and waits for you, and the rest of the run goes on.
 - `auto` picks Rex after herdr, the Herdr app and Orca. If Rex is too old or does not answer, the run continues headless. The run says why when it starts, and so do `tickmarkr plan`, the journal and `tickmarkr doctor`. `--driver rex` refuses instead.
 - `--driver auto` now names what `auto` found, on every host, instead of only the driver it chose.
@@ -178,7 +239,7 @@ This release also brings everything listed below under v2.42.0 to v2.49.0. Those
 
 ## v2.39.0 — test the exact merged result
 
-- Set `gates.stack.candidateProof: true` to run the full tests, plus your configured build and lint, on each task's exact merged commit before the integration branch moves. Two tasks that pass alone but break each other no longer both land. The second goes back for repair, or waits for your decision when the failure is outside its files. It is off by default, and then runs behave as in 2.38.0. See [the README](README.md#test-the-exact-merged-result-before-it-lands).
+- Set `gates.stack.candidateProof: true` to run the full tests, plus your configured build and lint, on each task's exact merged commit before the integration branch moves. Two tasks that pass alone but break each other no longer both land. The second goes back for repair, or waits for your decision when the failure is outside its files. It is off by default, and then runs behave as in 2.38.0. See [the README](docs/runs.md#test-the-exact-merged-result-before-it-lands).
 - With it on, approvals, rechecks, `--waive` and resumes go through the same test. A run started with it keeps it on resume. An interrupted publication is finished or left alone, never repeated.
 - It needs a test command, configured or detected. Candidates are tested one at a time, so projects with very short suites and several parallel tasks can finish later.
 

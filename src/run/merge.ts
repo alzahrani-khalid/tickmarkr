@@ -42,7 +42,8 @@ import {
   type StructuredInfraStamp,
   type VerificationIdentity,
 } from "../gates/cache.js";
-import { dependencyLinkRefusal, describeCapacity, GateInvocationRefusal, resolveIntegrationBranch, resolvedCapacity, sameCapacity, sh, shGit, type RunCapacity } from "./git.js";
+import { hidden } from "./local-secrets.js";
+import { dependencyLinkRefusal, describeCapacity, gitSync, GateInvocationRefusal, resolveIntegrationBranch, resolvedCapacity, sameCapacity, sh, shGit, type RunCapacity } from "./git.js";
 import { executionSignal } from "./execution-budget.js";
 import type { GateEvidenceReceipt } from "./protocol.js";
 
@@ -580,7 +581,7 @@ export async function verifyIntegrationTip(
           partStop = parts?.stopped();
           worse = parts?.worse(entry?.parts ?? {});
           unseen = parts?.seen() === false;
-          return result;
+          return hidden(result, intWt, gitSync);
         } catch (error) {
           if (error instanceof GateInvocationRefusal) throw error;
           const receipt = evidence.finish();

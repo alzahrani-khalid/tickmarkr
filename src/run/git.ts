@@ -8,7 +8,7 @@ import {
   registerRepositoryChild, withCommandLease, type LeaseBlocker,
 } from "./lease.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncReturns, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants as osConstants, homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
@@ -21,8 +21,9 @@ import { agentEnv, agentShellCommand, isAgentEnv } from "../drivers/agent-env.js
 import { hasPython, pythonCheckoutEnv, pythonCheckoutExport } from "./python-checkout.js";
 import { titleEnvironment } from "./title-environment.js";
 import { type DependencyLink, givenLinks, inventoryLinks, isGiven } from "./dependency-inventory.js";
+import { givenLocalFiles, giveLocalFiles, heldInModule, modulesEnv } from "./local-files.js";
 import { hasInstalled, linkDependencies } from "./dependency-links.js";
-import { GIVEN, isLeft, packagesOf } from "./dependency-paths.js";
+import { isLeft, packagesOf } from "./dependency-paths.js";
 import { isRegisteredWorktree, pathPresent, withBranchSafety, WorktreePathExistsError } from "./worktree-quarantine.js";
 import { assertGitTrust, GitTrustRefusal, ownGitPin, protectedGitEnv, trustedCommonDir, type DetachedAddCapability, type OwnGitCapability, type TrustedStoreCapability, type WorktreeRollback } from "./git-trust.js";
 
@@ -432,6 +433,8 @@ interface SpawnRefusal { refused: NodeJS.ErrnoException }
 // RULING-P99-28: SHIP — every gate user can hit the inherited-pipe hang at this product seam.
 /** Give a normally-exited shell's descendants this long to close their inherited pipes themselves. */
 const SHELL_REAP_GRACE_MS = 2000;
+/** How long Git has to take its lock files away once a run is stopped. */
+const GIT_STOP_MS = 2000;
 
 const ORACLE_TRACK_MS = 100;
 const ORACLE_REAP_MS = 1_500;
@@ -503,7 +506,7 @@ class OracleTree {
   /** A cleanup asks about each process several times, and nothing else happens meanwhile: its questions share one long wait. */
   private patientUntil?: number;
 
-  constructor(private readonly root: number) {
+  constructor(private readonly root: number, private readonly shell: Pick<ChildProcess, "exitCode" | "signalCode">) {
     try {
       const [child] = oracleProcesses(root);
       if (child?.parent === process.pid && this.record(child) && child.group === root) this.groups.set(root, child);
@@ -640,6 +643,10 @@ class OracleTree {
       if (this.signal(row, "SIGKILL") || (stopped && this.signalStopped(row.pid, "SIGKILL"))) continue;
       // A denied kill can leave a stopped process. Resume it so it can finish in its own time.
       if (stopped && !this.signal(row, "SIGCONT")) this.signalStopped(row.pid, "SIGCONT");
+    }
+    // A machine under load may never have said what the shell is. While Node has not collected it, its number and that of its group are its own.
+    if ((this.unreadable.has(this.root) || !this.owned.has(this.root)) && this.shell.exitCode === null && this.shell.signalCode === null) {
+      try { process.kill(-this.root, "SIGKILL"); } catch { /* it ended just now, or has no group yet: the lists below say what is left */ }
     }
     let left: number[];
     for (;;) {
@@ -924,7 +931,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     ? String(resolvedCapacity().forkCap)
     : env[FORK_CAP_ENV] ?? resolvedForkCap();
   Object.assign(env, workerLimits(env[FORK_CAP_ENV], env));
-  if (!ownGit && !options.looksOnly) Object.assign(env, pythonCheckoutEnv(cwd, gitSync, env));
+  if (!ownGit && !options.looksOnly) Object.assign(env, pythonCheckoutEnv(cwd, gitSync, env), modulesEnv(cwd, env));
   // OBS-854: descendants can leave the checkout (nested fixture suites do), so cwd alone cannot
   // attribute them. Every daemon shell exports the daemon pid as their durable parentage marker.
   env[SUITE_PARENT_ENV] = String(process.pid);
@@ -1009,7 +1016,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       if (gitLookupFailed(e?.code)) { resolve({ refused: e }); return; }
       throw error;
     }
-    const oracle = options.oracleToken && p.pid !== undefined ? new OracleTree(p.pid) : undefined;
+    const oracle = options.oracleToken && p.pid !== undefined ? new OracleTree(p.pid, p) : undefined;
     let tracker: NodeJS.Timeout | undefined;
     const track = (after: number) => {
       tracker = setTimeout(() => {
@@ -1057,6 +1064,7 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     let spawnError: string | undefined;
     let reapTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
+    let gitStop: NodeJS.Timeout | undefined;
     let group: Promise<void> | undefined;
     const beginGroupReap = () => {
       if (!requireQuiescence || !p.pid || group || exitedCode === undefined) return;
@@ -1071,6 +1079,8 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
       clearTimeout(tracker);
       clearTimeout(reapTimer);
       clearTimeout(drainTimer);
+      // The shell can end before the Git that it started, which then still has its time.
+      if (gitStop) try { process.kill(-p.pid!, 0); } catch { clearTimeout(gitStop); }
       options.signal?.removeEventListener("abort", abort);
       stdout += stdoutDecoder.end();
       stderr += stderrDecoder.end();
@@ -1161,7 +1171,11 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     const abort = () => {
       deadline.stop();
       if (oracle) { stopOracle(); return; }
-      guarded(() => { try { process.kill(-p.pid!, "SIGKILL"); } catch { guarded(() => p.kill("SIGKILL")); } }, boundDrain);
+      const kill = () => guarded(() => { try { process.kill(-p.pid!, "SIGKILL"); } catch { guarded(() => p.kill("SIGKILL")); } }, boundDrain);
+      // v3.1.0: Git takes its `.lock` files away when it is asked to end. Killed, it leaves them, and a resumed run cannot move that branch.
+      if (ownGit === undefined || exitedCode !== undefined) { kill(); return; }
+      try { process.kill(-p.pid!, "SIGTERM"); } catch { /* it has ended, or the signal below finds it */ }
+      gitStop = setTimeout(kill, GIT_STOP_MS);
     };
     options.signal?.addEventListener("abort", abort, { once: true });
     try { registerRepositoryChild(p.pid); }
@@ -1523,6 +1537,9 @@ export async function cleanupRunWorktrees(
         if (unchanged?.code !== 0) throw new Error("staged bytes are absent from the recovery tree");
       }
       if (ref) opts.append("worktree-preserved", task, { ref, ...producerFields(producer), by: opts.by });
+      // v2.60.0: Git keeps nothing of what a task put into the folder of a submodule.
+      const holds = heldInModule(repo, dir, gitSync);
+      if (holds) throw new Error(`the folder of the submodule ${holds} has files of this task, which Git cannot keep`);
       // Queue row 240 (D-2138): unlike rollback, a refused deletion must never fall through to rm -rf.
       await withWorktreeAdmin(() => {
         opts.confirm?.(head, ref, indexRef, task, dir);
@@ -1674,9 +1691,10 @@ async function createWorktreeHeld(repo: string, branch: string, baseRef: string)
   return dir;
 }
 
-// OBS-41/OBS-47: the harness provisions node_modules as a symlink into the main repo so devDep-based
-// gates (tsx, vitest) resolve in a bare worktree. Provisioning (createWorktree) calls this LENIENT —
-// create the link only when dest is absent, never clobber (best-effort, never fails worktree creation).
+// OBS-41/OBS-47: the harness provisions node_modules as a folder of links into the main repo so devDep-based
+// gates (tsx, vitest) resolve in a bare worktree. One link to the whole folder let `npm ci` in a worktree empty
+// the one of the main repo (v3.0.0). Provisioning (createWorktree) calls this LENIENT —
+// create it only when dest is absent, never clobber (best-effort, never fails worktree creation).
 // The pre-gate re-assert (OBS-47) calls this with force:true — a worker that deleted/replaced the link
 // (real directory, wrong/broken symlink) is restored to the provisioned link. Idempotent: an
 // already-correct link is a no-op. Returns whether dest is the provisioned link: provisioning ignores
@@ -1723,6 +1741,7 @@ export function dependencyLinkRefusal(worktree: string): string | undefined {
 }
 
 export function linkNodeModules(repo: string, dir: string, { force = false } = {}): boolean {
+  giveLocalFiles(repo, dir, gitSync);
   if (!hasInstalled(repo, dir, gitSync) && !(force && isLeft(join(dir, "node_modules")))) return true; // nothing provisioned to link — correct state is no link (OBS-27 best-effort)
   excludeNodeModules(dir); // OBS-78: the link must never be stageable in this worktree
   return linkDependencies(repo, dir, force, gitSync);
@@ -1733,14 +1752,19 @@ export function linkNodeModules(repo: string, dir: string, { force = false } = {
 // link itself before gates regardless (gates never trust worker claims) — this contract just keeps the
 // worker from spending an attempt on environment repair.
 export const WORKTREE_LAYOUT_CONTRACT = `## Worktree layout contract (harness-provisioned — do not modify)
-- node_modules is a symlink into the main repo's node_modules, provisioned by tickmarkr. Never commit, delete, or replace it — the harness re-asserts this link before gates run, so modifying it cannot help and may fail your attempt.`;
+- node_modules is a folder of links into the main repo's node_modules, provisioned by tickmarkr. The project's own packages lead to this worktree. Never commit, delete, or replace it — the harness makes it again before gates run, so modifying it cannot help and may fail your attempt.`;
 
 /** v2.55.0: the same with what holds in this worktree. */
-export const worktreeLayoutContract = (dir: string): string => existsSync(join(dir, "node_modules", GIVEN)) && !lstatSync(join(dir, "node_modules")).isSymbolicLink()
-  ? `${WORKTREE_LAYOUT_CONTRACT}\n- Here it is a folder of such symlinks. The project's own packages lead to this worktree.${addingPackages(dir)}` : `${WORKTREE_LAYOUT_CONTRACT}${addingPackages(dir)}`;
+export const worktreeLayoutContract = (dir: string): string => `${WORKTREE_LAYOUT_CONTRACT}${addingPackages(dir)}${copiedFiles(dir)}`;
+/** v2.60.0: what this worktree has although Git does not. */
+function copiedFiles(dir: string): string {
+  const { files, modules } = givenLocalFiles(dir), few = (all: readonly string[]): string => all.length > 8 ? `${all.slice(0, 8).join(", ")} and ${all.length - 8} more` : all.join(", ");
+  return (files.length ? `\n- Git ignores ${few(files)}. Here ${files.length > 1 ? "are copies" : "is a copy"} from the main repo, made again before gates run. Never commit ${files.length > 1 ? "them, or a value from them" : "it, or a value from it"}. If the project needs a new setting, say so in your result.` : "")
+    + (modules.length ? `\n- ${few(modules)}: the content of ${modules.length > 1 ? "Git submodules" : "a Git submodule"}, made again before gates run. A change in there is not kept.` : "");
+}
 /** v2.56.0: what holds for a worktree does not say how a task changes its packages. */
 const addingPackages = (dir: string): string => ["package.json", "pnpm-workspace.yaml"].some((file) => existsSync(join(dir, file)))
-  ? "\n- To add, update or remove a package, use this project's own package manager here, for example `npm install --ignore-scripts <name>` or `pnpm add --ignore-scripts <name>`, and commit package.json together with the lockfile. Leave out install scripts as shown, since one of them can change the Git hooks of the repository (Yarn 2 or later: `--mode=skip-build`). If a package does not work without its own script, run that alone, for example `npm rebuild <package>`. It changes this worktree only, even where a link becomes a folder. If you cannot reach the registry, edit package.json alone and say so. Before the gates run, the harness installs what the committed files name." : "";
+  ? "\n- To add, update or remove a package, use this project's own package manager here, for example `npm install --ignore-scripts <name>` or `pnpm add --ignore-scripts <name>`, and commit package.json together with the lockfile. Leave out install scripts as shown, since one of them can change the Git hooks of the repository (Yarn 2 or later: `--mode=skip-build`). If a package does not work without its own script, run that alone, for example `npm rebuild <package>`. An install changes this worktree only, even where a link becomes a folder. A package's own script runs where the package is, and for one that was already installed that is the main repo: run it only for a package that you added or updated here. If you cannot reach the registry, edit package.json alone and say so. Before the gates run, the harness installs what the committed files name." : "";
 
 /** A declared patch this probe could not find in the target's history, with the paths it touched. */
 export interface MissingDeclaredPatch { commit: string; paths: string[]; merge: boolean }

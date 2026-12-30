@@ -310,7 +310,7 @@ describe("T3 watch cockpit brand restyle", () => {
       // drifted onto chrome, text or its own hue cannot satisfy.
       expect(out).toContain(LIVE.brand(" tickmarkr "));
       expect(out).toContain(LIVE.text("run-brand"));
-      expect(out).not.toContain("spec in, verified work out.");
+      expect(out).not.toContain("checks the commit, not the agent's claim.");
     });
   });
 

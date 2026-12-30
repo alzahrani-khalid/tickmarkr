@@ -69,6 +69,7 @@ export const DIST_COUPLED_TESTS = [
   // reader (OBS-965): pty-spawns the helper's entry. Its body is TICKMARKR_E2E-gated (skipped under `npm test`),
   // but the file is still collected, and `npm run e2e` runs it for real.
   "tests/e2e/deaf-board.e2e.test.ts",
+  "tests/repo/packed-answers.test.ts", // reader: packs a build of its own and runs it on small projects
 ];
 
 // Include write metadata so rewriting identical bytes still fails the comparison.

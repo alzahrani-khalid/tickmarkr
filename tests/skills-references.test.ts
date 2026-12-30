@@ -49,7 +49,7 @@ async function consumer(claude: boolean, env?: NodeJS.ProcessEnv) {
   if (claude) mkdirSync(join(repo, ".claude"));
   // A fresh fake-only discovery snapshot makes init reuse it without probing any adapter.
   writeDoctor(repo, { fake: { installed: true, authed: true, models: [] } });
-  await init(["--agent", "--docs", "--global-dir", join(root, "global")], repo, { env });
+  await init(["--agent", "--runs", "--docs", "--global-dir", join(root, "global")], repo, { env });
   return repo;
 }
 
@@ -294,7 +294,7 @@ test("test: every bundled script any shipped skill file or reference names resol
       const text = readFileSync(join(dir, file), "utf8");
       for (const path of assertBundledScripts(skillsDir, skill, text)) found.add(path);
       expect(() => assertBundledScripts(skillsDir, skill, `${text}\n.claude/skills/tickmarkr-overseer/scripts/watch-journal.sh`)).toThrow();
-      if (skill !== "tickmarkr-overseer" && file === "SKILL.md") {
+      if (["tickmarkr-loop", "tickmarkr-auto"].includes(skill) && file === "SKILL.md") {
         expect(text).toContain("`<skills-dir>` is the skills directory holding this skill.");
         expect(text).toContain("<skills-dir>/tickmarkr-overseer/scripts/watch-journal.sh");
         expect(() => assertBundledScripts(skillsDir, skill, text.replaceAll("<skills-dir>", ".claude/skills"))).toThrow();

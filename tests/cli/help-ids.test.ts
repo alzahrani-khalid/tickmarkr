@@ -16,7 +16,7 @@ test("the sweep covers every command key, every profile key and the real root he
     expect(PRIVATE_ID.test(planted), `checker must reject ${planted}`).toBe(true);
   }
   // ...while accepting flag examples, task ids and version strings.
-  for (const benign of ["--agent", "--force --remove", "T4", "run-20261102-040923", "1.31.0", "v2.3"]) {
+  for (const benign of ["--agent", "--runs", "--force --remove", "T4", "run-20261102-040923", "1.31.0", "v2.3"]) {
     expect(PRIVATE_ID.test(benign), `checker must accept ${benign}`).toBe(false);
   }
 

@@ -80,7 +80,9 @@ import { addDetachedWorktree, changeRepresented, cleanupRunWorktrees, declaredBa
 import { MASK } from "./redact.js";
 import { committedWork, gateFailure } from "./repair-brief.js";
 import { INSTALL_TIMEOUT_MS, installerOf, installsOf, namesOthers, outdatedIn, owedFor, provide, type Provided, removeInstallations } from "./installation.js";
-import { shGitOk } from "./git.js";
+import { gitSync, shGitOk } from "./git.js";
+import { missingHere, modulesExport } from "./local-files.js";
+import { secretsOf, withoutSecretsOf } from "./local-secrets.js";
 import { recordedTestIntent, resolveTestIntent, TEST_INTENT_REMEDY } from "./test-intent.js";
 import { runInteractiveSeed, type InteractiveSeedResult } from "./interactive-seed.js";
 import { answerTrustDialog, type TrustAnswer } from "./trust-dialog.js";
@@ -1830,6 +1832,7 @@ export class StartupFailureDetector {
 // it disappear. MAX_BUF is the execution layer's existing two-MiB retention contract; truncate the
 // encoded bytes from the head so the completion/error tail is always the part that survives.
 async function captureWorkerStream(
+  wt: string,
   journalDir: string,
   taskId: string,
   attempt: number,
@@ -1846,6 +1849,8 @@ async function captureWorkerStream(
     // Earlier successful reads are still a captured stream. Persist them rather than losing the
     // only failure evidence because the pane vanished between its terminal read and this snapshot.
   }
+  // v2.60.0: a worker has a copy of the user's `.env`, and what it prints of that is not kept.
+  captured = withoutSecretsOf(captured, secretsOf(wt, gitSync));
   const bytes = Buffer.from(captured);
   const tail = bytes.length > MAX_BUF ? bytes.subarray(bytes.length - MAX_BUF) : bytes;
   const path = posix.join("prompts", `${taskId}-a${attempt}.out`);
@@ -4458,6 +4463,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
     checkNodeRuntimes();
     const captured = await withRuntimeCommandCleanup(() => captureBaseline(cwd, commands, {
       priors,
+      ...(cwd === repoRoot ? {} : { lacks: (output: string) => missingHere(repoRoot, cwd, output, gitSync) }),
       evidence: runtimeCheckedEvidence(),
       onReceipt: checkRuntimeReceipt,
     }));
@@ -7090,7 +7096,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         {
           taskId: t.id, trigger,
           journalTail: JSON.stringify(journal.read().slice(-20)),
-          transcript: transcript.slice(-8000),
+          transcript: withoutSecretsOf(transcript, secretsOf(repoRoot, gitSync)).slice(-8000),
           diff: diffOrFeedback, gates,
         },
         cfg, adapters, trackedDriver, repoRoot, journal.dir,
@@ -7295,7 +7301,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       } catch (error) {
         return decline(`pane unreadable: ${error instanceof Error ? error.message : String(error)}`);
       }
-      const parsed = adapter.parse(pane, nonce);
+      const parsed = adapter.parse(withoutSecretsOf(pane, secretsOf(wt, gitSync)), nonce);
       const finished = parsed.cause === undefined;
       const foreign = !finished && [...pane.matchAll(/TICKMARKR_RESULT_([0-9a-z]+)/g)]
         .some(([, other]) => other !== nonce && adapter.parse(pane, other!).cause === undefined);
@@ -7306,7 +7312,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       if (uncertain) return decline(uncertain);
       const commits = await commitsAheadOf(taskBase, wt); // re-measured: the reaped writer is gone now
       // What it printed goes with its seat. Finished work is never held back because that could not be saved.
-      const kept = await captureWorkerStream(journal.dir, t.id, journal.read().filter((e) => e.event === "task-dispatch" && e.taskId === t.id).length - 1, driver, ownedSlot, pane).catch(() => undefined);
+      const kept = await captureWorkerStream(wt, journal.dir, t.id, journal.read().filter((e) => e.event === "task-dispatch" && e.taskId === t.id).length - 1, driver, ownedSlot, pane).catch(() => undefined);
       // The source tag makes a death between these two rows recoverable: the next resume finishes the record.
       checkNodeRuntimes();
       journal.append("worker-result", t.id, {
@@ -8754,7 +8760,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
         `export ${VITEST_CACHE_ENV}=${shq(worktreeVitestCache(wt))}; ${seatExchangeEnvironment("worker", launchContext.focusedVerify)}`,
         // This shell reads $BASH_ENV, which may export a cap of its own: the worker's share is said here, whatever host runs it.
         workerLimitExport(workerForkCap()),
-        ...[pythonWorktreeExport(wt)].filter(Boolean),
+        ...[pythonWorktreeExport(wt), modulesExport(wt)].filter(Boolean),
         // D-2174: a pane shell's host may carry an inherited seat marker; a worker is never a seat.
         `unset ${SEAT_MARKER_ENV}`,
         // A driver may launch inside the daemon's group. That group is never worker-owned.
@@ -9875,7 +9881,7 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
           if (trailerSeen) break;
           if (gone) {
             checkNodeRuntimes();
-            await captureWorkerStream(journal.dir, t.id, streamOrdinal(), { ...trackedDriver, ...workerTransport }, slot, paneText);
+            await captureWorkerStream(wt, journal.dir, t.id, streamOrdinal(), { ...trackedDriver, ...workerTransport }, slot, paneText);
             throw gone;
           }
           if (paneText.length > 0) everHadOutput = true;
@@ -9934,12 +9940,14 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
       // append-only dispatch ordinal from the journal instead of overwriting an earlier a<n>.out.
       const streamAttempt = streamOrdinal();
       checkNodeRuntimes(childCouldNotStart({ code: exitCode }) || /\[tickmarkr subprocess error\]/.test(output));
-      const capturedStream = await captureWorkerStream(journal.dir, t.id, streamAttempt, { ...trackedDriver, ...workerTransport }, slot, output);
+      const capturedStream = await captureWorkerStream(wt, journal.dir, t.id, streamAttempt, { ...trackedDriver, ...workerTransport }, slot, output);
+      output = withoutSecretsOf(output, secretsOf(wt, gitSync));
       // An interactive settle already selected the bounded parse it is allowed to use. Every other
       // path parses the common final stream snapshot — notably envelope adapters whose trailer is
       // encoded and therefore invisible to the raw wait regex. Keep `output` bounded: every text
       // classifier below retains its pre-artifact tail surface.
-      let result = settleParsed ?? adapter.parse(capturedStream.output, nonce);
+      const known = secretsOf(wt, gitSync);
+      let result = settleParsed ? JSON.parse(JSON.stringify(settleParsed), (_name, value: unknown) => typeof value === "string" ? withoutSecretsOf(value, known) : value) as WorkerResult : adapter.parse(capturedStream.output, nonce);
       const unsettledTrailer = trailerFrames && !trailerFrames.settled && !turnOver
         && (trailerFrames.busyMarkersSeen.size > 0 || new RegExp(trailerPattern(nonce)).test(capturedStream.output));
       if (unsettledTrailer) {

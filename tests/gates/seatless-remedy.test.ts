@@ -63,7 +63,7 @@ test("a seatless review names every blocker of the nearest configured model each
   expect(details.split("\n").slice(3)).toEqual([
     "nearest configured review model nearest:mid-a: below the frontier floor — set tiers.nearest.models.mid-a: frontier; "
     + "not in routing.allow — add nearest:mid-a to routing.allow.models; denied by routing.deny entry nearest — remove nearest from routing.deny.adapters; "
-    + "denied by routing.deny entry nearest:mid-a — remove nearest:mid-a from routing.deny.models; no model auth verdict — run tickmarkr doctor",
+    + "denied by routing.deny entry nearest:mid-a — remove nearest:mid-a from routing.deny.models; no model auth verdict — run tickmarkr doctor --probe",
     resume,
   ]);
 });

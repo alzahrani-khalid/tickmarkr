@@ -5,11 +5,12 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Baseline } from "./baseline.js";
 import type { GateResult } from "./types.js";
-import { checkoutIncarnation, describeCapacity, inPlainShell, inventoryDependencyLinks, KILLED_EXITS, type RunCapacity, pythonWorktreeExport, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
+import { checkoutIncarnation, describeCapacity, gitSync, inPlainShell, inventoryDependencyLinks, KILLED_EXITS, type RunCapacity, pythonWorktreeExport, resolvedCapacity, sameGateCapacity, shGit, type VerificationProtocol, verificationProtocol } from "../run/git.js";
 import { shq } from "../adapters/types.js";
 import { trustedCommonDir } from "../run/git-trust.js";
 import { titleEnvironment } from "../run/title-environment.js";
 import { isInterruptedResult } from "../run/recovery.js";
+import { filesKeyOf } from "../run/local-files.js";
 
 export const DEFAULT_VERDICT_CACHE_BOUND = 128;
 let testCacheBound: number | undefined;
@@ -170,6 +171,7 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
   // before this stamp — green or red — keys differently and is never answered; no store surgery is
   // needed. `source` is provenance (kept in parts, printed on the row) and never enters the key: an
   // explicit `false` and an npmrc `false` are the same policy for the child that ran.
+  const givenFiles = env.worktree ? filesKeyOf(env.worktree, gitSync) : undefined;
   const payload = canonicalJson({
     nodeRuntime,
     gateNodeVersion,
@@ -186,6 +188,8 @@ export function environmentFingerprint(env: GateEnvironmentInput): { fingerprint
     ...(env.worktree && pythonWorktreeExport(env.worktree) ? { python: "worktree" } : {}),
     // Until 2.56.0 nobody knew. So no verdict from then is used again.
     installed: env.installed ?? "as named",
+    // v2.60.0: a changed `.env` of the main checkout can change what a command says.
+    ...(givenFiles === undefined ? {} : { files: givenFiles }),
   });
   const fingerprint = createHash("sha256").update(payload).digest("hex").slice(0, 16);
   return {

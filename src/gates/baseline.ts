@@ -1,7 +1,8 @@
 import { nodeVersions, readNodeRuntimes, type NodeVersions } from "../run/node-runtime.js";
 import { describeTimeout } from "../run/host-interruption.js";
 import { isNpmCacheAccessDenial, splitNpmCacheAccessDenial } from "./host-fault.js";
-import { type ListedFailure, type Listing, ranToTheEnd, readListing } from "./listed-failures.js";
+import { type ListedFailure, ranToTheEnd, READERS, readListing } from "./listed-failures.js";
+import { notTheWrapper, type OutputLine, relabelled, saidAnew, type UnreadOutput, unreadOutput } from "./unread-output.js";
 import { createHash, randomUUID } from "node:crypto";
 import { type EvidenceArtifact, type GateEvidenceReceipt, type ShellReceipt } from "../run/protocol.js";
 import { EVICTION_TOMBSTONE_LIMIT, EVICTION_TOMBSTONES_FILE, type EvictionTombstone, parseEvictionTombstones } from "../run/receipt-resolver.js";
@@ -11,15 +12,18 @@ import { basename, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { DEFAULT_EVIDENCE_QUOTA_BYTES, type TickmarkrConfig } from "../config/config.js";
 import type { AcceptanceItem } from "../graph/schema.js";
-import { KILLED_EXITS, dependencyLinkRefusal, gitSync, DEFAULT_SHELL_TIMEOUT_MS, describeCapacity, gateInvocationId, GateInvocationRefusal, type GateInvocationHook, type GateInvocationRole, type RunCapacity, sameCapacity, sh, type ShellOptions, type ShResult } from "../run/git.js";
+import { KILLED_EXITS, WORKTREES_DIR, dependencyLinkRefusal, gitSync, DEFAULT_SHELL_TIMEOUT_MS, describeCapacity, gateInvocationId, GateInvocationRefusal, type GateInvocationHook, type GateInvocationRole, type RunCapacity, sameCapacity, sh, type ShellOptions, type ShResult } from "../run/git.js";
 import { executionSignal } from "../run/execution-budget.js";
+import { asSettings, hidden, hideIn, secretsOf, withoutSecretsOf } from "../run/local-secrets.js";
+import { SECRET_NAME } from "../run/redact.js";
 import type { GateOutcome } from "../run/outcome.js";
 import type { GateResult } from "./types.js";
 import { stampStructuredInfra } from "./cache.js";
 import { shq } from "../adapters/types.js";
 import { testReporterSource } from "./test-reporter.js";
 import { inParts, type Parts, UNSEEN_PARTS, type WorsePart } from "./command-parts.js";
-import { captureTestManifest, commandsOf, isVitestTestCommand, leftTestsOut, manifestChildEnv, manifestFileCount, ownFileCount, oneWorker, ownPool, provesBaselineRerun, reachesVitest, readTestReport, reportedTestFailures, singleForkRetryCommand, verifyManifestReport, vitestMajor, withoutBail, withoutCoverage, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
+import { ignoresFor, onlyLinters, ownFilesOf, ownFindings, type OwnFindings } from "./own-files.js";
+import { captureTestManifest, withoutOwnTests, commandsOf, isVitestTestCommand, leftTestsOut, manifestChildEnv, manifestFileCount, ownFileCount, oneWorker, ownPool, provesBaselineRerun, reachesVitest, readTestReport, reportedTestFailures, singleForkRetryCommand, verifyManifestReport, vitestMajor, withoutBail, withoutCoverage, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
 import { limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
 import { runToTheEnd, type StoppedEarly, stoppedEarly, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
 
@@ -62,13 +66,14 @@ const BENIGN_ENV_KEYS = ["HOME", "TMPDIR"] as const;
 
 const REDACTION_CATEGORIES = ["token", "assignment", "secretEnv", "benignEnv"] as const;
 
-const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|(?:^|_)PASS(?:WD|PHRASE)?$|PASSPHRASE|_PWD$|CREDENTIAL|AUTH/i;
 /** What scripts set under the name of a secret, or with a password in it: `API_TOKEN=... node check.js`. Any other value, such as `production`, is an ordinary word. */
 export const secretsIn = (lines: readonly string[]): string => lines
   .flatMap((line) => [...line.matchAll(/(?:^|[\s;&|('"])([A-Za-z_]\w*)=(?:'[^']*'|"[^"$]*"|[^\s;&|'"]+)/g)].filter(([all, name]) => SECRET_NAME.test(name!) || /:\/\/[^/\s:@]*:[^/\s@]+@/.test(all)).map(([all]) => all.replace(/^[\s;&|('"]/, ""))).join(" ");
 
 /** The command and each script that it starts, as they are written. */
 export const scriptLines = (command: string, cwd: string): string[] => [command, ...commandsOf(command, cwd, false, [], true).flatMap(({ through }) => through.map(({ line }) => line))];
+/** And the secrets of an ignored `.env`: a check can print those too. */
+export const toldLines = (command: string, cwd: string): string[] => [...scriptLines(command, cwd), ...asSettings(secretsOf(cwd, gitSync))];
 /** A log that is kept as it was printed, only without those values: npm prints each script that it starts. */
 export const withoutSecrets = (text: string, lines: readonly string[]): string => gateEvidencePairs({}, secretsIn(lines), {})
   .reduce((all, [, value]) => value.length > 3 ? all.replaceAll(value, () => "[REDACTED]") : all, text)
@@ -95,7 +100,7 @@ export function classifyGateOutput(text: string, env: NodeJS.ProcessEnv, command
   // Closed pair rule, first match wins: HOME/TMPDIR is benign when longer than one; empty is nothing;
   // length >= 8 is secret; a secret name with a flag literal (0, 1, true, false, yes, no, on, off)
   // or all ASCII digits is nothing; another short secret-named value is secret; other short values
-  // are nothing. Cost: short all-digit secrets and flag literals are no longer withheld. Span
+  // are nothing. A value of several lines counts in the ways in which it is printed too. Cost: short all-digit secrets and flag literals are no longer withheld. Span
   // precedence still makes a secret equal to HOME/TMPDIR win over the benign location label.
   for (const [name, value] of gateEvidencePairs(env, command, inheritedEnv)) {
     if ((BENIGN_ENV_KEYS as readonly string[]).includes(name)) {
@@ -104,6 +109,13 @@ export function classifyGateOutput(text: string, env: NodeJS.ProcessEnv, command
       continue;
     } else if (value.length >= 8) {
       secrets.add(value);
+      if (/[\r\n]/.test(value)) {
+        // A quoted value has its line breaks written out, and Node's own diffs show a long one line by line. A short line with a space,
+        // such as `"project_id": "shop",` in the JSON of an account, is an ordinary one.
+        if (value.length <= 10_000) secrets.add(JSON.stringify(value).slice(1, -1));
+        const lines = SECRET_NAME.test(name) ? value.split(/\r?\n/).map((line) => line.trim()) : [];
+        for (const line of lines.filter((one) => one.length >= (/\s/.test(one) ? 40 : 8)).slice(0, 200)) secrets.add(line);
+      }
     } else if (SECRET_NAME.test(name)
       && !/^(?:0|1|true|false|yes|no|on|off)$/i.test(value) && !/^[0-9]+$/.test(value)) {
       secrets.add(value);
@@ -112,7 +124,7 @@ export function classifyGateOutput(text: string, env: NodeJS.ProcessEnv, command
   const literal = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const tokens = String.raw`\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b`;
   const inAddresses = String.raw`\b[a-z][a-z0-9+.-]*://[^/\s:@"']*:[^/\s@"']+@`; // `postgres://user:password@`, however its other parts were put together
-  const assignments = String.raw`(?:authorization\s*:\s*bearer|(?:api[_-]?key|token|password|secret)\s*[:=])\s*[^\s"']+`;
+  const assignments = String.raw`(?:authorization["']?\s*[:=]\s*[\["'\s]*(?:bearer|basic|token)\b|\bbearer\s(?=\s*[^\s"']*[\d._~+/=-])|(?:api[_-]?key|token|password|secret)(?:\s*[:=]|["']\s*:\s*["']))\s*[^\s"']+`;
   // Every value scans the original text on its own: an alternation would consume the first match and
   // skip a longer overlapping value's tail, so precedence is resolved on the collected spans instead.
   const scan = (source: string, rank: number, label?: string) =>
@@ -181,7 +193,7 @@ export function beginGateEvidence(cwd: string, gate: string, command: string, op
   const inheritedEnv = { ...process.env };
   const evidenceEnv = { ...opts.env };
   // The scripts that the command starts can set secrets of their own.
-  const told = `${command} ${secretsIn(scriptLines(command, cwd))}`;
+  const told = `${command} ${secretsIn(toldLines(command, cwd))}`;
   let observed: ShellReceipt | undefined;
   let pendingId: string | undefined;
   const history: GateEvidenceReceipt[] = [];
@@ -210,7 +222,8 @@ export function beginGateEvidence(cwd: string, gate: string, command: string, op
         timedOut: observed ? observed.outcome === "timed-out" : null,
       };
       const classified = [classifyGateOutput(stdout, evidenceEnv, told, inheritedEnv), classifyGateOutput(stderr, evidenceEnv, told, inheritedEnv)];
-      const clean = classified.map(c => c.text);
+      // In JSON a value can be written in another way, which the counts do not know.
+      const clean = classified.map(c => withoutSecretsOf(c.text, secretsOf(cwd, gitSync)));
       const counts: RedactionCounts = { token: 0, assignment: 0, secretEnv: 0, benignEnv: 0 };
       for (const c of classified) for (const k of Object.keys(counts) as (keyof RedactionCounts)[]) counts[k] += c.counts[k];
       const refs = clean.map((text, i): EvidenceArtifact => {
@@ -306,6 +319,10 @@ export interface BaselineCommand {
   listedFailures?: string[];
   /** The fingerprints of what was printed apart from those tests: an error there is not an old test's message. Only beside a listed test. */
   unlistedFingerprints?: string[];
+  /** v2.59.0: which readers looked for them (READERS). Absent on an entry of v2.50.0 to v2.58.0, which is compared with those of that time. */
+  listedBy?: number;
+  /** v2.59.0: the command failed, and this is what it said of failures (unread-output.ts), for a check whose output no reader here knows. */
+  unread?: UnreadOutput;
   missingCommand?: boolean;
   /** Why a capture returned no verdict. */
   invalidCause?: "ceiling-kill" | "resource-exhaustion" | "infra";
@@ -397,15 +414,26 @@ export interface Baseline {
   /** v2.51.0: `verify` compared the packages of the branch with those of the base before it kept this. 2: and the base had its own (v2.56.0), but for the ones in `replacedIn`.
    * 3: also where the main checkout is outdated (v2.57.0). */
   packagesCompared?: true | 2 | 3;
+  /** v2.60.0: which files that Git does not have were given to the checkout (localFilesKey). */
+  localFiles?: string;
+  /** What its failed commands missed. Once this checkout has it, such a failure is nobody's old one. */
+  missing?: string[];
   replacedIn?: string;
   warnings?: BaselineWarning[];
 }
 
-export type BaselineWarning = WrongEnvironmentWarning | DegradedCaptureWarning | StoppedCaptureWarning;
+export type BaselineWarning = WrongEnvironmentWarning | DegradedCaptureWarning | StoppedCaptureWarning | UnreadCaptureWarning;
 
 /** Queue row 639: the base's command stopped at a failure. While that failure is there, no later run of the command says anything of the rest. */
 export interface StoppedCaptureWarning {
   kind: "stopped-early";
+  commands: [string];
+  reason: string;
+}
+
+/** v2.59.0: the base's command failed, and nothing that it printed says which test did, or whether one ran at all. */
+export interface UnreadCaptureWarning {
+  kind: "unread-failure";
   commands: [string];
   reason: string;
 }
@@ -469,6 +497,8 @@ export function degradedCaptureWarning(name: string, cmd: string, entry: Baselin
 // runner evidence — seven prose-only "infra" parks in one night. Full CSI grammar: parameter bytes
 // 0x30–0x3F (plus `#` for digit-normalized stored baselines), intermediates 0x20–0x2F, final 0x40–0x7E.
 const ANSI_RE = /\x1b\[[0-?#]*[ -/]*[@-~]/g;
+/** Without its colors and its links: `biome ci` makes a link of each file. */
+const plainText = (text: string): string => text.replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(ANSI_RE, "");
 // ponytail: only leading ✓/✔ after optional "label:" prefixes (turbo/vitest), or tickmarkr's own run
 // summary, counts as a pass line — other runners' pass markers (PASS, ok) stay fingerprintable
 const PASS_LINE_RE = /^\s*(?:(?:[\w@./-]+:\s*)*[✓✔]|(?:\[tickmarkr\]\s+)?(?:tickmarkr\s+[\w.-]+:\s+)?(?:\d+|#)\s+done,\s+(?:\d+|#)\s+failed(?:,\s+(?:\d+|#)\s+awaiting human)?\b)/;
@@ -855,20 +885,29 @@ function stylishHeaders(lines: string[]): Map<number, string> {
 }
 
 /** The runner's own lines, past colours and Vitest's echo of test output, each with the package that a workspace runner puts before it. */
-const labelledLines = (output: string) => withoutVitestEchoBlocks(output).map((line) => splitLabel(line.replace(ANSI_RE, "")));
-const runnerLines = (output: string): string[] => labelledLines(output).map(({ content }) => content);
+const labelledLines = (output: string) => withoutVitestEchoBlocks(output).map((line) => splitLabel(line.replace(ANSI_RE, "").slice(0, 8_000)));
+const runnerLines = (output: string): string[] => relabelled(labelledLines(output)).map(({ content }) => content);
+/** A title can hold a key or a password. The base keeps it without, and tells it from others by a digest. */
+interface NamedFailure extends ListedFailure { key: string }
+const keyOf = (id: string): string => createHash("sha256").update(id).digest("hex").slice(0, 16);
+const keptKey = (id: string): string => (id.includes("[REDACTED]") && / #([0-9a-f]{16})$/.exec(id)?.[1]) || keyOf(id);
 /** The failed tests that a runner lists in a form of its own. The packages of a workspace print at the same time, so each is read by itself. */
-function listingOf(output: string): Listing {
+function listingOf(output: string, since = READERS): { failures: NamedFailure[]; lines: ReadonlySet<number> } {
   const packages = new Map<string, { index: number; content: string }[]>();
-  labelledLines(output).forEach(({ label, content }, index) => {
+  (since > 1 ? relabelled(labelledLines(output)) : labelledLines(output)).forEach(({ label, content }, index) => {
     const lines = packages.get(label) ?? [];
     lines.push({ index, content });
     packages.set(label, lines);
   });
-  const failures: ListedFailure[] = [], own = new Set<number>();
+  const failures: NamedFailure[] = [], own = new Set<number>();
+  const secrets = Object.fromEntries(Object.entries(process.env).filter(([name]) => SECRET_NAME.test(name)));
+  const told = (text: string): string => classifyGateOutput(text, secrets, "", {}).text;
   for (const [label, lines] of packages) {
-    const read = readListing(lines.map(({ content }) => content));
-    failures.push(...read.failures.map(({ id, line }) => ({ id: label ? `${label}: ${id}` : id, line })));
+    const read = readListing(lines.map(({ content }) => content), since);
+    for (const { id, line } of read.failures) {
+      const all = label ? `${label}: ${id}` : id, shown = told(all), key = keyOf(all);
+      failures.push({ id: shown === all ? all : `${shown} #${key}`, line: told(line), key });
+    }
     for (const at of read.lines) own.add(lines[at]!.index);
   }
   return { failures, lines: own };
@@ -878,7 +917,7 @@ const listedIn = (output: string): ListedFailure[] => listingOf(output).failures
 export function stoppedCommand(command: string, output: string, cwd: string): StoppedEarly | undefined {
   const read = (cmd: string) => commandsOf(cmd, cwd, false, [], true);
   const packages = new Map<string, string[]>();
-  for (const { label, content } of labelledLines(output)) {
+  for (const { label, content } of relabelled(labelledLines(output))) {
     const lines = packages.get(label);
     if (lines) lines.push(content); else packages.set(label, [content]);
   }
@@ -889,13 +928,51 @@ export function stoppedCommand(command: string, output: string, cwd: string): St
   return undefined;
 }
 /** What a capture keeps of them. */
-function listedEntry(output: string, red: boolean): Pick<BaselineCommand, "listedFailures" | "unlistedFingerprints"> {
+function listedEntry(output: string, red: boolean): Pick<BaselineCommand, "listedFailures" | "listedBy" | "unlistedFingerprints"> {
   const { failures, lines } = red ? listingOf(output) : { failures: [], lines: undefined };
-  return { listedFailures: failures.map(({ id }) => id).sort(),
+  return { listedFailures: failures.map(({ id }) => id).sort(), ...(red ? { listedBy: READERS } : {}),
     ...(failures.length ? { unlistedFingerprints: fingerprintOccurrences(output, lines).map(({ id }) => id).filter((id) => id !== UNRECOGNIZED_FAILURE).sort() } : {}) };
 }
 /** v2.50.0: before, the runner listed the tests that failed; now the command ends before it has run any, so nothing is an old failure. */
 const NOT_RUN = "the command failed before it had run the tests";
+/** v2.59.0: which test failed cannot be told, but the base printed no such line. */
+const SAID_ANEW = "tickmarkr does not know the form of this output, and it speaks of a failure that was not in it at the base";
+/** v2.59.0: something else is wrong now, and nothing says what. */
+const OTHER_CAUSE = "the command fails, and its output names neither a failure that it had at the base nor any other that tickmarkr can read";
+/** "[3 ms]", "(1.2 s)", Maven's "[  9.123 s]" and "[01:12 min]", "Duration: < 1 ms", Gradle's "BUILD FAILED in 1m 2s": the unit changes with the number. */
+const TOOK = /[[(]<? *[\d.,:]+ ?(?:ms|s|m|min|h)[\])]|\bDuration: <? ?[\d.,]+ ?\w+|\bin (?=\d)(?:\d+ ?h ?)?(?:\d+ ?m(?:in)? ?)?(?:[\d.,]+ ?(?:ms|s|sec(?:ond)?s?))?(?=\W|$)/g;
+const sameLine = (line: string): string => normalizeV2(normalizeTestFailureMessage(line.replace(TOOK, ""), "\0"))
+  .replace(/0x[0-9a-f]+/gi, "0x#").replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "<id>");
+/** A line or a fingerprint that only says that a command failed, as pnpm and Turborepo print it around each one. */
+const onlyThatItFailed = (text: string): boolean => text === UNRECOGNIZED_FAILURE || TURBO_FAIL_RE.test(text);
+/** ESLint's and Stylelint's last line, "✖ 2 problems (2 errors, 0 warnings)". It has another form where one is left, and says of none which. */
+const PROBLEMS_RE = /^\s*(?:[\w@./-]+:\s*)*✖ (?:\d+|#) problems? \(/;
+const saysNoMore = (text: string): boolean => onlyThatItFailed(text) || PROBLEMS_RE.test(text);
+function unreadLines(raw: string, tests: boolean): OutputLine[] {
+  const before = labelledLines(raw);
+  // The prefix of pnpm is known here only, so what stands behind it has been read by nothing else.
+  return notTheWrapper(relabelled(before).map((line, at) => {
+    const known = isFingerprintShaped(line.content) && !(tests && ERROR_ANCHOR_RE.test(line.content));
+    return { ...line, known, read: known && line.label === before[at]!.label };
+  }).filter(({ content }) => !TURBO_FAIL_RE.test(content) && !PROBLEMS_RE.test(content) && !/^\s*\d+ errors? and \d+ warnings? potentially fixable\b/.test(content)));
+}
+function unreadEntry(raw: string, name: string): Pick<BaselineCommand, "unread"> {
+  const kind = name === "test" || name === "tipTest" ? "tests" : name === "lint" ? "lint" : "other";
+  return { unread: unreadOutput(unreadLines(raw, kind === "tests"), sameLine, kind) };
+}
+/** Lines for a person. Nobody has looked at them yet, and a journal keeps them. */
+const shown = (lines: readonly OutputLine[]): string[] => lines.slice(0, 15).map(({ label, content }) =>
+  redactGateOutput(`${label && `${label}: `}${content}`, process.env).slice(0, 500));
+/** `shapes`: what else in this output was read as a failure. `compared`: a linter's findings were all there at the base, one by one. */
+function unreadFailure(entry: BaselineCommand, raw: string, shapes: readonly string[]): { fresh: Occurrence[]; compared?: boolean } {
+  // Beside tests a bare "Error: offline" says of none which it was: Karma and AVA name the test in a line that is not known here.
+  if (entry.unread === undefined || (!entry.unread.beside && shapes.some((line) => !entry.unread?.tests || !ERROR_ANCHOR_RE.test(line)))) return { fresh: [] };
+  const lines = unreadLines(raw, entry.unread.tests === true), { fresh, told, places } = saidAnew(entry.unread, lines, sameLine);
+  if (fresh.length) return { fresh: [{ id: SAID_ANEW, line: [`${SAID_ANEW}:`, ...shown(fresh)].join("\n") }] };
+  // What it says of failures stood beside the ones that were read: `eslint . && prettier --check .`, with the first of the two repaired.
+  if (shapes.length || told || !(entry.listedFailures?.length || entry.unread.lines.length || entry.unread.warned?.length || !entry.fingerprints.every(saysNoMore))) return { fresh: [], compared: entry.unread.beside === true && places };
+  return { fresh: [{ id: OTHER_CAUSE, line: [`${OTHER_CAUSE}:`, ...shown(lines.filter(({ content }) => content.trim()).slice(-15))].join("\n") }] };
+}
 
 interface Occurrence { id: string; line: string; unattributed?: true }
 
@@ -1000,12 +1077,14 @@ const entryState = (entry: BaselineCommand | undefined): { state: BaselineEntryS
 /** A red base that ran with the packages of the branch can be red because of them. It forgives nothing, and keeps what it measured. */
 export const withReplacedPackages = (entry: BaselineCommand, file: string): BaselineCommand => !entry.exitCode || entry.infra ? entry
   : { ...entry, exitCode: 0, fingerprints: [], unlistedFingerprints: undefined, ...(entry.listedFailures ? { listedFailures: [] } : {}),
-    recordedTests: undefined, missedLimits: undefined, replacedPackages: file,
+    recordedTests: undefined, missedLimits: undefined, unread: undefined, replacedPackages: file,
     // The program can be one of the packages that are not there, and then a task has it.
     ...(file.startsWith(OUTDATED) ? { missingCommand: undefined } : {}) };
 /** v2.57.0: the same for a base that ran where what is installed is not what this lockfile names. */
 export const OUTDATED = "outdated ";
-export const ranWithReplacedPackages = (file: string): string => file.startsWith(OUTDATED) ? `The installed packages are not those that ${file.slice(OUTDATED.length)} names, so what failed at the base can have failed because of that`
+/** v2.60.0: the same for a base whose checkout has not got this file. */
+export const LACKS = "lacks ";
+export const ranWithReplacedPackages = (file: string): string => file.startsWith(LACKS) ? `The checkout of the base has no ${file.slice(LACKS.length)}, which is in yours and not in Git. (If a command makes it, let the check run that command first. If not, name it in \`.worktreeinclude\`, and each checkout gets a copy.) What failed at the base can have failed because of that` : file.startsWith(OUTDATED) ? `The installed packages are not those that ${file.slice(OUTDATED.length)} names, so what failed at the base can have failed because of that`
   : file ? `This branch replaces packages (${file}), and the base can only run with the new ones here`
   : "The packages of this branch and of the base could not be compared, and the base can only run with the packages of the branch here";
 
@@ -1047,27 +1126,31 @@ export function freshFailures(entry: BaselineCommand | undefined, raw: string, r
     for (const o of occurrences) seen.set(o.id, (seen.get(o.id) ?? 0) + 1);
     // Row by row above, a failure is a line. These are the tests themselves, where the runner lists them. What it prints about a
     // listed test decides nothing beside that: a message changes, and a run of many files prints every failure twice.
-    const { failures: listed, lines: about } = entry!.listedFailures === undefined ? { failures: [], lines: undefined } : listingOf(raw);
+    const { failures: listed, lines: about } = entry!.listedFailures === undefined ? { failures: [], lines: undefined } : listingOf(raw, baselineRed ? entry!.listedBy ?? 1 : READERS);
     const apart = new Map<string, number>();
     for (const f of (entry!.unlistedFingerprints ?? entry!.fingerprints).map(untimed)) apart.set(f, (apart.get(f) ?? 0) + 1);
     const deciding = listed.length ? fingerprintOccurrences(raw, about) : occurrences;
     const decisive = new Map<string, number>();
     for (const o of deciding) decisive.set(o.id, (decisive.get(o.id) ?? 0) + 1);
-    const isFresh = (o: Occurrence) => o.id !== UNRECOGNIZED_FAILURE && rejects(o.id)
+    const sums = entry!.unread?.beside === true; // each finding behind the sum is compared by itself
+    const isFresh = (o: Occurrence) => o.id !== UNRECOGNIZED_FAILURE && rejects(o.id) && !(sums && (PROBLEMS_RE.test(o.id) || (entry!.unread!.partial === true && /^(?:[\w@./-]+:)*\s*×/.test(o.id))))
       && (o.unattributed === true || decisive.get(o.id)! > (apart.get(o.id) ?? 0));
     const before = new Map<string, number>();
-    for (const id of entry!.listedFailures ?? []) before.set(id, (before.get(id) ?? 0) + 1);
-    const newlyListed = listed.filter(({ id }) => {
-      const left = before.get(id) ?? 0;
-      before.set(id, left - 1);
+    for (const id of entry!.listedFailures ?? []) before.set(keptKey(id), (before.get(keptKey(id)) ?? 0) + 1);
+    const newlyListed = listed.filter(({ key }) => {
+      const left = before.get(key) ?? 0;
+      before.set(key, left - 1);
       return left <= 0;
     });
     const notRun = entry!.listedFailures?.length && !listed.length && killLine === undefined && !ranToTheEnd(runnerLines(raw));
-    const fresh: Occurrence[] = [...deciding.filter(isFresh), ...newlyListed,
+    // Where all that was printed is what Vitest repeats of a test's own output, nothing is known of the runner's lines, and nothing is said.
+    const comparable = baselineRed && !notRun && killLine === undefined && (occurrences.length > 0 || listed.length > 0 || !raw.trim());
+    const unread = comparable ? unreadFailure(entry!, raw, [...listed, ...occurrences].map(({ line }) => line).filter((line) => !saysNoMore(line))) : { fresh: [] };
+    const fresh: Occurrence[] = [...deciding.filter(isFresh), ...newlyListed, ...unread.fresh,
       ...(notRun ? [{ id: NOT_RUN, line: `${NOT_RUN}:\n${runnerLines(raw).filter((l) => l.trim() && !l.startsWith("> ")).slice(0, 10).join("\n")}` }] : [])];
     return {
       failing: [...new Set(fresh.map((o) => o.id))],
-      unreadable: seen.has(UNRECOGNIZED_FAILURE) && !listed.length && !notRun,
+      unreadable: seen.has(UNRECOGNIZED_FAILURE) && !listed.length && !notRun && !unread.compared,
       forgiven: [...new Set([...occurrences.filter((o) => o.unattributed !== true && seen.get(o.id)! <= (recorded.get(o.id) ?? 0)),
         ...listed.filter((o) => !newlyListed.includes(o))].map((o) => o.id))],
       failingLines: fresh.map((o) => o.line),
@@ -1088,7 +1171,8 @@ export function freshFailures(entry: BaselineCommand | undefined, raw: string, r
 /** Queue row 647: a part of the command that passed at the base fails now, although nothing that it printed reads as a new failure. The
  * end of the output goes with it, as nobody knows which lines tell what is wrong. */
 export function withWorsePart(verdict: FreshFailureVerdict, worse: WorsePart | undefined, raw: string): FreshFailureVerdict {
-  if (worse === undefined || verdict.failing.length || !verdict.baselineRed) return verdict;
+  // It says more than that the output is not known.
+  if (worse === undefined || verdict.failing.some((id) => id !== SAID_ANEW && id !== OTHER_CAUSE) || !verdict.baselineRed) return verdict;
   const said = worse.tell(raw).split("\n").map((line) => line.replace(ANSI_RE, "").trimEnd()).filter((line) => line.trim() && !/^(?:npm (?:error|ERR!)|> )/.test(line)).slice(-15);
   return { ...verdict, failing: [worse.line], failingLines: [[worse.line, ...said].join("\n")] };
 }
@@ -1319,11 +1403,12 @@ export function staleFileCountCommands(baseline: Baseline, commands: Record<stri
     .map(([name]) => name);
 }
 
-/** v2.50.0: a red test entry of an earlier version says nothing of the failed tests its runner listed, so a newly broken one would pass as an
+/** v2.50.0, and v2.59.0 for more runners: a red test entry of an earlier version says nothing of the failed tests its runner listed, so a newly broken one would pass as an
  * old one. Vitest is read through its report and lists nothing here. */
-export const unlistedCommands = (baseline: Baseline, commands: Record<string, string>, cwd: string): string[] => ["test", "tipTest"].filter((name) => {
+export const unlistedCommands = (baseline: Baseline, commands: Record<string, string>, cwd: string): string[] => Object.keys(commands).filter((name) => {
   const entry = baseline.commands[name];
-  return commands[name] !== undefined && !!entry?.exitCode && entry.listedFailures === undefined && !isVitestTestCommand(commands[name], cwd);
+  if (name !== "test" && name !== "tipTest") return !!entry?.exitCode && entry.unread === undefined; // v2.59.0
+  return commands[name] !== undefined && !!entry?.exitCode && (entry.listedFailures === undefined || entry.listedBy !== READERS) && !isVitestTestCommand(commands[name], cwd);
 });
 
 export interface BaselineReceiptOptions {
@@ -1346,6 +1431,8 @@ export function vitestArgumentBase(cmd: string, cwd: string): string | undefined
   catch { return undefined; }
 }
 
+/** Whether an earlier run left worktrees here. */
+const holdsWorktrees = (cwd: string): boolean => { try { return readdirSync(join(cwd, ".tickmarkr", WORKTREES_DIR)).length > 0; } catch { return false; } };
 async function runCapture(name: string, cmd: string, cwd: string, ceilingMs: number, opts: BaselineReceiptOptions, env: NodeJS.ProcessEnv | undefined, reporterBase?: string) {
   const nonce = reporterBase ? randomUUID() : undefined;
   const evidence = beginGateEvidence(cwd, name, cmd, opts.evidence, nonce);
@@ -1354,7 +1441,7 @@ async function runCapture(name: string, cmd: string, cwd: string, ceilingMs: num
       env: parts?.env ?? env, ...(parts?.runs === undefined ? {} : { runs: parts.runs }), gateInvocation: evidence.invocation("scripted"),
       onReceipt: receipt => { evidence.observe(receipt); opts.onReceipt?.(receipt); },
     });
-    return { result, receipt: evidence.finish(result.stdout, result.stderr) };
+    return { receipt: evidence.finish(result.stdout, result.stderr), result: hidden(result, cwd, gitSync) };
   };
   if (!reporterBase || !nonce) {
     const parts = inParts(cmd, cwd, env);
@@ -1367,6 +1454,7 @@ async function runCapture(name: string, cmd: string, cwd: string, ceilingMs: num
     writeFileSync(reporter, testReporterSource({ path, nonce }));
     // Keep the runner's ordinary output for the existing verdict and fingerprint readers.
     const invocation = await run(`${reporterBase} --reporter=default --reporter=${shq(reporter)}`);
+    hideIn(path, cwd, gitSync);
     const report = readTestReport(path);
     return { ...invocation, report: report?.nonce === nonce ? report : undefined, parts: undefined };
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1462,7 +1550,8 @@ async function recoverRedCapture(name: string, cmd: string, cwd: string, first: 
       // A test that passes the second time leaves a limit that the whole suite missed.
       ...count, recovery, exitCode: code || (missed.length ? 1 : 0), fingerprintVersion: 2,
       fingerprints: code === 0 ? missed : fingerprintOccurrences(raw).map(o => o.id).sort(),
-      ...listedEntry(raw, code !== 0),
+      ...listedEntry(raw, code !== 0 || missed.length > 0),
+      ...(code !== 0 || missed.length ? unreadEntry(raw, name) : {}),
       ...recordedCaptureTests(recordedTests, cwd, env),
       ...(missed.length ? { missedLimits: missed } : {}),
       ...(leftTestsOut(report) ? { stoppedEarly: true as const } : {}),
@@ -1482,10 +1571,18 @@ function stoppedCapture(name: string, stop: StoppedEarly): StoppedCaptureWarning
   return { kind: "stopped-early", commands: [name], reason };
 }
 
-export async function captureBaseline(cwd: string, commands: Record<string, string>, opts: BaselineReceiptOptions & { priors?: Record<string, unknown> } = {}): Promise<Baseline> {
+function unreadCapture(name: string, cmd: string, cwd: string, code: number, raw: string): UnreadCaptureWarning {
+  const line = shown(notTheWrapper(labelledLines(raw)).filter(({ content }) => content.trim()).slice(0, 1))[0], first = line && withoutSecrets(redactGateOutput(line, process.env, cmd), toldLines(cmd, cwd)).trim().slice(0, 200);
+  const reason = `the base's "${name}" command fails (exit ${code}), and tickmarkr cannot tell from its output what failed${name === "test" || name === "tipTest" ? ", or whether any test ran" : ""}`
+    + `${first === undefined ? "; it printed nothing" : ` (it starts with: ${first})`}. Work is red where that output says something new of a failure, and the last check of a run stays red while the command fails. Repair it at the base first.`;
+  console.error(`tickmarkr: ${reason}`);
+  return { kind: "unread-failure", commands: [name], reason };
+}
+
+export async function captureBaseline(cwd: string, commands: Record<string, string>, opts: BaselineReceiptOptions & { priors?: Record<string, unknown>; /** What a failed command misses that another checkout has (missingHere). */ lacks?: (output: string) => string | undefined } = {}): Promise<Baseline> {
   const base: Baseline = { commands: {}, nodeVersions: nodeVersions(readNodeRuntimes(cwd, opts.evidence?.env)) };
   const measured: Record<string, { durationMs: number; capacity?: RunCapacity; signalExit?: boolean }> = {};
-  const stopped: StoppedCaptureWarning[] = [];
+  const stopped: BaselineWarning[] = [], lacking = new Map<string, string>();
   const refusal = dependencyLinkRefusal(cwd);
   if (refusal) {
     base.refusal = refusal;
@@ -1504,9 +1601,10 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     const vitest = (name === "test" || name === "tipTest") && isVitestTestCommand(cmd, cwd);
     const env = vitest ? manifestChildEnv(cwd, opts.evidence?.env) : ownRunnerEnv(name, cmd, cwd, opts.evidence?.env);
     let ceilingMs = captureCeilingMs(opts.priors?.[name]);
-    const reporterBase = vitest ? vitestArgumentBase(cmd, cwd) : undefined;
+    // v2.60.0: a run can begin beside the worktrees that an earlier one kept, and their tests are not the project's (discoverTestManifest).
+    const own = vitest && holdsWorktrees(cwd) ? await withoutOwnTests(cmd, cwd, { env, evidence: opts.evidence, gate: name }) : cmd, reporterBase = vitest ? vitestArgumentBase(own, cwd) : undefined;
     let startedAt = performance.now();
-    let capture = await runCapture(name, cmd, cwd, ceilingMs, opts, env, reporterBase);
+    let capture = await runCapture(name, own, cwd, ceilingMs, opts, env, reporterBase);
     // Queue row 631 (R241), closed rerun table: C1 settles a completed first capture as before.
     // C2 reruns a floor kill once at its own measured ceiling (R241 implied 5400114ms).
     // C3 settles a kill above the floor. Only C2 changes the armed ceiling, and its rerun settles.
@@ -1516,7 +1614,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       console.error(`tickmarkr: baseline capture for "${name}" was killed at its ${ceilingMs}ms ceiling — rerunning once at ${rerunCeilingMs}ms.`);
       ceilingMs = rerunCeilingMs;
       startedAt = performance.now();
-      capture = await runCapture(name, cmd, cwd, ceilingMs, opts, env, reporterBase);
+      capture = await runCapture(name, own, cwd, ceilingMs, opts, env, reporterBase);
       if (capture.result.timedOut !== true) {
         console.error(`tickmarkr: baseline capture rerun for "${name}" completed at its ${ceilingMs}ms ceiling with exit code ${capture.result.code}.`);
       }
@@ -1530,6 +1628,8 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     const durationMs = Math.round(r.activeDurationMs ?? r.durationMs ?? (r.timedOut === true ? ceilingMs : 0));
     measured[name] = { durationMs, capacity: r.capacity, signalExit: r.signalExit };
     const combinedOutput = r.stdout + "\n" + r.stderr;
+    const lacked = r.code !== 0 ? opts.lacks?.(`${combinedOutput}\n${reportDiagnostics(report)}`) : undefined;
+    if (lacked !== undefined) lacking.set(name, lacked);
     const raw = combinedOutput.split(cwd).join("");
     // OBS-534 (T2): a capture SIGKILLed at its ceiling never returned a verdict, so `r.code` is the
     // kill and not evidence about the command. Run 1501 recorded `test: {durationMs: 600007,
@@ -1575,7 +1675,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     if (env && report && r.code !== 0) {
       const firstFinishedAt = performance.now();
       const deadline = Math.min(startedAt + ceilingMs, firstFinishedAt + ceilingMs - durationMs);
-      const recovered = await recoverRedCapture(name, cmd, cwd, report, r, receipt.nonce, durationMs, () => Math.floor(deadline - performance.now()), opts, env);
+      const recovered = await recoverRedCapture(name, own, cwd, report, r, receipt.nonce, durationMs, () => Math.floor(deadline - performance.now()), opts, env);
       if (recovered.receipt) (base.recoveryEvidenceReceipts ??= {})[name] = recovered.receipt;
       if (report.certificate?.interrupted) stopped.push(stoppedCapture(name, VITEST_STOP));
       base.commands[name] = {
@@ -1596,7 +1696,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     }
     const stop = r.code === 0 || runnerVerdict === "green-teardown" ? undefined : stoppedCommand(cmd, raw, cwd) ?? capture.parts?.stopped;
     if (stop !== undefined) stopped.push(stoppedCapture(name, stop));
-    base.commands[name] = {
+    const entry: BaselineCommand = {
       exitCode: runnerVerdict === "green-teardown" ? 0 : r.code,
       ...(capture.parts && r.code !== 0 ? { parts: capture.parts.results } : {}),
       ...(runnerVerdict === "green-teardown" ? { teardownFingerprint: true as const } : {}),
@@ -1605,6 +1705,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       fingerprints: r.code === 0 || runnerVerdict === "green-teardown" ? [] : fingerprintOccurrences(raw).map((o) => o.id).sort(),
       fingerprintVersion: 2,
       ...(name === "test" || name === "tipTest" ? listedEntry(raw, r.code !== 0 && runnerVerdict !== "green-teardown") : {}),
+      ...(r.code !== 0 && runnerVerdict !== "green-teardown" ? unreadEntry(raw, name) : {}),
       ...(KILLED_EXITS.has(r.code) ? { signalExit: killedChild(r.code, raw) } : {}),
       ...(env && vitest && captureCanRecordTests(r, combinedOutput)
         ? recordedCaptureTests(reportedTestFailures(report, receipt.nonce, r.code), cwd, env) : {}),
@@ -1617,6 +1718,10 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
       // is the same one. Recorded from THIS command's own shell result, never re-derived here.
       ...(r.capacity ? { capacity: r.capacity } : {}),
     };
+    base.commands[name] = entry;
+    if (stop === undefined && entry.exitCode && !entry.missingCommand && !killedCapture(entry) && !entry.listedFailures?.length && entry.fingerprints.every(onlyThatItFailed) && !unreadFailure(entry, raw, []).compared) {
+      stopped.push(unreadCapture(name, cmd, cwd, entry.exitCode, raw));
+    }
   }
   const names = Object.keys(commands).filter((name) => !(name === "tipTest" && commands.test !== undefined && commands[name] === commands.test));
   const missing = names.filter((name) => base.commands[name]?.missingCommand === true);
@@ -1629,6 +1734,7 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
     if (warning) degraded.push(warning);
   }
   if (degraded.length) base.warnings = degraded;
+  for (const [name, file] of lacking) base.commands[name] = withReplacedPackages(base.commands[name]!, `${LACKS}${file}`);
   if (names.length > 0 && missing.length === names.length) {
     base.warnings = [...base.warnings ?? [], {
       kind: "wrong-environment",
@@ -1684,6 +1790,20 @@ export async function detectVacuousOracles(
 // column-zero validation bullets are not identities. Keep the existing metadata extraction separate.
 const JEST_IDENTITY_RE = /^ {2}● (?!Console\s*$)\S.*$/;
 
+/** v3.1.0: what a failed test said, from the block below its `not ok` line (TAP, the output of `node --test` in Node 22). */
+function tapMessage(lines: readonly string[], at: number): string | undefined {
+  // Behind a prefix such as `api:test:` the lines have lost their indentation. A test marked TODO may fail.
+  const own = (line: string): string => stripTurboPrefix(line) ?? line, [, indent, name] = /^( *)not ok \d+\b(.*)/.exec(own(lines[at]!)) ?? [];
+  if (indent === undefined || /# (?:TODO|SKIP)\b/i.test(name!) || own(lines[at + 1] ?? "").trim() !== "---") return undefined;
+  for (let i = at + 2; i < lines.length && i < at + 60 && own(lines[i]!).trim() !== "..."; i++) {
+    const [, said] = /^ *error: (.*)$/.exec(own(lines[i]!)) ?? [];
+    if (said === undefined) continue;
+    const text = /^[|>][-+]?$/.test(said) ? lines.slice(i + 1, i + 12).map((line) => own(line).trim()).find(Boolean) : said;
+    return text && !/^['"]?\d+ subtests? failed['"]?$/.test(text) ? `${indent}  ${text}` : undefined;
+  }
+  return undefined;
+}
+
 function headlineDetails(raw: string, fresh: string[], freshLines: string[]): { details: string; meta?: { failingTests: string[] } } {
   const namedHeadlines = raw
     .split("\n")
@@ -1698,7 +1818,7 @@ function headlineDetails(raw: string, fresh: string[], freshLines: string[]): { 
       if (runnerLine.trim() === "") inVitestEchoBlock = false;
     } else if (echoed) inVitestEchoBlock = true;
     // Queue row 224(a) (D-2118): preserve raw FAIL/summary headlines; only Jest identities exclude echoes.
-    if (namesFailureEitherForm(line) || SUMMARY_FAIL_RE.test(line)) return [line];
+    if (namesFailureEitherForm(line) || SUMMARY_FAIL_RE.test(line)) return [line, ...[tapMessage(outputLines, index)].filter((said) => said !== undefined)];
     if (echoed || !JEST_IDENTITY_RE.test(line)) return [];
     const message = withoutVitestEchoBlocks(outputLines.slice(index + 1).join("\n")).find((l) => l.trim() !== "");
     return message === undefined ? [line] : [line, message];
@@ -1731,7 +1851,7 @@ async function compareToBaselineFresh(
   commands: Record<string, string>,
   baseline: Baseline,
   enabled: string[],
-  opts: RetryOptions & BaselineReceiptOptions & { rerunOf?: HostStarvedRerun; infraRerun?: HostStarvedRerun; selected?: readonly string[]; /** Where the baseline does not say which commit it measured. */ baseRef?: string } = {},
+  opts: RetryOptions & BaselineReceiptOptions & { rerunOf?: HostStarvedRerun; infraRerun?: HostStarvedRerun; selected?: readonly string[]; /** Where the baseline does not say which commit it measured. */ baseRef?: string; /** Each part of a chain runs, though the base was green. */ eachPart?: boolean } = {},
 ): Promise<GateResult[]> {
   const results: GateResult[] = [];
   const rerunOf = opts.rerunOf;
@@ -1755,9 +1875,9 @@ async function compareToBaselineFresh(
     const refusal = baselineEntryRefusal(name, entryRead);
     const ceilingMs = effectiveCeilingMs(entry);
     const evidence = beginGateEvidence(cwd, name, cmd, opts.evidence);
-    const env = ownRunnerEnv(name, cmd, cwd, opts.evidence?.env), parts = entry?.parts ? inParts(cmd, cwd, env, entry.parts) : undefined;
+    const env = ownRunnerEnv(name, cmd, cwd, opts.evidence?.env), parts = entry?.parts || opts.eachPart ? inParts(cmd, cwd, env, entry?.parts) : undefined;
     let r: ShResult;
-    let partStop: StoppedEarly | undefined, worse: WorsePart | undefined, unseen = false;
+    let partStop: StoppedEarly | undefined, worse: WorsePart | undefined, lost: WorsePart | undefined, asked: { text: string; folder: string; shown?: string }[] = [{ text: cmd, folder: cwd }], unseen = false;
     try {
       r = await sh(cmd, cwd, ceilingMs, {
         env: parts?.env ?? env, ...(parts?.runs === undefined ? {} : { runs: parts.runs }),
@@ -1767,6 +1887,8 @@ async function compareToBaselineFresh(
       });
       partStop = parts?.stopped();
       worse = parts?.worse(entry?.parts ?? {});
+      lost = parts?.worse({});
+      asked = parts?.failed() ?? asked;
       unseen = parts?.seen() === false;
     } catch (error) {
       if (error instanceof GateInvocationRefusal) throw error;
@@ -1778,6 +1900,7 @@ async function compareToBaselineFresh(
       continue;
     } finally { parts?.dispose(); }
     const evidenceReceipt = evidence.finish(r.stdout, r.stderr);
+    r = hidden(r, cwd, gitSync);
     if (evidenceReceipt.termination.kind === "not-started") {
       results.push({ gate: name, pass: false, details: `infra; command failed to launch: ${r.stderr}`,
         meta: { classification: "infra", infra: true }, evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt] });
@@ -1786,9 +1909,9 @@ async function compareToBaselineFresh(
     // T7: every verdict below carries the capacity ITS OWN command ran under, taken off the shell
     // result rather than re-derived after the fact. The skip row above ran no command and therefore
     // states no capacity — a row that never divided the machine must not claim that it did.
-    let recoveryBlocked: string | undefined;
+    let recoveryBlocked: string | undefined, beside = "";
     const record = (g: GateResult): void => {
-      g = { ...g, evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt] };
+      g = { ...g, details: g.pass || !beside ? g.details : `${g.details}\n\n${beside}`, evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt] };
       // S22: every red that read this command's output names a missing or unreadable entry, once, beside
       // its own cause (infra, deficit, fresh). A ceiling kill is read before the output and forgives
       // nothing either way; the tip's kill clause is queue row 19's, so neither reader appends it there.
@@ -1847,7 +1970,11 @@ async function compareToBaselineFresh(
       });
       continue;
     }
-    const raw = (r.stdout + "\n" + r.stderr).split(cwd).join("");
+    const printed = (r.stdout + "\n" + r.stderr).split(cwd).join(""), own = name === "lint" && r.code !== 0 ? inOwnFiles(printed, cwd, [...scriptLines(cmd, cwd), ...asked.flatMap(({ text, folder }) => scriptLines(text, folder))]) : undefined;
+    // Only what a linter prints that was tried here: another tool can fail without a word that is known.
+    const started = ({ text, folder }: { text: string; folder: string }) => commandsOf(text, folder, false, [], true);
+    const others = own ? asked.filter((part) => !onlyLinters(started(part), own.summed)) : [], known = own !== undefined && !others.length && onlyLinters(asked.flatMap(started), own.summed);
+    const raw = known ? own!.rest : printed;
     const deficit = fileCountDeficit(entry, raw, { name, selected: opts.selected, cwd, base: baseline.provenance?.baseRef ?? opts.baseRef });
     if (deficit) {
       record({ gate: name, pass: false, details: deficit, meta: { classification: "infra", infra: true } });
@@ -1863,13 +1990,28 @@ async function compareToBaselineFresh(
       record({ gate: name, pass: true, details: `exit ${r.code} after a green suite summary; only the runner's teardown fingerprint followed it`, meta: { teardownFingerprint: true } });
       continue;
     }
+    if (own) {
+      // `eslint . && tsc` stopped at a finding that is none, so what stands behind it has to run as well.
+      const chain = parts || opts.eachPart ? undefined : inParts(cmd, cwd, env);
+      chain?.dispose();
+      if (chain) {
+        results.push(...(await compareToBaseline(cwd, { [name]: cmd }, baseline, [name], { ...opts, eachPart: true })).map(row => ({ ...row, evidenceReceipts: [...evidence.history, evidenceReceipt, ...(row.evidenceReceipts ?? [])] })));
+        continue;
+      }
+      if (own.alone && known && r.code === 1 && !r.signalExit && !lost && !partStop && !unseen) {
+        record({ gate: name, pass: true, details: `exit ${r.code}, but ${ownFilesTold(own, cmd, cwd)}`, meta: { ownFiles: own.count } });
+        continue;
+      }
+      const told = ownFilesTold({ ...own, alone: false }, cmd, cwd), failed = [...new Set(others.flatMap(({ shown }) => shown ?? []))];
+      beside = `${failed.length ? `${failed.join(" and ")} failed.\n\n` : ""}${told[0]!.toUpperCase()}${told.slice(1)}`;
+    } else if (name === "lint" && ownPath(printed, cwd)) beside = `The linter read files of tickmarkr itself, such as ${ownPath(printed, cwd)}. ${keptOut(cmd, cwd)}`;
+    else if (name === "test" && r.code !== 0 && ownPath(printed, cwd)) beside = `The test run read files of tickmarkr itself, such as ${ownPath(printed, cwd)}. Keep \`.tickmarkr/\` out of what the runner collects; for Jest and Vitest \`tickmarkr doctor --fix\` does that.`;
     // OBS-278: only a failure SHAPE is a verdict — everything fingerprint() keeps is one, except the
     // unrecognized-output marker, which is evidence for the operator and never grounds to reject.
-    // ponytail: ceiling — a runner whose failure output holds no shape above and whose baseline is
-    // already red has its new failures forgiven, so forgiveness that rests on the marker SAYS so
-    // below rather than reading as a verified green. Raise the ceiling by teaching isFailureShaped
-    // that runner's position rule (leading verdict + identifier, or identifier + separator + trailing
-    // verdict); loosening back to vocabulary re-opens OBS-278.
+    // v2.59.0: where the output holds no shape above and the baseline is already red, its lines about
+    // a failure are laid beside the base's own (unreadFailure), and a new one is red. Forgiveness that
+    // rests on the marker still SAYS so below. A runner is best taught to listed-failures.ts; loosening
+    // the shapes to vocabulary re-opens OBS-278.
     const verdict = withWorsePart(freshFailures(entry, raw, name === "test"), worse, raw);
     const { failing, unreadable, forgiven, failingLines, baselineRed, killLine } = verdict;
     // OBS-1123: which baseline-recorded fingerprints this verdict carried, and the capture that
@@ -1947,7 +2089,8 @@ async function compareToBaselineFresh(
         : entry?.replacedPackages !== undefined
         ? `${ranWithReplacedPackages(entry.replacedPackages)}, so nothing here is forgivable — it exits ${r.code} with no recognizable failure lines — failing closed`
         : `command was green at baseline but now exits ${r.code} with no recognizable failure lines — failing closed`;
-      const evidence = unrecognizedEvidence(raw);
+      // Prettier's "[warn] a.ts" has no word of a failure, and is one.
+      const evidence = unrecognizedEvidence(raw) || (name === "lint" ? shown(saidAnew({ lines: [], counts: {} }, unreadLines(raw, false), sameLine).fresh).slice(0, 10).join("\n") : "");
       record({
         gate: name,
         pass: false,
@@ -1961,8 +2104,10 @@ async function compareToBaselineFresh(
       // A fresh red beside baseline-recorded ones names both halves, so no reader shows the new one as forgiven.
       const meta = { ...headlined.meta, ...(classification ? { classification } : {}),
         ...(forgiven.length ? { freshFingerprints: failing, forgivenFingerprints: forgiven, ...provenance } : {}) };
-      const details = entry?.replacedPackages === undefined ? headlined.details
-        : `${headlined.details}\n\n${ranWithReplacedPackages(entry.replacedPackages)}, so every failure counts as new.`;
+      // Biome gives the file above its "× Formatter would have printed …", and that line alone does not say where.
+      const places = name === "lint" ? placesOf(entry, raw).filter((line) => !headlined.details.includes(line)) : [], shownDetails = places.length ? `${headlined.details}\n\nwhere:\n${places.join("\n")}` : headlined.details;
+      const details = entry?.replacedPackages === undefined ? shownDetails
+        : `${shownDetails}\n\n${ranWithReplacedPackages(entry.replacedPackages)}, so every failure counts as new.`;
       record({ gate: name, pass: false, details, ...(Object.keys(meta).length ? { meta } : {}) });
       continue;
     }
@@ -2005,12 +2150,35 @@ async function compareToBaselineFresh(
       gate: name,
       pass: true,
       details: `exit ${r.code} but only pre-existing failures (forgiven)${
-        unreadable ? " — no failure shape recognized in this output, so a new failure from this runner is invisible to the baseline gate" : ""
+        !unreadable ? "" : entry?.unread ? " — no failure shape recognized in this output; beside the base's, it has no new line about a failure"
+          : " — no failure shape recognized in this output, so a new failure from this runner is invisible to the baseline gate"
       }${unseen ? ` — ${UNSEEN_PARTS}` : ""}`,
       meta: { ...(classification ? { classification } : {}), forgivenFingerprints: forgiven, ...provenance, ...(name === "test" ? { killTextRead: true } : {}) },
     });
   }
   return results;
+}
+
+/** Biome's findings that were not there at the base, each with its file. */
+const placesOf = (entry: BaselineCommand | undefined, raw: string): string[] =>
+  shown(saidAnew(entry?.unread ?? { lines: [], counts: {} }, unreadLines(plainText(raw), false).map(({ label, content }) => ({ label, content })), sameLine).fresh.filter(({ content }) => /^\S+: \S+ [×✖✘] /.test(content))).slice(0, 10);
+/** What a linter found in them. */
+function inOwnFiles(printed: string, cwd: string, scripts: readonly string[]): OwnFindings | undefined {
+  const own = printed.includes(".tickmarkr/") ? ownFilesOf(cwd) : undefined, output = printed.split("\n");
+  return own && ownFindings(output, relabelled(output.map((line) => splitLabel(plainText(line).slice(0, 8_000)))), (file) => own(file) !== undefined, scripts);
+}
+/** One of them that is named in output of another form, as in ESLint's JSON. */
+function ownPath(printed: string, cwd: string): string | undefined {
+  const own = printed.includes(".tickmarkr/") ? ownFilesOf(cwd) : undefined;
+  return own && plainText(printed).replaceAll("/private/.tickmarkr/", "/.tickmarkr/").match(/(?<![\w-]\/?)\.tickmarkr\/[\w./@-]+/g)?.map((file) => own(file)).find((file) => file !== undefined && existsSync(join(cwd, file)));
+}
+function keptOut(cmd: string, cwd: string): string {
+  const ignores = ignoresFor(scriptLines(cmd, cwd));
+  return ignores.length ? `To keep ${ignores.map(({ name }) => name).join(" and ")} out of them when you run it, add ${ignores.map(({ how }) => how).join(", and ")}.` : "To keep the linter out of them when you run it, add `.tickmarkr/` to what it ignores.";
+}
+function ownFilesTold({ count, files, alone }: OwnFindings, cmd: string, cwd: string): string {
+  const one = count === 1;
+  return `${alone ? one ? "its only finding is" : `all of its ${count} findings are` : one ? "one finding is" : `${count} findings are`} in files of tickmarkr itself, such as ${files[0]}, and not in this change. ${keptOut(cmd, cwd)}`;
 }
 
 export interface HostStarvedRerun { durationMs: number; referenceMs: number; waitedMs: number }

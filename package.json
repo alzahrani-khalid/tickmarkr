@@ -1,14 +1,15 @@
 {
   "name": "tickmarkr",
-  "version": "2.58.0",
-  "description": "Spec in, verified work out.",
+  "version": "3.1.0",
+  "description": "Checks the commit, not the agent's claim.",
   "type": "module",
   "license": "MIT",
   "keywords": [
     "ai",
     "agents",
-    "orchestration",
-    "automation",
+    "verification",
+    "code-review",
+    "git",
     "cli"
   ],
   "repository": {
@@ -77,6 +78,7 @@
         "README.md",
         "RELEASING.md",
         "SECURITY.md",
+        "docs/runs.md",
         "package-lock.json",
         "package.json",
         "tickmarkr.spec.md",
@@ -86,6 +88,7 @@
         "scripts/check-pi-roam-plugin.sh",
         "scripts/emit-schema.ts",
         "scripts/gate-prompt-eval.mjs",
+        "scripts/known-answers.mjs",
         "scripts/probe-rig.mjs",
         "scripts/run-ci-vitest.sh",
         "scripts/vitest-lease.ts",
@@ -103,6 +106,7 @@
         "skills/tickmarkr-auto/",
         "skills/tickmarkr-loop/",
         "skills/tickmarkr-overseer/",
+        "skills/tickmarkr-verify/",
         "scripts/ci/",
         "src/",
         "tests/"
@@ -125,6 +129,8 @@
       "scripts/export-public.sh",
       "scripts/verify-export.sh",
       "scripts/verify-export-linux.sh",
+      "scripts/short-proof.sh",
+      "tests/scripts/short-proof.test.ts",
       "tests/scripts/verify-export.test.ts",
       "scripts/check-analysis.mjs",
       "scripts/atlas.mjs",

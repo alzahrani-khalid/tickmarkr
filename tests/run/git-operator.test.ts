@@ -103,7 +103,7 @@ function fixture(site: Site, linked = false): Fixture {
 }
 async function invoke(site: Site, f: Fixture): Promise<unknown> {
   switch (site) {
-    case "init": return init(["--global-dir", makeTestTempDir("operator-global-"), "--agent", "--docs", "--yes"], f.repo);
+    case "init": return init(["--global-dir", makeTestTempDir("operator-global-"), "--agent", "--runs", "--docs", "--yes"], f.repo);
     case "remove": return init(["--remove"], f.repo);
     case "scope": return approve([runId, "T1", "--files", "needed.txt", "--by", "operator"], f.repo);
     case "recheck": case "preserved": case "missing": case "stale-preserved": return approve([runId, "T1", "--recheck", "--by", "operator"], f.repo);

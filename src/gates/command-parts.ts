@@ -4,6 +4,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { shq } from "../adapters/types.js";
+import { gitSync } from "../run/git.js";
+import { asSettings, secretsOf } from "../run/local-secrets.js";
 import { redactGateOutput, secretsIn } from "./baseline.js";
 import { checks, findsNothing, guards, moves, plain, prepares, real, tidies } from "./known-programs.js";
 import { program, RUNS_SCRIPTS, withoutAssigns } from "./program-words.js";
@@ -197,6 +199,8 @@ export interface Parts {
   stopped(): StoppedEarly | undefined;
   /** How each part ended, by a key that names no command. */
   results(): Record<string, number>;
+  /** The parts that failed, with the folder of each, and as a person may read them. */
+  failed(): { text: string; folder: string; shown?: string }[];
   /** A part that passed at the base and fails now, or that could not run at all. */
   worse(before: Readonly<Record<string, number>>): WorsePart | undefined;
   /** False where the package manager starts its scripts with a shell of its own, as Bun and Yarn 2 do: then nothing is known of the parts. */
@@ -240,13 +244,21 @@ export function inParts(command: string, cwd: string, env: NodeJS.ProcessEnv = p
       return { key: `${text}.${times.get(text)}`, line: lines[id!]!, i: i!, code: code! };
     });
   };
-  const tell = (text: string): string => redactGateOutput(text, env, `${command} ${secretsIn([command, ...lines.map(({ line }) => line)])}`);
+  const tell = (text: string): string => redactGateOutput(text, env, `${command} ${secretsIn([command, ...lines.map(({ line }) => line), ...asSettings(secretsOf(root, gitSync))])}`);
   const never = (left: readonly string[]): string => [...new Set(left.map(told))].join(" and ");
   return {
     ...(runsChain && dir ? { runs: script(lines[0]!, 0, dir, "") } : {}),
     env: shell ? { ...Object.fromEntries(Object.entries(env).filter(([key]) => !isSetting(key, "script_shell"))), npm_config_script_shell: shell, pnpm_config_script_shell: shell } : env,
     seen: () => lines.length === (direct ? 1 : 0) ? rows("b").length > 0 : rows("s").length > 0 || rows("b").some(([id]) => !direct || id !== 0),
     results: () => Object.fromEntries(ended().map(({ key, code }) => [key, code])),
+    failed: () => {
+      const red = ended().filter(({ line, code }) => code !== 0 && !line.soft), inside = new Set(red.map(({ line }) => place(line.line, line.folder)));
+      // `npm run lint` fails for what failed in its script.
+      const within = (part: string, folder: string): string[] => commandsOf(part, folder, false, [], true).flatMap(({ through }) => through.map((script) => place(script.line, script.folder)));
+      return red.filter(({ line, i }) => !within(line.parts[i]!, line.dirs[i]!).some((one) => inside.has(one)))
+        // The words behind the script's name go to its last part, such as a `--quiet` that hides what else fails.
+        .map(({ line, i }) => ({ text: i === line.parts.length - 1 ? [line.parts[i]!, ...line.rest].join(" ") : line.parts[i]!, folder: line.dirs[i]!, shown: tell(told(line.parts[i]!)) }));
+    },
     worse: (before) => {
       const lost = (code: number): boolean => code >= 126 && code < 160;
       const row = ended().find(({ key, code, line: of }) => !of.soft && (lost(code) || (code !== 0 && before[key] === 0)));

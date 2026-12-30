@@ -16,7 +16,7 @@ const EXPORT_SCRIPT = join(ROOT, "scripts/export-public.sh");
 const VERIFY_SCRIPT = join(ROOT, "scripts/verify-export.sh");
 const MIRROR_HOOK_INSTALLER = join(ROOT, ".planning/install-mirror-hooks.sh");
 const PUBLIC_HTTPS = "https://github.com/alzahrani-khalid/tickmarkr.git";
-const PAGES = ["ARCHITECTURE.md", "CLI-DESIGN.md", "CONVENTIONS.md", "INTEGRATIONS.md", "STACK.md", "STRUCTURE.md", "TESTING.md"];
+const PAGES = ["ARCHITECTURE.md", "CLI-DESIGN.md", "CONVENTIONS.md", "INTEGRATIONS.md", "RECOVERY.md", "STACK.md", "STRUCTURE.md", "TESTING.md"];
 const TESTS = [
   ["tests/chain/a.test.ts", "suite"],
   ["tests/chain/b.test.ts", "keys-ledger"],

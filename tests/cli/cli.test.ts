@@ -800,7 +800,7 @@ describe("tickmarkr init", () => {
       "the full cockpit — every worker, judge, and consult is a visible pane you can watch and unblock · https://herdr.dev",
     );
     expect(out).toContain(
-      "tickmarkr init --agent installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively",
+      "tickmarkr init --agent --runs installs the tickmarkr-loop, tickmarkr-auto and tickmarkr-overseer skills + AGENTS.md so Claude Code (or any agent CLI) drives the loop natively",
     );
     expect(out).toContain("no herdr, Herdr app, Orca or Rex terminal? same fail-closed gates, headless subprocess driver");
     expect(out).not.toContain("legacy: no herdr?");
@@ -1052,6 +1052,7 @@ describe("built-cli helper (OBS-96 piece 1)", () => {
     "tests/cli/route.test.ts": "built CLI: literal argv, repeated files, stdout JSON, no launches or writes even on refusal",
     "tests/cli/version.test.ts": "the built CLI's version command reports the same version string as the package manifest",
     "tests/e2e/deaf-board.e2e.test.ts": "pointer report, then Down: the built CLI moves the selection",
+    "tests/repo/packed-answers.test.ts": "the packed file gives the known answers",
   };
   const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   const staleRootCheckout = () => {
@@ -1331,6 +1332,7 @@ describe("OBS-96 fix (piece 3) — dist mid-suite rewrite race", () => {
       "tests/cli/route.test.ts",
       "tests/cli/version.test.ts",
       "tests/e2e/deaf-board.e2e.test.ts",
+      "tests/repo/packed-answers.test.ts",
     ]);
     const readers = testFiles.map((p) => join("tests", p)).filter((rel) =>
       /TICKMARKR_BUILT_CLI_ENTRY|helpers\/built-cli|\bspawnCli\s*\(/.test(readFileSync(join(ROOT, rel), "utf8")));

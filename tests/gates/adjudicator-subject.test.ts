@@ -284,7 +284,7 @@ describe("ANL-023 §7.4 — the adjudication subject witness (production daemon,
     sh(repo, `${COMMIT} feature`);
     saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks: [T("T1", { files: ["src.txt"] })] }));
     writeDoctor(repo, { fake: { installed: true, authed: true, models: [], modelAuth: authedModels(["fake-1", "fake-2"]) } });
-    writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\n");
+    writeFileSync(join(tickmarkrDir(repo), "config.yaml"), "judge: { adapter: fake, model: fake-1 }\ngates: { noTests: true }\n");
     const script = join(makeTestTempDir("tickmarkr-adj-verify-"), "script.json");
     writeFileSync(script, JSON.stringify({ tasks: {}, judge: { pass: true, criteria: [{ criterion: "c1", met: true, reason: "feature appended" }] } }));
     process.env.TICKMARKR_FAKE_SCRIPT = script;

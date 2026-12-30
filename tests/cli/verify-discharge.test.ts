@@ -26,7 +26,7 @@ async function owedReview(integration = false) {
   const runId = "run-discharge";
   const repo = makeRepo({ "src.txt": "base\n" });
   saveGraph(repo, validateGraph({ version: 1, spec: { source: "prd", paths: ["p"], hash: "h" }, tasks: [T("T1", { files: ["src.txt"] })] }));
-  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\n");
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), "judge: { adapter: fake, model: fake-1 }\ngates: { noTests: true }\n");
   writeDoctor(repo, { fake: { installed: true, authed: true, models: [], modelAuth: authedModels(["fake-1", "fake-2"]) } });
   const script = join(makeTestTempDir("discharge-script-"), "script.json");
   const reviewVerdict = (green: boolean) => writeFileSync(script, JSON.stringify({ tasks: {}, review: { approve: green, issues: green ? [] : ["defect"] } }));

@@ -836,7 +836,7 @@ describe("T3 brand banner (TTY gate)", () => {
       });
       const out = await doctor(["--"], repo, ADAPTERS5);
       writeSpy.mockRestore();
-      expect(writes.some((w) => w.includes("spec in, verified work out."))).toBe(true);
+      expect(writes.some((w) => w.includes("checks the commit, not the agent's claim."))).toBe(true);
       expect(out.startsWith(BANNER)).toBe(false); // the start write is the single emission — body stays banner-free
       expect(out).toContain("capability matrix");
     });

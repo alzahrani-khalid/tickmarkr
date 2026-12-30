@@ -396,5 +396,14 @@ describe("S22 · baseline forgiveness keeps counts and identity by closed tables
       expect(r.tip.pass).toBe(false);
       expect(r.tip.forgiven).toBeUndefined();
     }
+
+    // v2.59.0: what a linter says of a file or a place is compared line by line, so the tip forgives it too
+    const formatted = "[warn] src/a.ts\n[warn] Code style issues found in the above file. Run Prettier with --write to fix.\n";
+    const known = await capture(formatted);
+    expect(known.commands.lint!.fingerprints).toEqual([UNRECOGNIZED_FAILURE]);
+    for (const [output, pass] of [[formatted, true], [`[warn] src/b.ts\n${formatted}`, false]] as const) {
+      const r = await bothReaders(known, output);
+      expect([r.battery.pass, r.tip.pass]).toEqual([pass, pass]);
+    }
   });
 });

@@ -27,9 +27,7 @@ const GREEN = "A run is green only when ALL of these hold: the run-end event exi
 const READBACK = "Confirm delivery by reading the TARGET composer afterward; if the sent text still sits unsubmitted after ~15 s, retry the Enter only when that composer read shows the staged text and no permission prompt or numbered choice holds focus — an Enter sent onto an active prompt approves it or picks a choice instead of submitting the message (OBS-1119). Under that guard, send-keys enter to that pane once and read again (OBS-975); when a prompt or choice holds focus instead, resolve it first and re-read before retrying. Never report \"relayed\" without read-back.";
 const SPEC = "**Spec-authoring law ships in the spec template** that `tickmarkr init` writes: the hard bounds and which\n  direction each moves, what makes a criterion real, and why an absence or a source-text grep is never a\n  criterion. Read it before authoring or repairing acceptance items.";
 const VERIFY = "- `tickmarkr verify --base <ref>` — run the gate battery standalone against merge-base(base, HEAD)..HEAD: no daemon, no retries, one fail-closed verdict (`--criteria <file>` or `--task <id>` adds the semantic gates; `--no-review` for deterministic-only)";
-const PREFLIGHT = "Before `tickmarkr compile` or `tickmarkr run`, run `tickmarkr version --check` and stop on a non-zero exit.";
-const SHORT_GREEN = "A run is green only when run-end is not fatal, every bucket but done is empty, tip verify did not fail and current `tickmarkr status` reads outstanding 0; the loop skill holds the full rule.";
-const ROUTING = "Drive runs through the `tickmarkr-loop` skill (one spec) or the `tickmarkr-auto` skill (several specs); they carry the role check, the live-run check, verified handoffs and the green rule. Supervise a run with the `tickmarkr-overseer` skill.";
+const RUNS = "Only where this project uses `tickmarkr run`: drive a run through the `tickmarkr-loop` skill, never two at once, and never edit a compiled graph.";
 const MEMORY = "Before starting, on every host including a plain one (herdr, Orca or neither), read and follow the PROJECT MEMORY duty under [the `tickmarkr-overseer` skill's Setup](../tickmarkr-overseer/SKILL.md#setup).";
 const GATES = "- **The gates are the product.** Seven, defined in `src/graph/schema.ts`:\n  `build test lint evidence scope acceptance review`. **That is DECLARATION order, not execution order.**\n  The cheap checks run first and stop at their first red: `build`, `lint`, then `evidence` and `scope`.\n  A fresh or semantic-repair candidate then runs `acceptance` ‖ `review` CONCURRENTLY (`run-gates.ts`,\n  *\"judge ‖ review\"*) before any test payload: a decisive semantic red ends the round with zero diagnostic\n  or full test-gate runs (a required acceptance oracle still executes); otherwise ONE full verification job\n  follows, with no selected screen. Only an attributed behavioral test-red repair may buy one diagnostic\n  first — every required failing file plus conservatively selected tests reaching the diff — admitted only\n  on comparable harness timing with ratio <= 0.15 AND estimated cost <= 60000 ms; its behavioral red stops\n  the round before semantics, otherwise semantics precede the full job. Disabled, unsupported, over-cap or\n  unknown-cost selection skips the diagnostic instead of running a full suite before semantics, and a\n  killed diagnostic is never green. A seatless or no-verdict review lets acceptance finish and publish and\n  the full job run in-round, and stays unsatisfied until review-only recovery; a seatless acceptance\n  cancels its sibling, records the unrun test (`testOwed`) and every enabled gate still owed (an unrecorded\n  review included), cannot merge and parks infra; an actual cancellation or throw awaits cleanup and leaves\n  no mergeable partial set. Test-only verification and an explicit full recheck keep their full scope with\n  no invented semantics and no diagnostic. Nothing merges until the FULL suite has passed on the exact\n  merge-candidate commit; an exact full green answers only after identity, environment, cleanliness and\n  current complete-manifest checks. The first five are MANDATORY; only `acceptance` and\n  `review` may be omitted per task. Implementations are in `src/gates/` — `baseline.ts` (build/test/lint,\n  diffed against a recorded baseline so pre-existing failures are forgiven), `evidence.ts`, `scope.ts`,\n  `acceptance.ts` (its judge reads the DIFF and every criterion must cite a changed hunk), `review.ts`\n  (cross-vendor). `run-gates.ts` drives them. **A declared gate is not a passed gate, and a gate that\n  returned zero findings is not the same as a gate that ran.**";
 const MIXED = "**And `skills/` (canonical) versus `.claude/skills/` (installed) is a MIXED tree — symlinks for some\nfiles, independent copies for others — so a blanket rule in EITHER direction is wrong** (OBS-809). It\ncuts both ways: for a **shared inode**, an edit in `skills/` reaches into the running process; for a\n**copy**, a fix in `skills/` does **not** reach the running watcher at all, so a repaired watcher keeps\nrunning the old bytes while the tree says it is fixed. Sync both trees or `skills-single-source.test.ts`\nreds.\n\n⚠ **PROBE IT WITH `readlink` AND `stat -L`. NEVER BARE `stat -f %i`: on macOS that reports the SYMLINK'S\nOWN inode, not its target's**, so every symlink reads as a separate file. Measured 2026-08-31 — one seat\nprobed **one** file that way, got differing inodes, and wrote *\"they are all copies, editing them cannot\ncorrupt the running watchers\"* into a seat brief as a blanket rule; following it would have silently\nkilled the watcher then handing a milestone's spec to its orchestrator. A second seat's first pass\nreturned **seven** false *\"separate file\"* verdicts before it re-probed.\n\n```bash\n# Identity, correctly. It must compare the TWO TREES: pointed at either one alone it renders nothing,\n# because the canonical files are all real files and the links live on the installed side.\ncd <repo>\nfor f in $(cd skills && find . -type f -o -type l | sed 's|^\\./||' | sort); do\n  a=\"skills/$f\"; b=\".claude/skills/$f\"\n  [ -e \"$b\" ] || { printf '%-52s CANON-ONLY\\n' \"$f\"; continue; }\n  ia=$(stat -L -f %i \"$a\"); ib=$(stat -L -f %i \"$b\")   # -L: resolve, or symlinks read as separate files\n  [ \"$ia\" = \"$ib\" ] \\\n    && printf '%-52s SHARED INODE %s  -> mv-replace ONLY; a live reader is on these bytes\\n' \"$f\" \"$ia\" \\\n    || printf '%-52s copies (%s/%s)  -> a fix in skills/ does NOT reach the running copy\\n' \"$f\" \"$ia\" \"$ib\"\ndone\n```\n\n**Two failures worth separating, and the second is the durable one:** *a probe that cannot render the\nevidence cannot fail* — rule 11 aimed at your own instrument; and **a narrow verified fact was generalised\nto a population it was never sampled over.** One file checked, seven ruled on. **The generalisation ran in\nthe REASSURING direction, which is worse than the alarming one: an alarming overclaim gets challenged, a\nreassuring one gets acted on.**";
@@ -47,7 +45,7 @@ describe("tickmarkr init --agent skills location (T3)", () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
 
-    await init(["--global-dir", mkdtempSync(join(tmpdir(), "tickmarkr-init-global-")), "--agent", "--docs"], repo, { env: {} });
+    await init(["--global-dir", mkdtempSync(join(tmpdir(), "tickmarkr-init-global-")), "--agent", "--runs", "--docs"], repo, { env: {} });
 
     expect(readFileSync(join(repo, ".agents/skills/tickmarkr-loop/SKILL.md"))).toEqual(skill("tickmarkr-loop"));
     expect(readFileSync(join(repo, ".agents/skills/tickmarkr-auto/SKILL.md"))).toEqual(skill("tickmarkr-auto"));
@@ -60,7 +58,7 @@ describe("consumer preflight and seat hygiene (queue rows 210, 221; D-2118)", ()
   test("test: the installed loop and auto skills each carry the role check, the standalone verify command, the whole-version and graph-lock preflight, the seat hygiene duty, the herdr handoff read-back with its staged-text and no-prompt Enter guard, the green rule with its fatal run-end clause, the spec-template pointer and, on herdr, on Orca and on a plain host alike, the pointer to the overseer's project memory duty, so a diet that leaves a rule the block gave up in neither skill or unread on one host fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "CLAUDE.md": "App instructions\n", "package.json": '{"name":"consumer-app","version":"99.0.0"}' });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const copies: Record<string, string[]> = {};
     for (const root of [".agents/skills", ".claude/skills"]) {
       for (const name of ["tickmarkr-loop", "tickmarkr-auto"]) {
@@ -75,7 +73,7 @@ describe("consumer preflight and seat hygiene (queue rows 210, 221; D-2118)", ()
         expect(preflight).toContain("agree on the entire version");
         expect(preflight).toContain("binary `2.1.0` vs repo `2.1.1`");
         expect(preflight).toContain("never the app's manifest version");
-        expect(preflight).toContain("tickmarkr init --agent --force");
+        expect(preflight).toContain("tickmarkr init --agent --runs --force");
         expect(preflight).toContain(".tickmarkr/graph.lock");
         expect(preflight).toContain("kill -0 <pid>");
         expect(preflight.indexOf(".tickmarkr/graph.lock")).toBeLessThan(preflight.indexOf("machine-wide process pattern"));
@@ -109,7 +107,7 @@ describe("consumer preflight and seat hygiene (queue rows 210, 221; D-2118)", ()
   test("test: the installed loop and auto skills' preflights run the version check and stop on non-zero while keeping the whole-version sentence, and every installed skill defines its seat-label placeholder as the mission or run outside the tickmarkr source repository, no label still naming the version, so a consumer seat named by binary version fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     for (const name of ["tickmarkr-loop", "tickmarkr-auto", "tickmarkr-overseer"]) {
       const installed = skillCorpus(join(repo, ".agents/skills", name));
       expect(installed).toContain("`<label>` means the version only in the tickmarkr source repository (`package.json` named `tickmarkr`); elsewhere it means the mission or run, never the installed binary version.");
@@ -130,7 +128,7 @@ describe("consumer preflight and seat hygiene (queue rows 210, 221; D-2118)", ()
   test("test: the installed driving skills' role checks carry the Seat hygiene duty where tiers clear each other at half context or more, a new spec or run is a mission boundary, every brief and handoff carries the duty and a single-tier plain host asks the operator, and the installed overseer brief list opens with it, so guidance without the duty fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     for (const name of ["tickmarkr-loop", "tickmarkr-auto"]) {
       expect(skillSection(skillCorpus(join(repo, ".agents/skills", name)), "Two-tier by default — role check before the loop")).toContain(SEAT);
     }
@@ -149,7 +147,7 @@ describe("tickmarkr init --agent supervision skill mandates (SK-1)", () => {
   test("test: the overseer skill a fresh tickmarkr init installs states that on any restart the overseer re-announces its pane id to every live seat and re-arms every watcher with it, that briefs take the address from the handoff and never hardcode it, and that orchestrator artifacts live inside the orchestrator's sandbox root, so an installed skill that lets a seat keep a pre-restart pane id fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const installed = skillCorpus(join(repo, ".agents/skills/tickmarkr-overseer"));
 
     expect(installed).toMatch(/ANY restart[\s\S]*re-announce[\s\S]*every live seat[\s\S]*re-arm[\s\S]*every watcher/);
@@ -163,7 +161,7 @@ describe("tickmarkr init --agent supervision skill mandates (SK-1)", () => {
   test("test: the installed overseer skill states that after agent start the seat waits for the model banner, sends the brief with pane run and reads the transcript back for its first words before any deadline is armed, and its orchestrator brief tells a seat whose sandbox denies writes under .git to report and stop so the overseer launches the daemon, so an installed skill that arms a deadline on an unread brief fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const installed = skillCorpus(join(repo, ".agents/skills/tickmarkr-overseer"));
 
     expect(installed).toMatch(/agent start[\s\S]*wait for and read the model banner[\s\S]*brief with `pane run`[\s\S]*read the transcript back[\s\S]*first words[\s\S]*before.*deadline/);
@@ -178,7 +176,7 @@ describe("tickmarkr init --agent supervision skill mandates (SK-1)", () => {
   test("test: the installed overseer skill requires live effort and a banner read on every Claude seat, full suite logs for inventories and no checkout in a clone while its suite runs, and every mention of agent prompt in it sits inside a sentence forbidding it as mission delivery, so an installed skill carrying a delivery mention outside a forbid fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const installed = skillCorpus(join(repo, ".agents/skills/tickmarkr-overseer"));
 
     expect(installed).toMatch(/Every Claude seat must have its banner read[\s\S]*current default effort/);
@@ -197,7 +195,7 @@ describe("tickmarkr init --agent supervision skill mandates (SK-1)", () => {
   test("test: the skills a fresh tickmarkr init installs each state in their run-watch guidance that a watch ending the seat's turn is no watch, name a blocking journal consumer re-armed at most every twenty minutes, and forbid a Monitor-only wake, so an installed skill whose watch guidance permits a turn-ending watch fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
 
     for (const name of ["tickmarkr-overseer", "tickmarkr-auto", "tickmarkr-loop"]) {
       const installed = skillCorpus(join(repo, ".agents/skills", name));
@@ -211,7 +209,7 @@ describe("tickmarkr init --agent supervision skill mandates (SK-1)", () => {
   test("test: the installed overseer skill names pane run with read-back as the only verified mission delivery to claude and grok seats, the grok model flag, and an in-worktree verdict path for a codex reviewer under workspace-write, so an installed overseer skill that still names agent prompt as a delivery fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const installed = skillCorpus(join(repo, ".agents/skills/tickmarkr-overseer"));
 
     expect(installed).toMatch(/pane run[\s\S]*read(?:ing)? the pane back/);
@@ -230,12 +228,12 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
     const fixture = { [stalePath]: "committed stale copy\n" };
 
     const kept = makeRepo(fixture);
-    const keptOut = await runInit(kept, "--agent");
+    const keptOut = await runInit(kept, "--agent", "--runs");
     expect(readFileSync(join(kept, stalePath), "utf8")).toBe("committed stale copy\n");
     expect(keptOut).toContain(`skipped existing tracked ${join(kept, stalePath)}`);
 
     const forced = makeRepo(fixture);
-    const forcedOut = await runInit(forced, "--agent", "--force");
+    const forcedOut = await runInit(forced, "--agent", "--runs", "--force");
     expect(readFileSync(join(forced, stalePath))).toEqual(skill("tickmarkr-loop"));
     expect(forcedOut).toContain(`overwrote tracked ${join(forced, stalePath)}`);
   });
@@ -245,8 +243,8 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
     const fresh = makeRepo({ "keep.txt": "x" });
     const claudeRepo = makeRepo({ ".claude/skills/existing/SKILL.md": "consumer skill\n" });
 
-    await runInit(fresh, "--agent", "--docs");
-    await runInit(claudeRepo, "--agent", "--docs");
+    await runInit(fresh, "--agent", "--runs", "--docs");
+    await runInit(claudeRepo, "--agent", "--runs", "--docs");
 
     for (const repo of [fresh, claudeRepo]) {
       expect(readFileSync(join(repo, ".agents/skills/tickmarkr-loop/SKILL.md"))).toEqual(skill("tickmarkr-loop"));
@@ -259,7 +257,7 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ ".claude/skills/existing/SKILL.md": "consumer skill\n" });
 
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
 
     expect(readFileSync(join(repo, ".claude/skills/tickmarkr-loop/SKILL.md"))).toEqual(skill("tickmarkr-loop"));
     expect(readFileSync(join(repo, ".claude/skills/tickmarkr-auto/SKILL.md"))).toEqual(skill("tickmarkr-auto"));
@@ -271,12 +269,12 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ ".claude/skills/existing/SKILL.md": "consumer skill\n" });
 
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
 
     expect(existsSync(join(repo, ".agents/skills/tickmarkr-loop/SKILL.md"))).toBe(true);
     expect(existsSync(join(repo, ".claude/skills/tickmarkr-loop/SKILL.md"))).toBe(true);
-    expect(agentDocsSection(repo, "AGENTS.md")).toMatch(/Never run two tickmarkr runs/);
-    expect(agentDocsSection(repo, "CLAUDE.md")).toMatch(/Never run two tickmarkr runs/);
+    expect(agentDocsSection(repo, "AGENTS.md")).toMatch(/tickmarkr verify --local/);
+    expect(agentDocsSection(repo, "CLAUDE.md")).toMatch(/tickmarkr verify --local/);
   });
 
   test("test: the existing per-location overwrite confirmation and force behavior and existing consumer owned content survive independently at each installed location", async () => {
@@ -288,7 +286,7 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
     };
 
     const kept = makeRepo(fixture);
-    const out = await runInit(kept, "--agent");
+    const out = await runInit(kept, "--agent", "--runs");
     expect(readFileSync(join(kept, ".claude/skills/tickmarkr-loop/SKILL.md"), "utf8")).toBe("claude consumer loop\n");
     expect(readFileSync(join(kept, ".agents/skills/tickmarkr-auto/SKILL.md"), "utf8")).toBe("codex consumer auto\n");
     expect(readFileSync(join(kept, ".agents/skills/tickmarkr-loop/SKILL.md"))).toEqual(skill("tickmarkr-loop"));
@@ -298,7 +296,7 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
     expect(readFileSync(join(kept, "CLAUDE.md"), "utf8")).toBe("consumer docs\n");
 
     const forced = makeRepo(fixture);
-    await runInit(forced, "--agent", "--force");
+    await runInit(forced, "--agent", "--runs", "--force");
     expect(readFileSync(join(forced, ".claude/skills/tickmarkr-loop/SKILL.md"))).toEqual(skill("tickmarkr-loop"));
     expect(readFileSync(join(forced, ".agents/skills/tickmarkr-auto/SKILL.md"))).toEqual(skill("tickmarkr-auto"));
   });
@@ -307,7 +305,7 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ ".claude/skills/existing/SKILL.md": "consumer skill\n" });
 
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
 
     for (const root of [".agents/skills", ".claude/skills"]) {
       expect(readFileSync(join(repo, root, "tickmarkr-overseer/SKILL.md"))).toEqual(skill("tickmarkr-overseer"));
@@ -319,26 +317,15 @@ describe("tickmarkr init --agent multi-host install (T10)", () => {
 });
 
 describe("tickmarkr init --agent portable docs (T3)", () => {
-  test("test: an agent init into a scratch consumer writes a guidance block whose only headings are the tickmarkr title and Invariants and whose bullets are the five invariants, the version check stop, the one-line green rule and the routing line naming the loop, auto and overseer skills with no slash and no claude path, so a block still carrying a command crib, role check, live-run check, handoff mechanics, seat hygiene or orientation fails", async () => {
+  test("an agent init into a scratch project writes a block that says when to check a commit and how to read the answer, with no slash command and no claude path", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "AGENTS.md": "# Repo agents\n", "CLAUDE.md": "# Consumer instructions\n" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const block = agentDocsSection(repo);
-    const bullets = [
-      "Never run two tickmarkr runs in the same repository concurrently.",
-      "Never let tickmarkr merge work to main; new runs consolidate on `tickmarkr/<runId>`.",
-      "Do not edit compiled graphs to force outcomes; fix source specs and recompile.",
-      "Gates verify commits, diffs, acceptance criteria, and reviews independently — never trust a worker's completion claim.",
-      "Treat missing or unparseable machine results and verdicts as failures.",
-      PREFLIGHT, SHORT_GREEN, ROUTING,
-    ];
-    expect(block).toBe([
-      "<!-- tickmarkr:agent-docs begin -->", "## tickmarkr", "",
-      "tickmarkr compiles repository specs into isolated, independently verified agent work.", "",
-      "### Invariants", "", ...bullets.map(line => `- ${line}`), "<!-- tickmarkr:agent-docs end -->",
-    ].join("\n"));
-    expect(block.match(/^#+ .+$/gm)).toEqual(["## tickmarkr", "### Invariants"]);
-    expect(block.match(/^- /gm)).toHaveLength(8);
+    // v3.0.0: it says when to check a commit and how to read the answer. How to drive a run is in the skills for that.
+    for (const said of ["run `tickmarkr verify --local --base <target branch>`", "GREEN (exit 0)", "RED (2)", "INCOMPLETE (3)", "Never weaken a test", "Never merge because the answer is GREEN", RUNS]) expect(block).toContain(said);
+    expect(block.match(/^#+ .+$/gm)).toEqual(["## tickmarkr"]);
+    expect(block.match(/^- /gm)).toHaveLength(5);
     expect(block).not.toMatch(/\.claude|(?:^|[\s`(])\/(?:tickmarkr|tkr)[\w-]*/m);
     expect(agentDocsSection(repo, "CLAUDE.md")).toBe(block);
   });
@@ -351,19 +338,19 @@ describe("tickmarkr init --agent portable docs (T3)", () => {
       + "<!-- tickmarkr:agent-docs end -->\n\nkeep me below\n";
     const repo = makeRepo({ "AGENTS.md": stale });
 
-    const kept = await runInit(repo, "--agent", "--docs");
+    const kept = await runInit(repo, "--agent", "--runs", "--docs");
 
     // Without --force the block is preserved, and the note must NAME the lever, or nobody learns it exists.
     expect(agentDocsSection(repo)).toMatch(/ancient guidance/);
     expect(kept).toMatch(/--force to refresh/);
 
-    await runInit(repo, "--agent", "--docs", "--force");
+    await runInit(repo, "--agent", "--runs", "--docs", "--force");
 
     const section = agentDocsSection(repo);
     expect(section).not.toMatch(/ancient guidance/);
-    expect(section).toMatch(/Never run two tickmarkr runs/);
+    expect(section).toMatch(/tickmarkr verify --local/);
     // canonical guidance is only useful if a stale copy can be corrected in place
-    expect(section).toContain(ROUTING);
+    expect(section).toContain(RUNS);
     // ...without collateral damage to the parts a human wrote
     const text = readFileSync(join(repo, "AGENTS.md"), "utf8");
     expect(text).toMatch(/keep me above/);
@@ -374,7 +361,7 @@ describe("tickmarkr init --agent portable docs (T3)", () => {
   test("the installed driving skills keep the staged-text-and-no-prompt Enter guard and guarded retry verbatim", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     for (const name of ["tickmarkr-loop", "tickmarkr-auto"]) {
       const handoffs = skillSection(skillCorpus(join(repo, ".agents/skills", name)), "Verified handoffs (agent-to-agent messaging)");
       expect(handoffs).toContain(READBACK);
@@ -391,7 +378,7 @@ describe("tickmarkr init --agent preflight authority (T3)", () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
 
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
 
     for (const name of ["tickmarkr-loop", "tickmarkr-auto"]) {
       const preflight = skillSection(skillCorpus(join(repo, ".agents/skills", name)), "Binary preflight (before compile or run)");
@@ -416,7 +403,7 @@ describe("tickmarkr init --agent preflight authority (T3)", () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
 
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
 
     for (const name of ["tickmarkr-loop", "tickmarkr-auto"]) {
       const preflight = skillSection(skillCorpus(join(repo, ".agents/skills", name)), "Binary preflight (before compile or run)");
@@ -441,7 +428,7 @@ describe("tickmarkr init --agent preflight authority (T3)", () => {
   test("test: every guidance file at this repository root carries the rendered block byte for byte while this repository's own guidance above the markers carries the gate execution order and the skills mixed-tree law, so a stale root block or a source-repo rule deleted with the block fails", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
     const scaffolded = agentDocsSection(repo);
     // Public exports deliberately omit repository guidance; keep that contract explicit.
     if (!existsSync(join(ROOT, "scripts/export-public.sh"))) {
@@ -490,15 +477,15 @@ describe("tickmarkr init — an installed skill is current, not merely present (
     // the newest shipped one, each named on the missing line.
     expect(out).toMatch(/missing [^\n]*scripts\/watch-artifacts\.sh/);
     expect(out).toMatch(/missing [^\n]*scripts\/seat-send\.sh/);
-    expect(out).toContain("tickmarkr init --agent --force");
+    expect(out).toContain("tickmarkr init --agent --runs --force");
   });
 
   test("test: a byte-identical install is reported current, and the same repo reports stale the moment one shipped file is removed", async () => {
     vi.spyOn(registry, "allAdapters").mockReturnValue([]);
     const repo = makeRepo({ "keep.txt": "x" });
-    await runInit(repo, "--agent", "--docs");
+    await runInit(repo, "--agent", "--runs", "--docs");
 
-    const clean = await runInit(repo, "--agent");
+    const clean = await runInit(repo, "--agent", "--runs");
 
     expect(clean).toMatch(/kept current .*tickmarkr-overseer\/SKILL\.md/);
     expect(clean).not.toMatch(/stale .*tickmarkr-overseer/);
@@ -533,7 +520,7 @@ describe("tickmarkr init — an installed skill is current, not merely present (
     });
 
     expect(await runInit(repo)).toMatch(/missing [^\n]*scripts\/watch-artifacts\.sh/);
-    await runInit(repo, "--agent", "--force");
+    await runInit(repo, "--agent", "--runs", "--force");
 
     expect(readFileSync(join(repo, overseerDir, "scripts/watch-artifacts.sh"))).toEqual(
       readFileSync(join(ROOT, "skills/tickmarkr-overseer/scripts/watch-artifacts.sh")),

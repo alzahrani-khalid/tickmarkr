@@ -13,7 +13,8 @@ import type { GateResult } from "../gates/types.js";
 import { classifyVerdictCause, type VerdictUnparseableCause } from "../gates/verdict-cause.js";
 import { disallowedBy, observedSeat, routingModelProvider } from "../route/preference.js";
 import { resolveSeats } from "../route/seat-resolver.js";
-import { sh } from "./git.js";
+import { gitSync, sh } from "./git.js";
+import { secretsOf, withoutSecretsOf } from "./local-secrets.js";
 import { redactSecrets } from "./redact.js";
 import { filterLlmTranscript, readOwnedProcessGroup, reapSeatTree, seatShellCeiling, StallProgressTracker, WorkerTreeCpuAccountant } from "./stall.js";
 import { CpuLegReader, livenessTime, readOwnedProcessLiveness, type LivenessTime } from "./process-liveness.js";
@@ -360,7 +361,8 @@ export async function consult(
     // scrape — a single-line ~2000-char verdict soft-wraps in rendering and brace balance dies.
     // Judge/review got dewrapPaneVerdict for exactly this (llm.ts, OBS-209 lineage); the consult
     // seat never did. Headless output is machine-read stdout and needs no reconstruction.
-    const effective = cfg.visibility.llm === "headless" ? out : dewrapPaneVerdict(out, nonce);
+    out = withoutSecretsOf(out, secretsOf(cwd, gitSync)); // v2.60.0: it can read the user's `.env`, and quote it
+    const effective = cfg.visibility.llm === "headless" ? out : withoutSecretsOf(dewrapPaneVerdict(out, nonce), secretsOf(cwd, gitSync));
     const parsed: ConsultParseResult = cut ? { verdict: null, cause: "timeout" } : parseConsultVerdict(effective, nonce);
     if (!parsed.verdict) {
       // Q144s / OBS-196 parity: an unparseable verdict persists its raw bytes (pre-dewrap,

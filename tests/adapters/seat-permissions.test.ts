@@ -535,7 +535,7 @@ test.each([
     { ...claudeWorkerProbe, cliRelease: "2.9.0", observations: prompting },
   ], error: "permission probe prompted" },
   { name: "Claude brief crossing the argv ceiling when the exchange is advertised", id: claudeCode.id, model: "sonnet",
-    bytes: promptArgvCeiling() - 2700, rows: [
+    bytes: promptArgvCeiling() - 2800, rows: [
       { ...claudeWorkerProbe, cliRelease: "2.9.9", observations: prompting },
       { ...claudePaneProbe, cliRelease: "2.9.9" },
     ], error: "permission probe prompted", crossesCeiling: true },

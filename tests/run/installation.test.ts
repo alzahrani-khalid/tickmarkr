@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type SpawnOptions, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -12,6 +12,7 @@ import { captureBaseline } from "../../src/gates/baseline.js";
 import { formatSummary, runDaemon } from "../../src/run/daemon.js";
 import { dependencyLinkRefusal, removeWorktree, resetSpawnForTests, setSpawnForTests, worktreeLayoutContract } from "../../src/run/git.js";
 import { type Installer, installerOf, installsOf, namesOthers, outdatedIn, owedFor, provide, removeInstallation, removeInstallations, unusedInstallations } from "../../src/run/installation.js";
+import { givenIn } from "../../src/run/dependency-paths.js";
 import { Journal } from "../../src/run/journal.js";
 import { checkoutChanges } from "../../src/run/scratch-owner.js";
 import { openVerificationCheckout } from "../../src/run/verification-checkout.js";
@@ -52,7 +53,7 @@ const all = (root: string, under = "node_modules"): string[] => readdirSync(join
 test("a checkout gets the packages that it names, others with the same state share them, and the main checkout stays as it is", async () => {
   const repo = project(), before = all(repo), with1 = installer(repo), task = checkout(repo);
   expect(await provide(repo, task, with1)).toEqual({ ok: true });
-  expect([with1.ran, readlinkSync(join(task, "node_modules")), version(task, "old")]).toEqual([[], join(repo, "node_modules"), "old 1.0.0"]);
+  expect([with1.ran, givenIn(join(task, "node_modules"))?.from, version(task, "old")]).toEqual([[], join(repo, "node_modules"), "old 1.0.0"]);
 
   commit(task, { "package.json": json({ ...APP, dependencies: { kept: "2.0.0", added: "3.0.0" } }) });
   const given = await provide(repo, task, with1);
@@ -576,7 +577,7 @@ test("without a network the task waits for the operator, with its work", async (
 
 test("verify measures the base with the packages of the base, so what an upgrade breaks is not called an old failure", async () => {
   const repo = project({ ...FILES, "check.cjs": "if (require('kept') !== 'kept 1.0.0') { console.error('AssertionError: ' + require('kept')); process.exit(1); }\n" });
-  put(repo, { ".tickmarkr/config.yaml": "gates:\n  build: node check.cjs\n" });
+  put(repo, { ".tickmarkr/config.yaml": "gates:\n  build: node check.cjs\n  noTests: true\n" });
   git(repo, "checkout", "-q", "-b", "feature");
   commit(repo, { "package.json": json({ ...APP, dependencies: { kept: "2.0.0" } }) });
   install(repo);
@@ -596,7 +597,7 @@ test("verify measures the base with the packages of the base, so what an upgrade
   expect((await check()).code).not.toBe(0);
   // Without a network, as before, and it says so.
   const other = project({ ...FILES, "check.cjs": "" });
-  put(other, { ".tickmarkr/config.yaml": "gates:\n  build: node check.cjs\n" });
+  put(other, { ".tickmarkr/config.yaml": "gates:\n  build: node check.cjs\n  noTests: true\n" });
   git(other, "checkout", "-q", "-b", "feature");
   commit(other, { "package.json": json({ ...APP, dependencies: { kept: "2.0.0" } }) });
   installs("console.error('npm error code ENOTFOUND'); process.exit(1)");
@@ -624,7 +625,7 @@ test("a checkout does not get old packages of a main checkout where somebody pul
   expect(failing.ran).toHaveLength(1);
   // Once it is installed, nobody pays for it any more.
   install(repo); git(repo, "checkout", "-q", ".");
-  expect([outdatedIn(repo), await provide(repo, task, ran), ran.ran.length, readlinkSync(join(task, "node_modules"))]).toEqual([undefined, { ok: true }, 1, join(repo, "node_modules")]);
+  expect([outdatedIn(repo), await provide(repo, task, ran), ran.ran.length, givenIn(join(task, "node_modules"))?.from]).toEqual([undefined, { ok: true }, 1, join(repo, "node_modules")]);
 });
 
 test("a folder that Yarn and Bun install as a copy has its packages beside the copy, and is not looked at", () => {
@@ -693,7 +694,7 @@ test("a run from before 2.57.0 forgives nothing either when it goes on with old 
 test("verify says it first when the installed packages are old, and calls what fails with them no old failure", async () => {
   const stale = (name: string, wants: string, when = ""): string => {
     const repo = project({ ...FILES, "name.txt": name, "check.cjs": `if (${when}require('kept') !== 'kept ${wants}') { console.error('AssertionError: ' + require('kept')); process.exit(1); }\n` });
-    put(repo, { ".tickmarkr/config.yaml": "gates:\n  build: node check.cjs\n" });
+    put(repo, { ".tickmarkr/config.yaml": "gates:\n  build: node check.cjs\n  noTests: true\n" });
     pulled(repo);
     git(repo, "checkout", "-q", "-b", "feature");
     commit(repo, { "note.txt": "x" });

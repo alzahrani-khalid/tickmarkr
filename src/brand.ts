@@ -52,7 +52,7 @@ export const BANNER = [
   // so setup retains every detected state at the contracted 24-row height.
   ...MARK.split("\n").slice(0, -1).map((row, index) =>
     index === 2 ? `${row}${BANNER_COPY_GAP}${B}tickmarkr${R}`
-      : index === 3 ? `${row}${BANNER_COPY_GAP}spec in, verified work out.`
+      : index === 3 ? `${row}${BANNER_COPY_GAP}checks the commit, not the agent's claim.`
         : row
   ),
   "",
@@ -82,7 +82,8 @@ export function paneIdentityLine(o: OwnedName): string {
 // dim identity line (the seeded $TICKMARKR_PANE_IDENTITY, else a bare "tickmarkr"). ESC bytes are
 // carried as printf %b escapes (never raw control bytes in a command string crossing the herdr socket).
 export function bannerShell(): string {
-  const printable = BANNER.replaceAll("\x1b", "\\033").replaceAll("\n", "\\n");
+  // An apostrophe in it would end the quoted text, and the command that follows would never start.
+  const printable = BANNER.replaceAll("\x1b", "\\033").replaceAll("\n", "\\n").replaceAll("'", "'\\''");
   return `printf '%b\\n' '${printable}' "\\033[2m\${${PANE_IDENTITY_ENV}:-tickmarkr}\\033[0m"`;
 }
 

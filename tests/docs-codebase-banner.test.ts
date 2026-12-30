@@ -29,6 +29,7 @@ const PUBLIC_DOC_PAGES = [
   "CLI-DESIGN.md",
   "CONVENTIONS.md",
   "INTEGRATIONS.md",
+  "RECOVERY.md",
   "STACK.md",
   "STRUCTURE.md",
   "TESTING.md",
@@ -75,7 +76,7 @@ describe("export docs allowlist", () => {
       const candidate = existsSync(EXPORT_SCRIPT) ? exportFromCleanClone() : { root: repoRoot, cleanup: () => {} };
       try {
         const shipped = listFilesUnder(candidate.root, "docs").sort();
-        expect(shipped).toEqual(PUBLIC_DOC_PAGES.map((page) => `docs/codebase/${page}`).sort());
+        expect(shipped).toEqual([...PUBLIC_DOC_PAGES.map((page) => `docs/codebase/${page}`), "docs/runs.md"].sort()); // v3.0.1: the README sends there
         expect(shipped).not.toContain("docs/codebase/CONCERNS.md");
       } finally {
         candidate.cleanup();

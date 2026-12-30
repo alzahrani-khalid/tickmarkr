@@ -198,7 +198,7 @@ test("test: the production daemon whose only otherwise-eligible cross-vendor rev
       modelAuth: authedModels(probed ? ["fake-1", "fake-2"] : ["fake-1"]) } });
     const result = await verify(["--task", "T41", "--base", "HEAD~1", "--author", "fake:fake-1", "--json"], f.repo);
     const row = JSON.parse(result.out).results.find((r: { gate: string }) => r.gate === "review");
-    expect(result.code, result.out).toBe(probed ? 0 : 2);
+    expect(result.code, result.out).toBe(probed ? 0 : 3); // v3.0.0: a review that nobody could do leaves the answer open
     if (probed) expect(row.meta.reviewer).toBe("fake:fake-2");
     else expect(row.details).toContain("fake:fake-2: no model auth verdict — run tickmarkr doctor");
   }

@@ -14,6 +14,8 @@
 // yields a line that still parses.
 
 export const MASK = "[REDACTED]";
+/** What the name of a setting says of its value. */
+export const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|(?:^|_)PASS(?:WD|PHRASE)?$|PASSPHRASE|_PWD$|CREDENTIAL|AUTH/i;
 
 // Order matters: more specific prefixes (sk-ant-, sk-proj-) before the generic sk- form.
 const VENDOR_KEY_RES: RegExp[] = [

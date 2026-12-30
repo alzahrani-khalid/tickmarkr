@@ -77,7 +77,7 @@ function privateClass(path: string, publicExact: ReadonlySet<string> = PUBLIC_EX
   if (path.startsWith("specs/") && !publicExact.has(path)) return "private spec corpus";
   // a dev-only exclusion takes its tests with it: this file's whole subject is
   // scripts/verify-export.sh, which the export excludes, so shipping it is an ENOENT (OBS-862).
-  if (path === "tests/scripts/verify-export.test.ts") return "test for an excluded dev-only script";
+  if (path === "tests/scripts/verify-export.test.ts" || path === "tests/scripts/short-proof.test.ts") return "test for an excluded dev-only script";
   // the private analysis library (docs/analysis) takes its check script and test with it
   if (path === "tests/docs/analysis-library.test.ts") return "test for the private analysis library";
   if (path === "docs/codebase/CONCERNS.md") return "private concerns page";
@@ -300,6 +300,8 @@ describe("export boundary — fail-closed dual-context allowlist manifest", () =
       "schema/rungraph.schema.json",
       "assets/mark.svg",
       "scripts/emit-schema.ts",
+      "scripts/known-answers.mjs", // tests/repo/packed-answers.test.ts runs it
+      "docs/runs.md", // the README sends there for everything about runs
       "scripts/gate-prompt-eval.mjs", // tests/repo/gate-prompt-eval.test.ts imports it
       "scripts/probe-rig.mjs",
       "scripts/run-ci-vitest.sh",
@@ -359,6 +361,8 @@ describe("export boundary — fail-closed dual-context allowlist manifest", () =
       "scripts/verify-export.sh",
       "scripts/verify-export-linux.sh",
       "tests/scripts/verify-export.test.ts",
+      "scripts/short-proof.sh",
+      "tests/scripts/short-proof.test.ts",
       "scripts/check-analysis.mjs",
       "scripts/atlas.mjs",
       "tests/docs/analysis-library.test.ts",

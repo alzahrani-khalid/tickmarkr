@@ -59,7 +59,7 @@ async function owedReview(opts: { amendment?: boolean; gates?: string; named?: b
   const snapshot = graphOf(before);
   saveGraph(repo, snapshot);
   // A configured suite (`gates`) makes the battery take the repository's runner lease.
-  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), `judge: { adapter: fake, model: fake-1 }\n${opts.gates ?? ""}`);
+  writeFileSync(join(repo, ".tickmarkr", "config.yaml"), `judge: { adapter: fake, model: fake-1 }\n${opts.gates ?? "gates: { noTests: true }\n"}`);
   writeDoctor(repo, { fake: { installed: true, authed: true, models: ["fake-3"], modelAuth: authedModels(["fake-1", "fake-2"]) } });
   const script = join(makeTestTempDir("supersede-script-"), "script.json");
   // `"none"` serves a review with no verdict at all: an inconclusive battery.

@@ -475,10 +475,12 @@ async function protectedProcessCensus(holder: RepositoryLeaseHolder, tokenEnv: s
   let censusPid: number | undefined;
   const includeBirths = births || proof;
   const columns = includeBirths ? "pid=,ppid=,pgid=,stat=,lstart=,command=" : "pid=,ppid=,pgid=,stat=,command=";
-  const rows = await new Promise<string>((ok, fail) => { const census = execFile(includeBirths ? "/bin/ps" : "ps", ["eww", "-A", "-o", columns],
+  const listed = () => new Promise<string>((ok, fail) => { const census = execFile(includeBirths ? "/bin/ps" : "ps", ["eww", "-A", "-o", columns],
     { encoding: "utf8", timeout: 15_000, maxBuffer: 16 * 1024 * 1024,
       ...(includeBirths ? { env: { ...process.env, LC_ALL: "C" } } : {}) },
     (error, stdout) => error ? fail(error) : ok(stdout)); censusPid = census.pid; });
+  // v3.1.0: on a busy machine ps can fail once. Without its answer a finished check would end as an error of its own.
+  const rows = await listed().catch(() => new Promise((next) => setTimeout(next, 500)).then(listed));
   const token = `${tokenEnv}=${holder.token}`;
   const lines = rows.split("\n");
   const parsed = lines.flatMap(line => {

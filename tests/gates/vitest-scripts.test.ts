@@ -238,7 +238,8 @@ test("Vitest before 3 names its tests at the end of the run, and the reporter re
   expect(report([green])).toMatchObject({ nonce: "n", certificate: { exitCode: 0 },
     completed: { "package.json": { status: "passed", tests: { passed: 1, failed: 0, skipped: 1 }, passedTitles: [["sum", "adds"]] } } });
   const red = report([{ ...green, tasks: [ran("fail", "breaks", [{ message: "no" }])] }]);
-  expect(red).toMatchObject({ certificate: { exitCode: 1 }, completed: { "package.json": { status: "failed", failures: ["FAIL package.json > breaks: no"] } } });
+  expect(red).toMatchObject({ certificate: { exitCode: 1 }, completed: { "package.json": { status: "failed", failures: ["FAIL package.json > breaks: no"],
+    recordedTests: [{ project: "", file: "package.json", title: "breaks", messages: ["no"] }] } } });
   expect(report([{ filepath: at, result: { state: "fail", errors: [{ message: "does not load" }] }, tasks: [] }]).completed["package.json"]).toMatchObject({ status: "failed", failures: ["FAIL package.json: does not load"] });
   expect(report([green], [{ name: "Error", message: "outside" }])).toMatchObject({ certificate: { exitCode: 1, errors: 1, diagnostics: ["Error: outside"] } });
 });

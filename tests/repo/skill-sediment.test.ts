@@ -18,6 +18,7 @@ const CEILINGS: Record<string, Counts> = {
   "tickmarkr-overseer/references/security-briefing.md": { dates: 1, ids: 0, paths: 0 },
   "tickmarkr-overseer/references/specialist-pipeline.md": { dates: 2, ids: 8, paths: 2 },
   "tickmarkr-overseer/references/watchers.md": { dates: 8, ids: 11, paths: 0 },
+  "tickmarkr-verify/SKILL.md": { dates: 0, ids: 0, paths: 1 }, // the example for --files
 };
 
 function sediment(text: string): Counts {

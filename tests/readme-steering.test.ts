@@ -16,7 +16,7 @@ import { complete, graph, partial, resumed } from "./fixtures/operator-state/fix
 import { skillCorpus } from "./helpers/skill-reading.js";
 
 const repoRoot = join(import.meta.dirname, "..");
-const readmeFile = join(repoRoot, "README.md");
+const readmeFile = join(repoRoot, "docs/runs.md"); // v3.0.1: what is about runs left the README for this page
 const quickstartFile = join(repoRoot, "docs", "operator-quickstart.md");
 
 describe("README steering documentation", () => {

@@ -173,6 +173,9 @@ test("a scripted command keeps its baseline entry byte for byte", async () => {
     fingerprints: ["FAIL old.test.ts > existing failure"],
     fingerprintVersion: 2,
     listedFailures: [], // v2.50.0: which tests a runner such as Jest listed as failed; none here
+    listedBy: 2, // v2.59.0: by which readers
+    // v2.59.0: what it said of failures in lines that nothing here reads; none here
+    unread: { lines: [], counts: {}, tests: true },
     missingCommand: false,
     durationMs: 23,
     fileDurationSumMs: null,

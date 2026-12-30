@@ -1,5 +1,5 @@
-// v2.55.0: a worktree gets the installed packages of the project through links. A project of one package needs one link, to the whole
-// folder. In a monorepo that would lead back to the packages of the main checkout, so there each entry has a link of its own.
+// v2.55.0: a worktree gets the installed packages of the project through links, one for each entry. One link to the whole folder would lead
+// back to the project's own packages in the main checkout, and what installs packages in the worktree would empty the folder there (v2.61.0).
 import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -7,12 +7,10 @@ import { stateDirName } from "../graph/graph.js";
 import { barrier, hide, nothing } from "./dependency-barrier.js";
 import { CACHE, committed, FAILED, type Git, GIVEN, type Given, inside, isFolder, isLeft, isLink, leads, MODULES, names, own, packagesOf, realPath, STORE, trackedIn } from "./dependency-paths.js";
 
-/** Left by those that change packages where they lie. Through the one link a worker that adds a package would write into the main checkout, where
- * npm makes a folder of its own. Bun leaves nothing there. */
-const IN_PLACE = /^\.(?:modules\.yaml|yarn-integrity|yarn-state\.yml|bun|pnpm-workspace-state.*)$/, BUN = ["bun.lock", "bun.lockb"];
-/** What the project's own packages mean for the installed ones in this folder. `whole`: nothing in it leads to them, so one link will do.
+const BUN = ["bun.lock", "bun.lockb"];
+/** What the project's own packages mean for the installed ones in this folder.
  * `copied`: packages from elsewhere that use one of them. Node looks from where a file really lies, so these have to lie in the worktree. */
-interface Plan { whole: boolean; copied: Set<string>; opened: Set<string>; mine: string[] }
+interface Plan { copied: Set<string>; opened: Set<string>; mine: string[] }
 const plans = new Map<string, { stamp: string; plan: Plan }>();
 
 /** What a package asks for, and what the ones inside it do. */
@@ -58,7 +56,7 @@ export function planOf(home: string, folder: string, parts: boolean): Plan {
   const links = (at: string): string[] => names(at).filter((name) => isLink(join(at, name)));
   const ours = (at: string): string[] => links(at).filter((name) => own(home, leads(join(at, name))));
   const mine = ours(modules), theirs = above.map(ours);
-  const plan: Plan = { whole: !mine.length && !all.some((name) => IN_PLACE.test(name)) && !BUN.some((file) => existsSync(join(home, file))), copied: new Set(), opened: new Set(), mine };
+  const plan: Plan = { copied: new Set(), opened: new Set(), mine };
   // Packages that lie here themselves: npm, Yarn and Bun.
   if (mine.length || theirs.flat().length) {
     const found = new Set<string>();
@@ -87,10 +85,11 @@ export function planOf(home: string, folder: string, parts: boolean): Plan {
       plan.opened.add(join(at, id));
       for (const path of itself(id)) plan.copied.add(path);
     }
-    if (plan.opened.size || (isFolder(join(at, MODULES)) && ours(join(at, MODULES)).length)) { plan.opened.add(at); plan.whole = false; }
+    if (plan.opened.size || (isFolder(join(at, MODULES)) && ours(join(at, MODULES)).length)) plan.opened.add(at);
   }
-  // This pnpm installs by itself where the lockfile of a branch is another one. It may do that in the worktree only.
-  if (store) plan.opened.add(join(modules, store));
+  // This pnpm installs by itself where the lockfile of a branch is another one. It may do that in the worktree only. Where such an installation, or
+  // a `pnpm update` of a worker, gives a package another version of what it uses, it writes that link anew: also in here, never in the main checkout.
+  if (store) for (const path of [join(modules, store), ...readdirSync(join(modules, store)).map((id) => join(modules, store, id)).filter((id) => basename(id) !== MODULES && isFolder(join(id, MODULES)))]) plan.opened.add(path);
   plans.set(modules, { stamp, plan });
   return plan;
 }
@@ -164,7 +163,7 @@ function apart(repo: string, git: Git, folder: string, dir: string, source: stri
 }
 /**
  * Gives a worktree the installed packages of the project. True where each folder has them as they belong. Without `force`, what is there
- * already stays, and the answer is false for anything but the one link. Where it fails, a link to nothing stands there and every check refuses.
+ * already stays, and the answer is false. Where it fails, a link to nothing stands there and every check refuses.
  */
 export function linkDependencies(repo: string, dir: string, force: boolean, git: Git, sourceOf: (folder: string) => string = () => repo): boolean {
   if (realPath(dir) === realPath(repo)) return true; // it has the installed packages itself
@@ -186,11 +185,9 @@ export function linkDependencies(repo: string, dir: string, force: boolean, git:
       // An installation that has nothing here, or packages of one that this checkout no longer uses.
       if (!isFolder(source)) { if (force && there && (from !== repo || isLeft(dest))) rmSync(dest, { recursive: true, force: true }); continue; }
       const real = realPath(source), home = folder && real.endsWith(join(sep, folder, MODULES)) ? real.slice(0, -join(sep, folder, MODULES).length) : dirname(real);
-      const inHome = real === join(home, folder, MODULES) ? folder : "", plan = planOf(home, inHome, folders.length > 0), one = !folder && plan.whole;
-      if (one && isLink(dest) && readlinkSync(dest) === source) continue;
+      const inHome = real === join(home, folder, MODULES) ? folder : "", plan = planOf(home, inHome, folders.length > 0);
       if (!force && there) { done = false; continue; }
       rmSync(dest, { recursive: true, force: true }); // a wrong link, a folder or a file, or none
-      if (one) { symlinkSync(source, dest, "dir"); continue; }
       const modules = join(place, MODULES);
       const opened = mirror(real, modules, { home, dir: at, plan, folderOf }).map((path) => relative(modules, path)).filter(Boolean);
       writeFileSync(join(modules, GIVEN), JSON.stringify({ from: real, files: Object.fromEntries(filesIn(modules)), folders: opened } satisfies Given));

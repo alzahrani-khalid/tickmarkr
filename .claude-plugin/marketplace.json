@@ -4,7 +4,7 @@
     "name": "Khalid Alzahrani",
     "url": "https://github.com/alzahrani-khalid/tickmarkr"
   },
-  "description": "Spec in, verified work out.",
+  "description": "Checks the commit, not the agent's claim.",
   "plugins": [
     {
       "name": "tickmarkr",

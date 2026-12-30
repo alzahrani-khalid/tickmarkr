@@ -1,7 +1,7 @@
        ▄▖                                                     v1.85.0 · binary ✓
      ▄█▀                                                        setup · step 2/6
 ▗▄ ▄█▀             tickmarkr
- ▝█▛               spec in, verified work out.
+ ▝█▛               checks the commit, not the agent's claim.
 ╭─────────╮ ╔══════════════════════════════════════════════════════╗ ╭─────────╮
 │ SETUP   │ ║ ❯ HARNESSES                                          ║ │ KEYS    │
 │         │ ║ ╭───────────────╮ ╭──────────────╮ ╭───────────────╮ ║ │ ␣ Toggl │

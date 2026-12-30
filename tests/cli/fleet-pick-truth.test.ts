@@ -157,7 +157,7 @@ describe("fleet pick truth (rows 362 and 367 R2/R5, Q-a)", () => {
     // A missing cache still refuses, naming the doctor command; worker keeps missing-prefer.
     rmSync(join(f.repo, ".tickmarkr", "doctor.json"));
     expect((await pick(f, ["--pick", "consult"])).refused)
-      .toEqual({ code: 1, out: "tickmarkr fleet --pick consult: consult.prefer: probe data missing — run tickmarkr doctor first" });
+      .toEqual({ code: 1, out: "tickmarkr fleet --pick consult: consult.prefer: probe data missing — run tickmarkr doctor --probe first" });
     expect((await pick(f, ["--pick", "worker"])).refused).toEqual({ code: 1, out: "tickmarkr fleet --pick worker: worker.prefer: missing-prefer" });
   });
 

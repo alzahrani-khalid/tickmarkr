@@ -9,10 +9,18 @@ export async function clean(argv: string[], cwd = process.cwd()) {
       apply: { type: "boolean" }, json: { type: "boolean" }, run: { type: "string" },
       "archive-staged": { type: "boolean" }, "logs-older-than": { type: "string" },
       "sessions-older-than": { type: "string" },
+      setup: { type: "boolean" }, "keep-runs": { type: "boolean" }, "remove-runs": { type: "boolean" },
     },
   });
   const options = tokens.flatMap(token => token.kind === "option" ? [token.name] : []);
   if (new Set(options).size !== options.length) throw new Error("each option can be supplied only once");
+  if (values.setup) {
+    const other = options.find(name => !["setup", "apply", "json", "keep-runs", "remove-runs"].includes(name));
+    if (other) throw new Error(`--setup is about the skills and texts in this project, so it takes no --${other}`);
+    const { cleanSetup } = await import("../old-setup.js");
+    return cleanSetup(cwd, { apply: values.apply, json: values.json, keepRuns: values["keep-runs"], removeRuns: values["remove-runs"] });
+  }
+  if (values["keep-runs"] || values["remove-runs"]) throw new Error("--keep-runs and --remove-runs go with --setup");
   const days = (option: "logs-older-than" | "sessions-older-than") => {
     const age = values[option];
     if (age === undefined) return undefined;

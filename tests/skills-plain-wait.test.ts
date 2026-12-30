@@ -127,10 +127,11 @@ test("Cite the replaced watcher line in each of the three plain-host sections, v
   // SEAT-PROFILES-ACTIVATE (2.34.0 hotfix): loop and auto say launch confinement is opt-in; moves the loop and auto pins.
   // OVERSEER-SKILL-BYPASS-TEXT: one opt-in rule and new limited defaults in each launch recipe.
   // v2.41.0: the overseer's incident stories, ledger list and release-only bullets leave the universal scope; no host scope moves.
+  // v3.0.0: loop and auto name `init --agent --runs --force`, for the skills that drive runs come with --runs now.
   // DYNAMIC-SKILLS: reviewed current-model picks, park token binding and shared claim checks.
   const baseline = {
-    loop: "acf0e9bd5d208105796e32ed1a5f1c42175ffeb7c4e8de929ad4174de8749fc2",
-    auto: "4be5660b9df916c6eda3e05cb6e886630b656378d75de6bd02760b1a535d0377",
+    loop: "d2061efa1c45d2ed3e0ec324e6c3aad6760bf49a316d6b4eeaef080391b1fc3c",
+    auto: "42acc61e9ef5bbe4b4ab97cdc432eca65d74e0ce77c41bc28aa179434aea868e",
     overseer: "116de4ffcca7086c2f59b5410876b321628dc946ba3fc38473426b78268a3c89",
   };
   for (const name of SKILLS) {

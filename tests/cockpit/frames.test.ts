@@ -929,7 +929,8 @@ describe("cockpit renderer-owned golden frames", () => {
   });
 
   test("test: regenerating the corpus at an injected version different from package.json still matches every active committed capture, where the population is the PREDICATE the goal states — every route under tests/cockpit comparing committed bytes to a fresh render — covered one member per ROUTE over the closed set of routes: the golden-frame choke point, the anchor choke point, and a direct compare living inside a suite rather than in either choke point, with the setup members spanning every committed WIDTH tier because the version token sits at a different column in each", async () => {
-    const generated = await regenerateGoldenFrames("987.65.4-rc.2");
+    // v3.0.0: the longest that leaves the tagline whole beside it at 80 columns. A longer one cuts the tagline, as the layout means it to.
+    const generated = await regenerateGoldenFrames("98.7.65");
     const committed = fixtureBytes();
 
     expect(findGoldenFrameMismatches(generated, committed)).toEqual([]);

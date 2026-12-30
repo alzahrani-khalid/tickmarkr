@@ -59,7 +59,7 @@
 
 **Key configs required:**
 - None are required to run `tickmarkr doctor`/`compile`/`plan`. `.tickmarkr/config.yaml` (repo-local, gitignored via `src/graph/graph.ts:26-31`) and `~/.config/tickmarkr/config.yaml` (global) are optional YAML overlays deep-merged over `DEFAULT_CONFIG` — precedence is repo > global > built-in defaults, with explicit `null` values acting as tombstones that delete a default key (`src/config/config.ts:328-344,449-459`)
-- `tickmarkr init` scaffolds both overlay files from a commented template (`src/cli/commands/init.ts`, `configTemplate()` in `src/config/config.ts:483`)
+- `tickmarkr init --runs` scaffolds both overlay files from a commented template (`src/cli/commands/init.ts`, `configTemplate()` in `src/config/config.ts:483`)
 
 **Build:**
 - `tsconfig.json` - `target: ES2022`, `module`/`moduleResolution: NodeNext`, `jsx: react-jsx`, `strict: true`, `declaration: true`, `outDir: dist`, `rootDir: src`, `skipLibCheck: true`
@@ -70,7 +70,7 @@
 **Development:**
 - Node.js >=20.3
 - git - required, not optional: task isolation (worktrees), integration branches, and diff-based gates all shell out to `git` directly (`src/run/git.ts`)
-- Optional, only for real (non-fake) runs: one or more agent CLIs on `PATH` — `claude`, `codex`, `cursor-agent`, `opencode`, `pi`, `grok`, `kimi` — verified with `tickmarkr doctor` (`src/cli/commands/doctor.ts`)
+- Optional, only for real (non-fake) runs: one or more agent CLIs on `PATH` — `claude`, `codex`, `cursor-agent`, `opencode`, `pi`, `grok`, `kimi` — verified with `tickmarkr doctor --probe` (`src/cli/commands/doctor.ts`)
 - Optional: `herdr` CLI on `PATH` plus `HERDR_ENV=1` for the visible-pane driver; silently falls back to the invisible `SubprocessDriver` when absent
 
 **Production:**

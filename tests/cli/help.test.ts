@@ -15,7 +15,7 @@ import * as fixtures from "../../src/eval/fixtures.js";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 test("Cite the changed README consent rules and init help lines naming the shipped-bytes proof, the kept and reported unproven content and the no-follow boundary, versus a diff that still calls every init write additive or never names what a removal touched", async () => {
-  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  const readme = readFileSync(join(ROOT, "docs/runs.md"), "utf8");
   const consent = readme.slice(readme.indexOf("Consent rules"), readme.indexOf("## Monitor and supervise"));
   expect(consent).not.toContain("every write is additive");
   for (const phrase of ["one complete shipped snapshot", "path for path and byte for byte", "marker alone never proves ownership",
@@ -24,11 +24,11 @@ test("Cite the changed README consent rules and init help lines naming the shipp
     "queue row 244; D-2141; D-2152"]) expect(consent.replace(/\s+/g, " ")).toContain(phrase);
   const result = await dispatch("init", ["--help"]);
   expect(result.code).toBe(0);
-  for (const flag of ["--agent", "--force", "--remove"]) expect(result.out).toContain(`${flag}  ${COMMAND_HELP.init.options[flag]}`);
-  expect(COMMAND_HELP.init.options["--agent"]).toContain("shipped-bytes proof");
+  for (const flag of ["--agent", "--runs", "--force", "--remove"]) expect(result.out).toContain(`${flag}  ${COMMAND_HELP.init.options[flag]}`);
+  expect(COMMAND_HELP.init.options["--runs"]).toContain("shipped-bytes proof");
   expect(consent.replace(/\s+/g, " ")).toContain("A complete earlier snapshot stays intact when its refresh is skipped");
-  expect(COMMAND_HELP.init.options["--agent"]).toContain("Keep complete earlier snapshots intact until a forced or consented refresh is applied");
-  expect(COMMAND_HELP.init.options["--agent"]).toContain("linked host ancestors");
+  expect(COMMAND_HELP.init.options["--runs"]).toContain("Keep complete earlier snapshots intact until a forced or consented refresh is applied");
+  expect(COMMAND_HELP.init.options["--runs"]).toContain("linked host ancestors");
   expect(COMMAND_HELP.init.options["--remove"]).toContain("one complete shipped snapshot");
   expect(COMMAND_HELP.init.options["--remove"]).toContain("Name removals; keep and report unproven content and symbolic links");
   expect(COMMAND_HELP.init.options["--force"]).toContain("keep added files");
@@ -321,7 +321,7 @@ test("Command help describes every flag accepted by each production parser and t
   expect(verify).toContain("Plain text also requests a model");
   expect(verify).toContain("not sandboxed");
   expect(verify).toContain("--verbose");
-  expect(USAGE).toMatch(/Check a committed branch: tickmarkr verify.*--no-review[\s\S]*Run one feature:[\s\S]*Coordinate a fleet:/);
+  expect(USAGE).toMatch(/Check a committed branch: tickmarkr verify --local .*[\s\S]*Check a commit\n[\s\S]*Have agents do the work, and check it \(runs\)\n  Run one feature:[\s\S]*Leaving in 4\.0\.0/);
   expect(verify).toContain("baseline JSON");
   expect(verify).toContain("Append verification results");
   expect(verify).toContain("independent reviewer");
@@ -402,7 +402,7 @@ test("approve help the readme infrastructure row and the shipped cockpit and ove
   expect(result.code).toBe(0);
   const waive = COMMAND_HELP.approve.options["--waive"]!;
   expect(result.out).toContain(`--waive  ${waive}`);
-  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  const readme = readFileSync(join(ROOT, "docs/runs.md"), "utf8");
   const infra = readme.split("\n").find((line) => line.startsWith("| Infrastructure |"))!;
   const cockpit = flat(readFileSync(join(ROOT, "skills/tickmarkr-loop/references/cockpit.md"), "utf8"));
   const overseer = flat(readFileSync(join(ROOT, "skills/tickmarkr-overseer/SKILL.md"), "utf8"));

@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type SpawnOptions } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
@@ -21,7 +21,7 @@ import { ExecutionBudgetExceeded, executionSignal, withExecutionBudget, type Exe
 import { alive, ownedFailures, runOwned } from "../helpers/owned-process.js";
 import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
-const install = join(process.cwd(), "node_modules");
+const install = join(import.meta.dirname, "../../node_modules");
 const git = (repo: string, ...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
 const commit = (repo: string) => { git(repo, "add", "-A"); git(repo, "commit", "--no-gpg-sign", "-m", "fixture"); };
 const task = validateGraph({ version: 1, spec: { source: "native", paths: ["spec.md"], hash: "h" }, tasks: [
@@ -651,7 +651,7 @@ test("production worktree recreation rebuilds a preserved clean tree before mani
     expect(recreated).toBe(wt);
     expect(git(recreated, "rev-parse", "HEAD")).toBe(base);
     expect(existsSync(join(recreated, "dist"))).toBe(false);
-    expect(lstatSync(join(recreated, "node_modules")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(recreated, "node_modules", ".tickmarkr-given.json"))).toBe(true);
     await shGitOk(`git cherry-pick ${tip}`, recreated);
     expect(git(recreated, "rev-parse", "HEAD^{tree}")).toBe(tipTree);
     expect(existsSync(join(recreated, "dist"))).toBe(false);

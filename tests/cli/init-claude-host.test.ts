@@ -7,7 +7,7 @@ import { version } from "../../src/cli/commands/version.js";
 import { makeRepo, makeTestTempDir } from "../helpers/tmprepo.js";
 
 const ROOT = join(import.meta.dirname, "../..");
-const SKILLS = ["tickmarkr-auto", "tickmarkr-loop", "tickmarkr-overseer"];
+const SKILLS = ["tickmarkr-auto", "tickmarkr-loop", "tickmarkr-overseer", "tickmarkr-verify"];
 const CODEX_NOTE = "agent skills for codex: .agents/skills (AGENTS.md)";
 const claudeNote = (reason: string) => `agent skills for claude: .claude/skills (CLAUDE.md) — ${reason}`;
 const hostNotes = (out: string) => out.split("\n").filter(line => line.startsWith("agent skills for "));
@@ -28,7 +28,7 @@ function consumer(files: Record<string, string> = { "keep.txt": "consumer\n" }) 
 }
 
 const runInit = (repo: string, env: NodeJS.ProcessEnv, extra: string[] = []) =>
-  init(["--agent", "--docs", "--yes", "--global-dir", join(repo, ".test-global"), ...extra], repo, { env });
+  init(["--agent", "--runs", "--docs", "--yes", "--global-dir", join(repo, ".test-global"), ...extra], repo, { env });
 
 function filesUnder(root: string, prefix = ""): string[] {
   return readdirSync(join(root, prefix), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -74,7 +74,7 @@ test("test: init with the agent flag in a fresh repository whose environment set
   // Production callers omit InitIO.env and inherit the process environment.
   const repo = consumer();
   vi.stubEnv("CLAUDE_CODE_ENTRYPOINT", "cli");
-  const out = await init(["--agent", "--docs", "--yes", "--global-dir", join(repo, ".test-global")], repo);
+  const out = await init(["--agent", "--runs", "--docs", "--yes", "--global-dir", join(repo, ".test-global")], repo);
   expectHostSkills(repo, ".claude");
   expect(hostNotes(out)).toEqual([CODEX_NOTE, claudeNote("CLAUDE_CODE_ENTRYPOINT set")]);
 });
@@ -186,7 +186,7 @@ test("test: a repository holding only the codex install reads current to the ver
   expect(existsSync(join(repo, ".claude"))).toBe(false);
   const evidenceBefore = agentSkillEvidence(repo);
   const guidanceBefore = installedAgentGuidance(repo);
-  expect(evidenceBefore.skills).toHaveLength(3);
+  expect(evidenceBefore.skills).toHaveLength(SKILLS.length);
   expect(evidenceBefore.skills.every(skill => skill.current && skill.removable)).toBe(true);
   const bin = executablePath();
   vi.stubEnv("CLAUDE_CODE_ENTRYPOINT", "cli");

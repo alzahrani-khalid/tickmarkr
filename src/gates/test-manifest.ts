@@ -8,6 +8,7 @@ import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
 import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { errorAfterLimits, failedTeardown, limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
 import { HOOKS_OPTION, hooksRun, isWorkspace, packageFolders, scriptsRun } from "./package-folders.js";
+import { ownFilesOf } from "./own-files.js";
 import { startsScript } from "./program-words.js";
 import { stoppedBaseDetails, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
 import { shq } from "../adapters/types.js";
@@ -17,7 +18,8 @@ import {
   type BaselineCommand, type BaselineProvenance, type GateEvidenceOptions, type BaselineFileDuration,
 } from "./baseline.js";
 import type { GateEvidenceReceipt } from "../run/protocol.js";
-import { foldersOfPackages, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, workerLimits, verificationProtocol, withoutGitReplacements, sameCapacity, type ShResult, type PhaseCapacityStamp } from "../run/git.js";
+import { hidden, hideIn } from "../run/local-secrets.js";
+import { foldersOfPackages, gitSync, GateInvocationRefusal, ROUTING_ENV_SEAMS, SUITE_PARENT_ENV, shell, shGit, resolvedCapacity, workerLimits, verificationProtocol, withoutGitReplacements, sameCapacity, type ShResult, type PhaseCapacityStamp } from "../run/git.js";
 
 import type { HostClock, HostInterruption, TimeoutObservation } from "../run/host-interruption.js";
 import { describeTimeout } from "../run/host-interruption.js";
@@ -448,6 +450,9 @@ function isFailureEvidence(v: unknown): v is FailureEvidence {
 /** The runner's own machine report — requested/started/completed are the runner's claims about ITSELF. */
 export interface TestReport {
   nonce: string;
+  /** Where the runner itself ran, and each test with its state. Only a launch of a few files asks for them (every). */
+  cwd?: string;
+  every?: { project: string; file: string; path: string[]; state: "passed" | "failed" | "skipped"; said?: string }[];
   requested: string[];
   started: Record<string, number>;
   completed: Record<string, TestReportCompletion>;
@@ -1092,8 +1097,9 @@ export function runManifestedTest(
     onDeadlineCheck: checkHang,
     onHostInterruption: gap => interruptions.push(gap),
     onSpawn: childPid => { pid = childPid; },
-  }).then((result) => {
-    const evidenceReceipt = evidence.finish(result.stdout, result.stderr);
+  }).then((ended) => {
+    const evidenceReceipt = evidence.finish(ended.stdout, ended.stderr), result = hidden(ended, cwd, gitSync);
+    if (!opts.listing) hideIn(opts.reportPath, cwd, gitSync);
     return {
       process: result,
       evidenceReceipt, evidenceReceipts: [...evidence.history, evidenceReceipt],
@@ -1159,7 +1165,7 @@ export interface DiscoveredManifest { process: ShResult; interruptions: HostInte
  * from its own listing and never from a stdout summary. The gate and the baseline capture share it,
  * so the count a capture records is the count the gate later asks the report to certify. Throws
  * when the runner cannot list: a count that is not the runner's own is not a count. */
-export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir: string; nonce: string; env: NodeJS.ProcessEnv; overallCeilingMs?: number; evidence?: GateEvidenceOptions; gate?: string; configuredCommand?: string; continuation?: boolean }): Promise<DiscoveredManifest> {
+async function listTestFiles(cmd: string, cwd: string, opts: { dir: string; nonce: string; env: NodeJS.ProcessEnv; overallCeilingMs?: number; evidence?: GateEvidenceOptions; gate?: string; configuredCommand?: string; continuation?: boolean }): Promise<DiscoveredManifest> {
   const invocation = runnerInvocation(cmd, cwd);
   const listed = await runManifestedTest(invocation.listing, cwd, {
     listing: true, continuationListing: opts.continuation, configuredCommand: opts.configuredCommand ?? cmd, gate: opts.gate,
@@ -1181,6 +1187,26 @@ export async function discoverTestManifest(cmd: string, cwd: string, opts: { dir
   return { process: listed.process, interruptions: listed.interruptions, files, listing: invocation.listing, separator: invocation.separator, listingExit: listed.exitCode, listingStdout: listed.stdout, evidenceReceipt: listed.evidenceReceipt, evidenceReceipts: listed.evidenceReceipts };
 }
 
+/** v2.60.0: `tickmarkr verify` runs the suite where the worktrees of a run are, and Vitest takes the tests in there for the project's.
+ * They are left out where the list is otherwise the same: `--exclude` does nothing for the projects of a configuration.
+ * `cmd`: the command that runs what is listed. */
+export async function discoverTestManifest(cmd: string, cwd: string, opts: Parameters<typeof listTestFiles>[2]): Promise<Awaited<ReturnType<typeof listTestFiles>> & { cmd: string }> {
+  const all = await listTestFiles(cmd, cwd, opts), own = all.files.some((file) => file.startsWith(".tickmarkr/")) ? ownFilesOf(cwd) : undefined;
+  const wanted = own ? all.files.filter((file) => own(file) === undefined) : all.files;
+  // Only the copies of a run's worktrees: the project itself has no tests.
+  if (!wanted.length) throw Object.assign(new Error("vitest cannot list files: empty manifest"), { evidenceReceipt: all.evidenceReceipt, evidenceReceipts: all.evidenceReceipts });
+  if (wanted.length === all.files.length) return { ...all, cmd };
+  const without = `${cmd}${all.separator} --exclude='.tickmarkr/**'`;
+  try {
+    const less = await listTestFiles(without, cwd, { ...opts, nonce: `${opts.nonce}-own` });
+    if (less.files.join("\0") === wanted.join("\0")) return { ...less, cmd: without, interruptions: [...all.interruptions, ...less.interruptions], evidenceReceipts: [...all.evidenceReceipts, ...less.evidenceReceipts] };
+  } catch (error) {
+    if (error instanceof GateInvocationRefusal) throw error;
+    throwIfStopped();
+  }
+  return { ...all, cmd };
+}
+
 /** The baseline capture's reading of the same seam: the manifest's file count, or null when the
  * runner cannot list (a null compares nothing — it never manufactures a deficit). The suite is not
  * run here; the capture already ran it once. */
@@ -1193,15 +1219,18 @@ export async function manifestFileCount(cmd: string, cwd: string, evidence?: Gat
  * A runner that does not exclude that folder lists those copies too, and no single checkout can ever reach the sum. */
 export const ownFileCount = (files: readonly string[]): number => files.filter((file) => !file.startsWith(".tickmarkr/")).length;
 
-export async function captureTestManifest(cmd: string, cwd: string, opts?: { env?: NodeJS.ProcessEnv; remainingMs?: number; evidence?: GateEvidenceOptions; gate?: string }): Promise<string[] | null> {
+interface CaptureListing { env?: NodeJS.ProcessEnv; remainingMs?: number; evidence?: GateEvidenceOptions; gate?: string }
+export const captureTestManifest = async (cmd: string, cwd: string, opts?: CaptureListing): Promise<string[] | null> => (await capturedListing(cmd, cwd, opts))?.files ?? null;
+/** The command that leaves out the tests of a run's worktrees, where Vitest lists the same files otherwise. */
+export const withoutOwnTests = async (cmd: string, cwd: string, opts?: CaptureListing): Promise<string> => (await capturedListing(cmd, cwd, opts))?.cmd ?? cmd;
+async function capturedListing(cmd: string, cwd: string, opts?: CaptureListing): Promise<{ files: string[]; cmd: string } | null> {
   const dir = mkdtempSync(join(tmpdir(), "tickmarkr-test-manifest-"));
   try {
-    const { files } = await discoverTestManifest(cmd, cwd, {
+    return await discoverTestManifest(cmd, cwd, {
       dir, nonce: randomBytes(16).toString("hex"), env: opts?.env ?? manifestEnvironment(cwd).env,
       evidence: opts?.evidence?.invocationHook ? opts.evidence : undefined, gate: opts?.evidence?.invocationHook ? opts.gate : undefined,
       ...(opts?.remainingMs !== undefined ? { overallCeilingMs: Math.min(opts.remainingMs, LISTING_LIMIT_MS) } : {}),
     });
-    return files;
   } catch (error) {
     if (error instanceof GateInvocationRefusal) throw error;
     throwIfStopped(); // a listing that was stopped is not a runner that cannot list
@@ -1332,7 +1361,7 @@ export async function evaluateManifestedTest(cmd: string, cwd: string, opts: {
         writeFileSync(reporterPath, TEST_REPORTER_SOURCE);
         // A selected part of the suite never reaches a limit on the coverage of all of it, so it measures none.
         const selected = opts.retryBaseCommand !== undefined;
-        spawnedCommand = `${cmd}${invocation.separator} --reporter=${shq(reporterPath)}${outputFileOption(configuredCommand, cwd, reportPath)}${selected ? withoutCoverage(cmd, cwd) : ""}`;
+        spawnedCommand = `${invocation.cmd}${invocation.separator} --reporter=${shq(reporterPath)}${outputFileOption(configuredCommand, cwd, reportPath)}${selected ? withoutCoverage(cmd, cwd) : ""}`;
         const hangBudget = {
           changedPaths: opts.changedPaths,
           baselineDurations: opts.baselineDurations?.map(d => ({ ...d, file: toManifestPath(d.file, cwd) })),

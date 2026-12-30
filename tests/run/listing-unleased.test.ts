@@ -187,7 +187,7 @@ test("test: the shell entry runs a command marked unleased outside the command l
   };
   walk(join(process.cwd(), "src"));
   expect(markers.sort()).toEqual([
-    "src/gates/test-manifest.ts:discoverTestManifest:listing=true",
+    "src/gates/test-manifest.ts:listTestFiles:listing=true",
     "src/gates/test-manifest.ts:runManifestedTest:unleased=opts.listing",
     "src/run/git.ts:shellEntry:read-unleased",
   ]);

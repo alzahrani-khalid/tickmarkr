@@ -743,7 +743,7 @@ describe("model auth discovery", () => {
 
     expect(discoverChannels(DEFAULT_CONFIG, [adapter], health)).toEqual([]);
     expect(modelAuthExclusions(DEFAULT_CONFIG, [adapter], health)).toEqual([
-      { key: "fake:fake-1", adapter: "fake", reason: "no model auth verdict — run tickmarkr doctor", probedAt: "not recorded" },
+      { key: "fake:fake-1", adapter: "fake", reason: "no model auth verdict — run tickmarkr doctor --probe", probedAt: "not recorded" },
     ]);
   });
 

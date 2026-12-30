@@ -103,7 +103,7 @@ describe("later-fix supersede guidance (queue row 339; D-2181 D6)", () => {
   });
 
   test("the user reference teaches the owed head branch fix verify merge recipe beside ordinary discharge while the touched skill trees remain byte identical", () => {
-    const readme = flat(readFileSync(new URL("../README.md", import.meta.url), "utf8"));
+    const readme = flat(readFileSync(new URL("../docs/runs.md", import.meta.url), "utf8"));
     const discharge = "That run completes only when `tickmarkr verify --record <runId>` discharges the check and CURRENT status reads `outstanding 0`";
     expect(readme).toContain(discharge);
     expect(readme).toContain("Historical GATES RAN does not establish current completion.");
