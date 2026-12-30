@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { gateVerdict } from "../gates/satisfaction.js";
-import { speaksForAll } from "../gates/no-tests.js";
+import { hidesFailure, speaksForAll } from "../gates/no-tests.js";
 import { runsNothing, type OldTests, type TakenOut } from "../gates/old-tests.js";
 import type { GateResult } from "../gates/types.js";
 import { GATE_NAMES, type GateName } from "../graph/schema.js";
@@ -38,7 +38,7 @@ export function oldTestsNotRun(required: boolean, looked: boolean, old: OldTests
   if (out?.replaced !== undefined && out.nothing) return [{ gate: "test", why: `this change itself replaced the command that runs the tests (before: ${out.replaced}), and the new one runs no test. If that is right, change it on the target branch first, or name the command with --test` }];
   if (!required) return [];
   const why = !looked ? "the old tests did not run" : out?.replaced !== undefined ? `this change replaced the test command (before: ${out.replaced}), and tickmarkr cannot see which tests the new one runs` : old?.none ?? (old?.failed.length ? `${old.failed.length === 1 ? "a test" : `${old.failed.length} tests`} passed as ${old.failed.length === 1 ? "it was" : "they were"} before this change, and ${old.failed.length === 1 ? "fails" : "fail"} on the new code`
-    : old?.unread.length ? "the old version of a test file cannot run on the new code" : out?.unlisted ? "Vitest did not list which test files it runs with the old and the new settings" : out?.files.length ? "the test command does not run every test file that it ran before" : undefined);
+    : old?.unread.length ? "the old version of a test file cannot run on the new code" : out?.unlisted ? "Vitest did not list which test files it runs with the old and the new settings" : out?.edited ? "this change edits the command or the settings of the tests, and nobody compared which tests run with the old and the new ones" : out?.files.length ? "the test command does not run every test file that it ran before" : undefined);
   return why === undefined ? [] : [{ gate: OLD_TESTS, why: `it is required, and ${why}. A person has to look at that` }];
 }
 
@@ -49,6 +49,14 @@ export function ranNoTest(rows: readonly GateResult[], command: string | undefin
   const none = row.meta?.noTests as { said: string; times: number } | undefined;
   if (none ? !speaksForAll(command, cwd, none.times) : !runsNothing(command, cwd)) return [];
   return [{ gate: "test", why: `the test command ended with 0, and no test ran${none ? ` (it says: ${none.said})` : ": it only prints a text"}. If this project has no tests, take that command away and set gates.noTests: true in .tickmarkr/config.yaml, both on the target branch` }];
+}
+
+/** v3.1.2: the test command ended with 0, and a runner in it said that tests failed. Tests can print such a line themselves, so only a
+ * command that can hide a failure is asked: `node --test | tee log`, `jest || true`. */
+export function hidFailure(rows: readonly GateResult[], command: string | undefined, cwd: string): NotRun[] {
+  const { saidFailed, cannotFail } = rows.find((one) => one.gate === "test" && gateVerdict(one) === "PASS")?.meta ?? {}, failed = saidFailed as { said: string; last: boolean } | undefined;
+  if (command === undefined || (cannotFail !== true && !(failed && hidesFailure(command, cwd, failed.last)))) return [];
+  return [{ gate: "test", why: `the test command ended with 0, and ${cannotFail === true ? "it does so whatever the tests do. tickmarkr cannot read in its output how they ended" : `its output says that tests failed (${failed!.said})`}. With \`|\`, \`;\` or \`||\` in a command, a later part decides how it ends. Name one that ends as the tests do, with --test or in the settings` }];
 }
 
 /** A required check has to pass by itself: an old failure that is forgiven, or a command that is not there, is not enough. */

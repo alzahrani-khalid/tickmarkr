@@ -8,7 +8,8 @@ const verdict = z.object({ green: z.boolean(), base: z.string(), head: z.string(
   results: z.array(z.object({ gate: z.string(), pass: z.boolean().optional(), details: z.string(), meta: z.object({
     infra: z.boolean().optional(), subjectChanged: z.unknown().optional(), noVerdict: z.boolean().optional(),
     gateOwed: z.unknown().optional(), testOwed: z.boolean().optional(), testProof: z.unknown().optional(), skipped: z.boolean().optional(), judgeIndependent: z.boolean().optional(), reviewer: z.string().optional(), judge: z.string().optional(),
-  }).optional() })).min(1), artifactPath: z.string().optional(), artifactAvailability: z.string().optional() });
+  }).optional() })).min(1), artifactPath: z.string().optional(), artifactAvailability: z.string().optional(),
+  verdict: z.string().optional(), notRun: z.array(z.object({ gate: z.string(), why: z.string() })).optional() });
 
 // Consume the standalone verifier's wire contract. The single unconfigured
 // row has no pass field; it may discharge a declared absence, never a suite.
@@ -19,7 +20,7 @@ export function evaluateVerification(checked: { out: string; code: number }, hea
   if (!parsed.success || parsed.data.head !== head || parsed.data.base !== current.base || parsed.data.mergeBase !== current.mergeBase) {
     throw new Error("Missing or mismatched verification result.");
   }
-  const { green, results, artifactPath, artifactAvailability } = parsed.data;
+  const { green, results, artifactPath, artifactAvailability, notRun = [] } = parsed.data;
   if (new Set(results.map(r => r.gate)).size !== results.length) throw new Error("Duplicate gate results.");
   const required = ["build", "lint", "test", "scope", "evidence", "acceptance", ...(current.checks ? ["review"] : [])];
   const rows = results.map(r => {
@@ -36,14 +37,14 @@ export function evaluateVerification(checked: { out: string; code: number }, hea
     && (!current.checks || (passed("review") && results.find(r => r.gate === "review")?.meta?.reviewer === current.checks.reviewer))
     // Only downgrades emit judgeIndependent:false. The exact approved independent seat is still required.
     && (!current.checks?.judge || results.some(r => r.gate === "acceptance" && r.meta?.judge === current.checks?.judge && r.meta?.judgeIndependent !== false));
-  return { ok, raw, artifactPath, artifactAvailability, rows };
+  return { ok, raw, artifactPath, artifactAvailability, rows, notRun, incomplete: parsed.data.verdict === "INCOMPLETE" };
 }
 
-export function describeVerification(current: Plan, { ok, rows, artifactPath, artifactAvailability }: ReturnType<typeof evaluateVerification>) {
-  return [`${ok ? "Passed" : "Failed"} · ${current.reviewOmitted ? "local checks only; review omitted" : "standalone verification"} · nothing merged`,
+export function describeVerification(current: Plan, { ok, rows, artifactPath, artifactAvailability, notRun, incomplete }: ReturnType<typeof evaluateVerification>) {
+  return [`${ok ? "Passed" : incomplete ? "Incomplete" : "Failed"} · ${current.reviewOmitted ? "local checks only; review omitted" : "standalone verification"} · nothing merged`,
     ...rows.map(r => {
-      const label = gateVerdict(r);
-      return `${label} ${r.gate}${label === "PASS" ? "" : ` — ${r.details}`}`;
+      const label = gateVerdict(r), open = label === "PASS" ? notRun.find(({ gate }) => gate === r.gate) : undefined; // its command ended with 0, and that proves nothing
+      return open ? `SKIP ${r.gate} — ${open.why}` : `${label} ${r.gate}${label === "PASS" ? "" : ` — ${r.details}`}`;
     }),
     artifactAvailability === "available" && artifactPath ? `Evidence: ${artifactPath}` : "Evidence file unavailable."].join("\n");
 }

@@ -5,7 +5,8 @@ import { join, relative } from "node:path";
 import { shq } from "../adapters/types.js";
 import { gitSync, type ShResult } from "../run/git.js";
 import { hideIn } from "../run/local-secrets.js";
-import { redactGateOutput, secretsIn, toldLines } from "./baseline.js";
+import { redactGateOutput, scriptLines, secretsIn, toldLines } from "./baseline.js";
+import { real } from "./known-programs.js";
 import { beforeTests, type FileTests, fileTests, namedByScript, namedRunner, needsBuild, type RanTest, runnerBefore, runsFile, runTestFiles, saidShort } from "./named-tests.js";
 import { captureTestManifest, commandsOf, isVitestTestCommand, npmForwarded, reachesVitest, readTestReport, shellTokens, singleForkRetryCommand, testProgram, toManifestPath, withoutBail, withoutCoverage } from "./test-manifest.js";
 import { testReporterSource } from "./test-reporter.js";
@@ -315,21 +316,36 @@ export interface TakenOut {
   nothing?: true;
   /** The settings of the tests changed, and Vitest did not list its files, before or after. */
   unlisted?: true;
+  /** The same for a runner that is not Vitest: nobody asks it for its files. */
+  edited?: { before: string; now: string } | { files: string[] };
   /** Test files that are still there, and that the test command does not run any more. */
   files: string[];
+}
+interface Written { own: string; scripts: string }
+/** The test command and the scripts behind it, as they are written. A script of another package stands behind its folder, which is not the same in two checkouts. */
+function written(command: string, cwd: string): Written {
+  const [own, ...scripts] = new Set(scriptLines(command, cwd).map((line) => line.replace(/^([^\0]*)\0/, (_, folder: string) => { const at = relative(real(cwd), real(folder)); return at ? `${at}: ` : ""; })));
+  return { own: own!, scripts: scripts.join("; ") };
 }
 /** Which tests the commit takes out by a setting. `before`: the test command that a checkout has by itself. */
 export async function testsTakenOut(o: { repo: string; mergeBase: string; head: string; command: string; before: (dir: string) => string | undefined; at: At }): Promise<TakenOut | undefined> {
   const changed = gitSync(o.repo, ["diff", "--name-only", "-z", "--no-renames", o.mergeBase, o.head, "--"]);
-  if (changed.status !== 0 || !changed.stdout.split("\0").some((path) => SETTINGS.test(path)
-    && !(PACKAGE.test(path) && sameSettings(settingsOf(read(o.repo, o.mergeBase, path)), settingsOf(read(o.repo, o.head, path)))))) return undefined;
+  const sides = (path: string) => [settingsOf(read(o.repo, o.mergeBase, path)), settingsOf(read(o.repo, o.head, path))] as const;
+  const edited = changed.status !== 0 ? [] : changed.stdout.split("\0").filter((path) => SETTINGS.test(path) && !(PACKAGE.test(path) && sameSettings(...sides(path))));
+  if (!edited.length) return undefined;
   return o.at(o.mergeBase, async (dir) => {
     const before = o.before(dir);
     const runner = before === undefined ? undefined : runnerIn(before, dir);
     if (before === undefined || runner === undefined) return undefined;
     const named = reachesVitest(before, dir) ? undefined : namedByScript(before, dir);
     if (!startsRunner(o.command, o.repo)) return { before, named, replaced: redactGateOutput(runner, process.env, secretsIn(toldLines(before, dir))), ...(runsNothing(o.command, o.repo) ? { nothing: true as const } : {}), files: [] };
-    if (!reachesVitest(before, dir) || !reachesVitest(o.command, o.repo)) return { before, named, files: [] };
+    if (!reachesVitest(before, dir) || !reachesVitest(o.command, o.repo)) {
+      const [a, b] = [written(before, dir), written(o.command, o.repo)], hide = (text: string, command: string, cwd: string): string => redactGateOutput(text, process.env, secretsIn(toldLines(command, cwd))).slice(0, 300);
+      const shown = ({ own, scripts }: Written): string => a.own === b.own && scripts ? scripts : a.scripts === b.scripts ? own : [own, scripts].filter(Boolean).join("; ");
+      const [then, now] = [hide(shown(a), before, dir), hide(shown(b), o.command, o.repo)];
+      const files = edited.filter((path) => /(?:^|\/)(?:jest\.|\.mocharc)/.test(path) || (PACKAGE.test(path) && sameSettings({ ...sides(path)[0], scripts: {} }, { ...sides(path)[1], scripts: {} }) === false));
+      return { before, named, ...(a.own !== b.own || a.scripts !== b.scripts ? { edited: { before: then, now } } : files.length ? { edited: { files } } : {}), files: [] };
+    }
     // Not in the user's checkout: a configuration can write files while Vitest only lists.
     const then = await vitestFiles(before, dir), now = then && await o.at(o.head, (there) => vitestFiles(o.command, there));
     if (!then || !now) return { before, unlisted: true, files: [] };

@@ -15,7 +15,8 @@
 
 export const MASK = "[REDACTED]";
 /** What the name of a setting says of its value. */
-export const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|(?:^|_)PASS(?:WD|PHRASE)?$|PASSPHRASE|_PWD$|CREDENTIAL|AUTH/i;
+// `GIT_AUTHOR_NAME=Sam` holds no secret, and `Sam` would be taken out of each `same`. No other name with AUTHOR in it is let through.
+export const SECRET_NAME = /^(?!GIT_AUTHOR_(?:NAME|EMAIL|DATE)$).*?(?:KEY|TOKEN|SECRET|PASSWORD|(?:^|_)PASS(?:WD|PHRASE)?$|PASSPHRASE|_PWD$|CREDENTIAL|AUTH)/i;
 
 // Order matters: more specific prefixes (sk-ant-, sk-proj-) before the generic sk- form.
 const VENDOR_KEY_RES: RegExp[] = [

@@ -7,6 +7,7 @@ import { type FailureWindow, interruptedReason, LISTING_INVOCATION_SUFFIX } from
 import { TEST_REPORTER_SOURCE } from "./test-reporter.js";
 import { hostFaultMajority, type FailureHead } from "./host-fault.js";
 import { errorAfterLimits, failedTeardown, limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
+import { type Fate, fatesOf, worse } from "./exit-path.js";
 import { HOOKS_OPTION, hooksRun, isWorkspace, packageFolders, scriptsRun } from "./package-folders.js";
 import { ownFilesOf } from "./own-files.js";
 import { startsScript } from "./program-words.js";
@@ -200,16 +201,20 @@ export function testProgram(command: string, cwd: string, here = false, depth = 
 export type Filed = "output" | "all" | undefined;
 /** The commands of one line, as they stand there. `lost`: its exit does not decide the exit of the line, as in `a | b`, `a; b` and
  * `a || b`, or the shell computes something in it. `filed`: its output goes to a file, or
- * all that it prints, with the errors. */
-export function directCommands(line: string, lost = false): Array<{ words: string[]; raw: string[]; lost: boolean; filed: Filed }> {
+ * all that it prints, with the errors. `fate`: what becomes of its failure, see exit-path.ts. */
+export function directCommands(line: string, lost = false): Array<{ words: string[]; raw: string[]; lost: boolean; fate: Fate; filed: Filed }> {
   const cmd = line.replace(JOINED, ""), joined = cmd !== line;
   const tokens = shellTokens(cmd);
   const computed = lost || /[`\n]|\$\(/.test(cmd);
   const ends = [...tokens.flatMap((token, i) => OPERATOR.test(token) ? [i] : []), tokens.length];
+  const computes = /[`\n]|\$\(/.test(cmd.trim()), fates = fatesOf(ends.map((end, n) => {
+    const raw = tokens.slice(n ? ends[n - 1]! + 1 : 0, end);
+    return { words: words(raw.join(" ")), raw, after: tokens[end] };
+  }));
   return ends.flatMap((end, n) => {
     const raw = tokens.slice(n ? ends[n - 1]! + 1 : 0, end);
     if (!raw.length) return [];
-    return [{ words: words(raw.join(" ")), raw, lost: computed || ends.slice(n, -1).some((i) => tokens[i] !== "&&"), filed: !/^&?>>?$/.test(tokens[end] ?? "") || raw.at(-1) === "2" ? undefined : joined || tokens[end]!.startsWith("&") ? "all" : "output" }];
+    return [{ words: words(raw.join(" ")), raw, lost: computed || ends.slice(n, -1).some((i) => tokens[i] !== "&&"), fate: computes ? "unknown" as const : fates[n], filed: !/^&?>>?$/.test(tokens[end] ?? "") || raw.at(-1) === "2" ? undefined : joined || tokens[end]!.startsWith("&") ? "all" : "output" }];
   });
 }
 /** The parts of a line that is nothing but `a && b && c`, as they are written. Undefined for any other line. */
@@ -232,19 +237,19 @@ const DEEPEST = 60, MOST = 2_000;
  * after one, and with those of the package that an option or an earlier `cd` chooses. `through`: the scripts on the way to it, and their folders. A function: the same, and it names the managers that run no script before or
  * after another by the settings of a folder. `off`: those of this folder. */
 export function commandsOf(command: string, from: string, lost = false, scripts: readonly string[] = [], around: boolean | ((project: string) => readonly string[]) = false, budget = { left: MOST },
-  off: readonly string[] = typeof around === "function" ? around(from) : []): Array<{ words: string[]; lost: boolean; filed: Filed; through: ScriptLine[]; folder: string }> {
+  off: readonly string[] = typeof around === "function" ? around(from) : []): Array<{ words: string[]; lost: boolean; fate: Fate; filed: Filed; through: ScriptLine[]; folder: string }> {
   let cwd = from, none = off;
   // npm hands its own settings on to what its scripts start, and pnpm finds those of its workspace.
   const settings = (project: string): readonly string[] => typeof around !== "function" ? [] : [...around(project), ...off.filter((manager) => manager !== "npm" || scripts.length > 0)];
   if (scripts.length > DEEPEST || --budget.left < 0) return [];
-  return directCommands(command, lost).flatMap(({ words: argv, raw, lost: own, filed }) => {
+  return directCommands(command, lost).flatMap(({ words: argv, raw, lost: own, fate, filed }) => {
     if (around && argv[0] === "cd" && argv.length === 2) {
       cwd = resolve(cwd, argv[1]!);
       none = isWorkspace(from, cwd) ? off : settings(cwd);
     }
     const inner = (line: string, folder: string, seen: string, shown = seen, more: Pick<ScriptLine, "behind" | "rest"> = {}, without = none) => {
       const step = { line: shown, folder, ...more, ...(typeof around === "function" ? { off: without } : {}) }; // one for each time that the script starts
-      return commandsOf(line, folder, own, [...scripts, seen], around, budget, without).map((one) => ({ ...one, filed: filed || one.filed, through: [step, ...one.through] }));
+      return commandsOf(line, folder, own, [...scripts, seen], around, budget, without).map((one) => ({ ...one, fate: worse(fate, one.fate), filed: filed || one.filed, through: [step, ...one.through] }));
     };
     const manager = Math.max(0, managerIn(argv));
     const elsewhere = around && managers.includes(argv[manager] ?? "") ? packageFolders(argv.slice(manager), cwd) : undefined;
@@ -258,7 +263,7 @@ export function commandsOf(command: string, from: string, lost = false, scripts:
     const script = scriptInvocation(raw.slice(manager).join(" "), cwd);
     const shell = script ? undefined : handedOn(argv, cwd);
     const { body, rest } = script ?? { body: shell?.body, rest: raw.slice(shell?.from) };
-    if (body === undefined || scripts.includes(body)) return [{ words: argv, lost: own, filed, through: [], folder: cwd }];
+    if (body === undefined || scripts.includes(body)) return [{ words: argv, lost: own, fate, filed, through: [], folder: cwd }];
     // An option says more than every setting, and npm hands it on as well.
     const others = none.filter((one) => one !== argv[manager]), without = script?.hooks === undefined ? none : script.hooks ? others : [...others, argv[manager]!];
     const [before, after] = around && !without.includes(argv[manager]!) ? [script?.before, script?.after].map((other) => typeof other === "string" ? other : undefined) : [];

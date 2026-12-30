@@ -2,6 +2,16 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v3.1.2 — a hidden failure
+
+3.1.1 was not published on its own. This version has its changes too; they are described below.
+
+- **Behavior change: a test command that hides a failure is INCOMPLETE, exit code 3, and no longer GREEN.** `node --test | tee out.log`, `jest || true` and `npm test; exit 0` end with 0 when a test fails. `tickmarkr verify` now reads the last summary of the runner behind such a command, and quotes it. When the command ends with 0 whatever the tests do and its output says nothing that tickmarkr can read, such as `mvn test | tee log`, the answer is INCOMPLETE too. Let the exit code of the tests decide: `set -o pipefail` in Bash, or no `|| true`.
+- A command that passes the failure on is judged as before, and so is each one whose tests pass.
+- `tickmarkr do` names the reason when its check is incomplete. It said "Failed" above a list of checks that all had passed.
+- **A commit that edits the test command is told.** From `node --test` to `node --test one.test.js`, or another `testMatch` of Jest: `verify` shows the command before and now under "Old tests". It fails nothing by itself; `--require old-tests` makes it INCOMPLETE. With Vitest the files themselves were compared already.
+- With a short `GIT_AUTHOR_NAME` in the environment, `verify` showed `[REDACTED]` inside ordinary words. The name of an author is no secret any more.
+
 ## v3.1.1 — no test ran
 
 - **Behavior change: a test command that ran no test is INCOMPLETE, exit code 3, and no longer GREEN.** A commit that skips every test, or a pattern that finds no file, ends with 0 in most runners. `tickmarkr verify` now reads the runner's own count when it is zero and quotes it: `node --test`, Jest, mocha, Bun, Deno, Cargo, pytest, unittest, Go, RSpec, Minitest and test-unit. With Vitest this was red already. A test script that only prints a text, such as `echo no tests yet`, gets the same answer.

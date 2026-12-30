@@ -53,7 +53,7 @@ test("a commit that skips every test is not green, also when the result is used 
 test("a runner speaks for itself: beside a command of another kind, its zero says nothing about the whole", async () => {
   const repo = commit(project("node check.js && node --test", { "check.js": "console.log('looked at the prices');\n" }), { "src/a.js": "exports.a = 2;\n" });
   expect(await check(repo)).toMatchObject({ code: 0, verdict: "GREEN" });
-  expect(await check(repo, "--test", "node --test && node --test src")).toMatchObject({ code: 3, notRun: [{ gate: "test" }] });
+  expect(await check(repo, "--test", "node --test && node --test")).toMatchObject({ code: 3, notRun: [{ gate: "test" }] });
 }, 240_000);
 
 test("a script that only prints a text is no test, and one test that runs is enough", async () => {

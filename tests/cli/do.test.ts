@@ -37,7 +37,7 @@ function fixture(withFleet = true, evidence: object = {}) {
   git("config", "commit.gpgsign", "false");
   write(".gitignore", ".tickmarkr/\n"); write("round.cjs", "module.exports = n => Math.floor(n)\n");
   write("README.md", "Roudning\n"); write("criteria.txt", acceptance);
-  write("package.json", JSON.stringify({ scripts: { test: "node --check round.cjs" } }));
+  write("package.json", JSON.stringify({ scripts: { test: "test -s round.cjs" } }));
   git("add", "."); git("commit", "-qm", "base");
   const head = git("rev-parse", "HEAD"), dir = join(repo, ".tickmarkr"), script = join(home, "responses.json");
   writeFileSync(script, JSON.stringify({ tasks: {}, judge: { pass: true, criteria: [{ criterion: "c1", met: true, reason: "Uses truncation", ...evidence }] }, review: { approve: true, issues: [] } }));
@@ -288,6 +288,12 @@ test("a scope exception cannot silently approve other paths or the old side of a
 test("declaring no suite discloses missing proof; an unconfigured build and lint are not successes", async () => {
   const f = fixture();
   f.git("switch", "-qc", "feature");
+  // A script that runs no test: the person is told why the work does not count as checked.
+  f.write("package.json", JSON.stringify({ scripts: { test: "node --check round.cjs" } })); f.write("round.cjs", "module.exports = Math.trunc;\n");
+  f.git("commit", "-qam", "syntax only");
+  const syntax = [...committed, "--files", "package.json", "--no-review"], none = await doCommand([...syntax, "--confirm", await f.preview(syntax)], f.repo, f.adapters);
+  expect(none.code).toBe(2);
+  expect(none.out).toMatch(/^Incomplete · [\s\S]*\nSKIP test — .*no test/);
   f.write("package.json", "{}"); f.write("round.cjs", "module.exports = Math.trunc\n");
   f.git("commit", "-qam", "no suite");
   const args = [...committed, "--files", "package.json", "--no-review"];

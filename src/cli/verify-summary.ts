@@ -21,6 +21,7 @@ export function oldTestLines(old: OldTests | undefined, out: Omit<TakenOut, "bef
   if (old?.ran && !old.failed.length && !old.unread.length) lines.push(`Old tests: ${old.ran === 1 ? "the test file" : `the ${old.ran} test files`} that this change edits also ${old.ran === 1 ? "passes" : "pass"} on the new code as ${old.ran === 1 ? "it was" : "they were"} before${old.already ? `, except ${old.already === 1 ? "one test that" : `${old.already} tests that`} did not pass before either` : ""}.`);
   if (old?.aside?.length) lines.push("Old tests: the test command does not run these changed test files, so nothing is known about them:", ...some(old.aside).map((file) => `  ${file}`), ...more(old.aside));
   if (out?.unlisted) lines.push("Old tests: this change edits the settings of the tests, and Vitest did not list which files it runs with the old or the new ones.");
+  if (out?.edited) lines.push(`Old tests: this change edits ${"files" in out.edited ? `the settings of the tests (${out.edited.files.join(", ")})` : `the test command (before: ${out.edited.before}; now: ${out.edited.now})`}. tickmarkr did not compare which tests run with the old and the new one.`);
   if (out?.files.length) lines.push("Old tests: the test command does not run these files any more, and they are still there:", ...some(out.files).map((file) => `  ${file}`), ...more(out.files));
   return lines;
 }
@@ -31,7 +32,7 @@ export function verifySummary(rows: GateResult[], opts: {
   /** Whom the commits name as their writer, and what stays unknown about it. */ writers?: readonly Writer[]; unknownWriter?: string;
   /** What to do first: the installed packages are not those that the project names. */ first?: string;
   oldTests?: OldTests; takenOut?: Omit<TakenOut, "before" | "named">;
-  /** The test command ended with 0, and no test ran: that is no pass. */ noTestRan?: boolean;
+  /** The test command ended with 0, and no test ran, or the command hides how they ended: that is no pass. */ noTestRan?: boolean; failureHidden?: boolean;
 }): string[] {
   const subject = opts.recordRefused ? "battery" : "verify";
   const lines = [`${subject} ${opts.answer} — ${opts.range} (no merge)`];
@@ -42,7 +43,7 @@ export function verifySummary(rows: GateResult[], opts: {
     const reused = meta?.reused === true;
     const unconfigured = isUnconfiguredProof(meta?.testProof);
     const label = `${verdict} ${gate}`;
-    if (gate === "test" && pass && opts.noTestRan) lines.push(`SKIP test — no test ran${opts.verbose ? ` (${details.split("\n")[0]})` : ""}`);
+    if (gate === "test" && pass && (opts.noTestRan || opts.failureHidden)) lines.push(`SKIP test — ${opts.noTestRan ? "no test ran" : "the command hides how the tests ended"}${opts.verbose ? ` (${details.split("\n")[0]})` : ""}`);
     else if (unconfigured) lines.push(`${label} — ${UNCONFIGURED_PROOF_TEXT}`);
     else if (opts.verbose) lines.push(label, ...details.split("\n").map(line => `  ${line}`));
     else {

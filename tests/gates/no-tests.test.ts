@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { speaksForAll, testCount } from "../../src/gates/no-tests.js";
+import { cannotFail, hidesFailure, speaksForAll, testCount } from "../../src/gates/no-tests.js";
 
 // Copied from real runs on 2026-12-30, each with exit code 0. Those of pytest, Go, RSpec and Swift are from their documentation.
 const node = (tests: number, pass: number, skipped: number, mark = "ℹ"): string =>
@@ -76,7 +76,7 @@ test("a number that no run has is read like any other", () => {
 
 test("the zero of a runner is that of the whole command only when each part is known", () => {
   const all = (command: string, times = 1): boolean => speaksForAll(command, ".", times);
-  for (const command of ["node --test", "npx jest --passWithNoTests", "node --import tsx --test tests/*.test.ts", "bundle exec rspec", "tsc --noEmit && eslint . && mocha", "cd web && jest", "export CI=1 && jest", "mkdir -p out && vite build && c8 node --test", "cargo clippy && cargo test",
+  for (const command of ["node --test", "npx jest --passWithNoTests", "node --import tsx --test tests/*.test.ts", "bundle exec rspec", "tsc --noEmit && eslint . && mocha", "jest 2> errors.log", "cd web && jest", "export CI=1 && jest", "mkdir -p out && vite build && c8 node --test", "cargo clippy && cargo test",
     "make test", "turbo run test", "ruby test/a_test.rb", "python3 -m unittest"]) expect(all(command), command).toBe(true);
   expect([all("node --test && jest", 2), all("node --test && jest", 1), all("python -m pytest && go test ./...", 2)]).toEqual([true, false, true]);
   // Go says it once for each package, and a name such as `test-build.js` says nothing about what the file does.
@@ -85,4 +85,50 @@ test("the zero of a runner is that of the whole command only when each part is k
 
 test("each runner that ran none is counted", () => {
   expect(testCount(node(0, 0, 0) + "\nNo tests found, exiting with code 0")).toMatchObject({ ran: false, times: 2 });
+});
+
+// From real runs on 2026-12-30, each with a failed test. Those of pytest, Go, RSpec and Vitest are from their documentation.
+const failedNode = (fail: number, cancelled = 0, mark = "ℹ"): string => ["tests 2", "pass 1", "fail " + fail, "cancelled " + cancelled, "skipped 0", "todo 0"].map((line) => mark + " " + line).join("\n");
+const FAILED: readonly [runner: string, output: string, said: string][] = [
+  ["node --test", failedNode(1), "ℹ fail 1"], ["node --test, TAP", failedNode(1, 0, "#"), "# fail 1"], ["node --test, stopped", failedNode(0, 1), "ℹ cancelled 1"],
+  ["jest", "Test Suites: 1 failed, 1 total\nTests:       1 failed, 1 passed, 2 total\n", "Test Suites: 1 failed, 1 total"],
+  ["jest, a file that cannot be read", "Test Suites: 1 failed, 1 passed, 2 total\nTests:       1 passed, 1 total\n", "Test Suites: 1 failed, 1 passed, 2 total"],
+  ["vitest, every test", " Test Files  1 passed (1)\n      Tests  1 failed (1)\n", "Tests  1 failed (1)"],
+  ["bun", " 1 pass\n 1 fail\nRan 2 tests across 1 file.\n", "1 fail"], ["deno", "FAILED | 1 passed | 1 failed (4ms)\n\nerror: Test failed\n", "FAILED | 1 passed | 1 failed (4ms)"],
+  ["cargo", "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n", "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"],
+  ["cargo --no-fail-fast, whose last crate passes", "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n" + cargo(1, 0) + "error: 1 target failed:\n", "error: 1 target failed:"],
+  ["unittest", "Ran 3 tests in 0.001s\n\nFAILED (failures=1, errors=1)\n", "FAILED (failures=1, errors=1)"], ["minitest, an error", "3 runs, 1 assertions, 0 failures, 1 errors, 0 skips\n", "3 runs, 1 assertions, 0 failures, 1 errors, 0 skips"],
+  ["test-unit", "2 tests, 1 assertions, 1 failures, 0 errors, 0 pendings, 0 omissions, 0 notifications\n", "2 tests, 1 assertions, 1 failures, 0 errors, 0 pendings, 0 omissions, 0 notifications"],
+  ["rspec", "2 examples, 1 failure\n", "2 examples, 1 failure"], ["rspec, a file that cannot be read", "0 examples, 0 failures, 1 error occurred outside of examples\n", "0 examples, 0 failures, 1 error occurred outside of examples"],
+  ["mocha", "  1 passing (4ms)\n  1 failing\n", "1 failing"], ["pytest", "==== 1 failed, 2 passed, 1 warning in 0.12s ====\n", "==== 1 failed, 2 passed, 1 warning in 0.12s ===="], ["pytest, only an error", "1 error in 0.05s\n", "1 error in 0.05s"],
+  ["go, one package of two", "FAIL\texample.com/bad\t0.2s\nok  \texample.com/ok\t0.1s\n", "FAIL\texample.com/bad\t0.2s"], ["go, a package that does not compile", "FAIL\texample.com/bad [build failed]\n", "FAIL\texample.com/bad [build failed]"],
+  ["one package of two", "packages/a test: ℹ fail 1\npackages/b test: ℹ fail 0\n", "packages/a test: ℹ fail 1"], ["one runner of two", failedNode(1) + "\nTests:       2 passed, 2 total\n", "ℹ fail 1"],
+];
+test.each(FAILED)("the last word of a runner is that tests failed: %s", (_, output, said) => {
+  expect(testCount(output)).toEqual({ ran: true, failed: { said, last: true } });
+});
+test("a second try takes the first one back, and a second suite does not", () => {
+  expect(testCount("Test Suites: 1 failed, 1 total\nTests:       1 failed, 1 total\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\n")).toEqual({ ran: true, failed: { said: "Test Suites: 1 failed, 1 total", last: false } });
+  expect(testCount("FAIL\ta\t0.2s\nok  \ta\t0.2s\n")).toMatchObject({ failed: { last: false } });
+  const counts = (command: string): boolean => hidesFailure(command, ".", false);
+  expect(["node --test a | tee log && node --test b", "node --test a; node --test b", "jest a || true; jest b", "jest a || { echo failed; }; jest b", "jest || true; jest tests/e2e", "pytest || true && pytest tests/e2e", "node --test a | cat && node --test b || exit 1", "jest a | cat || exit 1; jest b || exit 1", "jest a | cat && mocha || curl -d failed example.com", "node --test a; node --test b || node --test b"].filter((command) => !counts(command))).toEqual([]);
+  const several = ["pnpm -r test | tee log", "pnpm --filter ./packages test || true", "npm test --workspaces --if-present | tee log", "yarn workspaces foreach -A run test | cat", "cargo test --workspace --no-fail-fast | tee log", "npx turbo run test | tee log", "{ nx run-many -t test; } 2>&1 | tee log"];
+  const unread = (command: string): boolean => hidesFailure(command, "/no/such/folder", false); // where the packages can be read, each one is a part of its own
+  expect(several.filter((command) => !unread(command))).toEqual([]);
+  expect([...several.map((command) => command.replace(/ (?:\||2>).*/, "").replace("{ nx", "nx")), "npm test | tee log", "jest --runInBand | tee log", "pytest -r a | tee log"].filter(unread)).toEqual([]);
+  // A test of a single run can print the summary of another program.
+  expect(["jest || jest --onlyFailures", "CI=1 pytest --cov || pytest --lf", "npm test || (sleep 5; npm test)", "sh -ec 'node --test || node --test'", "node --test | tee log", "node --test"].filter(counts)).toEqual([]);
+});
+
+test("what stands behind the tests can hide that they failed", () => {
+  const hides = ["node --test | tee log", "node --test || true", "node --test; echo done", "jest & wait", "sh -c 'node --test | tee log'", "bash -c \"jest; echo done\"", "tsc && jest | tee log"], shows = ["node --test", "tsc && jest", "rm -rf out; jest", "jest 2>&1", "jest && echo done | tee log", "sh -c 'node --test'", "mkdir -p out || true; jest"];
+  expect(hides.filter((command) => !hidesFailure(command, "."))).toEqual([]);
+  expect(shows.filter((command) => hidesFailure(command, "."))).toEqual([]);
+});
+test("a command that ends with 0 whatever the tests do", () => {
+  const never = ["mvn test | tee log", "make test || true", "./test.sh; echo done", "./test.sh; exit 0", "mvn test 2>&1 | tee log | tail -n 20", "make test || echo failed", "make test; sleep 1", "cd packages/app && make test; cd ../..", "make test | tee log; unset CI", "make test &",  "make test || true; tsc", "tsc && (jest > test.log 2>&1 || true)", "npm run build && make test | tee test.log", "eslint . && npm ci && make test | cat", "jest 2>&1 | tee test.log > /dev/null", "jest > test.log 2>&1 || echo failed > errors.log", "sh -c 'make test | tee log'", "sh -ce 'make test | tee log'", "sh -ec 'make test | tee log'", "set -e; make test | tee log", "set -e; make test || true; echo done"];
+  const can = ["mvn test", "set -o pipefail; mvn test | tee log", "bash -eo pipefail -c 'mvn test | tee log'", "set -e; ./test.sh; echo done", "sh -c \"set -e; ./test.sh; echo done\"", "sh -ce './test.sh; echo done'", "set -o errexit; ./test.sh; cat log | head", "set -e; node --test -t 'unit|e2e'; echo done", "bash -o pipefail -c 'make test | tee log'",  "mvn test | tee log; exit ${PIPESTATUS[0]}", "./test.sh; code=$?; echo done; exit $code",
+    "make test && echo done | tee log", "make test || exit 1", "mvn test | grep -q SUCCESS", "echo start; mvn test", "docker compose up -d; make test", "echo a; echo b", "V=$(git describe) make test", "node check.js && make test | tee log", "make test > test.log", "tsc && eslint .", "cd packages/app; make test", "set -e; make test; cd ..", "cd ..", ""];
+  expect(never.filter((command) => !cannotFail(command, "."))).toEqual([]);
+  expect(can.filter((command) => cannotFail(command, "."))).toEqual([]);
 });

@@ -44,7 +44,7 @@ import { enabledByShape, gateVerdict, phaseSatisfied } from "../../gates/satisfa
 import { watchSubject, refusedSubject, stageVerdicts } from "../verify-subject.js";
 import { verifySummary } from "../verify-summary.js";
 import { writersOf, type Writer } from "../written-by.js";
-import { answerOf, declaredByThisChange, EXIT_CODES, noTestRan, OLD_TESTS, oldTestsNotRun, requiredButNotRun, ranNoTest, requiredGates, unseated, type NotRun } from "../verify-answer.js";
+import { answerOf, declaredByThisChange, EXIT_CODES, noTestRan, OLD_TESTS, oldTestsNotRun, requiredButNotRun, hidFailure, ranNoTest, requiredGates, unseated, type NotRun } from "../verify-answer.js";
 import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeiling, verdictlessCommands } from "../verify-speed.js";
 
 /**
@@ -1151,7 +1151,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     try {
       const out = values.test === undefined ? await testsTakenOut({ repo: cwd, mergeBase, head, command, at: atCommit,
         before: (dir) => resolveTestIntent(dir, loadConfigWithMode(dir).cfg).commands.test }) : undefined;
-      if (out && (out.replaced !== undefined || out.unlisted || out.files.length)) { const { before: _command, named: _pattern, ...what } = out; takenOut = what; }
+      if (out && (out.replaced !== undefined || out.unlisted || out.edited || out.files.length)) { const { before: _command, named: _pattern, ...what } = out; takenOut = what; }
       [before, named] = [out?.before, out?.named];
     } catch (error) {
       throwIfStopped();
@@ -1281,10 +1281,10 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   const final = await stage.finish(results);
   results = final.rows;
   notRun.push(...results.filter(unseated).map((row): NotRun => ({ gate: row.gate as GateName, why: row.details.trimEnd().split("\n").at(-1)! })));
-  const noTest = values.record || final.changed ? [] : ranNoTest(results, commands.test, cwd);
+  const [noTest, hidden] = values.record || final.changed ? [[], []] : [ranNoTest(results, commands.test, cwd), hidFailure(results, commands.test, cwd)];
   notRun.push(...requiredButNotRun(required, results, switchedOff).filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
   if (!final.changed) notRun.push(...oldTestsNotRun(asks.includes(OLD_TESTS), looked || results.some((row) => gateVerdict(row) === "FAIL"), oldTests, takenOut).filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
-  notRun.push(...noTest.filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
+  notRun.push(...[...noTest, ...hidden].filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
   const aboutOldTests = { ...(oldTests ? { oldTests } : {}), ...(takenOut ? { takenOut } : {}) };
   const ofMaker = (judge: unknown) => { const seat = [...judgeChannels ?? [], ...adapters.flatMap((adapter) => adapter.channels(cfg))].find((one) => channelKey(one) === judge); return seat !== undefined && judgedByMaker.has(modelProvider(seat.model, seat.vendor)); };
   if (judgedByMaker.size) results = results.map((row) => row.gate === "acceptance" && row.meta?.judge !== undefined && ofMaker(row.meta.judge) ? { ...row, meta: { ...row.meta, judgeIndependent: false } } : row);
@@ -1487,7 +1487,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     answer, notRun, range: `${mergeBase.slice(0, 12)}..${head.slice(0, 12)}`,
     artifact: artifactAvailability === "available" ? artifactPath : undefined,
     verbose: values.verbose, gates, recordRefused: !!dischargeRefusal,
-    disabledAcceptance: values["no-acceptance"], first, reviewAsked: wantReview, switchedOff, writers, unknownWriter, oldTests, takenOut, noTestRan: noTest.length > 0,
+    disabledAcceptance: values["no-acceptance"], first, reviewAsked: wantReview, switchedOff, writers, unknownWriter, oldTests, takenOut, noTestRan: noTest.length > 0, failureHidden: hidden.length > 0,
   });
   if (configOverlay) lines.push(overlayLine(configOverlay));
   // A passing battery does not mean the requested proof was recorded. Lead with
