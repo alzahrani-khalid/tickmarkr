@@ -25,6 +25,7 @@ import { inParts, type Parts, UNSEEN_PARTS, type WorsePart } from "./command-par
 import { ignoresFor, onlyLinters, ownFilesOf, ownFindings, type OwnFindings } from "./own-files.js";
 import { captureTestManifest, withoutOwnTests, commandsOf, isVitestTestCommand, leftTestsOut, manifestChildEnv, manifestFileCount, ownFileCount, oneWorker, ownPool, provesBaselineRerun, reachesVitest, readTestReport, reportedTestFailures, singleForkRetryCommand, verifyManifestReport, vitestMajor, withoutBail, withoutCoverage, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
 import { limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
+import { testCount } from "./no-tests.js";
 import { runToTheEnd, type StoppedEarly, stoppedEarly, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
 
 /**
@@ -1981,7 +1982,8 @@ async function compareToBaselineFresh(
       continue;
     }
     if (r.code === 0) {
-      record({ gate: name, pass: true, details: "exit 0" });
+      const count = name === "test" ? testCount(printed) : undefined;
+      record({ gate: name, pass: true, details: "exit 0", ...(count?.ran === false ? { meta: { noTests: { said: redactGateOutput(count.said, process.env), times: count.times } } } : {}) });
       continue;
     }
     // OBS-885/887: the same classifier the capture applied names a completed green suite on both sides.

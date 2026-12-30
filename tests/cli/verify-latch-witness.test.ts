@@ -23,7 +23,7 @@ const headLog = (repo: string): string => join(git(repo, "rev-parse --absolute-g
 
 function filesRepo(): string {
   const repo = makeRepo({
-    "package.json": JSON.stringify({ name: "fixture", version: "1.0.0", scripts: { test: "true" } }),
+    "package.json": JSON.stringify({ name: "fixture", version: "1.0.0", scripts: { test: "test -d ." } }),
     "src.txt": "base\n",
   });
   git(repo, "checkout -b feature");
@@ -64,7 +64,7 @@ function repoWithoutReflog(): string {
   run("config core.logAllRefUpdates false");
   run("config user.email tickmarkr@test.local");
   run("config user.name tickmarkr-test");
-  writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "fixture", version: "1.0.0", scripts: { test: "true" } }));
+  writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "fixture", version: "1.0.0", scripts: { test: "test -d ." } }));
   writeFileSync(join(repo, "src.txt"), "base\n");
   run("add -A");
   run("commit -q -m init --no-gpg-sign");

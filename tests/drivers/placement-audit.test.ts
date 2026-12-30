@@ -154,4 +154,4 @@ test("Run’s o action reaches the new driver focus capability using recorded ru
     await herdr.close(board!);
   } finally { preservation.dispose(); }
   expect((await new SubprocessDriver().focus()).status).toBe("unsupported");
-}, 30000);
+}, 120_000); // it builds and runs a whole daemon: 30 s were too short on a macOS runner with three cores

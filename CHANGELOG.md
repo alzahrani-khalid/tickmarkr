@@ -2,6 +2,12 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v3.1.1 — no test ran
+
+- **Behavior change: a test command that ran no test is INCOMPLETE, exit code 3, and no longer GREEN.** A commit that skips every test, or a pattern that finds no file, ends with 0 in most runners. `tickmarkr verify` now reads the runner's own count when it is zero and quotes it: `node --test`, Jest, mocha, Bun, Deno, Cargo, pytest, unittest, Go, RSpec, Minitest and test-unit. With Vitest this was red already. A test script that only prints a text, such as `echo no tests yet`, gets the same answer.
+- One test that runs is enough, in any part of the command. When another part of the command is a script of your own, nothing changes either, since nobody can know what it looks at. The output of a tool that tickmarkr does not know is judged by its exit code, as before.
+- A project that has no tests says so once with `gates.noTests: true` in `.tickmarkr/config.yaml`, and names no test command.
+
 ## v3.1.0 — old tests on new code
 
 3.0.0 and 3.0.1 were not published on their own. This version has their changes too; they are described below.

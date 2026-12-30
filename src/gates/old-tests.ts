@@ -285,7 +285,7 @@ const mineAt = (tests: FileTests, file: string): RanTest[] => [...tests.tests.va
 const NOTHING = /^(?:echo|printf|true|false|:|exit|sleep|cat|ls|pwd|cd)$/;
 const PREPARES = /\b(?:tsc|build|compile|bundle|generate|codegen|rimraf|clean|eslint|oxlint|lint|prettier|biome|install|mkdir|rm|cp)\b/;
 const quiet = (words: readonly string[]): boolean => NOTHING.test(words[0] ?? "") || (words.length === 2 && (words[1] === "--version" || (words[1] === "-v" && /^(?:node|npm|pnpm|yarn|bun)$/.test(words[0]!)))) // elsewhere `-v` is no version: `pytest -v`
-  || (words[0] === "node" && /^(?:-[epv]|-pe|--(?:eval|print|version|check)(?:=.*)?)$/s.test(words.slice(1).find((word) => !/^--?(?:no|trace|enable)-/.test(word)) ?? "") && !/spawn|exec|fork|import|require/.test(words.slice(1).join(" ")));
+  || (words[0] === "node" && /^(?:-[epv]|-pe|--(?:eval|print|version|check)(?:=.*)?)$/s.test(words.slice(1).find((word) => !/^--?(?:no|trace|enable)-/.test(word)) ?? "") && !/spawn|exec|fork|import|require|node:|getBuiltinModule/.test(words.slice(1).join(" ")));
 /** v3.1.0: every command of the line only prints or does nothing, so no test can run. */
 export const runsNothing = (command: string, cwd: string): boolean => {
   const all = commandsOf(command, cwd, false, [], true), own = commandsOf(command, cwd);

@@ -2,7 +2,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { gateVerdict } from "../gates/satisfaction.js";
-import type { OldTests, TakenOut } from "../gates/old-tests.js";
+import { speaksForAll } from "../gates/no-tests.js";
+import { runsNothing, type OldTests, type TakenOut } from "../gates/old-tests.js";
 import type { GateResult } from "../gates/types.js";
 import { GATE_NAMES, type GateName } from "../graph/schema.js";
 
@@ -39,6 +40,15 @@ export function oldTestsNotRun(required: boolean, looked: boolean, old: OldTests
   const why = !looked ? "the old tests did not run" : out?.replaced !== undefined ? `this change replaced the test command (before: ${out.replaced}), and tickmarkr cannot see which tests the new one runs` : old?.none ?? (old?.failed.length ? `${old.failed.length === 1 ? "a test" : `${old.failed.length} tests`} passed as ${old.failed.length === 1 ? "it was" : "they were"} before this change, and ${old.failed.length === 1 ? "fails" : "fail"} on the new code`
     : old?.unread.length ? "the old version of a test file cannot run on the new code" : out?.unlisted ? "Vitest did not list which test files it runs with the old and the new settings" : out?.files.length ? "the test command does not run every test file that it ran before" : undefined);
   return why === undefined ? [] : [{ gate: OLD_TESTS, why: `it is required, and ${why}. A person has to look at that` }];
+}
+
+/** v3.1.1: the test command ended with 0, and no test ran. The file list of Vitest refuses that by itself; other runners say it in their output. */
+export function ranNoTest(rows: readonly GateResult[], command: string | undefined, cwd: string): NotRun[] {
+  const row = rows.find((one) => one.gate === "test" && gateVerdict(one) === "PASS");
+  if (!row || command === undefined) return [];
+  const none = row.meta?.noTests as { said: string; times: number } | undefined;
+  if (none ? !speaksForAll(command, cwd, none.times) : !runsNothing(command, cwd)) return [];
+  return [{ gate: "test", why: `the test command ended with 0, and no test ran${none ? ` (it says: ${none.said})` : ": it only prints a text"}. If this project has no tests, take that command away and set gates.noTests: true in .tickmarkr/config.yaml, both on the target branch` }];
 }
 
 /** A required check has to pass by itself: an old failure that is forgiven, or a command that is not there, is not enough. */

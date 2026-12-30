@@ -31,6 +31,7 @@ export function verifySummary(rows: GateResult[], opts: {
   /** Whom the commits name as their writer, and what stays unknown about it. */ writers?: readonly Writer[]; unknownWriter?: string;
   /** What to do first: the installed packages are not those that the project names. */ first?: string;
   oldTests?: OldTests; takenOut?: Omit<TakenOut, "before" | "named">;
+  /** The test command ended with 0, and no test ran: that is no pass. */ noTestRan?: boolean;
 }): string[] {
   const subject = opts.recordRefused ? "battery" : "verify";
   const lines = [`${subject} ${opts.answer} — ${opts.range} (no merge)`];
@@ -41,7 +42,8 @@ export function verifySummary(rows: GateResult[], opts: {
     const reused = meta?.reused === true;
     const unconfigured = isUnconfiguredProof(meta?.testProof);
     const label = `${verdict} ${gate}`;
-    if (unconfigured) lines.push(`${label} — ${UNCONFIGURED_PROOF_TEXT}`);
+    if (gate === "test" && pass && opts.noTestRan) lines.push(`SKIP test — no test ran${opts.verbose ? ` (${details.split("\n")[0]})` : ""}`);
+    else if (unconfigured) lines.push(`${label} — ${UNCONFIGURED_PROOF_TEXT}`);
     else if (opts.verbose) lines.push(label, ...details.split("\n").map(line => `  ${line}`));
     else {
       const source = skipped ? "" : reused ? " (reused)" : pass ? " (ran)" : "";

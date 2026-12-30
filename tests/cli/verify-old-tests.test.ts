@@ -232,6 +232,7 @@ test("a test command that only prints is none, and one that starts the tests in 
   expect(aside.takenOut).not.toHaveProperty("nothing");
   expect(runsNothing("pytest -v", ".")).toBe(false);
   expect(runsNothing("npm -v && vitest --version", ".")).toBe(true);
+  expect(runsNothing(`node -e 'process.getBuiltinModule("node:test")("a", () => {})'`, ".")).toBe(false);
   const own = changed(project(), { "run.cjs": 'process.exit(require("node:child_process").spawnSync(process.execPath, ["--test"], { stdio: "inherit" }).status);\n', "package.json": JSON.stringify({ name: "shop", scripts: { test: "node run.cjs" } }) });
   const told = await check(own);
   expect(told).toMatchObject({ code: 0, takenOut: { replaced: "node --test" } });
@@ -245,7 +246,9 @@ test("a commit does not replace the test command for itself, and whoever names o
   const told = await check(repo);
   expect(told).toMatchObject({ code: 3, verdict: "INCOMPLETE", takenOut: { replaced: "node --test", files: [] } });
   expect(told.notRun).toEqual([{ gate: "test", why: expect.stringContaining("this change itself replaced the command that runs the tests (before: node --test)") }]);
-  expect(await check(repo, "--test", "true")).toMatchObject({ code: 0, verdict: "GREEN" });
+  expect(await check(repo, "--test", "test -d src")).toMatchObject({ code: 0, verdict: "GREEN" });
+  // v3.1.1: a command that does nothing is no test, whoever names it.
+  expect(await check(repo, "--test", "true")).toMatchObject({ code: 3, verdict: "INCOMPLETE", notRun: [{ gate: "test", why: expect.stringContaining("no test ran: it only prints a text") }] });
 }, 120_000);
 
 test("Vitest: a snapshot that was written anew is an edited test, and a file that the settings leave out is named", async () => {

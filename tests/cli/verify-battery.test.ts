@@ -375,7 +375,7 @@ test("two overlapping verifies of one checkout capture their unleased baselines 
   // Each build checks in and waits (bounded) until two builds are live at once, then logs the
   // worktree it ran in and whether that worktree still holds its own checkout.
   const repo = makeRepo({
-    "package.json": JSON.stringify({ scripts: { build: "sh build.sh", lint: "cat side.txt", test: "cat side.txt" } }),
+    "package.json": JSON.stringify({ scripts: { build: "sh build.sh", lint: "cat side.txt", test: "cat side.txt && test -f side.txt" } }),
     "build.sh": `touch '${arrivals}'/$$\ni=0; while [ "$(ls '${arrivals}' | wc -l)" -lt 2 ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\necho "$(pwd -P) $(cat side.txt)" >> '${log}'\n`,
     "side.txt": "base\n",
   });
@@ -414,7 +414,7 @@ test("two overlapping verifies of one checkout capture their unleased baselines 
 }, 120_000);
 
 test("two verifies of one checkout allocated in the same millisecond each write their own results artifact", async () => {
-  const repo = makeRepo({ "package.json": JSON.stringify({ scripts: { build: "true", test: "true" } }), "src.txt": "base\n" });
+  const repo = makeRepo({ "package.json": JSON.stringify({ scripts: { build: "true", test: "test -d ." } }), "src.txt": "base\n" });
   git(repo, "checkout", "-q", "-b", "feature");
   writeFileSync(join(repo, "src.txt"), "base\nfeature\n");
   commit(repo);
@@ -432,7 +432,7 @@ test("two verifies of one checkout allocated in the same millisecond each write 
 test("a suite baseline refused after the unleased gates answered is a failed test row inside the one accumulated verdict and artifact", async () => {
   const repo = makeRepo({
     ".gitignore": "node_modules/\n",
-    "package.json": JSON.stringify({ workspaces: ["packages/*"], scripts: { test: "true" } }),
+    "package.json": JSON.stringify({ workspaces: ["packages/*"], scripts: { test: "test -d ." } }),
     "packages/pkg/package.json": JSON.stringify({ name: "pkg" }),
     "packages/pkg/index.js": "module.exports = 1;\n",
     "src.txt": "base\n",

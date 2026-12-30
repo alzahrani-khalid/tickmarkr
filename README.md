@@ -21,7 +21,7 @@ tickmarkr verify --local --base main --files 'src/shipping/**' --criteria criter
 | --- | --- | --- |
 | **GREEN** | 0 | Every check that was asked for ran and passed. |
 | **RED** | 2 | A check failed. |
-| **INCOMPLETE** | 3 | Nothing failed, but a check did not run, for example because no test command is known. The commit is not checked. |
+| **INCOMPLETE** | 3 | Nothing failed, but a check did not run, for example because no test command is known or it ran no test. The commit is not checked. |
 | none | 1 | It could not start, for example because of uncommitted files. |
 
 ## Installation
@@ -118,8 +118,9 @@ tkr verify --local --base main --files shipping.cjs --criteria criteria.txt
   Plain text and `judge:` lines need a model, so `--local` refuses them.
 - The tests run with the `test` script of your package.json. For another project, name the command:
   `--test 'pytest -q'`. To keep it, set `gates.test` in `.tickmarkr/config.yaml`. If no command is known, or
-  the commit itself replaced it by one that does nothing, the answer is INCOMPLETE, never GREEN. A project that has no tests can say so with `gates.noTests: true`; a
-  commit cannot say it for itself.
+  the commit itself replaced it by one that does nothing, the answer is INCOMPLETE, never GREEN. So it is when the command ends with 0
+  and its runner says that no test ran, for example because all are skipped. A project that has no tests can say so with
+  `gates.noTests: true`; a commit cannot say it for itself.
 - Without `--files` nothing checks which files changed, and without `--criteria` nothing checks what you asked for.
   The output names both. A test that failed in the same way before the change counts as an old failure.
 - **Tests that the commit changed** run once more as they were before, on the new code. One that passed before and fails now is

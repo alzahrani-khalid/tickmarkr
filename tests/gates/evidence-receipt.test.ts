@@ -119,7 +119,7 @@ test("test: production receipt capture substitutes four-character HOME /n/h as b
 test("production task standalone tip gates resolve quota evictions as expired after restart for zero tiny default eight-MiB quotas versus unexplained deletion as missing, so a caller ignoring the configured quota fails", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   const line = "x".repeat(63); // echo adds the newline: 64 bytes per stdout artifact
-  const commands = { build: `echo ${line}`, test: `echo ${line}`, lint: `echo ${line}` };
+  const commands = { build: `echo ${line}`, test: `echo ${line} && test -d .`, lint: `echo ${line}` };
   const tiny = 100; // holds one 64-byte invocation, so each later one evicts the one before
   // Fill a run root to exactly the default quota with 512 old 16-KiB artifacts: the first new byte evicts the oldest.
   const seedDefault = (root: string): EvidenceArtifact => {

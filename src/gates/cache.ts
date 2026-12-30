@@ -433,6 +433,8 @@ export function resolveVerdictStoreDir(stateDir: string): string {
 export interface StoredVerdictRecord {
   /** A command that ended with a failure was asked whether it ran to its end (`true`, 2.52.0), and each of its parts (2, 2.53.0). */
   stopRead?: true | 2;
+  /** v3.1.1: the output of a passed test command was asked whether a test ran. */
+  testsRead?: true;
   nodeVersions?: NodeVersions;
   key: string;
   identity: VerificationIdentity;
@@ -501,6 +503,8 @@ export class VerdictStore {
         if (verdict.pass && KILLED_EXITS.has(exit)) return undefined;
         // Row 639: earlier versions forgave a command that had stopped at an old failure as well, or called that failure a new one.
         if (exit !== 0 && raw.stopRead !== 2) return undefined;
+        // v3.1.1: earlier versions passed a test command that ran no test. Only the file list of Vitest had to name what ran.
+        if (id.gate === "test" && verdict.pass && raw.testsRead !== true && verdict.meta?.executedModules === undefined) return undefined;
         // The lookup key describes the intended environment. The verdict describes what ran.
         if (id.gate === "test" && !sameGateCapacity(verdict, id.envParts?.capacity)) return undefined;
         return verdict;
@@ -523,6 +527,7 @@ export class VerdictStore {
 
     const record: StoredVerdictRecord = {
       stopRead: 2,
+      testsRead: true,
       key,
       identity: id,
       ...(id.envParts ? {} : { nodeVersions: runtime }),
