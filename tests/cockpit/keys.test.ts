@@ -545,9 +545,9 @@ const BRANCH_LEDGER = [
   },
 ] as const satisfies readonly BranchLedgerEntry[];
 
-// OBS-1141: local ≈2 s/entry (≈70 s / 35); the public 2-core runner blew a flat 180 s (>5 s/entry), so 20 s/entry
-// is ≥3x that floor (10x local) plus 60 s for the sandbox — 35 × 20 s + 60 s = 760 s, and it grows with the ledger.
-const BRANCH_LEDGER_LEAF_TIMEOUT_MS = BRANCH_LEDGER.length * 20_000 + 60_000;
+// OBS-1141: local ≈2 s/entry (≈70 s / 35); the public 2-core runner blew a flat 180 s (>5 s/entry), and in
+// December 2026 its macOS runners took 495 to 784 s for the whole ledger, 22 s/entry (queue row 664). So 40 s/entry plus 60 s for the sandbox, and it grows with the ledger.
+const BRANCH_LEDGER_LEAF_TIMEOUT_MS = BRANCH_LEDGER.length * 40_000 + 60_000;
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const VITEST_BIN = join(PROJECT_ROOT, "node_modules", "vitest", "vitest.mjs");
@@ -3157,12 +3157,12 @@ describe("executed cockpit branch ledger", () => {
     ]) {
       const sweep = task.suite!.tasks.find((candidate) => candidate.name === title);
       expect(sweep?.type).toBe("test");
-      if (sweep?.type === "test") expect(sweep.timeout).toBe(BRANCH_LEDGER.length * 20_000 + 60_000);
+      if (sweep?.type === "test") expect(sweep.timeout).toBe(BRANCH_LEDGER.length * 40_000 + 60_000);
     }
   });
 
   test("test: the serialized keys ledger still fails when a named production branch is broken or its named test is deleted and derives its timeout from ledger size, so replacing mutation evidence with a source assertion or a flat budget fails", async ({ task }) => {
-    expect(task.timeout).toBe(BRANCH_LEDGER.length * 20_000 + 60_000);
+    expect(task.timeout).toBe(BRANCH_LEDGER.length * 40_000 + 60_000);
     // The complete ledger's serialized case, in its own sandbox, breaks the first entry's production arm and
     // requires its named test to fail, requires the same proof to fail once that test is deleted, and
     // re-collects a grown ledger.

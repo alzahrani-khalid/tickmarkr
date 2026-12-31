@@ -107,6 +107,13 @@ test("preview, refusal, stale account and concurrent run never submit a request"
   expect(f.launch).not.toHaveBeenCalled(); expect(f.review).not.toHaveBeenCalled(); f.untouched();
 });
 
+test("no model is asked for work that a test command that never ends could not check (v3.1.3)", async () => {
+  const f = fixture();
+  f.write("package.json", JSON.stringify({ scripts: { test: "jest --watch" } })); f.git("commit", "-qam", "watch");
+  expect(await f.run(...edit)).toMatchObject({ status: "blocked", reason: expect.stringContaining("the test command waits for changes and never ends by itself (jest --watch)") });
+  expect(f.launch).not.toHaveBeenCalled(); expect(f.review).not.toHaveBeenCalled();
+});
+
 test("execution narrows an ordered pool, never widens a pin or changes advisory routing", async () => {
   const f = fixture();
   // Keep this fixture's CLI identity and cached health, but no executable read

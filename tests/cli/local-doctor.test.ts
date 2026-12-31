@@ -45,6 +45,9 @@ describe("doctor --local", () => {
     expect(said).toContain("2 to look at.");
     git(python, "clean", "-qfd"); git(python, "switch", "-q", "main");
     expect(await local(python)).toMatch(/base\s+main is this very commit/);
+    // v3.1.3: verify would not start it.
+    put(python, { ".tickmarkr/config.yaml": "gates: { test: 'jest --watch' }\n" });
+    expect(await local(python)).toMatch(/tests\s+the test command waits for changes and never ends by itself \(jest --watch\).*--test 'npx jest'/);
     put(python, { ".tickmarkr/config.yaml": "gates: { noTests: true }\n" });
     expect(await local(python)).toContain("a GREEN here means that nothing ran the code");
     put(python, { ".tickmarkr/config.yaml": "gates: [\n" });

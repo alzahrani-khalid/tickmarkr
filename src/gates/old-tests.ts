@@ -7,6 +7,7 @@ import { gitSync, type ShResult } from "../run/git.js";
 import { hideIn } from "../run/local-secrets.js";
 import { redactGateOutput, scriptLines, secretsIn, toldLines } from "./baseline.js";
 import { real } from "./known-programs.js";
+import { watches } from "./watches.js";
 import { beforeTests, type FileTests, fileTests, namedByScript, namedRunner, needsBuild, type RanTest, runnerBefore, runsFile, runTestFiles, saidShort } from "./named-tests.js";
 import { captureTestManifest, commandsOf, isVitestTestCommand, npmForwarded, reachesVitest, readTestReport, shellTokens, singleForkRetryCommand, testProgram, toManifestPath, withoutBail, withoutCoverage } from "./test-manifest.js";
 import { testReporterSource } from "./test-reporter.js";
@@ -221,6 +222,7 @@ export async function runOldTests(o: {
       const { status, stderr } = gitSync(dir, ["checkout", "-q", "-f", "--detach", commit]);
       if (status !== 0) throw new Error(`the checkout cannot change its tests: ${stderr.trim()}`);
     };
+    if (watches(old, dir)) return nothing("the test command before this change waits for changes and never ends by itself");
     if (!startsRunner(old, dir) || (!reachesVitest(old, dir) && !namedRunner(old, dir))) return nothing(UNSUPPORTED);
     // A built test is found only behind the build.
     const runner = reachesVitest(old, dir) ? undefined : namedRunner(old, dir);
@@ -252,7 +254,7 @@ export async function runOldTests(o: {
     failed = failed.filter(([key]) => second.tests.get(key)?.state === "failed");
     unread = unread.filter(([file]) => unreadIn(second).has(file));
     if (!failed.length && !unread.length) return quietly;
-    const before = await o.at(o.mergeBase, async (base) => await built(base) ? runEach(old, base, suspects, o.run) : undefined);
+    const before = await o.at(o.mergeBase, async (base) => !watches(old, base) && await built(base) ? runEach(old, base, suspects, o.run) : undefined);
     if (!before) return nothing("the old tests gave no result before this change either");
     // What ran no test before either has lost none, and a helper that was started alone is no test.
     const unreadBefore = unreadIn(before);

@@ -26,6 +26,7 @@ import { ignoresFor, onlyLinters, ownFilesOf, ownFindings, type OwnFindings } fr
 import { captureTestManifest, withoutOwnTests, commandsOf, isVitestTestCommand, leftTestsOut, manifestChildEnv, manifestFileCount, ownFileCount, oneWorker, ownPool, provesBaselineRerun, reachesVitest, readTestReport, reportedTestFailures, singleForkRetryCommand, verifyManifestReport, vitestMajor, withoutBail, withoutCoverage, type RecordedTestFailure, type TestReport } from "./test-manifest.js";
 import { limitOf, missedLimits, onlyMissedLimits } from "./coverage-limit.js";
 import { cannotFail, testCount } from "./no-tests.js";
+import { watches } from "./watches.js";
 import { runToTheEnd, type StoppedEarly, stoppedEarly, stoppedEarlyDetails, VITEST_STOP } from "./stopped-early.js";
 
 /**
@@ -69,7 +70,7 @@ const REDACTION_CATEGORIES = ["token", "assignment", "secretEnv", "benignEnv"] a
 
 /** What scripts set under the name of a secret, or with a password in it: `API_TOKEN=... node check.js`. Any other value, such as `production`, is an ordinary word. */
 export const secretsIn = (lines: readonly string[]): string => lines
-  .flatMap((line) => [...line.matchAll(/(?:^|[\s;&|('"])([A-Za-z_]\w*)=(?:'[^']*'|"[^"$]*"|[^\s;&|'"]+)/g)].filter(([all, name]) => SECRET_NAME.test(name!) || /:\/\/[^/\s:@]*:[^/\s@]+@/.test(all)).map(([all]) => all.replace(/^[\s;&|('"]/, ""))).join(" ");
+  .flatMap((line) => [...line.matchAll(/(?:^|[\s;&|('"])([A-Za-z_]\w*)=(?:'[^']*'|"(?:[^"$\\]|\\[\s\S])*"|(?:[^\s;&|'"\\]|\\[\s\S])+)/g)].filter(([all, name]) => SECRET_NAME.test(name!) || /:\/\/[^/\s:@]*:[^/\s@]+@/.test(all)).map(([all]) => all.replace(/^[\s;&|('"]/, ""))).join(" ");
 
 /** The command and each script that it starts, as they are written. */
 export const scriptLines = (command: string, cwd: string): string[] => [command, ...commandsOf(command, cwd, false, [], true).flatMap(({ through }) => through.map(({ line }) => line))];
@@ -84,8 +85,11 @@ export const withoutSecrets = (text: string, lines: readonly string[]): string =
 function gateEvidencePairs(env: NodeJS.ProcessEnv, command: string, inheritedEnv: NodeJS.ProcessEnv): [string, string][] {
   const pairs = [...Object.entries(inheritedEnv), ...Object.entries(env)]
     .filter((entry): entry is [string, string] => entry[1] !== undefined);
-  for (const match of command.matchAll(/(?:^|[\s;&|(])([A-Za-z_][A-Za-z_0-9]*)=(?:'([^']*)'|"([^"$]*)"|([^\s;&|]+))/g)) {
-    pairs.push([match[1]!, match[2] ?? match[3] ?? match[4]!]);
+  for (const match of command.matchAll(/(?:^|[\s;&|(])([A-Za-z_][A-Za-z_0-9]*)=(?:'([^']*)'|"((?:[^"$\\]|\\[\s\S])*)"|((?:[^\s;&|\\]|\\[\s\S])+))/g)) {
+    const [, name, single, double, plain] = match, written = single ?? double ?? plain!;
+    // As it is written, since npm prints the script, and as the program gets it: `"a\$b"` is `a$b` (queue row 668).
+    pairs.push([name!, written]);
+    if (single === undefined && written.includes("\\")) pairs.push([name!, written.replace(double !== undefined ? /\\([$`"\\\n])/g : /\\([\s\S])/g, (_all, one: string) => one === "\n" ? "" : one)]);
   }
   return pairs;
 }
@@ -1308,11 +1312,32 @@ export function ceilingKillResult(gate: string, r: ShResult, ceilingMs: number):
   return stampStructuredInfra({
     gate,
     pass: false,
-    details: `ceiling-kill: SIGKILLed after ${durationMs}ms at the configured ${ceilingMs}ms ceiling`
-      + (r.timeout ? ` (${describeTimeout(r.timeout)})` : "") + " — "
-      + `the battery never returned a verdict, so this gate verified nothing (exit ${r.code} is the kill, not a test result)`,
+    details: `ceiling-kill: the command did not end, and was stopped after ${lasted(durationMs)} (${durationMs}ms, at a limit of ${ceilingMs}ms${r.timeout?.gap ? `: ${describeTimeout(r.timeout)}` : ""}). So this gate verified nothing`,
     meta: { classification: "infra" satisfies FailureClassification, infra: true, kind: "ceiling-kill", durationMs, ceilingMs, ...(r.timeout ? { timeout: r.timeout } : {}) },
   });
+}
+
+const lasted = (ms: number): string => ms < 120_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} minutes`;
+/**
+ * v3.1.3: tests that passed and left a server open look like tests that never ran. So the last words of a command that was stopped are shown, and how
+ * long it took before the commit. Nothing is judged by them. `secrets`: as for `redactGateOutput`.
+ */
+function lastWords(gate: string, r: ShResult, secrets: string, before?: number): string {
+  // Behind the name of a secret the rest of the line is not shown, however it is written: `DB_PASS=a b`, `"DB_PASS": "a b"`. `pass=9 fail=0` is a count, and `auth: 9 passed` and `--- PASS: TestA` are no settings.
+  const unnamed = (line: string): string => {
+    const secret = [...line.matchAll(/(?<!\w)([A-Za-z_]\w*)(?:\\*["'])?\s*([=:])\s*(?=(\S.{0,30}))/g)].find(([, name, sign, value]) => SECRET_NAME.test(name!) && !(/^pass$/i.test(name!) && (sign === ":" ? !/^\\*["'`]/.test(value!) : /^\d{1,9}[,;)]?(?:\s+\w+\s*=|\s*$)/.test(value!)))
+      && (sign === "=" || /^\\*["'`]/.test(value!) || name === name!.toUpperCase() || /passw|passphrase|secret|api_?key|credential/i.test(name!)));
+    return secret ? `${line.slice(0, secret.index + secret[0].length)}...` : line;
+  };
+  // `set -x` prints each command with all that it gets, a password too. So only the first word of such a line is shown (zsh: `+run.sh:3> `); a value can go over several lines.
+  const untraced = (text: string): string => text.replace(/^(\++(?:[^\n>]*:\d+>)? (?:[\w./-]+=?)?)((?:\\.|'[^']*'|[^\n])*)/gm, (_all, start: string, rest: string) => rest.trim() ? `${start.trimEnd()}${start.endsWith("=") ? "" : " "}...` : start);
+  // eslint-disable-next-line no-control-regex
+  const last = (text: string): string[] => redactGateOutput(untraced(text.replace(/\x1b\[[0-9;]*m/g, "")).split("\n").map(unnamed).join("\n"), process.env, secrets).split("\n").map((line) => line.trimEnd()).filter((line) => line.trim()).slice(-6);
+  // Which of the two came last is not known: the warnings of a start can stand on the one, and "9 tests passed" on the other.
+  const lines = [...last(r.stdout), ...last(r.stderr)];
+  return [...(before === undefined ? [] : [`Before the commit it ended after ${lasted(before)}.`]),
+    ...(lines.length ? ["It printed last:", ...lines.map((line) => `  ${line.slice(0, 200)}`)] : ["It printed nothing."]),
+    ...(gate === "test" && lines.length ? ["If that says that the tests passed, something that they opened may still be open, such as a server, a connection or a timer: close it when the tests end. Or a step behind the tests takes that long."] : [])].join("\n");
 }
 
 /** Signal evidence belongs to the runner result. A diagnostic heading can label output as a
@@ -1594,6 +1619,13 @@ export async function captureBaseline(cwd: string, commands: Record<string, stri
   }
   for (const [name, cmd] of Object.entries(commands)) {
     if (name === "tipTest" && commands.test !== undefined && cmd === commands.test) {
+      continue;
+    }
+    // v3.1.3: the script of the base can wait for changes where that of the branch does not any more.
+    const waiting = name === "test" || name === "tipTest" ? watches(cmd, cwd, opts.evidence?.env) : undefined;
+    if (waiting) {
+      console.error(`tickmarkr: baseline capture for "${name}" was not started, since ${waiting.says} waits for changes and never ends by itself. Nothing is forgiven for this command.`);
+      base.commands[name] = invalidCaptureEntry(0, "infra", [`${waiting.says} waits for changes and never ends by itself`]);
       continue;
     }
     // Queue row 104 (D-1644): a manifested test command is captured under the test gate's own runner environment
@@ -1954,7 +1986,9 @@ async function compareToBaselineFresh(
     // when the baseline was green, or a forgiven pre-existing red when it was not. Neither is true.
     const killed = ceilingKillResult(name, r, ceilingMs);
     if (killed) {
-      record(killed);
+      // The same command, to its own end: a few selected files are not compared with the whole suite.
+      const ended = entry && !entry.infra && !entry.invalidCause && !entry.signalExit && !entry.missingCommand && (entry.exitCode ?? 127) < 126 && !opts.selected ? entry.durationMs : undefined;
+      record({ ...killed, details: `${killed.details}\n${lastWords(name, r, secretsIn(toldLines(cmd, cwd)), ended)}` });
       continue;
     }
     const runner = shellToken(cmd) ?? name;

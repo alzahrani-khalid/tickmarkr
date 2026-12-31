@@ -66,6 +66,11 @@ function takesOptions([manager = "", ...rest]: string[]): boolean {
   const end = manager === "npm" ? rest.indexOf("--") : rest.findIndex((word) => !word.startsWith("-") && !["run", "run-script"].includes(word));
   return managers.includes(manager) && rest.slice(0, end < 0 ? undefined : end).some((word) => word.startsWith("-") && !["-s", "--silent", "-y", "--yes", "--no", "--no-install"].includes(word));
 }
+/** npm keeps an option for itself unless `--` stands in front of it: `npm test --watch` ends, and `npm test --watchAll=false` changes nothing (v3.1.3). */
+export const WATCH_WORD = /^--(?:no-)?watch(?:All)?(?:=|$)/;
+/** So it does with `-w`, and that is its own word for a workspace: `npm exec vitest -w packages/web run`. */
+export const keptByNpm = (words: readonly string[], i: number): boolean => WATCH_WORD.test(words[i]!) || /^(?:-w(?:=|$)|--run$)/.test(words[i]!)
+  || (i > 0 && (words[i - 1] === "-w" || (WATCH_WORD.test(words[i - 1]!) && /^(?:true|false)$/.test(words[i]!))));
 /** `rest` as the script gets it, and `post`: the manager runs another script when this one is done. */
 function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean; before?: string; after?: string; hooks?: boolean } | undefined {
   const argv = words(cmd);
@@ -89,7 +94,8 @@ function scriptInvocation(cmd: string, cwd: string): { body: string; rest: strin
     const scripts = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")).scripts;
     const body = scripts?.[name];
     const own = argv[manager] === "npm" ? argv.indexOf("--", offset + 1) : -1; // npm keeps the first one for itself
-    const rest = raw.filter((_word, i) => i > offset && i !== own);
+    const npms = argv[manager] !== "npm" ? 0 : own < 0 ? argv.length : own;
+    const rest = raw.filter((_word, i) => i > offset && i !== own && !(i < npms && keptByNpm(argv, i)));
     return typeof body === "string" ? { body, rest, environment: raw.slice(0, manager), post: typeof scripts[`post${name}`] === "string",
       before: scripts[`pre${name}`], after: scripts[`post${name}`], hooks: hooksRun(argv.slice(manager, argv[manager] !== "npm" ? offset : own < 0 ? undefined : own)) } : undefined;
   } catch { return undefined; }
@@ -237,7 +243,7 @@ const DEEPEST = 60, MOST = 2_000;
  * after one, and with those of the package that an option or an earlier `cd` chooses. `through`: the scripts on the way to it, and their folders. A function: the same, and it names the managers that run no script before or
  * after another by the settings of a folder. `off`: those of this folder. */
 export function commandsOf(command: string, from: string, lost = false, scripts: readonly string[] = [], around: boolean | ((project: string) => readonly string[]) = false, budget = { left: MOST },
-  off: readonly string[] = typeof around === "function" ? around(from) : []): Array<{ words: string[]; lost: boolean; fate: Fate; filed: Filed; through: ScriptLine[]; folder: string }> {
+  off: readonly string[] = typeof around === "function" ? around(from) : []): Array<{ words: string[]; raw: string[]; lost: boolean; fate: Fate; filed: Filed; through: ScriptLine[]; folder: string }> {
   let cwd = from, none = off;
   // npm hands its own settings on to what its scripts start, and pnpm finds those of its workspace.
   const settings = (project: string): readonly string[] => typeof around !== "function" ? [] : [...around(project), ...off.filter((manager) => manager !== "npm" || scripts.length > 0)];
@@ -263,7 +269,7 @@ export function commandsOf(command: string, from: string, lost = false, scripts:
     const script = scriptInvocation(raw.slice(manager).join(" "), cwd);
     const shell = script ? undefined : handedOn(argv, cwd);
     const { body, rest } = script ?? { body: shell?.body, rest: raw.slice(shell?.from) };
-    if (body === undefined || scripts.includes(body)) return [{ words: argv, lost: own, fate, filed, through: [], folder: cwd }];
+    if (body === undefined || scripts.includes(body)) return [{ words: argv, raw, lost: own, fate, filed, through: [], folder: cwd }];
     // An option says more than every setting, and npm hands it on as well.
     const others = none.filter((one) => one !== argv[manager]), without = script?.hooks === undefined ? none : script.hooks ? others : [...others, argv[manager]!];
     const [before, after] = around && !without.includes(argv[manager]!) ? [script?.before, script?.after].map((other) => typeof other === "string" ? other : undefined) : [];

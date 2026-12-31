@@ -932,6 +932,8 @@ function executeShell(cmd: string, cwd: string, timeoutMs: number, login: boolea
     : env[FORK_CAP_ENV] ?? resolvedForkCap();
   Object.assign(env, workerLimits(env[FORK_CAP_ENV], env));
   if (!ownGit && !options.looksOnly) Object.assign(env, pythonCheckoutEnv(cwd, gitSync, env), modulesEnv(cwd, env));
+  // v3.1.3: Playwright's HTML reporter, up to 1.56, serves the report of a failed run until somebody presses Ctrl+C. Nobody can here.
+  if (!ownGit) Object.assign(env, { PLAYWRIGHT_HTML_OPEN: "never", PW_TEST_HTML_REPORT_OPEN: "never" });
   // OBS-854: descendants can leave the checkout (nested fixture suites do), so cwd alone cannot
   // attribute them. Every daemon shell exports the daemon pid as their durable parentage marker.
   env[SUITE_PARENT_ENV] = String(process.pid);

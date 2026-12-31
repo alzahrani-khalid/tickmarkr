@@ -121,7 +121,7 @@ test("a second try takes the first one back, and a second suite does not", () =>
 });
 
 test("what stands behind the tests can hide that they failed", () => {
-  const hides = ["node --test | tee log", "node --test || true", "node --test; echo done", "jest & wait", "sh -c 'node --test | tee log'", "bash -c \"jest; echo done\"", "tsc && jest | tee log"], shows = ["node --test", "tsc && jest", "rm -rf out; jest", "jest 2>&1", "jest && echo done | tee log", "sh -c 'node --test'", "mkdir -p out || true; jest"];
+  const hides = ["node --test | tee log", "node --test || true", "node --test; echo done", "jest & wait", "sh -c 'node --test | tee log'", "bash -c \"jest; echo done\"", "tsc && jest | tee log", "command node --test | cat", "source run-tests.sh | cat", "npm ci; command jest; echo done"], shows = ["node --test", "tsc && jest", "rm -rf out; jest", "jest 2>&1", "jest && echo done | tee log", "sh -c 'node --test'", "mkdir -p out || true; jest", "npm install -g chomp; chomp test", "tsc; node --test", "npm ci || npm install; jest"];
   expect(hides.filter((command) => !hidesFailure(command, "."))).toEqual([]);
   expect(shows.filter((command) => hidesFailure(command, "."))).toEqual([]);
 });

@@ -121,7 +121,7 @@ const run = (repo: string, argv: string[], d: BeatLifecycleDeps = deps()) =>
   dispatch("beat", argv, { beat: (a) => beat(a, repo, d) });
 
 const owner = (repo: string, tier: SupervisionTier) =>
-  JSON.parse(readFileSync(beatOwnerPath(repo, tier), "utf8")) as { pid: number; generation: string; seat: string; pgid: number };
+  JSON.parse(readFileSync(beatOwnerPath(repo, tier), "utf8")) as { pid: number; generation: string; seat: string; pgid: number; startedAt: string };
 const beatRecord = (repo: string, tier: SupervisionTier) =>
   JSON.parse(readFileSync(supervisionBeatPath(repo, tier), "utf8")) as { armId?: string; pid?: number; beatAt: string };
 const alive = (pid: number) => table.identity(pid) !== "DEAD";
@@ -779,8 +779,7 @@ test("test: the start rollback fixture determinism holds the child through both 
   const base = deps();
   let child: ChildProcess | undefined;
   let childIdentity: ProcessIdentity;
-  let launchedAt: number | undefined;
-  let beatSeen = false;
+  let overrunAt: number | undefined;
   let exitObserved = false;
   let altered = 0;
   let lastIdentityRead: ReturnType<BeatLifecycleDeps["identity"]> | undefined;
@@ -792,17 +791,14 @@ test("test: the start rollback fixture determinism holds the child through both 
       childIdentity = { birth: `held-birth-${child.pid}`, command: [command, ...args].join(" "), cwd: overrun, pgid: child.pid! };
       return child;
     },
-    now: () => {
-      launchedAt ??= Date.now();
-      return launchedAt + (beatSeen ? 60_001 : 0);
-    },
+    now: () => overrunAt ?? Date.now(), // never frozen before the beat: queue row 665
     identity: (pid) => {
       if (!child || pid !== child.pid) return base.identity(pid);
       if (child.exitCode !== null || child.signalCode !== null) return lastIdentityRead = "DEAD";
       if (kills.length === 0) {
         // Latch at the identity read before production checks the records, even if the beat
         // arrives between an earlier read-back and its deadline check.
-        beatSeen ||= owner(overrun, "overseer").pid === pid && existsSync(beatPath) && beatRecord(overrun, "overseer").pid === pid;
+        if (overrunAt === undefined && owner(overrun, "overseer").pid === pid && existsSync(beatPath) && beatRecord(overrun, "overseer").pid === pid) overrunAt = Date.parse(owner(overrun, "overseer").startedAt) + 60_001;
         return lastIdentityRead = childIdentity;
       }
       altered++;
@@ -962,22 +958,25 @@ describe("beat start", () => {
 
     // 60000 ms overrun: a real beat that only reads back after the ceiling still refuses and rolls back.
     const overrun = mkRepo();
-    // A clock frozen at launch that reads 60001 ms later once the read-back has SEEN the beat: that beat,
+    // The real clock until the read-back has SEEN the beat, then the program's own start + 60001 ms (a clock frozen at launch would
+    // date a beat written over SUPERVISION_FUTURE_GRACE_MS later into the future, UNREADABLE): that beat,
     // written after launch, is still fresh (ARMED), so only the overrun clause stands between it and a reported
     // start. Queue row 123: the jump latches at the identity read, which checkOwnedGeneration makes before it reads
     // the records, so a beat landing between the loop's records read and its deadline check cannot jump the clock
     // under the loop (that raced into "no beat ... within 60000 ms", D-1717).
-    let launchedAt: number | undefined;
-    let beatSeen = false;
+    let overrunAt: number | undefined;
     let unreadableExit = false;
     const lateKills: Array<[number, string]> = [];
+    const base = deps();
+    const block = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
     const late = deps({
-      now: () => {
-        launchedAt ??= Date.now();
-        return launchedAt + (beatSeen ? 60_001 : 0);
-      },
+      now: () => overrunAt ?? Date.now(),
+      // The worst moment on a slow machine, every time: the beat is written over a second after launch and lands
+      // between the identity read and the records read (queue row 665).
+      spawn: (command, args, options) => { block(1_100); return base.spawn(command, args, options); },
       identity: (pid) => {
-        beatSeen ||= existsSync(supervisionBeatPath(overrun, "overseer"));
+        if (overrunAt === undefined && existsSync(supervisionBeatPath(overrun, "overseer"))) overrunAt = Date.parse(owner(overrun, "overseer").startedAt) + 60_001;
+        if (overrunAt === undefined && pid === spawned.at(-1)?.pid) for (let i = 0; i < 300 && !existsSync(supervisionBeatPath(overrun, "overseer")); i++) block(50);
         // Real identity inspection can lose cwd after ps observed a process that our SIGTERM is
         // retiring. That UNKNOWN must wait for confirmed death, not abandon the owned rollback.
         if (lateKills.length > 0 && !unreadableExit) { unreadableExit = true; return "UNKNOWN"; }

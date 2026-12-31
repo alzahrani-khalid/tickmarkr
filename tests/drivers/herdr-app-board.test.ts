@@ -69,11 +69,11 @@ function clock() {
   };
   return c;
 }
-/** Eligible calls use the in-process fake. The witness passes `{ hcExecutor: undefined }`. */
+/** The board waits `placementMs` for its go-ahead and then ends by itself, "t1 has finished": 15 s were too few beside a loaded suite (queue row 544). Eligible calls use the in-process fake. The witness passes `{ hcExecutor: undefined }`. */
 function driver(f: FakeHerdrApp, rows: Row[], over: HerdrAppDriverOpts = {}): { d: HerdrAppDriver; time: ReturnType<typeof clock> } {
   const time = clock();
   const d = new HerdrAppDriver({ hcBin: f.hc, appBin: f.app, env: { PATH: process.env.PATH, HC_TERMINAL_ID: ANCHOR, HC_TERMINAL_SOCKET: f.read().socket },
-    pollMs: 25, placementMs: 15_000, runId: RUN, time, hcExecutor: f.executor(), ...over });
+    pollMs: 25, placementMs: 60_000, runId: RUN, time, hcExecutor: f.executor(), ...over });
   d.journalWith((event, _taskId, data) => { rows.push({ event, data: data ?? {} }); });
   return { d, time };
 }

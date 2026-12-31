@@ -44,6 +44,7 @@ import { enabledByShape, gateVerdict, phaseSatisfied } from "../../gates/satisfa
 import { watchSubject, refusedSubject, stageVerdicts } from "../verify-subject.js";
 import { verifySummary } from "../verify-summary.js";
 import { writersOf, type Writer } from "../written-by.js";
+import { neverEnds, watches } from "../../gates/watches.js";
 import { answerOf, declaredByThisChange, EXIT_CODES, noTestRan, OLD_TESTS, oldTestsNotRun, requiredButNotRun, hidFailure, ranNoTest, requiredGates, unseated, type NotRun } from "../verify-answer.js";
 import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeiling, verdictlessCommands } from "../verify-speed.js";
 
@@ -697,8 +698,10 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     ? withRulings(task, (sup?.journal ?? Journal.open(stateRoot, values.record)).read(), values.task, sup?.task ?? compiledTask) : task;
 
   const resolvedTest = resolveTestIntent(cwd, cfg);
-  const { commands } = resolvedTest;
-  routed?.validate(cfg, commands);
+  routed?.validate(cfg, resolvedTest.commands);
+  // v3.1.3: such a command would hold the check for hours, at the base first and then here.
+  const waiting = resolvedTest.commands.test === undefined ? undefined : watches(resolvedTest.commands.test, cwd);
+  const commands = waiting ? Object.fromEntries(Object.entries(resolvedTest.commands).filter(([name]) => name !== "test")) : resolvedTest.commands;
 
   // PRECONDITIONS (OBS-541) — every check that can refuse this candidate, evaluated together and
   // BEFORE the baseline capture below. Both read cheap local state (one `git status`, the doctor
@@ -822,7 +825,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     : { kind: resolvedTest.intent ?? "absent" };
   const testProof = testIntent.kind === "declared-no-tests" ? UNCONFIGURED_PROOF : undefined;
 
-  const notRun: NotRun[] = resolvedTest.intent === undefined ? [noTestRan(cwd)]
+  const notRun: NotRun[] = waiting ? [{ gate: "test", why: neverEnds(waiting) }] : resolvedTest.intent === undefined ? [noTestRan(cwd)]
     : commands.test === undefined && testIntent.kind === "park" && testIntent.reason !== "subject" && testIntent.reason !== "legacy" ? [{ gate: "test", why: `${values.record} ran with another test setting than this project has now, and no test ran here` }]
     // A run of a version that kept no test setting has only what the project says now.
     : resolvedTest.intent === "declared-no-tests" && (!historicalIntent || (testIntent.kind === "park" && testIntent.reason === "legacy")) ? declaredByThisChange(cwd, mergeBase, gitSync) : [];
@@ -1225,6 +1228,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
     results = changedBefore
       ? [{ gate: cheapGates[0]!, pass: false, details: refusedSubject(changedBefore), meta: { subjectChanged: changedBefore } }]
       : await gateRun(cheapGates, cheapBaseline);
+    if (waiting) results = results.map((row) => row.gate === "test" && row.meta?.skipped === true ? { ...row, details: `${waiting.says} never ends by itself — not started`, meta: { ...row.meta, outcome: { kind: "skipped", reason: "the test command never ends by itself" } } } : row);
     // Latch a change before the leased phase. The final boundary withdraws all affected rows.
     const changedBetween = await subjectChange();
 

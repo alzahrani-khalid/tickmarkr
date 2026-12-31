@@ -149,6 +149,15 @@ const replay = (r: SpawnSyncReturns<Buffer>) => fakeChild(r.pid, (child) => {
   child.emit("exit", r.status, r.signal);
   child.emit("close", r.status, r.signal);
 });
+/** Linux takes a file's change time from a clock that moves every few milliseconds. On a fast machine git runs within one such step, and a rewrite
+ * and its restore would then leave the stamp as it was. So the rewrite waits for the next step (v3.1.3, seen once in the Linux proof). */
+const afterTickOf = (path: string) => {
+  const before = lstatSync(path, { bigint: true }).ctimeNs, probe = join(makeTestTempDir("child-env-tick-"), "probe"), end = Date.now() + 10_000;
+  do {
+    if (Date.now() > end) throw new Error("the clock of this file system did not move in 10 seconds");
+    writeFileSync(probe, "");
+  } while (lstatSync(probe, { bigint: true }).ctimeNs <= before);
+};
 const installSeam = () => setSpawnForTests(((file: string, args: string[], opts: SpawnOptions) => {
   const gitArgv = file === "git" ? args : parseOwnGitArgv(args[1]!);
   // Match the same operation at either spawn boundary. Only file and args are ever executed.
@@ -162,6 +171,7 @@ const installSeam = () => setSpawnForTests(((file: string, args: string[], opts:
   if (!armed || !inside(armed.worktree, cwd) || (armed.match && !armed.match.test(cmd))) return spawn(file, args, opts);
   const commondir = join(armed.gitdir, "commondir");
   const original = readFileSync(commondir, "utf8"), persist = armed.persist;
+  afterTickOf(commondir);
   armed.rewrite(commondir, `${armed.hostileCommon}\n`);
   try {
     const r = spawnSync(file, args, { cwd, env: opts.env });

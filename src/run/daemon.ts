@@ -21,6 +21,7 @@ import { cancellableTipBattery, checkoutChange, closeVerificationCheckout, openV
 import { z } from "zod";
 import { HOST_PROBE_SAMPLE_MS, HOST_PROBE_SAMPLES, HostDegradedError, hostDegraded, observeHost, type HostObservation } from "./host-health.js";
 import { namedRunner } from "../gates/named-tests.js";
+import { neverEnds, watches } from "../gates/watches.js";
 import { isVitestTestCommand, VITEST_CACHE_ENV, worktreeVitestCache } from "../gates/test-manifest.js";
 import { journalInterruption, runWithInterruptionSink, withSleepObserver, type SleepObserver } from "./host-interruption.js";
 import { startKeepAwake, sleepText, type KeepAwakeOptions, type SleepTotal } from "./keep-awake.js";
@@ -3561,6 +3562,8 @@ async function runDaemonSession(repoRoot: string, opts: RunOptions, sleep: Sleep
   if (freshTestIntent && freshTestIntent.intent === undefined) {
     throw new Error(`refusing to start: unresolved test intent. ${TEST_INTENT_REMEDY}`);
   }
+  const waiting = freshTestIntent?.commands.test === undefined ? undefined : watches(freshTestIntent.commands.test, repoRoot);
+  if (waiting) throw new Error(`refusing to start: ${neverEnds(waiting)}`);
   const startupDiffCap = cfg.gates.diffCap ?? DEFAULT_DIFF_CAP;
   let gateConfig = cfg;
   // OBS-1199: the effective repair-selection default is resolved apart from the optional execution

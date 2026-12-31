@@ -22,12 +22,14 @@ interface Package { path: string; folder: string; name?: unknown; scripts?: Reco
 /** A package.json, or nothing where none can be read. */
 const manifest = (folder: string): Record<string, unknown> => { try { return fields(JSON.parse(readFileSync(join(folder, "package.json"), "utf8"))); } catch { return {}; } };
 /** The folders that a project names as its workspaces. */
-function workspaces(folder: string): ((path: string) => boolean)[] {
+function patterns(folder: string): string[] {
   const parts = manifest(folder).workspaces;
-  return (Array.isArray(parts) ? parts : [fields(parts).packages].flat()).filter((glob) => typeof glob === "string" && glob.length < 1_000).map((glob) => normalize(glob).replace(/\/$/, "")).filter(Boolean).map((glob) => picomatch(glob));
+  return (Array.isArray(parts) ? parts : [fields(parts).packages].flat()).filter((glob) => typeof glob === "string" && glob.length < 1_000).map((glob) => (glob.startsWith("!") ? "!" : "") + normalize(glob.replace(/^!/, "")).replace(/\/$/, "")).filter(Boolean);
 }
-/** In a folder of its workspaces, npm reads the settings of the project. */
-export const isWorkspace = (project: string, folder: string): boolean => project === folder || workspaces(project).some((glob) => glob(relative(project, folder)));
+const workspaces = (folder: string): ((path: string) => boolean)[] => patterns(folder).filter((glob) => !glob.startsWith("!")).map((glob) => picomatch(glob));
+/** In a folder of its workspaces, npm reads the settings of the project. A later `!packages/demo` takes one out again. */
+export const isWorkspace = (project: string, folder: string): boolean => project === folder
+  || patterns(project).reduce((is, glob) => picomatch(glob.replace(/^!/, ""))(relative(project, folder)) ? !glob.startsWith("!") : is, false);
 /** The packages of the repository below a folder, without the one in it, in the order in which npm goes through its workspaces. */
 function packagesBelow(folder: string): Package[] {
   const listed = gitSync(folder, ["ls-files", "-z", "--", "*/package.json"]);

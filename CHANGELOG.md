@@ -2,6 +2,16 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v3.1.3 — tests that never end
+
+- **Fixed: `tickmarkr verify` could wait for hours when the test script of a project waits for changes.** That is so in every Create React App project (`react-scripts test` without `CI=true`), in Angular projects that test with Karma (`ng test`), and with scripts such as `jest --watch` and `vitest --watch`. Such a command is not started any more. The answer is INCOMPLETE, exit code 3, within seconds, and it names the command that runs the same tests once, for example `--test 'CI=true npm test'`. It knows Vitest, Jest, react-scripts, `node --test`, Bun, Deno, Mocha, AVA and `ng test`, also behind other scripts.
+- A commit that repairs such a script is checked with the new one. The old script is not started for the comparison either.
+- **Fixed: with Playwright up to 1.56 and its HTML report, `verify` waited in the same way whenever a test failed.** Playwright serves that report until somebody presses Ctrl+C. It is told not to now, so the answer is RED and names the failed test.
+- `tickmarkr doctor` names a test command that waits for changes before the first check. `tickmarkr do` and a run say it before they start an agent.
+- An install in front of the tests, such as `npm install -g chomp; chomp test`, no longer counts as something that hides a failed test.
+- **Better: when the test command does not end, `tickmarkr verify` shows what it printed last and how long it took before the commit.** Tests that pass and leave a server or a connection open run into the time limit. Until now the answer only said that the command was killed.
+- **Fixed: a password with an escaped character in a script, such as `DB_PASS="Tr33\$Blossom"`, was not taken out of the shown output.**
+
 ## v3.1.2 — a hidden failure
 
 3.1.1 was not published on its own. This version has its changes too; they are described below.

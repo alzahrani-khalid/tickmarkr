@@ -8,6 +8,7 @@ import { checkers, splitKey } from "../fleet/model.js";
 import { grant, intersect } from "../fleet/policy.js";
 import { hash } from "../fleet/policy-store.js";
 import { enabledByShape } from "../gates/satisfaction.js";
+import { neverEnds, watches } from "../gates/watches.js";
 import { suggest } from "./do-suggestions.js";
 import { resolveTestIntent, TEST_INTENT_REMEDY } from "../run/test-intent.js";
 import { advise, recovery } from "./commands/route.js";
@@ -80,6 +81,8 @@ export function prepare(repo: string, input: Input, adapters: WorkerAdapter[]) {
   }
   const test = checking ? resolveTestIntent(repo, cfg) : undefined;
   if (test && !test.intent) throw new Error(TEST_INTENT_REMEDY);
+  const waiting = test?.commands.test === undefined ? undefined : watches(test.commands.test, repo);
+  if (waiting) throw new Error(neverEnds(waiting));
   const config = hash(cfg);
   let selection: string | undefined, worker: Assignment | undefined, checks: Checks | undefined;
   const snapshot = noReview ? undefined : previewSnapshot(repo, resolved, adapters, false);

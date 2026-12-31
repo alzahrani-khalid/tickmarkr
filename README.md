@@ -120,7 +120,8 @@ tkr verify --local --base main --files shipping.cjs --criteria criteria.txt
   `--test 'pytest -q'`. To keep it, set `gates.test` in `.tickmarkr/config.yaml`. If no command is known, or
   the commit itself replaced it by one that does nothing, the answer is INCOMPLETE, never GREEN. So it is when the command ends with 0
   and its runner says that no test ran, for example because all are skipped, and when the command hides how the tests ended, such as
-  `node --test | tee log` or `jest || true`. A project that has no tests can say so with
+  `node --test | tee log` or `jest || true`. A command that waits for changes, such as `jest --watch`, is not started, and the answer
+  names one that runs the tests once. A project that has no tests can say so with
   `gates.noTests: true`; a commit cannot say it for itself.
 - Without `--files` nothing checks which files changed, and without `--criteria` nothing checks what you asked for.
   The output names both. A test that failed in the same way before the change counts as an old failure.

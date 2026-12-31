@@ -102,18 +102,20 @@ export function testCount(output: string): TestCount | undefined {
   return said === undefined ? undefined : { ran: false, said, times };
 }
 
-/** They print a count of the table. `ruby a.rb` can do anything. */
-/** The commands that run, also those in `sh -c '...'`, and what becomes of a failure in each. */
-function partsOf(command: string, cwd: string): { words: string[]; fate: Fate }[] {
-  return commandsOf(command, cwd, false, [], true).flatMap(({ words, fate, folder }) => {
+/** The commands that run, also those in `sh -c '...'`, and what becomes of a failure in each. `raw`: the words as they are written. `lines`: the scripts on the way. */
+export function partsOf(command: string, cwd: string): { words: string[]; raw: string[]; fate: Fate; folder: string; lines: string[] }[] {
+  return commandsOf(command, cwd, false, [], true).flatMap(({ words, raw, fate, folder, through }) => {
+    const lines = through.map(({ line }) => line);
     const { name, rest } = program(words), at = /^(?:ba|da|z)?sh$/.test(name) ? rest.findIndex((word) => /^-[a-z]*c[a-z]*$/.test(word)) : -1, inner = at < 0 ? undefined : rest[at + 1];
-    if (inner === undefined) return [{ words, fate }];
+    if (inner === undefined) return [{ words, raw, fate, folder, lines }];
     const options = rest.slice(0, at + 1), strict = [options.some((word) => /^-[a-z]*e/.test(word) || word === "errexit") ? "set -e; " : "", options.includes("pipefail") ? "set -o pipefail; " : ""];
-    return partsOf(strict.join("") + inner, folder).map((one) => ({ ...one, fate: worse(fate, one.fate) }));
+    return partsOf(strict.join("") + inner, folder).map((one) => ({ ...one, fate: worse(fate, one.fate), lines: [...lines, ...one.lines] }));
   });
 }
 const RUNNERS = /^(?:vitest|jest|mocha|pytest|py\.test|unittest|rspec|(?:bun|deno|cargo|go|rake|rails) test)(?: |$)/;
-const NO_TESTS = /^(?:cd|export|unset|sleep|wait|which|command|source|tsc|tsgo|vue-tsc|eslint|oxlint|biome|prettier|stylelint|standard|xo|ruff|flake8|mypy|pyright|black|isort|rubocop|rollup|webpack|esbuild|tsup|swc|babel|(?:vite|next|nuxt|astro|bun|cargo|go|npm|pnpm|yarn) (?:build|check|clippy|fmt|vet|ci|install))(?: |$)/;
+/** They install, build or read the code. */
+const PREPARES = /^(?:tsc|tsgo|vue-tsc|eslint|oxlint|biome|prettier|stylelint|standard|xo|ruff|flake8|mypy|pyright|black|isort|rubocop|rollup|webpack|esbuild|tsup|swc|babel|(?:vite|next|nuxt|astro|bun|cargo|go|npm|pnpm|yarn) (?:build|check|clippy|fmt|vet|ci|install))(?: |$)/;
+const NO_TESTS = new RegExp(`^(?:cd|export|unset|sleep|wait|which|command|source)(?: |$)|${PREPARES.source}`);
 const testsWithNode = (name: string, rest: readonly string[]): boolean => name === "node" && rest.includes("--test") && !rest.slice(0, rest.indexOf("--test")).some((word) => /^[^-].*\.[cm]?[jt]s$/.test(word));
 /**
  * Whether the zero of the runners is that of the whole command. A runner speaks for itself: in `node check.js && node --test` nobody knows what
@@ -128,7 +130,7 @@ export function speaksForAll(command: string, cwd: string, times: number): boole
 /** They end with 0 whatever the tests did. `exit $code` and `grep` can say something. */
 const ALWAYS_0 = /^(?:(?:tee|true|:|echo|printf|cat|head|tail|sort|uniq|sed|awk|cut|tr|wc|ts|date|sleep)(?: |$)|exit 0$)/;
 const SHELL = /^(?:set|shopt|trap|cd|export|unset|umask|ulimit)(?: |$)/;
-const noTests = (words: readonly string[]): boolean => { const { name, rest } = program([...words]); return NO_TESTS.test(`${name} ${named(rest)[0] ?? ""}`); };
+const noTests = (words: readonly string[], known = NO_TESTS): boolean => { const { name, rest } = program([...words]); return known.test(`${name} ${named(rest)[0] ?? ""}`); };
 /** They run the tests of several packages, and each of those has its own last word: `pnpm -r test`, `npm test --workspaces`. */
 const SEVERAL = /^(?:(?:pnpm|bun) (?:.* )?(?:-r|--recursive|-F|--filter\S*|--workspaces)|npm (?:.* )?(?:-ws|-w|--workspaces?\S*)|yarn (?:.* )?workspaces|cargo (?:.* )?--no-fail-fast|(?:(?:npx|pnpm|yarn|bunx) )?(?:lerna|turbo|nx))(?: |$)/;
 /** What can fail because of the code, and what decides how the line ends. */
@@ -136,7 +138,8 @@ const canFind = (words: readonly string[]): boolean => words.length > 0 && !ALWA
 /** Whether the command can end with 0 although a runner in it said that tests failed. `last`: it was the last word of that runner. A single run can print
  * the summary of another program before its own, and a second try takes the first one back. In `node --test a; node --test b` each one counts. */
 export function hidesFailure(command: string, cwd: string, last = true): boolean {
-  const parts = partsOf(command, cwd).filter(({ words, fate }) => fate !== "file" && canFind(bare(words)));
+  // An install or a build says nothing about the tests: `npm install -g chomp; chomp test`. Behind `command` and `source` they can stand.
+  const parts = partsOf(command, cwd).filter(({ words, fate }) => fate !== "file" && canFind(bare(words)) && !noTests(bare(words), PREPARES));
   return parts.some(({ words, fate }) => last ? fate !== undefined : fate === "hidden" && (parts.length > 1 || SEVERAL.test(bare(words).join(" "))));
 }
 /** Whether the end of the command says nothing about the tests: `mvn test | tee log`, `make test || true`. */

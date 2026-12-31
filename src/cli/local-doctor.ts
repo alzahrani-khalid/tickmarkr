@@ -1,5 +1,6 @@
 import { formatDoctorAgeForInit, doctorAgeMs, readDoctor } from "../adapters/registry.js";
 import { loadConfig } from "../config/config.js";
+import { neverEnds, watches } from "../gates/watches.js";
 import { gitSync } from "../run/git.js";
 import { outdatedIn } from "../run/installation.js";
 import { localFilesFinding } from "../run/local-files.js";
@@ -35,7 +36,9 @@ export async function localChecks(cwd: string, globalDir?: string): Promise<Loca
 
   try {
     const { commands, intent } = resolveTestIntent(cwd, loadConfig(cwd, globalDir === undefined ? {} : { globalDir }));
-    if (intent === "configured") row("pass", "tests", `verify runs: ${commands.test}`);
+    const waiting = commands.test === undefined ? undefined : watches(commands.test, cwd);
+    if (waiting) row("warn", "tests", neverEnds(waiting));
+    else if (intent === "configured") row("pass", "tests", `verify runs: ${commands.test}`);
     else if (intent) row("warn", "tests", "the settings say that this project has no tests (gates.noTests), so a GREEN here means that nothing ran the code");
     else row("warn", "tests", noTestRan(cwd).why);
   } catch (error) { row("warn", "settings", `they cannot be read: ${(error as Error).message.split("\n")[0]}`); }
