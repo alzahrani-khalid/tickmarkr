@@ -2,6 +2,12 @@
 
 This changelog documents breaking changes and major releases. **For per-release details, see [GitHub Releases](https://github.com/alzahrani-khalid/tickmarkr/releases).**
 
+## v3.1.4 — nobody asked, nobody tested
+
+- **Behavior change: the run board opens only when you ask for it, with `/tickmarkr-board`.** Until now the plugin opened it by itself in each session of a folder with an unfinished run, also when that run had stopped weeks ago, and asked for decisions that nobody needed. At the start of a session it reads no run any more.
+- **Behavior change: a change in a package whose tests the test command leaves out is INCOMPLETE, exit code 3, and no longer GREEN.** In a repository with an app in the root and another package in `admin/`, `npm test` often runs the tests of the app alone. The answer names the command that runs the others, for example `tickmarkr verify --test 'cd admin && npm test'`. That is so only when tickmarkr can read the command (Vitest, Jest, Mocha or `node --test`), all changed files lie in such packages, and each of them has tests and a test script. Documents do not count, and a command that you name with `--test` is taken as it is. To check both each time, set `gates.test` in `.tickmarkr/config.yaml` to a command that runs both, such as `npm test && cd admin && npm test`.
+- **Better: the old version of a changed test also runs behind the script of another folder:** `cd admin && npm test`, `npm --prefix admin test`, `pnpm -C admin test` and the like. Until now the answer was only that the old tests did not run.
+
 ## v3.1.3 — tests that never end
 
 - **Fixed: `tickmarkr verify` could wait for hours when the test script of a project waits for changes.** That is so in every Create React App project (`react-scripts test` without `CI=true`), in Angular projects that test with Karma (`ng test`), and with scripts such as `jest --watch` and `vitest --watch`. Such a command is not started any more. The answer is INCOMPLETE, exit code 3, within seconds, and it names the command that runs the same tests once, for example `--test 'CI=true npm test'`. It knows Vitest, Jest, react-scripts, `node --test`, Bun, Deno, Mocha, AVA and `ng test`, also behind other scripts.

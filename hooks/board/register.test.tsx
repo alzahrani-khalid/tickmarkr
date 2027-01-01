@@ -2,9 +2,8 @@ import { expect, mock, test } from "claude-code/testing";
 import type { TestBody } from "claude-code/testing";
 import type { RunSnapshot } from "./state";
 
-// Supplementary to tests/plugin/board-manifest.test.ts: the same register through the host's own harness, where the
+// Supplementary to tests/plugin/board-register.test.ts: the same register through the host's own harness, where the
 // mounted pane, the frame clock and the Copy posts are real. The manifest test holds the exhaustive wiring pins.
-type Engine = Parameters<TestBody>[0];
 type On = Parameters<TestBody>[1];
 type Found = { text?: string; props: Record<string, unknown>; children: Found[] };
 
@@ -55,65 +54,41 @@ function world(on: On) {
   return { clock, copied, runs, stats, statuses, opens, folder, answer };
 }
 
-test("an interactive session over a .tickmarkr folder registers the command, reads board json once with a 20000 ms timeout, opens the pane with no focus field, sets the status line and starts one 5000 ms poll", async ($, on) => {
+test("a session starts without probing, reading, opening or polling the board", async ($, on) => {
   const w = world(on);
   await $.session.start({ surface: "terminal", isInteractive: true, cwd: "/work/session" });
-  expect(w.stats).toEqual(["/work/session/.tickmarkr"]);
-  expect(w.runs).toEqual([{ argv: ["tickmarkr", "board", "--json"], cwd: "/work/session", timeoutMs: 20000 }]);
-  expect(w.opens).toEqual([{ id: "tickmarkr-board", title: "tickmarkr run" }]);
-  expect(w.opens[0]).not.toHaveProperty("focus");
-  expect(w.statuses).toHaveLength(1);
-  expect(w.statuses[0]).toContain("NEEDS YOU T1");
   await w.clock.advance(10000);
-  expect(w.runs).toHaveLength(3);
+  expect(w.stats).toEqual([]);
+  expect(w.runs).toEqual([]);
+  expect(w.opens).toEqual([]);
+  expect(w.statuses).toEqual([]);
 });
 
-/** Each case in its own test: `on()` may not be called after the test first called `$`, so one world per test. */
-const neverBoards = async ($: Engine, on: On, kind: "dir" | "file" | "reject", isInteractive: boolean, stats: string[]): Promise<void> => {
-  const w = world(on);
-  w.folder.kind = kind;
-  await $.session.start({ surface: "terminal", isInteractive, cwd: "/work/session" });
-  expect(w.stats).toEqual(stats);
-  expect(w.runs).toHaveLength(0);
-  expect(w.opens).toHaveLength(0);
-  expect(w.statuses).toHaveLength(0);
-  await w.clock.advance(10000);
-  expect(w.runs).toHaveLength(0);
-};
-
-test("a non-interactive session over a .tickmarkr folder never reads, opens or polls", async ($, on) => {
-  await neverBoards($, on, "dir", false, []);
-});
-
-test("a session whose own folder holds a .tickmarkr file never reads, opens or polls", async ($, on) => {
-  await neverBoards($, on, "file", true, ["/work/session/.tickmarkr"]);
-});
-
-test("a session whose .tickmarkr check rejects never reads, opens or polls", async ($, on) => {
-  await neverBoards($, on, "reject", true, ["/work/session/.tickmarkr"]);
-});
-
-test("the command answers Tickmarkr board opened., reuses the session's single poll, and the session's end stops it", async ($, on) => {
+test("the command answers Tickmarkr board opened., starts a single poll, and the session's end stops it", async ($, on) => {
   const w = world(on);
   on("session.end", (_$, e) => ({ sessionId: e.sessionId }));
   await $.session.start({ surface: "terminal", isInteractive: true, cwd: "/work/session" });
   const answer = await $.command.run({ command: "tickmarkr-board", args: "" } as never) as { text?: string };
   expect(answer.text).toBe("Tickmarkr board opened.");
-  expect(w.runs).toHaveLength(2);
-  expect(w.opens).toHaveLength(2);
+  expect(w.stats).toEqual([]);
+  expect(w.runs).toEqual([{ argv: ["tickmarkr", "board", "--json"], cwd: "/work/session", timeoutMs: 20000 }]);
+  expect(w.opens).toEqual([{ id: "tickmarkr-board", title: "tickmarkr run" }]);
+  expect(w.statuses).toHaveLength(1);
+  expect(w.statuses[0]).toContain("NEEDS YOU T1");
   await w.clock.advance(10000);
-  expect(w.runs).toHaveLength(4);
+  expect(w.runs).toHaveLength(3);
   await $.session.end({ reason: "prompt_input_exit", sessionId: "board-session", resume: { id: "board-session" } });
   await w.clock.advance(15000);
-  expect(w.runs).toHaveLength(4);
+  expect(w.runs).toHaveLength(3);
 });
 
 test("a poll that finds the session folder's .tickmarkr gone stops polling and reads nowhere else", async ($, on) => {
   const w = world(on);
   await $.session.start({ surface: "terminal", isInteractive: true, cwd: "/work/session" });
+  await $.command.run({ command: "tickmarkr-board", args: "" } as never);
   w.folder.kind = "file";
   await w.clock.advance(5000);
-  expect(w.stats).toEqual(["/work/session/.tickmarkr", "/work/session/.tickmarkr"]);
+  expect(w.stats).toEqual(["/work/session/.tickmarkr"]);
   expect(w.runs).toHaveLength(1);
   await w.clock.advance(10000);
   expect(w.runs).toHaveLength(1);
@@ -123,6 +98,7 @@ for (const surface of ["terminal", "desktop"] as const) {
   test(`${surface}: the pane draws the board and Copy copies only the current snapshot's command`, async ($, on) => {
     const w = world(on);
     await $.session.start({ surface, isInteractive: true, cwd: "/work/session" });
+    await $.command.run({ command: "tickmarkr-board", args: "" } as never);
     const ui = await $.ui.mount({ plugin: "tickmarkr", surface, component: "Pane", requestId: "tickmarkr-board", props: {} as never });
     await ui.resize({ columns: 180, rows: 80, in: "board" });
     // find({key}) does not see keys inside a Client module's tree, so the pane is asserted by its drawn text.
@@ -135,6 +111,6 @@ for (const surface of ["terminal", "desktop"] as const) {
     const emptied = await ui.findAll({ type: "Text" }) as unknown as Found[];
     expect(emptied.some(text => text.text?.includes("No tickmarkr runs found."))).toBe(true);
     expect(emptied.some(text => text.text?.includes("/tickmarkr-board reopens"))).toBe(false);
-    // the emptied pane draws no Client, so its Copy refusal is pinned in tests/plugin/board-manifest.test.ts
+    // the emptied pane draws no Client, so its Copy refusal is pinned in tests/plugin/board-register.test.ts
   });
 }

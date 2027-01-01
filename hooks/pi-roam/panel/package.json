@@ -1,6 +1,6 @@
 {
 	"name": "tickmarkr-pi-roam-runs",
-	"version": "3.1.3",
+	"version": "3.1.4",
 	"private": true,
 	"description": "Watch tickmarkr runs from a session, read their report, and answer the tasks that wait for you.",
 	"keywords": [

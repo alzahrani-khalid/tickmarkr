@@ -287,3 +287,15 @@ test("the commit that holds the old tests has the new code, on no branch, and le
   expect(git(repo, "branch", "--contains", side.commit).trim()).toBe("");
   expect(existsSync(join(repo, "tests/shipping.test.js"))).toBe(false);
 });
+
+test("verify names the old test that fails on the new code when the test command is npm test behind cd", async () => {
+  const file = "admin/test/two.test.js";
+  const repo = changed(project("cd admin && npm test", {
+    "admin/package.json": JSON.stringify({ name: "admin", scripts: { test: "node --test" } }),
+    "admin/src/shipping.js": SOURCE,
+    [file]: SHIPPING,
+  }), { "admin/src/shipping.js": MISTAKE, [file]: SHIPPING.replace("shipping(50), 0", "shipping(50), 5") });
+  const { code, out } = await verify(["--local", "--base", "main", "--require", "test,old-tests"], repo);
+  expect(code).toBe(3);
+  expect(out).toContain(`  ${file} > ships free at 50 (edited):`);
+}, 120_000);

@@ -78,8 +78,9 @@ export function scriptsRun(words: readonly string[], cwd: string): { script: str
  * Queue row 639: where an option sends a package manager to a script of another folder, such as `npm test --workspace api` or
  * `pnpm -C web test`, the script and each folder that it can be in. Undefined where it stays in this one. A choice that is not the
  * name or the path of a package, such as pnpm's `...api`, can be any of them. `project`: the folder whose settings count there.
+ * With `single`, an empty list means the option does not identify one replayable package.
  */
-export function packageFolders([manager = "", ...words]: readonly string[], cwd: string): { folder: string; command: string; project: string }[] | undefined {
+export function packageFolders([manager = "", ...words]: readonly string[], cwd: string, single = false): { folder: string; command: string; project: string }[] | undefined {
   const end = manager === "npm" && words.includes("--") ? words.indexOf("--") : words.length;
   const chosen: string[] = [], passed: string[] = [];
   let folder = cwd, every = false, script: string | undefined, run = false, hooks: string[] = [], root = false, at = 0;
@@ -104,6 +105,9 @@ export function packageFolders([manager = "", ...words]: readonly string[], cwd:
   if (!every && !chosen.length) return [{ folder, command, project: folder }];
   const all = packagesBelow(folder), paths = chosen.map((choice) => normalize(choice).replace(/\/$/, ""));
   const picked = [...new Set(chosen.flatMap((choice, i) => all.filter(({ name, path }) => name === choice || path === paths[i] || path.startsWith(`${paths[i]}/`))))];
+  // Replay needs an exact selection. The other callers report all places a script might run.
+  if (single && (manager !== "npm" || every || root || chosen.length !== 1 || picked.length !== 1
+    || !isWorkspace(folder, picked[0]!.folder))) return [];
   const above = root ? [{ folder, scripts: fields(manifest(folder).scripts) }] : [];
   return [...above, ...(picked.length ? picked : all)].filter(({ scripts }) => typeof scripts?.[own] === "string").map((one) => ({ folder: one.folder, command, project: folder }));
 }

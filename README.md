@@ -121,14 +121,15 @@ tkr verify --local --base main --files shipping.cjs --criteria criteria.txt
   the commit itself replaced it by one that does nothing, the answer is INCOMPLETE, never GREEN. So it is when the command ends with 0
   and its runner says that no test ran, for example because all are skipped, and when the command hides how the tests ended, such as
   `node --test | tee log` or `jest || true`. A command that waits for changes, such as `jest --watch`, is not started, and the answer
-  names one that runs the tests once. A project that has no tests can say so with
+  names one that runs the tests once. Where all changed files lie in packages whose own tests the command leaves out, the answer is
+  INCOMPLETE too and names the command to add, such as `--test 'cd admin && npm test'`. A project that has no tests can say so with
   `gates.noTests: true`; a commit cannot say it for itself.
 - Without `--files` nothing checks which files changed, and without `--criteria` nothing checks what you asked for.
   The output names both. A test that failed in the same way before the change counts as an old failure.
 - **Tests that the commit changed** run once more as they were before, on the new code. One that passed before and fails now is
   named under `Old tests:`, with what it said and whether the commit edited, skipped or removed it. That fails nothing, since a
   change can mean it, but somebody should look: this is how a mistake and a test that agrees with it get through together. It works with Vitest, Jest,
-  Mocha and `node --test`. A commit that edits the test command is named there too. To stop on it, add `--require old-tests`.
+  Mocha and `node --test`, also behind the script of another folder, such as `npm --prefix admin test`. A commit that edits the test command is named there too. To stop on it, add `--require old-tests`.
 
 ### Add an independent reviewer
 
@@ -257,10 +258,8 @@ and resume and loads the board module (`hooks/board/register.tsx`); both execute
 permissions. The waiter wakes the session when the run ends, parks, a task fails or the daemon dies.
 The board shows the current run's status and decisions.
 
-The board opens itself beside the chat only when the session's own folder holds tickmarkr state (a `.tickmarkr`
-directory) and the run has not ended. An ended run does not open automatically, even when it still owes checks;
-`/tickmarkr-board` still opens it. A terminal narrower than 144 columns may keep the automatic pane closed until
-`/tickmarkr-board`. The board polls `tickmarkr board --json` every five seconds. By default it reads the
+The board opens only when you ask for it, with `/tickmarkr-board`. It never opens by itself. From then on it polls
+`tickmarkr board --json` every five seconds until the session ends. By default it reads the
 run's folders without writing to them. Its harness marks are plain glyphs by default. The `marks` setting
 for Devicons logos needs Claude Code 2.1.271 or later.
 
@@ -269,8 +268,7 @@ Set `remoteBoard` (**Remote board source**) to a shell command such as
 `tickmarkr board --json` line. The board shows the remote run when one is reported.
 A valid empty JSON answer shows this machine's run if it has one. Blank stdout, a failed command,
 a timeout or malformed output shows an error. Local process listings show the command, so keep
-credentials in your SSH config or agent. A remote-only setup never opens the board by itself.
-Use `/tickmarkr-board` to open it.
+credentials in your SSH config or agent.
 
 The plugin and `tickmarkr init` use the same skills. The first one is for everybody; the others drive runs:
 

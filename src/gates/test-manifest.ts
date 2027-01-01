@@ -72,7 +72,7 @@ export const WATCH_WORD = /^--(?:no-)?watch(?:All)?(?:=|$)/;
 export const keptByNpm = (words: readonly string[], i: number): boolean => WATCH_WORD.test(words[i]!) || /^(?:-w(?:=|$)|--run$)/.test(words[i]!)
   || (i > 0 && (words[i - 1] === "-w" || (WATCH_WORD.test(words[i - 1]!) && /^(?:true|false)$/.test(words[i]!))));
 /** `rest` as the script gets it, and `post`: the manager runs another script when this one is done. */
-function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean; before?: string; after?: string; hooks?: boolean } | undefined {
+export function scriptInvocation(cmd: string, cwd: string): { body: string; rest: string[]; environment: string[]; post: boolean; before?: string; after?: string; hooks?: boolean } | undefined {
   const argv = words(cmd);
   const raw = shellTokens(cmd);
   let manager = 0;

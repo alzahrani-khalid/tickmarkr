@@ -8,8 +8,9 @@ import { hideIn } from "../run/local-secrets.js";
 import { redactGateOutput, scriptLines, secretsIn, toldLines } from "./baseline.js";
 import { real } from "./known-programs.js";
 import { watches } from "./watches.js";
-import { beforeTests, type FileTests, fileTests, namedByScript, namedRunner, needsBuild, type RanTest, runnerBefore, runsFile, runTestFiles, saidShort } from "./named-tests.js";
+import { beforeTests, type FileTests, fileTests, namedRunner, type RanTest, runnerBefore, runsFile, runTestFiles, saidShort } from "./named-tests.js";
 import { captureTestManifest, commandsOf, isVitestTestCommand, npmForwarded, reachesVitest, readTestReport, shellTokens, singleForkRetryCommand, testProgram, toManifestPath, withoutBail, withoutCoverage } from "./test-manifest.js";
+import { folderFiles, folderReplay, mayBuildReplayFile, namedForReplay, selectReplayFiles } from "./old-tests-folder.js";
 import { testReporterSource } from "./test-reporter.js";
 
 /**
@@ -36,6 +37,8 @@ export interface OldTests {
   aside?: string[];
   /** Nothing ran, and why. */
   none?: string;
+  /** A direct command to give verify when it cannot follow a folder script. */
+  instead?: string;
 }
 
 /** Test files by their name, in the ways of Vitest, Jest, Mocha and Node. */
@@ -49,6 +52,10 @@ const SNAPSHOT = /^(.*?)__snapshots__\/([^/]+)\.snap$/;
 const PACKAGE = /(?:^|\/)package\.json$/;
 /** Tests of other languages, for which there is no replay. */
 const OTHER_CODE = /\.(?:py|go|rb|rs|java|kts?|php|cs|swift|exs?|scala|dart|cc|cpp)$/, OTHER_NAME = /(?:^|\/)(?:test_[^/]*|[^/]*(?:_test|_spec|Tests?|Spec))\.\w+$/;
+/** Names that identify test files. In other test directories, the contents distinguish tests from helpers. */
+export const isOldTestFile = (path: string, contents: () => string): boolean => CODE.test(path)
+  && (TEST_NAME.test(path) || NODE_NAME.test(path) || /(?:^|\/)(?:test|__tests__)\//.test(path)
+    || (TEST_FOLDER.test(path) && HOLDS_TESTS.test(contents())));
 export const onTestSide = (path: string): boolean => TEST_NAME.test(path) || NODE_NAME.test(path) || TEST_FOLDER.test(path);
 
 const read = (repo: string, commit: string, path: string): string | undefined => {
@@ -133,7 +140,7 @@ type Run = (command: string, cwd: string) => Promise<ShResult>;
 type At = <T>(commit: string, work: (dir: string) => Promise<T>) => Promise<T>;
 
 /** Undefined when the runner said nothing of its own about the tests. */
-async function runFiles(command: string, cwd: string, files: readonly string[], run: Run): Promise<FileTests | undefined> {
+async function runFiles(command: string, cwd: string, files: readonly string[], run: Run, repo = cwd): Promise<FileTests | undefined> {
   if (!reachesVitest(command, cwd)) {
     const runner = namedRunner(command, cwd);
     return runner && runTestFiles(runner, command, files, cwd, (cmd) => run(cmd, cwd));
@@ -149,7 +156,7 @@ async function runFiles(command: string, cwd: string, files: readonly string[], 
     hideIn(path, cwd, gitSync);
     const report = readTestReport(path);
     if (report?.nonce !== nonce || !report.certificate) return undefined;
-    const at = (file: string): string => toManifestPath(join(report.cwd ?? root, file), cwd);
+    const at = (file: string): string => toManifestPath(join(report.cwd ?? root, file), repo);
     const unread = Object.entries(report.completed).flatMap(([file, { recordedTests, failures, status, outside }]) =>
       outside?.length || (status === "failed" && !recordedTests?.length) ? [{ file: at(file), said: outside?.[0]?.messages[0] ?? failures?.[0] }] : []);
     return fileTests((report.every ?? []).map(({ file, project, path: title, state, said }) => ({ file: at(file), project, title: title.join(" > "), state, said })), unread);
@@ -158,12 +165,15 @@ async function runFiles(command: string, cwd: string, files: readonly string[], 
 
 /** One file that does not load can end the whole runner. Then each file runs alone, if they are not many. */
 async function runEach(command: string, cwd: string, files: readonly string[], run: Run): Promise<FileTests | undefined> {
-  const all = await runFiles(command, cwd, files, run);
+  const picked = selectReplayFiles(command, cwd, files);
+  if (!picked.files.length) return undefined;
+  const all = await runFiles(picked.command, picked.cwd, picked.files, run, cwd);
   if (all || files.length < 2 || files.length > 20) return all;
   const each: FileTests = { tests: new Map(), unread: new Map() };
   let any = false;
   for (const file of files) {
-    const one = await runFiles(command, cwd, [file], run);
+    const oneFile = selectReplayFiles(command, cwd, [file]);
+    const one = oneFile.files.length ? await runFiles(oneFile.command, oneFile.cwd, oneFile.files, run, cwd) : undefined;
     any ||= one !== undefined;
     if (!one) each.unread.set(file, "the runner ended without a result");
     for (const [key, test] of one?.tests ?? []) if (test.file === file) each.tests.set(key, test);
@@ -189,6 +199,8 @@ async function vitestFiles(command: string, cwd: string, only: readonly string[]
 }
 /** Those that the test command runs by itself. A helper beside the tests, or a test of another command, is none. */
 async function ofCommand(command: string, cwd: string, files: readonly string[]): Promise<string[]> {
+  const folder = folderReplay(command, cwd);
+  if (folder) return folder.replay ? folderFiles(folder.replay, cwd, files, captureTestManifest) : [];
   const runner = reachesVitest(command, cwd) ? undefined : namedRunner(command, cwd);
   if (runner) return files.filter((file) => runsFile(runner, command, file, cwd));
   const all = await vitestFiles(command, cwd, files);
@@ -205,11 +217,13 @@ export async function runOldTests(o: {
   /** Runs something in a checkout of that commit which has the installed packages. */
   at: At; say?: (line: string) => void;
 }): Promise<OldTests | undefined> {
-  const old = o.before ?? o.command, side = oldSide(o.repo, o.mergeBase, o.head, old, o.named ?? (reachesVitest(old, o.repo) ? undefined : namedByScript(old, o.repo))), nothing = (none: string): OldTests => ({ ran: 0, failed: [], unread: [], none });
+  const old = o.before ?? o.command, side = oldSide(o.repo, o.mergeBase, o.head, old, o.named ?? namedForReplay(old, o.repo)), nothing = (none: string): OldTests => ({ ran: 0, failed: [], unread: [], none });
   const others = otherTests(o.repo, o.mergeBase, o.head);
   if (!side) return others.length ? nothing(UNSUPPORTED) : undefined;
   const built = async (dir: string, command = old): Promise<boolean> => {
-    const first = reachesVitest(command, dir) ? undefined : beforeTests(command, dir);
+    const folder = folderReplay(command, dir);
+    if (folder && !folder.replay) return false;
+    const first = folder ? folder.replay?.first : reachesVitest(command, dir) ? undefined : beforeTests(command, dir);
     // The script of the tests can start the same build.
     const twice = o.build !== undefined && first !== undefined && commandsOf(o.build, dir, false, [], true).every(({ words }) => first.words.includes(words.join(" ")));
     if (o.build !== undefined && !twice && (await o.run(o.build, dir)).code !== 0) return false;
@@ -222,14 +236,17 @@ export async function runOldTests(o: {
       const { status, stderr } = gitSync(dir, ["checkout", "-q", "-f", "--detach", commit]);
       if (status !== 0) throw new Error(`the checkout cannot change its tests: ${stderr.trim()}`);
     };
-    if (watches(old, dir)) return nothing("the test command before this change waits for changes and never ends by itself");
-    if (!startsRunner(old, dir) || (!reachesVitest(old, dir) && !namedRunner(old, dir))) return nothing(UNSUPPORTED);
+    const folder = folderReplay(old, dir), replay = folder?.replay;
+    const unable = (why: string): OldTests => ({ ...nothing(why), ...(folder?.instead ? { instead: folder.instead } : {}) });
+    if (watches(old, dir) || (replay && watches(replay.command, replay.folder))) return unable("the test command before this change waits for changes and never ends by itself");
+    if (folder ? !replay : !startsRunner(old, dir) || (!reachesVitest(old, dir) && !namedRunner(old, dir)))
+      return unable(UNSUPPORTED);
     // A built test is found only behind the build.
-    const runner = reachesVitest(old, dir) ? undefined : namedRunner(old, dir);
-    if (!(await ofCommand(old, dir, side.files)).length && !(runner && side.files.some((file) => needsBuild(runner, old, file, dir)))) return nobody(sure);
+    const runner = replay ? namedRunner(replay.command, replay.folder) : reachesVitest(old, dir) ? undefined : namedRunner(old, dir);
+    if (!(await ofCommand(old, dir, side.files)).length && !side.files.some((file) => mayBuildReplayFile(old, dir, file, replay))) return nobody(sure);
     o.say?.(`running the old version of ${side.files.length === 1 ? side.files[0] : `${side.files.length} changed test files`} on the new code`);
     // Vitest and Jest read the sources of the tests, so a build that also checks their types can be the one of the new tests.
-    const fromSource = reachesVitest(old, dir) || namedRunner(old, dir) === "jest";
+    const fromSource = (replay?.vitest ?? reachesVitest(old, dir)) || runner === "jest";
     if (!await built(dir)) {
       if (!fromSource) return nothing("the build, or what else runs before the tests, fails with the old ones");
       to(o.head);
@@ -272,7 +289,11 @@ export async function runOldTests(o: {
     async function whatBecameOf(tests: [string, RanTest][]): Promise<OldTest[]> {
       to(o.head);
       const here = [...new Set(tests.map(([, { file }]) => file))].filter((file) => existsSync(join(dir, file)));
-      const now = here.length && (fromSource || await built(dir, o.command)) ? await runEach(o.command, dir, here, o.run) : undefined;
+      const current = folderReplay(o.command, dir);
+      const first = current?.replay?.first;
+      const ready = here.length && (!current || current.replay) && ((fromSource && (!first || first.command === replay?.first?.command)) || await built(dir, o.command));
+      const selected = ready && current ? await ofCommand(o.command, dir, here) : here;
+      const now = ready && selected.length ? await runEach(o.command, dir, selected, o.run) : undefined;
       return tests.map(([key, { file, title, said = "" }]) => {
         const one = now?.tests.get(key), is = one ? [one.state] : now ? mineAt(now, file).filter((test) => test.title === title).map(({ state }) => state) : [];
         if (!before!.tests.has(key)) return { file, title, said, now: here.includes(file) ? "edited" : "gone" };
@@ -339,7 +360,7 @@ export async function testsTakenOut(o: { repo: string; mergeBase: string; head: 
     const before = o.before(dir);
     const runner = before === undefined ? undefined : runnerIn(before, dir);
     if (before === undefined || runner === undefined) return undefined;
-    const named = reachesVitest(before, dir) ? undefined : namedByScript(before, dir);
+    const named = namedForReplay(before, dir);
     if (!startsRunner(o.command, o.repo)) return { before, named, replaced: redactGateOutput(runner, process.env, secretsIn(toldLines(before, dir))), ...(runsNothing(o.command, o.repo) ? { nothing: true as const } : {}), files: [] };
     if (!reachesVitest(before, dir) || !reachesVitest(o.command, o.repo)) {
       const [a, b] = [written(before, dir), written(o.command, o.repo)], hide = (text: string, command: string, cwd: string): string => redactGateOutput(text, process.env, secretsIn(toldLines(command, cwd))).slice(0, 300);

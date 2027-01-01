@@ -70,15 +70,14 @@ const stringsOf = (node: unknown): string[] =>
   : node !== null && typeof node === "object" ? Object.values(node).flatMap(stringsOf)
   : [];
 
-type RigOptions = { kind?: string; placed?: boolean; options?: Record<string, unknown> };
+type RigOptions = { options?: Record<string, unknown> };
 
 /** The production register wired onto a recording host: every engine effect captured, nothing real touched. */
 function rig(overrides: RigOptions = {}) {
   const fake = makeAtoms();
   const world = {
     cwd: "/work/repo",
-    kind: overrides.kind ?? "dir",
-    placed: overrides.placed ?? true,
+    kind: "dir",
     answer: (() => okWire()) as () => Wire | Promise<Wire>,
     commands: [] as Record<string, unknown>[],
     stats: [] as string[],
@@ -94,11 +93,9 @@ function rig(overrides: RigOptions = {}) {
   const $ = {
     command: { register: async (spec: Record<string, unknown>) => { world.commands.push(spec); } },
     session: { cwd: async () => world.cwd },
-    // row 395 (D-2187 add.23): the seat guard reads TICKMARKR_SEAT; an operator session has none
-    env: { get: async (_name: string) => undefined },
     fs: { stat: async (path: string) => {
       world.stats.push(path);
-      if (world.kind === "reject") throw new Error("stat refused");
+      if (world.kind === "ENOENT") throw Object.assign(new Error(`No such file or directory: ${path}`), { code: "ENOENT" });
       return { kind: world.kind };
     } },
     process: { run: async (argv: readonly string[], opts: { cwd: string; timeoutMs: number }) => {
@@ -106,7 +103,7 @@ function rig(overrides: RigOptions = {}) {
       return world.answer();
     } },
     ui: {
-      open: async (spec: Record<string, unknown>) => { world.opens.push(spec); return { isPlaced: world.placed }; },
+      open: async (spec: Record<string, unknown>) => { world.opens.push(spec); return { isPlaced: true }; },
       status: (text: string | undefined) => { world.statuses.push(text); },
       copy: async (spec: Record<string, unknown>) => { world.copies.push(spec); },
       resolve: () => ({ ...elements, Client }),
@@ -138,7 +135,6 @@ function rig(overrides: RigOptions = {}) {
     visible: (text: unknown) => string;
     shown: (snapshot: unknown) => unknown;
     boardStatusLine: (snapshot: unknown) => string;
-    READY_HINT: string;
     EMPTY_HEAD: string;
     EMPTY_TAIL: string;
   };
@@ -209,103 +205,13 @@ test("test: the plugin manifest keeps every existing field and gains userConfig 
   expect(text).not.toContain("/home/");
 });
 
-test("test: the production register function, executed with a fake host and the real controller, wires start, command and end, reads the current cwd, checks the directory kind, runs the board json argv with a 20000 ms timeout and one 5000 ms timer, opens with no focus field, renders snapshot, empty and error states on terminal, desktop and fallback surfaces, and authorizes Copy only from the current raw state", async () => {
+test("test: the production register function, executed with a fake host and the real controller, runs board JSON in the session folder and renders snapshot, empty and error states on terminal, desktop and fallback surfaces, and authorizes Copy only from the current raw state", async () => {
   const ARGV = ["tickmarkr", "board", "--json", "--root", "/state/a", "--root", "/state/b", "--release", "/rel"];
 
-  // A non-interactive session registers the command and does nothing else.
-  const quiet = rig({ options: {} });
-  await quiet.fire("session.start", { isInteractive: false });
-  await flush();
-  expect(quiet.world.commands).toEqual([{ name: "tickmarkr-board", description: "Show the tickmarkr run board" }]);
-  expect(quiet.world.stats).toEqual([]);
-  expect(quiet.world.runs).toEqual([]);
-  expect(quiet.world.opens).toEqual([]);
-  expect(quiet.world.timers).toEqual([]);
-
-  // A session folder whose .tickmarkr is not a directory — or whose check rejects — never reads, opens or polls.
-  for (const kind of ["file", "reject"]) {
-    const occupied = rig({ kind });
-    await occupied.fire("session.start", { isInteractive: true });
-    await flush();
-    expect(occupied.world.stats).toEqual(["/work/repo/.tickmarkr"]);
-    expect(occupied.world.runs).toEqual([]);
-    expect(occupied.world.opens).toEqual([]);
-    expect(occupied.world.timers).toEqual([]);
-  }
-
-  // An unplaced automatic open keeps the ready hint and the eligible poll (queue row 343). The miss is not a latch.
-  const unplaced = rig({ placed: false });
-  await unplaced.fire("session.start", { isInteractive: true });
-  await flush();
-  expect(unplaced.world.runs).toHaveLength(1);
-  expect(unplaced.world.opens).toHaveLength(1);
-  expect(unplaced.world.statuses).toEqual([unplaced.model.boardStatusLine(unplaced.model.shown(SNAPSHOT)), unplaced.model.READY_HINT]);
-  expect(unplaced.world.timers.map(timer => timer.ms)).toEqual([5000]);
-  expect(unplaced.world.timers[0]!.cancelled).toBe(false);
-
-  // The autoload start: register, cwd + kind check, board json run, focus-less open, status line, one poll.
   const w = rig({ options: { stateRoots: "/state/a, /state/b", releaseRoots: "/rel", marks: "devicons" } });
   await w.fire("session.start", { isInteractive: true });
-  await flush();
-  expect(w.world.stats).toEqual(["/work/repo/.tickmarkr"]);
-  expect(w.world.runs).toEqual([{ argv: ARGV, opts: { cwd: "/work/repo", timeoutMs: 20000 } }]);
-  expect(w.world.opens).toEqual([{ id: "tickmarkr-board", title: "tickmarkr run" }]);
-  expect("focus" in w.world.opens[0]!).toBe(false);
-  expect(w.world.statuses).toEqual([w.model.boardStatusLine(w.model.shown(SNAPSHOT))]);
-  expect(w.world.timers.map(timer => timer.ms)).toEqual([5000]);
-  expect(w.atomValue()).toMatchObject({ snapshot: { runId: "run-x881" }, empty: null, error: null });
-
-  // The first read never holds up the session (queue row 338): the host awaits session.start before the first prompt,
-  // so start returns while the board read is still pending, and the pane opens once the read lands.
-  const slow = rig({});
-  const { promise: held, resolve: land } = Promise.withResolvers<Wire>();
-  slow.world.answer = () => held;
-  let returned = false;
-  const started = slow.fire("session.start", { isInteractive: true }).then(() => { returned = true; });
-  await flush();
-  expect(slow.world.runs).toHaveLength(1);
-  expect(returned).toBe(true);
-  expect(slow.world.opens).toEqual([]);
-  land(okWire());
-  await started;
-  await flush();
-  expect(slow.world.opens).toHaveLength(1);
-
-  // The command answers, reads unconditionally in the CURRENT cwd, reopens without focus and reuses the one timer.
-  expect(await w.fire("command.run")).toEqual({ text: "Tickmarkr board opened." });
-  w.world.cwd = "/second";
   await w.fire("command.run");
-  expect(w.world.runs.map(run => run.opts)).toEqual([
-    { cwd: "/work/repo", timeoutMs: 20000 }, { cwd: "/work/repo", timeoutMs: 20000 }, { cwd: "/second", timeoutMs: 20000 },
-  ]);
-  for (const run of w.world.runs) expect(run.argv).toEqual(ARGV);
-  expect(w.world.opens).toHaveLength(3);
-  for (const open of w.world.opens) expect("focus" in open).toBe(false);
-  expect(w.world.timers).toHaveLength(1);
-
-  // A poll whose session folder lost its .tickmarkr rechecks the CURRENT cwd and stops polling without reading.
-  w.world.cwd = "/elsewhere";
-  w.world.kind = "missing";
-  w.world.timers[0]!.tick();
-  await flush();
-  expect(w.world.stats).toEqual(["/work/repo/.tickmarkr", "/elsewhere/.tickmarkr"]);
-  expect(w.world.runs).toHaveLength(3);
-  expect(w.world.timers[0]!.cancelled).toBe(true);
-
-  // session.end while a read is in flight: the late answer publishes, statuses and opens nowhere.
-  const { promise: pending, resolve: release } = Promise.withResolvers<Wire>();
-  w.world.answer = () => pending;
-  const before = w.atomValue();
-  const late = w.fire("command.run");
-  await flush();
-  expect(w.world.runs).toHaveLength(4);
-  await w.fire("session.end", { sessionId: "s1" });
-  release(okWire());
-  await late;
-  await flush();
-  expect(w.atomValue()).toBe(before);
-  expect(w.world.opens).toHaveLength(3);
-  expect(w.world.timers.every(timer => timer.cancelled)).toBe(true);
+  expect(w.world.runs).toEqual([{ argv: ARGV, opts: { cwd: "/work/repo", timeoutMs: 20000 } }]);
 
   // The snapshot pane: the reference's Client path on terminal and desktop (desktop's text runs 1.5 cells wide).
   w.world.answer = () => okWire();
@@ -363,6 +269,24 @@ test("test: the production register function, executed with a fake host and the 
     expect(failed.type).toBe(w.elements.Text);
     expect(failed.props.children).toBe("tickmarkr: not found");
   }
+});
+
+test.each(["file", "missing", "ENOENT"])("a poll stops when the session's .tickmarkr is unavailable (%s)", async kind => {
+  const w = rig();
+  await w.fire("session.start", { isInteractive: true });
+  await w.fire("command.run");
+  const [timer] = w.world.timers;
+  expect(timer!.cancelled).toBe(false);
+
+  // The session folder changed since the command, and its .tickmarkr cannot be used.
+  w.world.cwd = "/elsewhere";
+  w.world.kind = kind;
+  timer!.tick();
+  await flush();
+
+  expect(w.world.stats).toEqual(["/elsewhere/.tickmarkr"]);
+  expect(w.world.runs).toHaveLength(1);
+  expect(timer!.cancelled).toBe(true);
 });
 
 // review:material (repair): the real host refuses to load the module if `$` is assigned, aliased or stored — only

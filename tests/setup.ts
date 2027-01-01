@@ -167,6 +167,12 @@ for (const k of [QUALITY_ENV, NO_EXPLORE_ENV]) delete process.env[k];
 for (const k of ["TERM_PROGRAM", "ORCA_TERMINAL_HANDLE", "HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE",
   "REX_BIN_DIR", "REX_BLOCK", "REX_SERVER", "REX_SESSION", "TICKMARKR_PI_ROAM"]) delete process.env[k];
 
+// Queue row 673: the same leak class for a RUN of this repository. Its test gate and its baseline start the suite with a report file
+// of their own, a lease token and the Python checkout of the worktree, and through `npm test`, whose script the program takes for a
+// value to withhold. 19 tests were red for that alone, in every task. The reporter has read its two before a worker starts.
+for (const k of ["TICKMARKR_TEST_REPORT", "TICKMARKR_TEST_NONCE", "TICKMARKR_LEASE_TOKEN", "TICKMARKR_PYTHON_CHECKOUT", "TICKMARKR_PYTHON_OTHERS",
+  "PYTHONPATH", "npm_lifecycle_script"]) delete process.env[k];
+
 // D-1522 (2026-10-08): the same leak class for a CATALOG KEY. The operator's shell exports a real
 // ARTIFICIAL_ANALYSIS_API_KEY, so every catalog refresh under test grew an Artificial Analysis leg — two fleet
 // tests red at the gate, green in a shell without the key — and the real key reached test fetchers. Tests that

@@ -162,7 +162,9 @@ test("test: the production register reads the version once from the loaded plugi
   const r = rig(() => onDisk, versioned("2.10.0"));
 
   await r.fire("session.start", { isInteractive: true });
-  await vi.waitFor(() => expect(r.run).toHaveBeenCalledTimes(1));
+  expect(r.run).not.toHaveBeenCalled();
+  await r.fire("command.run");
+  expect(r.run).toHaveBeenCalledTimes(1);
   expect(r.run).toHaveBeenCalledWith(["tickmarkr", "board", "--json"], { cwd: "/work/repo", timeoutMs: 20000 });
   expect(r.read.mock.calls).toEqual([["/loaded/tickmarkr/.claude-plugin/plugin.json"]]);
   expect(await skewLines(r)).toEqual([]);

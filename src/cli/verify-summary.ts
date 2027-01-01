@@ -1,3 +1,4 @@
+import { shq } from "../adapters/types.js";
 import type { GateName } from "../graph/schema.js";
 import { gateVerdict } from "../gates/satisfaction.js";
 import type { OldTests, TakenOut } from "../gates/old-tests.js";
@@ -12,7 +13,7 @@ export function oldTestLines(old: OldTests | undefined, out: Omit<TakenOut, "bef
   const lines: string[] = [], some = <T>(rows: readonly T[]): T[] => verbose ? [...rows] : rows.slice(0, 10);
   const more = (rows: readonly unknown[]): string[] => !verbose && rows.length > 10 ? [`  and ${rows.length - 10} more (--verbose or --json shows them)`] : [];
   if (out?.replaced !== undefined && !out.nothing) lines.push(`Old tests: this change replaced the test command (before: ${out.replaced}). tickmarkr cannot see which tests the new one runs.`);
-  if (old?.none) lines.push(`Old tests: this change edits tests, and their old version did not run on the new code: ${old.none}.`);
+  if (old?.none) lines.push(`Old tests: this change edits tests, and their old version did not run on the new code: ${old.none}.${old.instead ? ` Use --test ${shq(old.instead)}.` : ""}`);
   if (old?.failed.length) {
     lines.push(`Old tests: ${old.failed.length === 1 ? "one test" : `${old.failed.length} tests`} passed before this change, and ${old.failed.length === 1 ? "its old version fails" : "their old versions fail"} on the new code. The change edited, skipped or removed ${old.failed.length === 1 ? "it" : "them"}. Is that what was asked for?`,
       ...some(old.failed).map(({ file, title, now, said }) => `  ${file} > ${title} (${DID[now]})${said ? `: ${said}` : ""}`), ...more(old.failed));

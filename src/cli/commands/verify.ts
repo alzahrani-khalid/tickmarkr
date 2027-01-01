@@ -45,6 +45,7 @@ import { watchSubject, refusedSubject, stageVerdicts } from "../verify-subject.j
 import { verifySummary } from "../verify-summary.js";
 import { writersOf, type Writer } from "../written-by.js";
 import { neverEnds, watches } from "../../gates/watches.js";
+import { untestedPackages } from "../../gates/untested-packages.js";
 import { answerOf, declaredByThisChange, EXIT_CODES, noTestRan, OLD_TESTS, oldTestsNotRun, requiredButNotRun, hidFailure, ranNoTest, requiredGates, unseated, type NotRun } from "../verify-answer.js";
 import { ceilingLine, manifestedBaseline, manifestedRow, resolveManifestedCeiling, verdictlessCommands } from "../verify-speed.js";
 
@@ -1223,6 +1224,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   const stage = stageVerdicts(stateRoot, artifactDir, head, subjectChange);
   const cheapGates = gates.filter((g) => !leased.includes(g));
   let results: GateResult[] = [];
+  let packageReason: string | undefined;
   try {
     const changedBefore = await subjectChange();
     results = changedBefore
@@ -1255,6 +1257,11 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
           rows = await gateRun(leased, baseline);
         }
         if (commands.test !== undefined && !values.record && !routed && !values.baseline && rows.every((row) => gateVerdict(row) === "PASS")) await lookAtOldTests(commands.test);
+        if (!values.record && !notRun.some(({ gate }) => gate === "test")
+            && !oldTestsNotRun(false, looked, oldTests, takenOut).length
+            && !ranNoTest(rows, commands.test, cwd).length && !hidFailure(rows, commands.test, cwd).length) {
+          packageReason = await untestedPackages({ cwd, head, mergeBase, command: commands.test, rows: [...results, ...rows], explicit: values.test !== undefined });
+        }
         const after = await subjectChange();
         return after ? rows.map((r) => ({ ...r, pass: false, details: `${refused(after)}\n${r.details}`, meta: { ...r.meta, subjectChanged: after } })) : rows;
       }, {
@@ -1289,6 +1296,7 @@ async function verifyCommand(argv: string[], cwd: string, options: VerifyOptions
   notRun.push(...requiredButNotRun(required, results, switchedOff).filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
   if (!final.changed) notRun.push(...oldTestsNotRun(asks.includes(OLD_TESTS), looked || results.some((row) => gateVerdict(row) === "FAIL"), oldTests, takenOut).filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
   notRun.push(...[...noTest, ...hidden].filter(({ gate }) => !notRun.some((one) => one.gate === gate)));
+  if (packageReason && !final.changed && !notRun.some(({ gate }) => gate === "test")) notRun.push({ gate: "test", why: packageReason });
   const aboutOldTests = { ...(oldTests ? { oldTests } : {}), ...(takenOut ? { takenOut } : {}) };
   const ofMaker = (judge: unknown) => { const seat = [...judgeChannels ?? [], ...adapters.flatMap((adapter) => adapter.channels(cfg))].find((one) => channelKey(one) === judge); return seat !== undefined && judgedByMaker.has(modelProvider(seat.model, seat.vendor)); };
   if (judgedByMaker.size) results = results.map((row) => row.gate === "acceptance" && row.meta?.judge !== undefined && ofMaker(row.meta.judge) ? { ...row, meta: { ...row.meta, judgeIndependent: false } } : row);

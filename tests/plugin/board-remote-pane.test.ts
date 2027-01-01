@@ -57,7 +57,7 @@ function host(args: readonly string[] = []) {
   const world = { snapshot: local, cwd: "/work/repo", directory: true };
   const isDirectory = vi.fn(async (_path: string) => world.directory);
   const run = vi.fn(async (_argv: readonly string[], _cwd: string) => ({ exitCode: 0, stdout: JSON.stringify(world.snapshot) }));
-  const open = vi.fn(async () => true);
+  const open = vi.fn(async () => {});
   const publish = vi.fn(async () => {});
   const timers: { ms: number; tick: () => void; cancel: ReturnType<typeof vi.fn> }[] = [];
   const controller = boardController({
@@ -117,20 +117,20 @@ test("test: a whole remote frame offers no Copy control or footer copy prompt or
   }
 });
 
-test("test: a source switch either way with an equal run id resets the frame and latches the new identity once", async () => {
+test("test: a source switch either way with an equal run id resets the frame without reopening the pane", async () => {
   for (const [first, second] of [[local, remote], [remote, local]] as const) {
     const h = host(["--remote=board fixture"]);
     h.world.snapshot = first;
-    await h.controller.start(true);
+    await h.controller.command();
     expect(h.open).toHaveBeenCalledTimes(1);
     await h.tick(first);
     expect(h.open).toHaveBeenCalledTimes(1);
     await h.tick(second);
-    expect(h.open).toHaveBeenCalledTimes(2);
+    expect(h.open).toHaveBeenCalledTimes(1);
     await h.tick(second);
     await h.tick(first);
     await h.tick({ ...local, from: "local" });
-    expect(h.open).toHaveBeenCalledTimes(2);
+    expect(h.open).toHaveBeenCalledTimes(1);
     h.controller.end();
   }
 
@@ -149,17 +149,11 @@ test("test: a source switch either way with an equal run id resets the frame and
   expect(board.timers).toHaveLength(1);
 });
 
-test("test: with a remote configured a manual open keeps polling without local state while session start without local state never autoloads", async () => {
+test("test: with a remote configured a command keeps polling without local state", async () => {
   const args = ["--release", "/elsewhere", "--remote=board fixture"];
   const h = host(args);
   h.world.directory = false;
   h.world.snapshot = remote;
-  await h.controller.start(true);
-  expect(h.isDirectory.mock.calls).toEqual([["/work/repo/.tickmarkr"]]);
-  expect(h.run).not.toHaveBeenCalled();
-  expect(h.open).not.toHaveBeenCalled();
-  expect(h.timers).toEqual([]);
-
   await h.controller.command();
   await h.controller.command();
   expect(h.timers.map(timer => timer.ms)).toEqual([5000]);
@@ -169,7 +163,7 @@ test("test: with a remote configured a manual open keeps polling without local s
   expect(h.run.mock.calls).toEqual(["/work/repo", "/work/repo", "/work/other", "/work/other"]
     .map(cwd => [["tickmarkr", "board", "--json", ...args], cwd]));
   expect(h.publish).toHaveBeenCalledTimes(4);
-  expect(h.isDirectory).toHaveBeenCalledTimes(1);
+  expect(h.isDirectory).not.toHaveBeenCalled();
   expect(h.open).toHaveBeenCalledTimes(2);
   expect(h.timers[0]!.cancel).not.toHaveBeenCalled();
   h.controller.end();

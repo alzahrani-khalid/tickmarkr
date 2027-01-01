@@ -431,28 +431,25 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
   clock and `publish(state: BoardState): Promise<void>`. The controller has no host-state import.
   - Each result publishes one complete replacement. The active session generation is checked before every
     publication, status and pane effect.
-  - `start(interactive)`: it autoloads only when interactive and the cwd's own `.tickmarkr` is a directory. Then it
-    refreshes and opens the pane without requesting focus. A missing, non-directory or rejected check, or a
-    non-interactive start, has no board effect. An unplaced open sets the status `Run board ready — /tickmarkr-board opens it`. Otherwise
-    it reads, polls, opens and sets nothing (queue row 280).
-  - `command()` enables the board without the autoload condition, refreshes and opens the pane. Contract C (D-2184):
-    it leaves exactly one armed timer. A poll that has stopped is armed again, exactly one new timer. A timer that
-    is already armed stays that timer. While a read is in flight the command starts a fresh read.
+  - Session start registers `/tickmarkr-board` and reads the plugin manifest for the version line. It performs
+    no session-folder check, board read, polling, pane open or status update.
+  - `command()` starts a fresh read, updates the status and opens the pane without requesting focus. It
+    keeps an armed timer or arms one if polling had stopped. This applies in every session folder,
+    including task worktrees, and in tickmarkr seats.
+  - Closing the pane leaves polling active. Refreshes update the state and status. The pane reopens
+    only on the next command, including when the run changes.
   - Each automatic refresh rechecks the current cwd's `.tickmarkr`. Contract C (D-2184): a folder check that rejects
     (throws) keeps polling and that tick reads nothing. The tick still ages a read that was already in flight when
     the tick started; that age is taken before the check and stays bound to that read. A check that answers
-    not-a-directory, or finds `.tickmarkr` gone, stops polling.
+    not-a-directory or finds `.tickmarkr` gone stops polling. The host adapter reports a failed stat as
+    not-a-directory, including when the folder was deleted.
   - An automatic tick shares a read that has been in flight for fewer than 12 consecutive ticks. On the 12th (60 s)
     eligible tick it starts a fresh read (contract C, D-2184). Rejected checks count toward those 12. Ticks whose
     check resolves only after a newer read has started do not age or replace that newer read.
-  - Newest wins (contract C, D-2184): only the most recently started read publishes, sets the status line or feeds
-    autoOpen. An older read that settles later has no effect. A pane placement already in flight that resolves false
-    cannot write the ready hint after a newer read starts, even before that read publishes or when it publishes the
-    same run with updated status. A successful placement still records the run id. `end()` still invalidates every
-    pending effect.
-  - Every result replaces the whole state. A failure or empty result clears Copy and the status line.
-  - `end()` cancels the timer and invalidates the session, so a late read publishes nothing. Session-generation
-    checks and autoOpen's once-per-run latch stay as they are.
+  - Newest wins (contract C, D-2184). Only the most recently started read publishes and sets the status line.
+    Every result replaces the whole state. A failure or empty result clears Copy and the status line.
+  - `end()` cancels the timer and invalidates pending reads and folder checks. The next session starts
+    with the command registration and manifest read.
 - B8 `view(state)` shows one of:
   - `shown(snapshot)` with marks and fit, passed through the B10 budget;
   - the empty text: `No tickmarkr runs found.`, then the searched roots, then `Compile a spec and review its plan,
@@ -520,7 +517,7 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
     is the exception.
 
 - B12 R239 (a), pane half. This closed table supersedes B1's frame reset and footer, B6 for remote
-  snapshots, B7's run-id latch and stop-on-missing-folder rule in remote mode, and B8's snapshot
+  snapshots, B7's folder check in remote mode, and B8's snapshot
   rule for an oversized remote answer.
   - M1 A snapshot with `from: "remote"` adds one subtle head line, `read from the remote board source`.
   - M2 Each needs-you command draws as plain text followed by ` · on the remote board source`.
@@ -528,14 +525,11 @@ a rule names a deliberate difference from `reference/summarize.py`, the rule win
     `; resume it on the remote board source` and has no local resume command.
   - M3 `copyTarget` returns undefined for a remote snapshot, including for commands shared with
     a local run of the same id and for posts from a local frame after switching to remote.
-  - M4 The source plus the run id keys both autoOpen's once-per-session latch and the pane frame.
-    An absent source reads as local. Any identity change resets the frame's ticks, selection and
-    anchor, and an unfinished identity can open once even when the preceding run id was equal.
+  - M4 The source plus the run id keys the pane frame. An absent source reads as local. Any identity
+    change resets the frame's ticks, selection and anchor.
   - M5 Remote mode applies when any controller argv element begins `--remote=`. Automatic ticks
-    in this mode read in the session cwd without probing for its `.tickmarkr`, and the absence of
-    local state never cancels the poll. A manual open keeps one poll armed. Session start still
-    autoloads only under B7's local-state condition, so a remote-only start has no board effect in
-    2.31.0. The register guards still apply.
+    in this mode read in the session cwd without probing for its `.tickmarkr`. A command keeps one
+    poll armed even when local state is absent.
   - M6 A remote answer still over any B10 bound after the last shedding level draws the fixed error
     `the remote board answer is too large to draw` instead of passing oversized props to the pane.
     A local answer follows the base budget behavior.

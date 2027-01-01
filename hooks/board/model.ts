@@ -1,4 +1,4 @@
-import { boardIdentity, promptAge, type BoardProps } from "./board";
+import { promptAge, type BoardProps } from "./board";
 import { budget } from "./budget";
 import type { BoardState, RunSnapshot } from "./state";
 import { checkBoard } from "./wire";
@@ -83,10 +83,6 @@ export function copyTarget(snapshot: RunSnapshot | null, posted: unknown): strin
   return matches.size === 1 ? [...matches][0] : undefined;
 }
 
-/** Queue row 600: what the status line says when the board could not start by itself: one line, with the way to open it. */
-export const startFailure = (thrown: unknown): string =>
-  visible(`tickmarkr board did not start: ${(thrown instanceof Error ? thrown.message : String(thrown)).split("\n")[0]!.slice(0, 120)}. /tickmarkr-board opens it.`);
-
 /** The reference register's status line, through `visible`. */
 export function boardStatusLine(s: RunSnapshot): string {
   const done = s.tasks.filter(t => t.state === "done").length;
@@ -157,8 +153,8 @@ export type BoardDeps = {
   isDirectory: (path: string) => Promise<boolean>;
   /** runs the argv in the folder (no shell) */
   run: (argv: readonly string[], cwd: string) => Promise<Exclude<BoardRun, { rejected: unknown }>>;
-  /** opens the board pane without asking for focus; resolves whether the surface placed it */
-  open: () => Promise<boolean>;
+  /** opens the board pane without asking for focus */
+  open: () => Promise<void>;
   /** pins the status line; undefined clears it */
   status: (text: string | undefined) => void;
   /** a repeating timer; returns its cancel */
@@ -169,20 +165,12 @@ export type BoardDeps = {
   args?: readonly string[];
 };
 export const POLL_MS = 5000;
-export const READY_HINT = "Run board ready — /tickmarkr-board opens it";
 /** B7 (D-2184): an automatic tick replaces a read that has stayed in flight for this many polls (60 s at POLL_MS). */
 const STALE_READ_TICKS = 12;
 
 /**
- * Queue row 280: autoload at session start requires the session folder to hold tickmarkr state. Queue row 343
- * (D-2180): it reads first and opens only a run that has not ended, keeping one poll while the pane stays closed.
- * R239, PORT-RULES B12: placement latches per source and run id, and remote-mode ticks use the current cwd directly.
- * B7 (D-2184): the command leaves exactly one armed timer, rearming a stopped poll, and starts a fresh read.
- * A read in flight for 12 automatic ticks is replaced. Those ticks are counted when they start and stay bound to
- * the read then in flight, rejected checks included. Newest wins: only the most recently started read publishes,
- * sets the status line or feeds autoOpen, so a placement that resolves after a newer empty or failed read does not
- * restore the ready hint. end() bumps the session generation, which every publication, status and pane effect
- * checks first, so a late read lands nowhere.
+ * A command starts a fresh read and keeps one poll armed. Only the newest read publishes and sets status.
+ * Ending the session cancels the poll and invalidates pending reads and folder checks.
  */
 export function boardController(deps: BoardDeps) {
   const remoteMode = deps.args?.some(arg => arg.startsWith("--remote=")) ?? false;
@@ -198,33 +186,21 @@ export function boardController(deps: BoardDeps) {
    * the read in flight then, so a rejected check ages that read and a late probe cannot age a newer one.
    */
   let flight = 0;
-  let latest: BoardState | undefined;
-  /** Snapshot identities successfully placed this session, by an automatic open or by a command that displayed a snapshot. */
-  const opened = new Set<string>();
-  /** One automatic placement at a time. A narrow miss does not enter `opened`, so the next poll may try again. */
-  let placing = false;
-  let placeGen = 0;
 
-  /**
-   * The session folder when its own `.tickmarkr` is a directory. `rejected` is a thrown check, distinct from an
-   * answer that the path is not a directory (B7, D-2184).
-   */
-  const probe = async (): Promise<{ ok: true; cwd: string } | { ok: false; rejected: boolean; reason?: unknown }> => {
-    let cwd: string | undefined;
+  const probe = async (): Promise<{ ok: true; cwd: string } | { ok: false; rejected: boolean }> => {
     try {
-      cwd = await deps.cwd();
+      const cwd = await deps.cwd();
       const dir = await deps.isDirectory(`${cwd.replace(/\/+$/, "")}/.tickmarkr`);
       return dir === true ? { ok: true, cwd } : { ok: false, rejected: false };
-    } catch (reason) {
-      return { ok: false, rejected: true, ...(cwd === undefined ? { reason } : {}) };
+    } catch {
+      return { ok: false, rejected: true };
     }
   };
 
   /**
    * `checked` binds an automatic read to the folder whose `.tickmarkr` was just checked. `force` starts a fresh
    * read even when one is in flight (the command, or a read held for STALE_READ_TICKS).
-   * B7 (D-2184), newest wins: only the most recently started read publishes, sets the status line or feeds
-   * autoOpen. An older read that settles later has no effect.
+   * B7 (D-2184), newest wins: only the most recently started read publishes and sets the status line.
    */
   const refresh = (checked: string | undefined, force: boolean): Promise<number> => {
     if (reading && !force) return reading;
@@ -241,7 +217,6 @@ export function boardController(deps: BoardDeps) {
         state = parseBoard({ rejected });
       }
       if (live !== session || mine !== current) return mine;
-      latest = state;
       await deps.publish(state);
       if (live !== session || mine !== current) return mine;
       // an empty or failed read clears the status line, as the published state cleared Copy
@@ -258,46 +233,14 @@ export function boardController(deps: BoardDeps) {
     cancel = undefined;
     stop?.();
   };
-  const arm = (): void => {
+  /** An armed poll stays subscribed. A command can rearm a stopped poll. */
+  const poll = (): void => {
+    if (cancel) return;
     const generation = ++timerGen;
     cancel = deps.every(POLL_MS, () => {
       if (generation !== timerGen) return;
       void tick().catch(() => undefined);
     });
-  };
-  /** Exactly one subscription (B7, D-2184). A stopped poll is armed again. An armed poll stays that subscription. */
-  const poll = (): void => {
-    if (cancel) return;
-    arm();
-  };
-
-  // Automatic placement only. The decision uses the snapshot just published — never a second read. Daemon liveness
-  // is not an input: an unfinished run opens once whether the daemon is alive, down or unknown. A false placement
-  // keeps the ready hint and leaves the identity unlatched. Concurrent completions share this gate, so two of them
-  // cannot open the same identity, and a miss cannot become a latch.
-  const autoOpen = async (live: number, mine: number): Promise<void> => {
-    if (live !== session || mine !== current || placing) return;
-    const snap = latest?.snapshot ?? null;
-    if (snap === null || snap.ended !== null) return;
-    const identity = boardIdentity(snap);
-    if (opened.has(identity)) return;
-    placing = true;
-    const gen = placeGen;
-    try {
-      const placed = await deps.open();
-      if (live !== session) return;
-      // A successful placement still latches, including when a newer read began while the pane request was open.
-      if (placed) {
-        opened.add(identity);
-        return;
-      }
-      if (opened.has(identity)) return;
-      // Contract C's newest-wins status rule applies even when the newer read is still pending or shows the same run.
-      if (mine !== current) return;
-      deps.status(READY_HINT);
-    } finally {
-      if (placeGen === gen) placing = false;
-    }
   };
 
   // Local-mode automatic refreshes recheck the session folder and read there. B7 (D-2184): a rejected folder
@@ -319,53 +262,22 @@ export function boardController(deps: BoardDeps) {
     }
     const replace = agedRead !== undefined && agedRead === current && reading !== undefined
       && agedFlight >= STALE_READ_TICKS;
-    const mine = await refresh(found?.cwd, replace);
-    if (live !== session || mine !== current) return;
-    await autoOpen(live, mine);
+    await refresh(found?.cwd, replace);
   };
 
   return {
-    /** session.start: read an eligible interactive folder, then open only an unfinished run. The poll stays either way. */
-    async start(interactive: boolean): Promise<void> {
-      if (!interactive) return;
-      const live = session;
-      const found = await probe();
-      if (live !== session) return;
-      // A rejected, missing or not-a-directory check still has no board effect (B7). The caller hears of it where the
-      // session did not even name its folder (queue row 600).
-      if (!found.ok) {
-        if ("reason" in found) throw found.reason;
-        return;
-      }
-      const mine = await refresh(found.cwd, false);
-      if (live !== session || mine !== current) return;
-      // An ended, empty, failed or still-unplaced read keeps watching the folder. The open itself is one cheap
-      // placement request per poll, not another read.
-      poll();
-      await autoOpen(live, mine);
-    },
-    /** /tickmarkr-board: exactly one armed timer, a fresh read, and a placed snapshot's identity counts as opened. */
+    /** /tickmarkr-board: one armed timer, one fresh read and an explicit pane open. */
     async command(): Promise<void> {
       const live = session;
       poll();
       const mine = await refresh(undefined, true);
       if (live !== session || mine !== current) return;
-      const snap = latest?.snapshot ?? null;
-      const placed = await deps.open();
-      if (live !== session || mine !== current) return;
-      // An empty or failed display has no snapshot identity. A false placement records none, so a later poll may still open.
-      if (placed && snap !== null) opened.add(boardIdentity(snap));
+      await deps.open();
     },
-    /** session.end: cancel the timer, drop this session's autoload memory, and invalidate every pending effect. */
     end(): void {
       session += 1;
-      current = ++readSeq;
-      placeGen += 1;
-      placing = false;
       reading = undefined;
-      latest = undefined;
       flight = 0;
-      opened.clear();
       stopPolling();
     },
   };

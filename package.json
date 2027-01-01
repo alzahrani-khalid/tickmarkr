@@ -1,6 +1,6 @@
 {
   "name": "tickmarkr",
-  "version": "3.1.3",
+  "version": "3.1.4",
   "description": "Checks the commit, not the agent's claim.",
   "type": "module",
   "license": "MIT",
